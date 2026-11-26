@@ -1,6 +1,6 @@
 //! Media captured on a tablet and exported as local Linux input devices.
 use anyhow::{bail, Context, Result};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize};
 use sha2::Sha256;
@@ -179,17 +179,17 @@ async fn publish(
             data = tokio::time::timeout_at(deadline, ws.next()) => match data {
                 Ok(Some(Ok(Message::Binary(bytes)))) if kind.validate_chunk(&bytes) => {
                     deadline = Instant::now() + Duration::from_secs(8);
-                    let write_timeout = if kind == MediaKind::Microphone {
-                        Duration::from_millis(60)
+                    if kind == MediaKind::Microphone {
+                        // PipeWire suspends idle sources. A Linux pipe write up to
+                        // PIPE_BUF (4096 B) is atomic, so drop the whole PCM chunk
+                        // when the publisher can't accept it immediately.
+                        if let Some(result) = stdin.write_all(&bytes).now_or_never() {
+                            result.context("Could not write to the Linux microphone")?;
+                        }
                     } else {
-                        Duration::from_secs(2)
-                    };
-                    match tokio::time::timeout(write_timeout, stdin.write_all(&bytes)).await {
-                        Ok(result) => result.context("Could not write to the Linux media device")?,
-                        // Linux pipe writes up to PIPE_BUF (4096 B) are atomic. If
-                        // no app is reading, discard PCM instead of queuing it.
-                        Err(_) if kind == MediaKind::Microphone => {},
-                        Err(_) => bail!("The Linux webcam stopped accepting video"),
+                        tokio::time::timeout(Duration::from_secs(2), stdin.write_all(&bytes)).await
+                            .context("The Linux webcam stopped accepting video")?
+                            .context("Could not write to the Linux webcam")?;
                     }
                 }
                 Ok(Some(Ok(Message::Ping(_)))) => {
