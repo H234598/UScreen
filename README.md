@@ -80,9 +80,15 @@ tablet's devices have a `2` suffix, and so on.
   When setting up multiple cameras, name the corresponding loopback devices
   **UScreen Camera**, **UScreen Camera 2**, and so on.
 
-Sharing starts on the tablet and requires session authentication. It stops
-when switched off, when the app goes to the background, or when the connection
-closes. Enable sharing before opening the microphone or webcam in a Linux app.
+The tablet remembers each approval. Once connected to an authenticated host
+with UScreen in the foreground, every approved device appears automatically.
+Sharing stops when switched off, when the app goes to the background, or when
+the connection closes. The next connection restores sharing for devices that
+still have Android permission.
+
+To install a locally signed APK alongside a differently signed UScreen APK,
+build it with `-PuscreenApplicationId=com.uscreen.media` and set
+`USCREEN_ANDROID_PACKAGE=com.uscreen.media` in the host daemon's environment.
 
 If UScreen replaced a second monitor for you, a star on the repo and a
 [compatibility report](https://github.com/majmichu1/UScreen/issues/new?template=compatibility.yml)

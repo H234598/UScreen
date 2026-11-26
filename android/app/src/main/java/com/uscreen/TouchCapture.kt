@@ -22,8 +22,12 @@ class TouchCapture {
         const val RECONNECT_DELAY_MS = 2000L
     }
 
-    private var webSocket: WebSocket? = null
+    @Volatile private var webSocket: WebSocket? = null
+    @Volatile private var wantConnection = false
     @Volatile private var isConnected = false
+    @Volatile var mediaAvailable = false
+        private set
+    var onMediaConnectionChanged: (() -> Unit)? = null
     private var reconnectJob: Job? = null
     private var surfaceView: SurfaceView? = null
 
@@ -72,6 +76,10 @@ class TouchCapture {
     private val wsListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             synchronized(this@TouchCapture) {
+                if (!wantConnection || this@TouchCapture.webSocket !== webSocket) {
+                    webSocket.cancel()
+                    return
+                }
                 isConnected = true
                 Log.i(TAG, "Connected")
                 // Authenticate before anything else. If we have no token yet the
@@ -106,10 +114,18 @@ class TouchCapture {
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (!wantConnection || this@TouchCapture.webSocket !== webSocket) return
             // The host greets with its mode; everything else it might say is
             // ignored, this channel is otherwise ours to talk on.
             try {
                 val o = JSONObject(text)
+                if (o.optString("status") == "connected") {
+                    synchronized(this@TouchCapture) {
+                        if (wantConnection && this@TouchCapture.webSocket === webSocket) {
+                            setMediaAvailable(o.optBoolean("media"))
+                        }
+                    }
+                }
                 if (o.has("codec")) {
                     onCodecKnown?.invoke(o.getString("codec"))
                 }
@@ -132,14 +148,12 @@ class TouchCapture {
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            isConnected = false
-            scheduleReconnect()
+            connectionLost(webSocket)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            isConnected = false
             Log.w(TAG, "Connection failed: ${t.message}")
-            scheduleReconnect()
+            connectionLost(webSocket)
         }
     }
 
@@ -176,7 +190,9 @@ class TouchCapture {
         }
     }
 
+    @Synchronized
     fun connect() {
+        wantConnection = true
         penButtonDown = false
         // Idempotent: a second connect() must not leave the first socket
         // alive with its listener still flipping isConnected. onStart and a
@@ -190,7 +206,9 @@ class TouchCapture {
         connectWebSocket()
     }
 
+    @Synchronized
     private fun connectWebSocket() {
+        if (!wantConnection) return
         webSocket?.cancel()
         val request = Request.Builder()
             .url(WS_URL)
@@ -202,10 +220,25 @@ class TouchCapture {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(RECONNECT_DELAY_MS)
-            if (!isConnected) {
+            if (wantConnection && !isConnected) {
                 connectWebSocket()
             }
         }
+    }
+
+    @Synchronized
+    private fun connectionLost(socket: WebSocket) {
+        if (webSocket !== socket) return
+        webSocket = null
+        isConnected = false
+        setMediaAvailable(false)
+        if (wantConnection) scheduleReconnect()
+    }
+
+    private fun setMediaAvailable(available: Boolean) {
+        if (mediaAvailable == available) return
+        mediaAvailable = available
+        onMediaConnectionChanged?.invoke()
     }
 
     /**
@@ -719,10 +752,13 @@ class TouchCapture {
 
     fun isControlConnected(): Boolean = isConnected
 
+    @Synchronized
     fun disconnect() {
+        wantConnection = false
         reconnectJob?.cancel()
         webSocket?.close(1000, "Client closing")
         webSocket = null
         isConnected = false
+        setMediaAvailable(false)
     }
 }

@@ -1,6 +1,7 @@
 package com.uscreen
 
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -33,7 +34,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -49,6 +49,15 @@ class MainActivity : ComponentActivity() {
     private val mediaUploads = mutableMapOf<TabletMediaKind, TabletMediaUpload>()
     private val mediaStatus = mutableStateMapOf<TabletMediaKind, MediaShareStatus>()
     private var frontMediaCamera by mutableStateOf(true)
+    private var mediaForeground = false
+    private var mediaSecret: String? = null
+    private val mediaSecretListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == Prefs.MEDIA_SECRET_KEY && mediaSecret != prefs.mediaSecret) {
+            mediaSecret = prefs.mediaSecret
+            stopMedia()
+            refreshMedia()
+        }
+    }
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         onMediaPermission(TabletMediaKind.MICROPHONE, it)
     }
@@ -65,9 +74,11 @@ class MainActivity : ComponentActivity() {
         requestHighestRefreshRate()
 
         prefs = Prefs(this)
+        frontMediaCamera = prefs.frontMediaCamera
         applyOrientation()
         videoReceiver = VideoReceiver()
         touchCapture = TouchCapture().also {
+            it.onMediaConnectionChanged = { runOnUiThread { refreshMedia() } }
             it.setTouchEnabled(prefs.touchEnabled)
             it.setTouchpadMode(prefs.touchpadMode)
             it.setTouchpadSpeed(prefs.touchpadSpeed)
@@ -155,7 +166,10 @@ class MainActivity : ComponentActivity() {
                     prefs = prefs,
                     mediaStatus = mediaStatus,
                     frontMediaCamera = frontMediaCamera,
-                    onMediaCameraFacing = { frontMediaCamera = it },
+                    onMediaCameraFacing = {
+                        frontMediaCamera = it
+                        prefs.frontMediaCamera = it
+                    },
                     onMediaToggle = ::toggleMedia,
                     onSurfaceReady = { surfaceView ->
                         videoReceiver?.setSurface(surfaceView)
@@ -346,12 +360,13 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleMedia(kind: TabletMediaKind, enabled: Boolean) {
         if (!enabled) {
+            prefs.setMediaAllowed(kind, false)
             mediaUploads.remove(kind)?.stop()
             mediaStatus.remove(kind)
             return
         }
         if (checkSelfPermission(kind.permission) == PackageManager.PERMISSION_GRANTED) {
-            startMedia(kind)
+            onMediaPermission(kind, true)
         } else {
             when (kind) {
                 TabletMediaKind.MICROPHONE -> microphonePermission.launch(kind.permission)
@@ -361,18 +376,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun onMediaPermission(kind: TabletMediaKind, granted: Boolean) {
-        if (granted) startMedia(kind)
+        prefs.setMediaAllowed(kind, granted)
+        if (granted) refreshMedia()
         else mediaStatus[kind] = MediaShareStatus(message = "${kind.title} permission denied")
     }
 
-    private fun startMedia(kind: TabletMediaKind) {
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || mediaUploads.containsKey(kind)) return
-        val token = touchCapture?.token
-        if (token == null || touchCapture?.isControlConnected() != true) {
-            mediaStatus[kind] = MediaShareStatus(message = "Connect to an authenticated UScreen host first")
+    private fun refreshMedia() {
+        val secret = mediaSecret
+        if (!mediaForeground || secret == null || touchCapture?.mediaAvailable != true) {
+            stopMedia()
             return
         }
-        val upload = TabletMediaUpload(this, kind, token, frontMediaCamera)
+        for (kind in TabletMediaKind.values()) {
+            if (!prefs.mediaAllowed(kind) || mediaUploads.containsKey(kind)) continue
+            if (checkSelfPermission(kind.permission) != PackageManager.PERMISSION_GRANTED) {
+                prefs.setMediaAllowed(kind, false)
+                mediaStatus[kind] = MediaShareStatus(message = "Android permission is required")
+            } else {
+                startMedia(kind, secret)
+            }
+        }
+    }
+
+    private fun startMedia(kind: TabletMediaKind, secret: String) {
+        val upload = TabletMediaUpload(this, kind, secret, frontMediaCamera)
         mediaUploads[kind] = upload
         mediaStatus[kind] = MediaShareStatus(true, "Connecting…")
         upload.start(
@@ -385,7 +412,7 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread {
                     if (mediaUploads[kind] === upload) {
                         mediaUploads.remove(kind)
-                        mediaStatus[kind] = MediaShareStatus(message = error)
+                        mediaStatus[kind] = MediaShareStatus(true, error)
                     }
                 }
             },
@@ -395,7 +422,9 @@ class MainActivity : ComponentActivity() {
     private fun stopMedia() {
         mediaUploads.values.forEach { it.stop() }
         mediaUploads.clear()
-        mediaStatus.clear()
+        for (kind in TabletMediaKind.values()) {
+            if (prefs.mediaAllowed(kind)) mediaStatus[kind] = MediaShareStatus(true, "Waiting for UScreen")
+        }
     }
 
     override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
@@ -419,6 +448,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        mediaSecret = prefs.mediaSecret
+        prefs.addMediaSecretListener(mediaSecretListener)
         // One check per process, when the app comes to the front. It is a
         // single small request and the answer changes about once a month.
         if (!updateChecked) {
@@ -435,8 +466,21 @@ class MainActivity : ComponentActivity() {
         touchCapture?.connect()
     }
 
+    override fun onResume() {
+        super.onResume()
+        mediaForeground = true
+        refreshMedia()
+    }
+
+    override fun onPause() {
+        mediaForeground = false
+        stopMedia()
+        super.onPause()
+    }
+
     override fun onStop() {
         super.onStop()
+        prefs.removeMediaSecretListener(mediaSecretListener)
         stopMedia()
         videoReceiver?.stop()
         touchCapture?.disconnect()

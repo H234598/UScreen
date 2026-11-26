@@ -1,7 +1,9 @@
 //! Media captured on a tablet and exported as local Linux input devices.
 use anyhow::{bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use hmac::{Hmac, Mac};
+use serde::{de::DeserializeOwned, Deserialize};
+use sha2::Sha256;
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, net::TcpStream, process::Command, sync::Mutex};
 use tokio::time::Instant;
@@ -14,6 +16,13 @@ pub enum MediaKind {
 }
 
 impl MediaKind {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::Microphone => "microphone",
+            Self::Camera => "camera",
+        }
+    }
+
     pub fn from_path(path: &str) -> Option<Self> {
         match path {
             "/media/microphone" => Some(Self::Microphone),
@@ -44,8 +53,14 @@ impl MediaKind {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Hello {
+    Hello { nonce: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Proof {
     Auth {
-        token: String,
+        proof: String,
         #[serde(default)]
         rotation: u16,
     },
@@ -65,15 +80,10 @@ impl MediaSessions {
         instance: u32,
         token: Option<&str>,
     ) -> Result<()> {
-        let auth = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
-        let Ok(Some(Ok(Message::Text(hello)))) = auth else { return Ok(()) };
-        let Ok(Hello::Auth { token: presented, rotation }) = serde_json::from_str(&hello) else {
+        let Ok(rotation) = authenticate(&mut ws, kind, token).await else {
+            send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet").await;
             return Ok(());
         };
-        if !token.is_some_and(|expected| crate::runtime::token_matches(expected, &presented)) {
-            send_error(&mut ws, "Media sharing requires a valid UScreen session token").await;
-            return Ok(());
-        }
 
         let mutex = match kind {
             MediaKind::Microphone => &self.microphone,
@@ -90,6 +100,45 @@ impl MediaSessions {
         }
         Ok(())
     }
+}
+
+async fn auth_message<T: DeserializeOwned>(ws: &mut WebSocketStream<TcpStream>) -> Result<T> {
+    match tokio::time::timeout(Duration::from_secs(3), ws.next()).await? {
+        Some(Ok(Message::Text(text))) => Ok(serde_json::from_str(&text)?),
+        _ => bail!("Media authentication message missing"),
+    }
+}
+
+fn mac_hex(secret: &str, data: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(data.as_bytes());
+    mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn authenticate(
+    ws: &mut WebSocketStream<TcpStream>,
+    kind: MediaKind,
+    secret: Option<&str>,
+) -> Result<u16> {
+    let secret = secret.context("Media authentication is disabled")?;
+    let Hello::Hello { nonce } = auth_message(ws).await?;
+    if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Invalid media nonce");
+    }
+    let host_nonce = crate::runtime::random_hex()?;
+    let challenge = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}", kind.wire_name());
+    let response = serde_json::json!({
+        "status": "challenge",
+        "nonce": host_nonce,
+        "proof": mac_hex(secret, &format!("{challenge}:host")),
+    });
+    tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await??;
+    let Proof::Auth { proof, rotation } = auth_message(ws).await?;
+    let expected = mac_hex(secret, &format!("{challenge}:tablet:{rotation}"));
+    if !crate::runtime::token_matches(&expected, &proof) {
+        bail!("Invalid media authentication");
+    }
+    Ok(rotation)
 }
 
 async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str) {
@@ -224,5 +273,13 @@ mod tests {
         assert!(!mic.validate_chunk(&[0; 4098]));
         assert!(MediaKind::Camera.validate_chunk(&[0; 32768]));
         assert!(!MediaKind::Camera.validate_chunk(&[0; 32769]));
+    }
+
+    #[test]
+    fn hmac_sha256_matches_a_known_vector() {
+        assert_eq!(
+            mac_hex("key", "The quick brown fox jumps over the lazy dog"),
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+        );
     }
 }

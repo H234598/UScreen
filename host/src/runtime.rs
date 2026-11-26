@@ -49,23 +49,30 @@ pub fn fifo_path_for(instance: u32) -> PathBuf {
     }
 }
 
-fn token_path() -> PathBuf {
-    runtime_dir().join("token")
-}
-
 /// 64 hex characters from the kernel's RNG. Generated once per daemon run and
 /// written to the runtime directory (0600) for anything else of ours that
 /// needs it; it is never sent anywhere except to the tablet, over adb.
 pub fn new_session_token() -> Result<String> {
+    write_token("token")
+}
+
+pub fn new_media_token() -> Result<String> {
+    write_token("media-token")
+}
+
+pub fn random_hex() -> Result<String> {
     use std::io::Read;
     let mut raw = [0u8; 32];
     std::fs::File::open("/dev/urandom")
         .context("open /dev/urandom")?
         .read_exact(&mut raw)
         .context("read /dev/urandom")?;
-    let token: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+    Ok(raw.iter().map(|b| format!("{:02x}", b)).collect())
+}
 
-    let path = token_path();
+fn write_token(name: &str) -> Result<String> {
+    let token = random_hex()?;
+    let path = runtime_dir().join(name);
     let _ = std::fs::remove_file(&path);
     let mut f = std::fs::OpenOptions::new()
         .write(true)

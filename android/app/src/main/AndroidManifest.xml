@@ -30,11 +30,16 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="UScreen Display"
+        android:label="${uscreenAppLabel}"
         android:supportsRtl="true"
         android:theme="@style/Theme.UScreen"
         android:usesCleartextTraffic="true"
         android:hardwareAccelerated="true">
+
+        <receiver
+            android:name=".MediaSessionReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
 
         <activity
             android:name=".MainActivity"

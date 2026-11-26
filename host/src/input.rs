@@ -253,6 +253,8 @@ pub struct InputResponse {
     /// Tells the tablet not to expect a video stream: it is acting as a
     /// graphics tablet for the host's own screen, not as a display.
     pub pen_only: bool,
+    /// This daemon offers mutually authenticated tablet media.
+    pub media: bool,
     /// The computer's current stream settings. The tablet shows these and
     /// sends settings back only when the user presses Apply; until it knew
     /// them it re-sent its own remembered copy on every connect, which
@@ -272,6 +274,7 @@ pub struct InputConfig {
     pub instance: u32,
     /// Session token the client must present first; `None` disables it.
     pub token: Option<String>,
+    pub media_token: Option<String>,
     /// Bitstream the encoder produces, so connecting clients can be told.
     pub codec: String,
     pub virtual_width: u32,
@@ -287,6 +290,7 @@ impl Default for InputConfig {
             port: 8891,
             instance: 0,
             token: None,
+            media_token: None,
             codec: "h264".into(),
             virtual_width: 2960,
             virtual_height: 1848,
@@ -1451,7 +1455,7 @@ impl InputServer {
                     let (ws, kind) = accept_connection(socket).await?;
                     if let Some(kind) = kind {
                         return tokio::select! {
-                            result = media.serve(ws, kind, cfg.instance, cfg.token.as_deref()) => result,
+                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref()) => result,
                             _ = media_stop.changed() => Ok(()),
                         };
                     }
@@ -1551,6 +1555,7 @@ async fn handle_connection(
         height: config.virtual_height,
         codec: config.codec.clone(),
         pen_only: *mode_rx.borrow_and_update(),
+        media: config.media_token.is_some(),
         fps: last_sent.map(|(f, _)| f),
         bitrate_kbps: last_sent.map(|(_, b)| b),
     };
@@ -1580,6 +1585,7 @@ async fn handle_connection(
                     height: config.virtual_height,
                     codec: config.codec.clone(),
                     pen_only,
+                    media: config.media_token.is_some(),
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1618,6 +1624,7 @@ async fn handle_connection(
                     height: config.virtual_height,
                     codec: config.codec.clone(),
                     pen_only: *mode_rx.borrow(),
+                    media: config.media_token.is_some(),
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1998,6 +2005,7 @@ mod tests {
             height: 1752,
             codec: "h264".into(),
             pen_only: false,
+            media: true,
             fps: Some(90),
             bitrate_kbps: Some(30000),
         };

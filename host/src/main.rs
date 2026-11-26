@@ -249,6 +249,10 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let height = cli.height.unwrap_or(file_cfg.height);
     let video_port = cli.video_port.unwrap_or(file_cfg.video_port);
     let input_port = cli.input_port.unwrap_or(file_cfg.input_port);
+    let app_package = std::env::var("USCREEN_ANDROID_PACKAGE").unwrap_or_else(|_| "com.uscreen".into());
+    if !valid_android_package(&app_package) {
+        anyhow::bail!("USCREEN_ANDROID_PACKAGE must be a valid Android application ID");
+    }
     let quality = cli.quality.unwrap_or(file_cfg.quality);
     let stream_scale = cli.stream_scale.unwrap_or(file_cfg.stream_scale);
     let pen_only = cli.pen_only || file_cfg.pen_only;
@@ -294,6 +298,13 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         warn!("require_token = false: any local process can read the screen and inject input");
         None
     };
+    let media_token = token.as_ref().and_then(|_| match runtime::new_media_token() {
+        Ok(secret) => Some(secret),
+        Err(error) => {
+            warn!("Tablet media authentication is unavailable: {error}");
+            None
+        }
+    });
     let relaunch = std::sync::Arc::new(tokio::sync::Notify::new());
 
     let stream_config = stream::StreamConfig { video_port, token: token.clone() };
@@ -302,6 +313,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         port: input_port,
         instance: 0,
         token: token.clone(),
+        media_token: media_token.clone(),
         codec: capture::Codec::from_encoder(&encoder).name().to_string(),
         virtual_width: width,
         virtual_height: height,
@@ -538,6 +550,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         input_port,
         codec: capture::Codec::from_encoder(&encoder).name().to_string(),
         token: token.clone(),
+        media_token,
+        app_package,
         mode_tx: mode_tx.clone(),
         shutdown_rx: shutdown_tx.subscribe(),
     };
@@ -753,6 +767,8 @@ struct ExtraSessionTemplate {
     input_port: u16,
     codec: String,
     token: Option<String>,
+    media_token: Option<String>,
+    app_package: String,
     mode_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -825,6 +841,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
             port: input_port,
             instance,
             token: t.token.clone(),
+            media_token: t.media_token.clone(),
             codec: t.codec.clone(),
             virtual_width: cfg.width,
             virtual_height: cfg.height,
@@ -959,6 +976,7 @@ async fn adb_monitor(
     let mut hardware_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut app_states = std::collections::HashMap::new();
     let mut last_app_scan = std::time::Instant::now();
+    let app_package = extra.app_package.as_str();
 
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
@@ -990,7 +1008,7 @@ async fn adb_monitor(
         let probes = devices
             .iter()
             .filter(|s| !is_fake_serial(s) && (refresh || !app_states.contains_key(*s)))
-            .map(|serial| async move { (serial, app_available(serial, auto_launch).await) });
+            .map(|serial| async move { (serial, app_available(serial, app_package, auto_launch).await) });
         for (serial, status) in futures_util::future::join_all(probes).await {
             let previous = app_states.entry(serial.clone()).or_default();
             // A transient ADB failure is not evidence that the app is gone.
@@ -1046,7 +1064,7 @@ async fn adb_monitor(
                 let _ = serial_tx.send(Some(serial.clone()));
                 apply_tablet_profile(serial, &settings_tx).await;
                 if !is_fake_serial(serial) {
-                    on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref()).await;
+                    on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
                 }
                 let _ = tablet_tx.send(true);
                 current = found.clone();
@@ -1070,7 +1088,7 @@ async fn adb_monitor(
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
                 apply_tablet_profile(serial, &settings_tx).await;
-                on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref()).await;
+                on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
                 let _ = tablet_tx.send(true);
                 current = found.clone();
                 relaunches = 0;
@@ -1131,7 +1149,7 @@ async fn adb_monitor(
                     .map(|f| f.split(',').any(|x| x.trim() == serial))
                     .unwrap_or(false);
                 if !is_fake {
-                    on_tablet_connected(&serial, sess.video_port, sess.input_port, auto_launch, token.as_deref()).await;
+                    on_tablet_connected(&serial, sess.video_port, sess.input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
                 }
                 let _ = sess.tablet_tx.send(true);
                 extras.insert(serial, sess);
@@ -1206,7 +1224,7 @@ async fn adb_monitor(
                 if !auto_launch || is_fake_serial(serial) {
                     continue;
                 }
-                match app_running(serial).await {
+                match app_running(serial, app_package).await {
                     Some(true) => {
                         // Seen alive: the next disappearance starts the
                         // backoff from the beginning again.
@@ -1218,7 +1236,7 @@ async fn adb_monitor(
                             "The app is not running on the tablet — launching it again (next try in {:?} if it does not stay up)",
                             (relaunch_wait * 2).min(RELAUNCH_WAIT_MAX)
                         );
-                        launch_app(serial, token.as_deref()).await;
+                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), app_package, true).await;
                         relaunch_wait = (relaunch_wait * 2).min(RELAUNCH_WAIT_MAX);
                     }
                     _ => {}
@@ -1228,7 +1246,7 @@ async fn adb_monitor(
                 if let Some(serial) = current.as_deref() {
                     if devices.iter().any(|device| device == serial)
                         && last_relaunch.elapsed() >= relaunch_wait
-                        && (auto_launch || app_visible(serial).await == Some(true))
+                        && (auto_launch || app_visible(serial, app_package).await == Some(true))
                     {
                         last_relaunch = std::time::Instant::now();
                         relaunches += 1;
@@ -1240,7 +1258,7 @@ async fn adb_monitor(
                             );
                         }
                         info!("Delivering the session token to the app (attempt {}, next in {:?})", relaunches, relaunch_wait.min(RELAUNCH_WAIT_MAX));
-                        launch_app(serial, token.as_deref()).await;
+                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), app_package, true).await;
                         relaunch_wait = (relaunch_wait * 2).min(RELAUNCH_WAIT_MAX);
                     }
                 }
@@ -1249,9 +1267,9 @@ async fn adb_monitor(
                 // Deliver the token to every extra tablet; cheap and rare.
                 for (serial, _) in extras.iter() {
                     if devices.contains(serial) && !is_fake_serial(serial)
-                        && (auto_launch || app_visible(serial).await == Some(true))
+                        && (auto_launch || app_visible(serial, app_package).await == Some(true))
                     {
-                        launch_app(serial, token.as_deref()).await;
+                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), app_package, true).await;
                     }
                 }
             }
@@ -1415,8 +1433,15 @@ async fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture:
     let _ = settings_tx.send(s);
 }
 
-async fn app_running(serial: &str) -> Option<bool> {
-    let (code, text) = app_query(serial, &["pidof", "com.uscreen"]).await?;
+fn valid_android_package(package: &str) -> bool {
+    package.contains('.') && package.split('.').all(|part| {
+        part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+async fn app_running(serial: &str, package: &str) -> Option<bool> {
+    let (code, text) = app_query(serial, &["pidof", package]).await?;
     match code {
         0 => Some(text.split_whitespace().any(|pid| pid.parse::<u32>().is_ok())),
         1 if text.trim().is_empty() => Some(false),
@@ -1426,11 +1451,11 @@ async fn app_running(serial: &str) -> Option<bool> {
 
 /// Installed for automatic launch, visible for manual use. A failed query can
 /// leave a previous observation intact but cannot admit a new tablet.
-async fn app_available(serial: &str, auto_launch: bool) -> Option<bool> {
+async fn app_available(serial: &str, package: &str, auto_launch: bool) -> Option<bool> {
     if !auto_launch {
-        return app_visible(serial).await;
+        return app_visible(serial, package).await;
     }
-    let (code, text) = app_query(serial, &["pm", "path", "com.uscreen"]).await?;
+    let (code, text) = app_query(serial, &["pm", "path", package]).await?;
     match code {
         0 => Some(text.lines().any(|line| line.starts_with("package:"))),
         1 if text.trim().is_empty() => Some(false),
@@ -1438,24 +1463,25 @@ async fn app_available(serial: &str, auto_launch: bool) -> Option<bool> {
     }
 }
 
-async fn app_visible(serial: &str) -> Option<bool> {
-    let (code, text) = app_query(serial, &["dumpsys", "activity", "-p", "com.uscreen", "activities"]).await?;
+async fn app_visible(serial: &str, package: &str) -> Option<bool> {
+    let (code, text) = app_query(serial, &["dumpsys", "activity", "-p", package, "activities"]).await?;
     if code != 0 {
         return None;
     }
-    parse_app_visibility(&text)
+    parse_app_visibility(&text, package)
 }
 
 /// Android can keep the process and foreground service alive after Back or
 /// Home. The Activity owns the control and video connections until onStop.
-fn parse_app_visibility(text: &str) -> Option<bool> {
+fn parse_app_visibility(text: &str, package: &str) -> Option<bool> {
     if !text.lines().any(|line| line.starts_with("ACTIVITY MANAGER ACTIVITIES")) {
         return None;
     }
     let mut observed = false;
     let mut has_activity = false;
+    let component = format!(" {package}/");
     for line in text.lines().map(str::trim_start) {
-        has_activity |= line.starts_with("* Hist") && line.contains(" com.uscreen/");
+        has_activity |= line.starts_with("* Hist") && line.contains(&component);
         // New Android releases distinguish requested visibility from the
         // last composed frame. Older releases report it on the keysPaused line.
         let visibility = if line.starts_with("mVisibleRequested=") {
@@ -1502,13 +1528,13 @@ async fn on_tablet_connected(
     input_port: u16,
     auto_launch: bool,
     token: Option<&str>,
+    media_token: Option<&str>,
+    app_package: &str,
 ) {
     match setup_adb_forwarding(serial, video_port, input_port).await {
         Ok(_) => {
             info!("ADB port forwarding set up ({}, {})", video_port, input_port);
-            if auto_launch {
-                launch_app(serial, token).await;
-            }
+            deliver_app_session(serial, token, media_token, app_package, auto_launch).await;
         }
         Err(e) => warn!("ADB forwarding failed: {}", e),
     }
@@ -1523,21 +1549,35 @@ async fn on_tablet_connected(
 /// runs (/proc/<pid>/cmdline is world-readable), which would hand the token
 /// to exactly the attacker it exists to keep out — and a failed auth on the
 /// control socket can make the daemon spawn this on demand.
-async fn launch_app(serial: &str, token: Option<&str>) {
+async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Option<&str>, app_package: &str, launch: bool) {
     use tokio::io::AsyncWriteExt;
-    let mut cmd = String::from("am start -n com.uscreen/.MainActivity");
-    if let Some(t) = token {
-        // Hex only, so no quoting is needed and nothing can break out.
-        cmd.push_str(" --es token ");
-        cmd.push_str(t);
+    if !launch && media_token.is_none() {
+        return;
     }
-    cmd.push_str(" >/dev/null 2>&1; exit\n");
+    let mut cmd = String::new();
+    if let Some(secret) = media_token {
+        // This receiver requires the shell's DUMP permission. The ordinary
+        // exported launcher Activity must never accept a media secret.
+        cmd.push_str(&format!("am broadcast -f 0x20 -a com.uscreen.MEDIA_SESSION -n {app_package}/com.uscreen.MediaSessionReceiver --es secret "));
+        cmd.push_str(secret);
+        cmd.push_str(" >/dev/null 2>&1\n");
+    }
+    if launch {
+        cmd.push_str(&format!("am start -n {app_package}/com.uscreen.MainActivity"));
+        if let Some(t) = token {
+            cmd.push_str(" --es token ");
+            cmd.push_str(t);
+        }
+        cmd.push_str(" >/dev/null 2>&1\n");
+    }
+    cmd.push_str("exit\n");
 
     let child = tokio::process::Command::new("adb")
         .args(["-s", serial, "shell"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
         .spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -1551,8 +1591,10 @@ async fn launch_app(serial: &str, token: Option<&str>) {
         let _ = stdin.shutdown().await;
     }
     match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
-        Ok(Ok(st)) if st.success() => info!("UScreen app launched on tablet"),
-        _ => warn!("Could not launch the app (is it installed?)"),
+        Ok(Ok(st)) if st.success() => {
+            if launch { info!("UScreen app launched on tablet"); }
+        }
+        _ => warn!("Could not deliver the UScreen session to the tablet"),
     }
 }
 
@@ -1989,10 +2031,18 @@ mod tests {
             ("keysPaused=false inHistory=true visible=false sleeping=false", Some(false)),
             ("state=UNKNOWN", None),
         ] {
-            assert_eq!(parse_app_visibility(&format!("{header}{record}      {details}")), expected);
+            assert_eq!(parse_app_visibility(&format!("{header}{record}      {details}"), "com.uscreen"), expected);
         }
-        assert_eq!(parse_app_visibility(header), Some(false));
-        assert_eq!(parse_app_visibility("Permission Denial: cannot dump activity"), None);
+        assert_eq!(parse_app_visibility(header, "com.uscreen"), Some(false));
+        assert_eq!(parse_app_visibility("Permission Denial: cannot dump activity", "com.uscreen"), None);
+    }
+
+    #[test]
+    fn alternate_android_package_is_safe_to_pass_to_the_adb_shell() {
+        assert!(valid_android_package("com.uscreen.media"));
+        for invalid in ["com.uscreen;id", "com.uscreen media", "com..media", "com.2media", ""] {
+            assert!(!valid_android_package(invalid));
+        }
     }
 
     #[test]

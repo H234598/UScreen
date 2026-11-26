@@ -8,7 +8,28 @@ class Prefs(context: Context) {
     private val sp: SharedPreferences =
         context.getSharedPreferences("uscreen", Context.MODE_PRIVATE)
 
+    var mediaSecret: String?
+        get() = sp.getString(MEDIA_SECRET_KEY, null)
+        set(value) = sp.edit().putString(MEDIA_SECRET_KEY, value).apply()
+
+    fun mediaAllowed(kind: TabletMediaKind): Boolean =
+        sp.getBoolean("share_${kind.path}", false)
+
+    fun setMediaAllowed(kind: TabletMediaKind, allowed: Boolean) =
+        sp.edit().putBoolean("share_${kind.path}", allowed).apply()
+
+    var frontMediaCamera: Boolean
+        get() = sp.getBoolean("front_media_camera", true)
+        set(value) = sp.edit().putBoolean("front_media_camera", value).apply()
+
+    fun addMediaSecretListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp.registerOnSharedPreferenceChangeListener(listener)
+
+    fun removeMediaSecretListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) =
+        sp.unregisterOnSharedPreferenceChangeListener(listener)
+
     companion object {
+        const val MEDIA_SECRET_KEY = "media_session_secret"
         /**
          * Defaults deliberately match the host's own defaults. They used to be
          * 200 Mbps / 90 fps, which the app pushed to the host on every start —

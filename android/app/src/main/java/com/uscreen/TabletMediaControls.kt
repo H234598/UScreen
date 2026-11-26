@@ -25,6 +25,8 @@ internal fun TabletMediaControls(
     onToggle: (TabletMediaKind, Boolean) -> Unit,
 ) {
     Text("Share with computer", style = MaterialTheme.typography.titleSmall)
+    Text("Allowed devices start automatically when UScreen connects.",
+        style = MaterialTheme.typography.bodySmall)
     for (kind in TabletMediaKind.values()) {
         val state = status[kind] ?: MediaShareStatus()
         Row(

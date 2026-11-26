@@ -67,9 +67,12 @@ Coordinates are normalised 0–1; tilt is in degrees; touch actions are
 button down/up.
 
 **Tablet media (WebSocket, same loopback port as input).** Each upload uses a
-separate WebSocket at `/media/microphone` or `/media/camera`. The first message
-is the session-token authentication message. A camera may also include a
-clockwise `rotation` of 0, 90, 180 or 270 degrees. A successful reply is
+separate WebSocket at `/media/microphone` or `/media/camera`. The host sends
+a dedicated secret over ADB to the Android receiver protected by the
+`DUMP` permission. Each side proves possession with HMAC-SHA256 over fresh
+nonces, the media type and its own role before the tablet starts capturing.
+The tablet proof also binds the clockwise camera `rotation` of 0, 90, 180 or
+270 degrees. A successful reply is
 `{"status":"ready","device":"UScreen Camera"}`. After that the tablet sends
 binary chunks containing 48 kHz mono signed 16-bit little-endian PCM or
 Annex B H.264. Linux exposes the PCM as a PipeWire source and decodes the

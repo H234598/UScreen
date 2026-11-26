@@ -40,7 +40,11 @@ import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resumeWithException
 
 enum class TabletMediaKind(val path: String, val title: String, val permission: String) {
@@ -59,7 +63,7 @@ data class MediaShareStatus(
 internal class TabletMediaUpload(
     private val context: Context,
     private val kind: TabletMediaKind,
-    private val token: String,
+    private val secret: String,
     private val frontCamera: Boolean,
 ) {
     private var upload: Job? = null
@@ -72,21 +76,46 @@ internal class TabletMediaUpload(
                 currentCoroutineContext().ensureActive()
                 val ready = CompletableDeferred<String>()
                 val disconnected = CompletableDeferred<Throwable>()
+                val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
                 val socket = client.newWebSocket(
                     Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
                     object : WebSocketListener() {
+                        private var hostVerified = false
+
                         override fun onOpen(webSocket: WebSocket, response: Response) {
-                            val auth = JSONObject().put("type", "auth").put("token", token)
-                            if (camera != null) auth.put("rotation", camera.rotation)
-                            if (!webSocket.send(auth.toString())) {
-                                disconnected.complete(IllegalStateException("Could not authenticate with the host"))
+                            val hello = JSONObject().put("type", "hello").put("nonce", nonce)
+                            if (!webSocket.send(hello.toString())) {
+                                fail(IllegalStateException("Could not authenticate with the host"))
                             }
                         }
 
                         override fun onMessage(webSocket: WebSocket, text: String) {
                             val reply = runCatching { JSONObject(text) }.getOrNull()
                             when (reply?.optString("status")) {
-                                "ready" -> ready.complete(reply.optString("device", kind.title))
+                                "challenge" -> {
+                                    val hostNonce = reply.optString("nonce")
+                                    val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce"
+                                    if (hostVerified || !hostNonce.matches(Regex("[a-f0-9]{64}")) ||
+                                        !MessageDigest.isEqual(
+                                            mac(secret, "$challenge:host").toByteArray(Charsets.US_ASCII),
+                                            reply.optString("proof").toByteArray(Charsets.US_ASCII),
+                                        )
+                                    ) {
+                                        fail(IllegalStateException("Could not verify the UScreen host"))
+                                        return
+                                    }
+                                    hostVerified = true
+                                    val rotation = camera?.rotation ?: 0
+                                    val auth = JSONObject().put("type", "auth").put("rotation", rotation)
+                                        .put("proof", mac(secret, "$challenge:tablet:$rotation"))
+                                    if (!webSocket.send(auth.toString())) {
+                                        fail(IllegalStateException("Could not authenticate with the host"))
+                                    }
+                                }
+                                "ready" -> {
+                                    if (hostVerified) ready.complete(reply.optString("device", kind.title))
+                                    else fail(IllegalStateException("UScreen host was not authenticated"))
+                                }
                                 "error" -> fail(IllegalStateException(reply.optString("message", "Host rejected sharing")))
                                 else -> fail(IllegalStateException("Update the UScreen host to enable media sharing"))
                             }
@@ -322,6 +351,16 @@ internal class TabletMediaUpload(
         }
 
     companion object {
+        private val secureRandom = SecureRandom()
+
+        private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+        private fun mac(secret: String, message: String): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(secret.toByteArray(Charsets.US_ASCII), "HmacSHA256"))
+            return mac.doFinal(message.toByteArray(Charsets.US_ASCII)).hex()
+        }
+
         private val client = OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
