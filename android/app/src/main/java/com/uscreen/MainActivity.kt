@@ -1,6 +1,7 @@
 package com.uscreen
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -10,6 +11,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -31,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -43,6 +46,15 @@ class MainActivity : ComponentActivity() {
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
     private lateinit var prefs: Prefs
+    private val mediaUploads = mutableMapOf<TabletMediaKind, TabletMediaUpload>()
+    private val mediaStatus = mutableStateMapOf<TabletMediaKind, MediaShareStatus>()
+    private var frontMediaCamera by mutableStateOf(true)
+    private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        onMediaPermission(TabletMediaKind.MICROPHONE, it)
+    }
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        onMediaPermission(TabletMediaKind.CAMERA, it)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -141,6 +153,10 @@ class MainActivity : ComponentActivity() {
                     videoReceiver = videoReceiver,
                     touchCapture = touchCapture,
                     prefs = prefs,
+                    mediaStatus = mediaStatus,
+                    frontMediaCamera = frontMediaCamera,
+                    onMediaCameraFacing = { frontMediaCamera = it },
+                    onMediaToggle = ::toggleMedia,
                     onSurfaceReady = { surfaceView ->
                         videoReceiver?.setSurface(surfaceView)
                         touchCapture?.setSurfaceView(surfaceView)
@@ -313,6 +329,7 @@ class MainActivity : ComponentActivity() {
         val changed = touchCapture?.token != token
         touchCapture?.token = token
         videoReceiver?.token = token
+        if (changed) stopMedia()
         // Only rebuild live connections. If we are in the background, onStart
         // will connect with the new token anyway; reconnecting here as well
         // would leave a second socket behind.
@@ -325,6 +342,60 @@ class MainActivity : ComponentActivity() {
                 videoReceiver?.start()
             }
         }
+    }
+
+    private fun toggleMedia(kind: TabletMediaKind, enabled: Boolean) {
+        if (!enabled) {
+            mediaUploads.remove(kind)?.stop()
+            mediaStatus.remove(kind)
+            return
+        }
+        if (checkSelfPermission(kind.permission) == PackageManager.PERMISSION_GRANTED) {
+            startMedia(kind)
+        } else {
+            when (kind) {
+                TabletMediaKind.MICROPHONE -> microphonePermission.launch(kind.permission)
+                TabletMediaKind.CAMERA -> cameraPermission.launch(kind.permission)
+            }
+        }
+    }
+
+    private fun onMediaPermission(kind: TabletMediaKind, granted: Boolean) {
+        if (granted) startMedia(kind)
+        else mediaStatus[kind] = MediaShareStatus(message = "${kind.title} permission denied")
+    }
+
+    private fun startMedia(kind: TabletMediaKind) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || mediaUploads.containsKey(kind)) return
+        val token = touchCapture?.token
+        if (token == null || touchCapture?.isControlConnected() != true) {
+            mediaStatus[kind] = MediaShareStatus(message = "Connect to an authenticated UScreen host first")
+            return
+        }
+        val upload = TabletMediaUpload(this, kind, token, frontMediaCamera)
+        mediaUploads[kind] = upload
+        mediaStatus[kind] = MediaShareStatus(true, "Connecting…")
+        upload.start(
+            onActive = { device ->
+                runOnUiThread {
+                    if (mediaUploads[kind] === upload) mediaStatus[kind] = MediaShareStatus(true, device, active = true)
+                }
+            },
+            onError = { error ->
+                runOnUiThread {
+                    if (mediaUploads[kind] === upload) {
+                        mediaUploads.remove(kind)
+                        mediaStatus[kind] = MediaShareStatus(message = error)
+                    }
+                }
+            },
+        )
+    }
+
+    private fun stopMedia() {
+        mediaUploads.values.forEach { it.stop() }
+        mediaUploads.clear()
+        mediaStatus.clear()
     }
 
     override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
@@ -366,6 +437,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        stopMedia()
         videoReceiver?.stop()
         touchCapture?.disconnect()
     }
@@ -410,6 +482,10 @@ fun UScreenMain(
     touchCapture: TouchCapture? = null,
     onOrientationChange: (Int) -> Unit = {},
     prefs: Prefs? = null,
+    mediaStatus: Map<TabletMediaKind, MediaShareStatus> = emptyMap(),
+    frontMediaCamera: Boolean = true,
+    onMediaCameraFacing: (Boolean) -> Unit = {},
+    onMediaToggle: (TabletMediaKind, Boolean) -> Unit = { _, _ -> },
 ) {
     var isConnected by remember { mutableStateOf(false) }
     var fps by remember { mutableStateOf(0f) }
@@ -518,6 +594,21 @@ fun UScreenMain(
                     fontSize = 12.sp,
                     color = Color(0xFFB0B0C0),
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        val sharedDevices = TabletMediaKind.values().filter { mediaStatus[it]?.active == true }
+        if (sharedDevices.isNotEmpty()) {
+            Surface(
+                color = Color(0xE620202C),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.align(Alignment.TopCenter).padding(12.dp).clickable { showSettings = true },
+            ) {
+                Text(
+                    text = "Sharing ${sharedDevices.joinToString(" and ") { it.title.lowercase() }}",
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
         }
@@ -654,6 +745,9 @@ fun UScreenMain(
                     prefs?.fps = newFps
                     // The one moment the tablet speaks: the user chose these.
                     touchCapture?.sendConfig(bitrateKbps, newFps)
+                },
+                mediaControls = {
+                    TabletMediaControls(mediaStatus, frontMediaCamera, onMediaCameraFacing, onMediaToggle)
                 },
                 onDismiss = { showSettings = false }
             )
@@ -797,6 +891,7 @@ private fun SettingsSheet(
     orientation: Int,
     onOrientationChange: (Int) -> Unit,
     onApply: (bitrateKbps: Int, fps: Int) -> Unit,
+    mediaControls: @Composable () -> Unit,
     onDismiss: () -> Unit,
 ) {
     var bitrateMbps by remember {
@@ -845,6 +940,8 @@ private fun SettingsSheet(
                 }
                 Spacer(Modifier.height(16.dp))
             }
+
+            mediaControls()
 
             // What the tablet is for, right now. Everything below only applies
             // when it is a screen, so the stream controls fold away when it

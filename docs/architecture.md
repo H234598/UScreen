@@ -66,6 +66,16 @@ Coordinates are normalised 0–1; tilt is in degrees; touch actions are
 0 down, 1 up, 2 move; pen actions add 3 hover, 4 hover exit, 5/6 stylus
 button down/up.
 
+**Tablet media (WebSocket, same loopback port as input).** Each upload uses a
+separate WebSocket at `/media/microphone` or `/media/camera`. The first message
+is the session-token authentication message. A camera may also include a
+clockwise `rotation` of 0, 90, 180 or 270 degrees. A successful reply is
+`{"status":"ready","device":"UScreen Camera"}`. After that the tablet sends
+binary chunks containing 48 kHz mono signed 16-bit little-endian PCM or
+Annex B H.264. Linux exposes the PCM as a PipeWire source and decodes the
+H.264 into a named V4L2 loopback device. Each slot accepts one active upload
+per media type.
+
 ## Security model
 
 Loopback-only ports, a per-run random token required before any data flows,

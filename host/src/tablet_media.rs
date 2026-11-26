@@ -1,0 +1,228 @@
+//! Media captured on a tablet and exported as local Linux input devices.
+use anyhow::{bail, Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use tokio::{io::AsyncWriteExt, net::TcpStream, process::Command, sync::Mutex};
+use tokio::time::Instant;
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Microphone,
+    Camera,
+}
+
+impl MediaKind {
+    pub fn from_path(path: &str) -> Option<Self> {
+        match path {
+            "/media/microphone" => Some(Self::Microphone),
+            "/media/camera" => Some(Self::Camera),
+            _ => None,
+        }
+    }
+
+    fn label(self, instance: u32) -> String {
+        let device = match self {
+            Self::Microphone => "Microphone",
+            Self::Camera => "Camera",
+        };
+        match instance {
+            0 => format!("UScreen {device}"),
+            _ => format!("UScreen {device} {}", instance + 1),
+        }
+    }
+
+    fn validate_chunk(self, bytes: &[u8]) -> bool {
+        !bytes.is_empty() && match self {
+            Self::Microphone => bytes.len() <= 4096 && bytes.chunks_exact(2).remainder().is_empty(),
+            Self::Camera => bytes.len() <= 32 * 1024,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Hello {
+    Auth {
+        token: String,
+        #[serde(default)]
+        rotation: u16,
+    },
+}
+
+#[derive(Default)]
+pub struct MediaSessions {
+    microphone: Mutex<()>,
+    camera: Mutex<()>,
+}
+
+impl MediaSessions {
+    pub async fn serve(
+        &self,
+        mut ws: WebSocketStream<TcpStream>,
+        kind: MediaKind,
+        instance: u32,
+        token: Option<&str>,
+    ) -> Result<()> {
+        let auth = tokio::time::timeout(Duration::from_secs(3), ws.next()).await;
+        let Ok(Some(Ok(Message::Text(hello)))) = auth else { return Ok(()) };
+        let Ok(Hello::Auth { token: presented, rotation }) = serde_json::from_str(&hello) else {
+            return Ok(());
+        };
+        if !token.is_some_and(|expected| crate::runtime::token_matches(expected, &presented)) {
+            send_error(&mut ws, "Media sharing requires a valid UScreen session token").await;
+            return Ok(());
+        }
+
+        let mutex = match kind {
+            MediaKind::Microphone => &self.microphone,
+            MediaKind::Camera => &self.camera,
+        };
+        let Ok(_lease) = mutex.try_lock() else {
+            send_error(&mut ws, "This tablet slot is already sharing this device").await;
+            return Ok(());
+        };
+
+        if let Err(error) = publish(&mut ws, kind, instance, rotation).await {
+            send_error(&mut ws, &error.to_string()).await;
+            tracing::warn!("Tablet {:?} (slot {}): {error:#}", kind, instance + 1);
+        }
+        Ok(())
+    }
+}
+
+async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str) {
+    let response = serde_json::json!({"status": "error", "message": message});
+    let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await;
+}
+
+async fn publish(
+    ws: &mut WebSocketStream<TcpStream>,
+    kind: MediaKind,
+    instance: u32,
+    rotation: u16,
+) -> Result<()> {
+    let mut command = match kind {
+        MediaKind::Microphone => microphone_command(instance),
+        MediaKind::Camera => camera_command(instance, rotation)?,
+    };
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true)
+        .spawn().with_context(|| match kind {
+            MediaKind::Microphone => "Could not start pw-cat (install PipeWire tools on the host)",
+            MediaKind::Camera => "Could not start FFmpeg on the host",
+        })?;
+    let mut stdin = child.stdin.take().context("Could not open the media publisher's input")?;
+    // PipeWire errors, including a missing session daemon, often surface
+    // before it accepts any PCM. Give the publisher a chance to report them.
+    if kind == MediaKind::Microphone {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if child.try_wait()?.is_some() {
+            bail!("Could not create the PipeWire microphone source");
+        }
+    }
+    let response = serde_json::json!({"status": "ready", "device": kind.label(instance)});
+    tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await??;
+    let mut deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        tokio::select! {
+            status = child.wait() => bail!("Linux media publisher stopped ({})", status?),
+            data = tokio::time::timeout_at(deadline, ws.next()) => match data {
+                Ok(Some(Ok(Message::Binary(bytes)))) if kind.validate_chunk(&bytes) => {
+                    deadline = Instant::now() + Duration::from_secs(8);
+                    let write_timeout = if kind == MediaKind::Microphone {
+                        Duration::from_millis(60)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    match tokio::time::timeout(write_timeout, stdin.write_all(&bytes)).await {
+                        Ok(result) => result.context("Could not write to the Linux media device")?,
+                        // Linux pipe writes up to PIPE_BUF (4096 B) are atomic. If
+                        // no app is reading, discard PCM instead of queuing it.
+                        Err(_) if kind == MediaKind::Microphone => {},
+                        Err(_) => bail!("The Linux webcam stopped accepting video"),
+                    }
+                }
+                Ok(Some(Ok(Message::Ping(_)))) => {
+                    tokio::time::timeout(Duration::from_secs(1), ws.flush()).await??;
+                }
+                Ok(Some(Ok(Message::Pong(_)))) => {}
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+                Ok(_) => bail!("Invalid tablet media packet"),
+                Err(_) => bail!("No media received from the tablet"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn microphone_command(instance: u32) -> Command {
+    let mut command = Command::new("pw-cat");
+    let props = format!(
+        "{{ media.class = \"Audio/Source\" node.name = \"uscreen-mic-{}\" node.description = \"{}\" node.virtual = true priority.session = 1 }}",
+        instance + 1, MediaKind::Microphone.label(instance)
+    );
+    // Target 0 explicitly forbids connecting this stream to a playback sink.
+    command.args(["--playback", "--raw", "--target=0", "--rate=48000", "--channels=1",
+                  "--format=s16", "--latency=40ms", "--properties", &props, "-"]);
+    command
+}
+
+fn camera_command(instance: u32, rotation: u16) -> Result<Command> {
+    let filter = match rotation {
+        0 => None,
+        90 => Some("transpose=clock"),
+        180 => Some("hflip,vflip"),
+        270 => Some("transpose=cclock"),
+        _ => bail!("Invalid tablet camera rotation"),
+    };
+    let label = MediaKind::Camera.label(instance);
+    let device = loopback_device(&label).with_context(|| {
+        format!("No V4L2 loopback device named {label}; set up v4l2loopback on the host")
+    })?;
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-probesize", "32768",
+                  "-analyzeduration", "0", "-flags", "low_delay", "-f", "h264", "-i", "pipe:0",
+                  "-an"]);
+    if let Some(filter) = filter {
+        command.args(["-vf", filter]);
+    }
+    command.args(["-pix_fmt", "yuyv422", "-f", "v4l2"]).arg(device);
+    Ok(command)
+}
+
+fn loopback_device(label: &str) -> Result<PathBuf> {
+    // A physically attached camera can also be named by udev. Only use
+    // virtual video devices, never a physical webcam or a user-supplied path.
+    let mut matches = std::fs::read_dir("/sys/devices/virtual/video4linux")?
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("video").is_some_and(|index| index.parse::<u32>().is_ok())
+            }) && std::fs::read_to_string(entry.path().join("name"))
+                .is_ok_and(|name| name.trim_end() == label)
+        });
+    let device = matches.next().context("No matching virtual video device")?;
+    if matches.next().is_some() {
+        bail!("Multiple virtual cameras use the same label");
+    }
+    Ok(PathBuf::from("/dev").join(device.file_name()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_routes_and_pcm_limits_are_distinct_from_input() {
+        assert_eq!(MediaKind::from_path("/"), None);
+        assert_eq!(MediaKind::from_path("/media/camera"), Some(MediaKind::Camera));
+        let mic = MediaKind::from_path("/media/microphone").unwrap();
+        assert_eq!(mic.label(2), "UScreen Microphone 3");
+        assert!(mic.validate_chunk(&[0; 1920]));
+        assert!(!mic.validate_chunk(&[0; 3]));
+        assert!(!mic.validate_chunk(&[0; 4098]));
+        assert!(MediaKind::Camera.validate_chunk(&[0; 32768]));
+        assert!(!MediaKind::Camera.validate_chunk(&[0; 32769]));
+    }
+}

@@ -9,7 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio_tungstenite::{accept_async_with_config, tungstenite::protocol::WebSocketConfig};
+use tokio_tungstenite::{
+    accept_hdr_async_with_config,
+    tungstenite::{handshake::server::{Request, Response}, protocol::WebSocketConfig},
+    WebSocketStream,
+};
+use crate::tablet_media::{MediaKind, MediaSessions};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
@@ -1410,6 +1415,9 @@ impl InputServer {
 
         let config = self.config.clone();
         let running = self.running.clone();
+        let media = Arc::new(MediaSessions::default());
+        // The accept task's lifetime also bounds its media publishers.
+        let (media_lifetime, _) = watch::channel(());
 
         loop {
             let accept = tokio::select! {
@@ -1436,11 +1444,20 @@ impl InputServer {
             let latency = self.latency.clone();
             let devices = uinput.clone();
             let relaunch = self.relaunch.clone();
+            let media = media.clone();
+            let mut media_stop = media_lifetime.subscribe();
             tokio::spawn(async move {
-                if let Err(e) =
-                    handle_connection(socket, cfg, settings, mode_tx, latency, devices, relaunch)
-                        .await
-                {
+                let handler = async {
+                    let (ws, kind) = accept_connection(socket).await?;
+                    if let Some(kind) = kind {
+                        return tokio::select! {
+                            result = media.serve(ws, kind, cfg.instance, cfg.token.as_deref()) => result,
+                            _ = media_stop.changed() => Ok(()),
+                        };
+                    }
+                    handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch).await
+                };
+                if let Err(e) = handler.await {
                     warn!("Input handler {}: {}", peer, e);
                 }
             });
@@ -1457,8 +1474,30 @@ impl InputServer {
     }
 }
 
-async fn handle_connection(
+// Tungstenite's handshake callback returns an HTTP error response by value.
+#[allow(clippy::result_large_err)]
+async fn accept_connection(
     raw_stream: tokio::net::TcpStream,
+) -> Result<(WebSocketStream<tokio::net::TcpStream>, Option<MediaKind>)> {
+    // Input events are small, and media uploads are split into 32 KiB chunks.
+    let ws_cfg = WebSocketConfig {
+        max_message_size: Some(64 * 1024),
+        max_frame_size: Some(64 * 1024),
+        ..Default::default()
+    };
+    let mut media_kind = None;
+    let handshake = accept_hdr_async_with_config(raw_stream, |request: &Request, response: Response| {
+        media_kind = MediaKind::from_path(request.uri().path());
+        Ok(response)
+    }, Some(ws_cfg));
+    let ws_stream = tokio::time::timeout(std::time::Duration::from_secs(5), handshake)
+        .await.context("WebSocket handshake timed out")?
+        .context("WebSocket handshake failed")?;
+    Ok((ws_stream, media_kind))
+}
+
+async fn handle_connection(
+    ws_stream: WebSocketStream<tokio::net::TcpStream>,
     config: InputConfig,
     settings_tx: Option<watch::Sender<EncoderSettings>>,
     mode_tx: watch::Sender<bool>,
@@ -1466,18 +1505,6 @@ async fn handle_connection(
     uinput: Arc<std::sync::Mutex<InjectDevices>>,
     relaunch: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
-    // Input events are a few hundred bytes. The library default of 64 MiB
-    // per message is a memory bill nobody on this socket should be able to
-    // run up.
-    let ws_cfg = WebSocketConfig {
-        max_message_size: Some(64 * 1024),
-        max_frame_size: Some(64 * 1024),
-        ..Default::default()
-    };
-    let ws_stream = accept_async_with_config(raw_stream, Some(ws_cfg))
-        .await
-        .context("WebSocket handshake failed")?;
-
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
     let mut mode_rx = mode_tx.subscribe();
     // The stream settings as they are now, and a way to hear when they change.

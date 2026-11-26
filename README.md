@@ -64,6 +64,26 @@ tablet shows up as a monitor. `uscreen doctor` diagnoses anything that is off.
 
 Update both halves together: since 1.1.0 they share a session token.
 
+### Tablet microphone and webcam
+
+On the tablet, open **Settings → Share with computer**. Choose **Microphone**
+or **Webcam** and grant the corresponding Android permission. For the webcam,
+choose the front or rear camera before sharing. Linux applications can select
+**UScreen Microphone** and **UScreen Camera** while they are active. The second
+tablet's devices have a `2` suffix, and so on.
+
+- For the microphone, install PipeWire's `pw-cat` tool on the host.
+- For the webcam, install [v4l2loopback](https://github.com/v4l2loopback/v4l2loopback)
+  and provide a writable virtual video device with the camera's name. For an
+  initial setup with one camera, load the module with
+  `sudo modprobe v4l2loopback devices=1 exclusive_caps=1 card_label="UScreen Camera"`.
+  When setting up multiple cameras, name the corresponding loopback devices
+  **UScreen Camera**, **UScreen Camera 2**, and so on.
+
+Sharing starts on the tablet and requires session authentication. It stops
+when switched off, when the app goes to the background, or when the connection
+closes. Enable sharing before opening the microphone or webcam in a Linux app.
+
 If UScreen replaced a second monitor for you, a star on the repo and a
 [compatibility report](https://github.com/majmichu1/UScreen/issues/new?template=compatibility.yml)
 help the next Linux user find it.

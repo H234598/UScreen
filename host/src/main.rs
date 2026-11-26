@@ -16,6 +16,7 @@ mod latency;
 mod osk;
 mod runtime;
 mod stream;
+mod tablet_media;
 mod tray;
 mod update;
 mod vdisplay;

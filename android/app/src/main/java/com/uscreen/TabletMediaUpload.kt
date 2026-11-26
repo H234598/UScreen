@@ -1,0 +1,331 @@
+package com.uscreen
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import android.view.WindowManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString.Companion.toByteString
+import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
+
+enum class TabletMediaKind(val path: String, val title: String, val permission: String) {
+    MICROPHONE("microphone", "Microphone", Manifest.permission.RECORD_AUDIO),
+    CAMERA("camera", "Webcam", Manifest.permission.CAMERA),
+}
+
+data class MediaShareStatus(
+    val enabled: Boolean = false,
+    val message: String? = null,
+    val active: Boolean = false,
+)
+
+/** Owns one explicitly enabled capture and its separate, authenticated socket. */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal class TabletMediaUpload(
+    private val context: Context,
+    private val kind: TabletMediaKind,
+    private val token: String,
+    private val frontCamera: Boolean,
+) {
+    private var upload: Job? = null
+    @Volatile private var connection: WebSocket? = null
+
+    fun start(onActive: (String) -> Unit, onError: (String) -> Unit) {
+        upload = CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
+                currentCoroutineContext().ensureActive()
+                val ready = CompletableDeferred<String>()
+                val disconnected = CompletableDeferred<Throwable>()
+                val socket = client.newWebSocket(
+                    Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            val auth = JSONObject().put("type", "auth").put("token", token)
+                            if (camera != null) auth.put("rotation", camera.rotation)
+                            if (!webSocket.send(auth.toString())) {
+                                disconnected.complete(IllegalStateException("Could not authenticate with the host"))
+                            }
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            val reply = runCatching { JSONObject(text) }.getOrNull()
+                            when (reply?.optString("status")) {
+                                "ready" -> ready.complete(reply.optString("device", kind.title))
+                                "error" -> fail(IllegalStateException(reply.optString("message", "Host rejected sharing")))
+                                else -> fail(IllegalStateException("Update the UScreen host to enable media sharing"))
+                            }
+                        }
+
+                        private fun fail(error: Throwable) {
+                            ready.completeExceptionally(error)
+                            disconnected.complete(error)
+                        }
+
+                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                            fail(IllegalStateException("UScreen media connection closed"))
+                            webSocket.close(code, null)
+                        }
+
+                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                            fail(IllegalStateException("Lost the UScreen media connection"))
+                        }
+                    },
+                )
+                connection = socket
+                try {
+                    currentCoroutineContext().ensureActive()
+                    val device = withTimeout(6000) { ready.await() }
+                    val send: (ByteArray, Int) -> Unit = { bytes, length ->
+                        if (disconnected.isCompleted) throw disconnected.getCompleted()
+                        val queueLimit = if (camera == null) 24 * 1024 else 256 * 1024
+                        if (socket.queueSize() + length > queueLimit ||
+                            !socket.send(bytes.toByteString(0, length))) {
+                            error("Connection is too slow for ${kind.title.lowercase()} sharing")
+                        }
+                    }
+                    if (camera == null) {
+                        streamMicrophone(send) { onActive(device) }
+                    } else {
+                        streamCamera(camera, send) { onActive(device) }
+                    }
+                } finally {
+                    socket.cancel()
+                    connection = null
+                }
+            } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
+                onError("Timed out starting ${kind.title.lowercase()} sharing")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onError(error.message ?: "Could not share ${kind.title.lowercase()}")
+            }
+        }
+    }
+
+    fun stop() {
+        upload?.cancel()
+        // Close the upstream immediately, even if releasing a native
+        // microphone or Camera2 session takes a little longer.
+        connection?.cancel()
+        upload = null
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun streamMicrophone(send: (ByteArray, Int) -> Unit, onActive: () -> Unit) {
+        val format = AudioFormat.Builder()
+            .setSampleRate(48000)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+        val minBuffer = AudioRecord.getMinBufferSize(48000, format.channelMask, format.encoding)
+        check(minBuffer > 0) { "The tablet microphone does not support 48 kHz mono audio" }
+        val audio = AudioRecord.Builder()
+            .setAudioSource(MediaRecorder.AudioSource.MIC)
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(maxOf(minBuffer, 3840))
+            .build()
+        try {
+            currentCoroutineContext().ensureActive()
+            check(audio.state == AudioRecord.STATE_INITIALIZED) { "Could not open the tablet microphone" }
+            audio.startRecording()
+            check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Could not start the tablet microphone" }
+            onActive()
+            val buffer = ByteArray(1920)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val count = audio.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
+                check(count > 0) { "Tablet microphone stopped (Android error $count)" }
+                send(buffer, count)
+            }
+        } finally {
+            runCatching { audio.stop() }
+            audio.release()
+        }
+    }
+
+    private data class CameraSpec(
+        val id: String,
+        val size: Size,
+        val range: Range<Int>?,
+        val rotation: Int,
+    )
+
+    @Suppress("DEPRECATION")
+    private fun cameraSpec(): CameraSpec {
+        val manager = context.getSystemService(CameraManager::class.java)
+        val facing = if (frontCamera) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+        for (id in manager.cameraIdList) {
+            val characteristics = manager.getCameraCharacteristics(id)
+            if (characteristics.get(CameraCharacteristics.LENS_FACING) != facing) continue
+            val sizes = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(MediaCodec::class.java) ?: continue
+            val size = sizes.filter { it.width <= 1280 && it.height <= 720 }
+                .maxByOrNull { it.width * it.height } ?: continue
+            val ranges = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            val range = ranges?.filter { it.upper in 15..30 }
+                ?.minWithOrNull(compareBy<Range<Int>> { it.upper }.thenByDescending { it.lower })
+            val sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            val displayRotation = context.getSystemService(WindowManager::class.java).defaultDisplay.rotation
+            val degrees = when (displayRotation) {
+                Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 270
+                else -> 0
+            }
+            val rotation = (sensor - degrees * (if (frontCamera) 1 else -1) + 360) % 360
+            return CameraSpec(id, size, range, rotation)
+        }
+        error("No compatible ${if (frontCamera) "front" else "rear"} camera")
+    }
+
+    @Suppress("DEPRECATION")
+    private suspend fun streamCamera(spec: CameraSpec, send: (ByteArray, Int) -> Unit, onActive: () -> Unit) {
+        var encoder: MediaCodec? = null
+        var surface: Surface? = null
+        var camera: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        val failure = CompletableDeferred<Throwable>()
+        try {
+            // Late Camera2 callbacks must still run after cancellation so
+            // their on-cancellation handlers can close the camera/session.
+            val handler = Handler(Looper.getMainLooper())
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            encoder = codec
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, spec.size.width, spec.size.height)
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 1_200_000)
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, minOf(24, spec.range?.upper ?: 24))
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (Build.VERSION.SDK_INT >= 29) format.setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, 24f)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val input = codec.createInputSurface()
+            surface = input
+            codec.start()
+
+            val opened = withTimeout(5000) { openCamera(spec.id, handler, failure) }
+            camera = opened
+            val configured = withTimeout(5000) { configureCamera(opened, input, handler) }
+            session = configured
+            val request = opened.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                addTarget(input)
+                spec.range?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            }
+            configured.setRepeatingRequest(request.build(), null, handler)
+            onActive()
+
+            val info = MediaCodec.BufferInfo()
+            val chunk = ByteArray(32 * 1024)
+            fun sendBuffer(buffer: ByteBuffer) {
+                while (buffer.hasRemaining()) {
+                    val count = minOf(buffer.remaining(), chunk.size)
+                    buffer.get(chunk, 0, count)
+                    send(chunk, count)
+                }
+            }
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                if (failure.isCompleted) throw failure.getCompleted()
+                val index = codec.dequeueOutputBuffer(info, 100_000)
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    for (key in listOf("csd-0", "csd-1")) {
+                        codec.outputFormat.getByteBuffer(key)?.let(::sendBuffer)
+                    }
+                } else if (index >= 0) {
+                    try {
+                        // Keep the first keyframe accompanied by the format's SPS/PPS.
+                        if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                            val buffer = checkNotNull(codec.getOutputBuffer(index))
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            sendBuffer(buffer)
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(index, false)
+                    }
+                }
+            }
+        } finally {
+            session?.close()
+            camera?.close()
+            surface?.release()
+            encoder?.release()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @SuppressLint("MissingPermission")
+    private suspend fun openCamera(id: String, handler: Handler, failure: CompletableDeferred<Throwable>): CameraDevice =
+        suspendCancellableCoroutine { result ->
+            context.getSystemService(CameraManager::class.java).openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) = result.resume(camera) { camera.close() }
+
+                private fun failed(camera: CameraDevice, message: String) {
+                    camera.close()
+                    val error = IllegalStateException(message)
+                    if (result.isActive) result.resumeWithException(error) else failure.complete(error)
+                }
+
+                override fun onDisconnected(camera: CameraDevice) = failed(camera, "Tablet camera disconnected")
+                override fun onError(camera: CameraDevice, error: Int) = failed(camera, "Tablet camera error $error")
+            }, handler)
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Suppress("DEPRECATION")
+    private suspend fun configureCamera(camera: CameraDevice, surface: Surface, handler: Handler): CameraCaptureSession =
+        suspendCancellableCoroutine { result ->
+            camera.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) =
+                    result.resume(session) { session.close() }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    session.close()
+                    if (result.isActive) result.resumeWithException(IllegalStateException("Could not configure the tablet camera"))
+                }
+            }, handler)
+        }
+
+    companion object {
+        private val client = OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .pingInterval(5, TimeUnit.SECONDS)
+            .build()
+    }
+}
