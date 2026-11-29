@@ -341,10 +341,12 @@ async fn run_daemon(cli: Cli) -> Result<()> {
 
     let mut capture_mgr = capture::CaptureManager::new(cap_config);
     let card_rx = capture_mgr.card_rx();
-    let codec_config = capture_mgr.codec_config_arc();
     let latency = capture_mgr.latency_tracker();
-    let stream_srv =
-        stream::StreamServer::new(stream_config, codec_config, capture_mgr.idr_request_flag());
+    let stream_srv = stream::StreamServer::new(
+        stream_config,
+        capture_mgr.video_sessions(),
+        capture_mgr.idr_request_flag(),
+    );
     let input_srv = input::InputServer::new(
         input_config,
         Some(settings_tx.clone()),
@@ -828,12 +830,11 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
     let settings_tx_keep = settings_tx.clone();
     let mut cap = capture::CaptureManager::new(cfg.clone());
     let card_rx = cap.card_rx();
-    let codec_config = cap.codec_config_arc();
     let latency = cap.latency_tracker();
     let relaunch = std::sync::Arc::new(tokio::sync::Notify::new());
     let stream_srv = stream::StreamServer::new(
         stream::StreamConfig { video_port, token: t.token.clone() },
-        codec_config,
+        cap.video_sessions(),
         cap.idr_request_flag(),
     );
     let input_srv = input::InputServer::new(

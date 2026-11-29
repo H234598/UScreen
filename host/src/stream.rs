@@ -1,12 +1,15 @@
 use crate::capture::VideoPacket;
 use anyhow::Result;
 use bytes::Bytes;
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
-use tracing::{error, info, warn};
+use tokio::sync::{broadcast, Notify};
+use tracing::{error, info, info_span, warn, Instrument};
 
 const PACKET_TYPE_CONFIG: u8 = 0;
 const PACKET_TYPE_FRAME: u8 = 1;
@@ -35,10 +38,144 @@ impl Default for StreamConfig {
 /// How long a client gets to present the token before the socket is closed.
 const AUTH_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(3);
 
+/// Authentication, restart decisions and first-IDR publication are serialized
+/// per display. A session registered during startup can use the initial IDR.
+#[derive(Default)]
+pub struct VideoSessions {
+    state: Mutex<VideoSessionState>,
+    restart: Notify,
+}
+
+#[derive(Default)]
+struct VideoSessionState {
+    /// Each connected reader and the generation it can request a restart in
+    /// while it still waits for its first keyframe.
+    peers: HashMap<u64, Option<u64>>,
+    next_peer: u64,
+    requested: Option<u64>,
+    generation: u64,
+    vaapi_ready: bool,
+}
+
+struct VideoSession<'a> {
+    sessions: &'a VideoSessions,
+    id: u64,
+    joined: Instant,
+}
+
+impl Drop for VideoSession<'_> {
+    fn drop(&mut self) {
+        let mut state = self.sessions.state.lock().unwrap();
+        state.peers.remove(&self.id);
+        if state.requested == Some(self.id) {
+            state.requested = None;
+        }
+        self.sessions.request_if_sole(&mut state);
+    }
+}
+
+impl VideoSessions {
+    fn join(
+        &self,
+        video_rx: &broadcast::Receiver<VideoPacket>,
+        authenticated: bool,
+    ) -> (VideoSession<'_>, broadcast::Receiver<VideoPacket>) {
+        let joined = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let rx = video_rx.resubscribe();
+        let id = state.next_peer;
+        state.next_peer += 1;
+        let restart_generation = (authenticated && state.vaapi_ready).then_some(state.generation);
+        state.peers.insert(id, restart_generation);
+        self.request_if_sole(&mut state);
+        (
+            VideoSession {
+                sessions: self,
+                id,
+                joined,
+            },
+            rx,
+        )
+    }
+
+    fn request_if_sole(&self, state: &mut VideoSessionState) {
+        if !state.vaapi_ready || state.peers.len() != 1 {
+            return;
+        }
+        if let Some((&id, &generation)) = state.peers.iter().next() {
+            if generation == Some(state.generation) && state.requested != Some(id) {
+                state.requested = Some(id);
+                self.restart.notify_one();
+            }
+        }
+    }
+
+    pub async fn restart_requested(&self) {
+        self.restart.notified().await;
+    }
+
+    /// Recheck occupancy immediately before rotating the FIFO. Once rotation
+    /// is committed, newly authenticated readers wait for the replacement.
+    pub fn restart_if_alone(&self, rotate_fifo: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        let Some(requester) = state.requested.take() else {
+            return Ok(false);
+        };
+        let generation = state.generation;
+        if state.peers.len() != 1 || state.peers.get(&requester) != Some(&Some(generation)) {
+            return Ok(false);
+        }
+        state.peers.insert(requester, None);
+        rotate_fifo()?;
+        state.generation += 1;
+        state.vaapi_ready = false;
+        Ok(true)
+    }
+
+    pub fn close_generation(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.generation += 1;
+        state.vaapi_ready = false;
+        state.requested = None;
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
+    }
+
+    pub fn publish_first_vaapi_idr(
+        &self,
+        tx: &broadcast::Sender<VideoPacket>,
+        packet: VideoPacket,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if packet.generation == state.generation {
+            state.vaapi_ready = true;
+            let _ = tx.send(packet);
+        }
+    }
+
+    fn allowed_generation(&self, id: u64) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        (state.requested != Some(id)).then_some(state.generation)
+    }
+
+    /// The natural keyframe and a deferred restart race for the same waiter.
+    /// Once a keyframe write starts, finish it without scheduling a restart.
+    fn begin_first_idr(&self, id: u64, generation: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.generation != generation || state.requested == Some(id) {
+            return false;
+        }
+        state.peers.insert(id, None);
+        true
+    }
+}
+
 pub struct StreamServer {
     config: StreamConfig,
     running: Arc<AtomicBool>,
-    codec_config: Arc<Mutex<Option<Bytes>>>,
+    sessions: Arc<VideoSessions>,
     /// Raised when a client attaches so the encoder makes the next frame a
     /// keyframe. Without it a client joining an idle screen waits for the
     /// scheduled one, which on a mostly-static desktop can be seconds of black.
@@ -48,13 +185,13 @@ pub struct StreamServer {
 impl StreamServer {
     pub fn new(
         config: StreamConfig,
-        codec_config: Arc<Mutex<Option<Bytes>>>,
+        sessions: Arc<VideoSessions>,
         idr_wanted: Arc<AtomicBool>,
     ) -> Self {
         Self {
             config,
             running: Arc::new(AtomicBool::new(false)),
-            codec_config,
+            sessions,
             idr_wanted,
         }
     }
@@ -93,15 +230,21 @@ impl StreamServer {
 
             info!("Client connected: {}", peer);
             let rx = video_rx.resubscribe();
-            let cc = self.codec_config.clone();
+            let sessions = self.sessions.clone();
             let token = self.config.token.clone();
             let idr_wanted = self.idr_wanted.clone();
-            tokio::spawn(async move {
-                if let Err(e) = Self::handle_client(socket, rx, cc, token, idr_wanted).await {
-                    warn!("Client {} disconnected: {}", peer, e);
+            let span = info_span!("video_session", port = self.config.video_port, %peer);
+            tokio::spawn(
+                async move {
+                    if let Err(e) =
+                        Self::handle_client(socket, rx, sessions, token, idr_wanted).await
+                    {
+                        warn!("Client {} disconnected: {}", peer, e);
+                    }
+                    info!("Client {} session ended", peer);
                 }
-                info!("Client {} session ended", peer);
-            });
+                .instrument(span),
+            );
         }
 
         Ok(())
@@ -109,8 +252,8 @@ impl StreamServer {
 
     async fn handle_client(
         mut socket: TcpStream,
-        mut rx: broadcast::Receiver<VideoPacket>,
-        codec_config: Arc<Mutex<Option<Bytes>>>,
+        rx: broadcast::Receiver<VideoPacket>,
+        sessions: Arc<VideoSessions>,
         token: Option<String>,
         idr_wanted: Arc<AtomicBool>,
     ) -> Result<()> {
@@ -121,7 +264,6 @@ impl StreamServer {
         // tablet we launched. The first 64 bytes are the session token in
         // hex; anything else, or silence, and the connection is dropped.
         if let Some(expected) = token.as_deref() {
-            use tokio::io::AsyncReadExt;
             let mut buf = [0u8; 64];
             let read = tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut buf)).await;
             let ok = matches!(read, Ok(Ok(_)))
@@ -135,11 +277,8 @@ impl StreamServer {
             }
         }
 
-        // Ask for a keyframe now rather than letting this client stare at
-        // nothing until the next scheduled one. Only after it has
-        // authenticated: any local process can open this port, and before the
-        // check it could force a keyframe, which costs the real tablet a burst
-        // of bitrate, as often as it liked.
+        let (session, rx) = sessions.join(&rx, token.is_some());
+        // The in-process encoder handles its own keyframe requests.
         idr_wanted.store(true, Ordering::SeqCst);
 
         // Cap the kernel send buffer. Linux auto-tunes this into the megabytes,
@@ -149,29 +288,19 @@ impl StreamServer {
         // A small buffer makes a slow link show up immediately as a blocked
         // write, which is exactly what the backlog handling needs to react to.
         Self::set_send_buffer(&socket, SEND_BUFFER_BYTES);
+        // The protocol is receive-only after the token. A peer can close its
+        // write half while continuing to read; retire it on a write failure.
+        Self::send_video(&mut socket, rx, &session).await
+    }
 
+    async fn send_video(
+        socket: &mut (impl AsyncWrite + Unpin),
+        mut rx: broadcast::Receiver<VideoPacket>,
+        session: &VideoSession<'_>,
+    ) -> Result<()> {
+        let mut last_generation = None;
         let mut last_sent_config: Option<Bytes> = None;
-
-        // Send cached codec config (SPS/PPS) so MediaCodec can configure.
-        // If not yet available, wait briefly for it.
-        let mut retries = 0;
-        loop {
-            let codec_data: Option<Bytes> = codec_config.lock().ok().and_then(|g| g.clone());
-            if let Some(config) = codec_data {
-                info!("Sending codec config to client ({} bytes)", config.len());
-                Self::write_packet(&mut socket, PACKET_TYPE_CONFIG, &config).await?;
-                socket.flush().await?;
-                last_sent_config = Some(config);
-                break;
-            }
-            retries += 1;
-            if retries > 50 {
-                // 5 seconds
-                warn!("Codec config not available after 5s, starting stream without it");
-                break;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        }
+        let mut first_idr_sent = false;
 
         // New clients can only start decoding at an IDR
         let mut wait_for_idr = true;
@@ -203,6 +332,8 @@ impl StreamServer {
                 }
             }
 
+            let generation = session.sessions.allowed_generation(session.id);
+            batch.retain(|p| Some(p.generation) == generation);
             // Too far behind: jump to the freshest IDR if one is queued.
             // Frames before an IDR are never needed to decode what follows it.
             if batch.len() > MAX_BACKLOG {
@@ -212,23 +343,23 @@ impl StreamServer {
                 }
             }
 
-            let current_config = codec_config.lock().ok().and_then(|g| g.clone());
-            if let Some(config) = current_config {
-                if last_sent_config.as_ref() != Some(&config) {
-                    info!(
-                        "Sending refreshed codec config to client ({} bytes)",
-                        config.len()
-                    );
-                    Self::write_packet(&mut socket, PACKET_TYPE_CONFIG, &config).await?;
-                    last_sent_config = Some(config);
+            for packet in batch {
+                if session.sessions.allowed_generation(session.id) != Some(packet.generation) {
+                    continue;
+                }
+                if last_generation != Some(packet.generation) {
+                    last_generation = Some(packet.generation);
+                    last_sent_config = None;
                     wait_for_idr = true;
                 }
-            }
-
-            for packet in batch {
                 if wait_for_idr {
                     if !packet.is_idr {
                         dropped += 1;
+                        continue;
+                    }
+                    if !first_idr_sent
+                        && !session.sessions.begin_first_idr(session.id, packet.generation)
+                    {
                         continue;
                     }
                     if dropped > 0 {
@@ -237,7 +368,26 @@ impl StreamServer {
                     }
                     wait_for_idr = false;
                 }
-                Self::write_frame(&mut socket, packet.seq, &packet.data).await?;
+                if let Some(config) = packet.codec_config {
+                    if last_sent_config.as_ref() != Some(&config) {
+                        info!("Sending codec config to client ({} bytes)", config.len());
+                        // If a settings change happens during this write,
+                        // finish the paired IDR before inspecting the next
+                        // generation. TCP cannot retract a partial packet.
+                        Self::write_packet(socket, PACKET_TYPE_CONFIG, &config).await?;
+                        last_sent_config = Some(config);
+                    }
+                }
+                Self::write_frame(socket, packet.seq, &packet.data).await?;
+                if !first_idr_sent && packet.is_idr {
+                    first_idr_sent = true;
+                    info!(
+                        generation = packet.generation,
+                        seq = packet.seq,
+                        elapsed_ms = session.joined.elapsed().as_millis() as u64,
+                        "First IDR sent after opening video session"
+                    );
+                }
             }
 
             // Flush once per batch for lowest latency without extra syscalls
@@ -250,7 +400,6 @@ impl StreamServer {
     /// Best-effort: a kernel that refuses the hint is not a reason to fail the
     /// connection, it just means latency behaves as it did before.
     fn set_send_buffer(socket: &TcpStream, bytes: libc::c_int) {
-        use std::os::fd::AsRawFd;
         let fd = socket.as_raw_fd();
         let rc = unsafe {
             libc::setsockopt(
@@ -269,7 +418,11 @@ impl StreamServer {
         }
     }
 
-    async fn write_packet(socket: &mut TcpStream, packet_type: u8, payload: &[u8]) -> Result<()> {
+    async fn write_packet(
+        socket: &mut (impl AsyncWrite + Unpin),
+        packet_type: u8,
+        payload: &[u8],
+    ) -> Result<()> {
         let packet_len = payload.len() + 1;
         let len_buf = (packet_len as u32).to_be_bytes();
         socket.write_all(&len_buf).await?;
@@ -282,7 +435,11 @@ impl StreamServer {
     /// byte. The tablet hands it to the decoder as the presentation timestamp
     /// and echoes it back once the frame is on screen, which is what makes
     /// end-to-end latency measurable on a single clock.
-    async fn write_frame(socket: &mut TcpStream, seq: u32, payload: &[u8]) -> Result<()> {
+    async fn write_frame(
+        socket: &mut (impl AsyncWrite + Unpin),
+        seq: u32,
+        payload: &[u8],
+    ) -> Result<()> {
         let packet_len = payload.len() + 1 + 4;
         socket.write_all(&(packet_len as u32).to_be_bytes()).await?;
         socket.write_all(&[PACKET_TYPE_FRAME]).await?;
@@ -296,5 +453,178 @@ impl StreamServer {
     #[allow(dead_code)]
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        (client.unwrap(), server.unwrap().0)
+    }
+
+    fn first_packet(generation: u64) -> VideoPacket {
+        VideoPacket {
+            data: Bytes::from_static(b"idr"),
+            generation,
+            is_idr: true,
+            seq: 0,
+            codec_config: Some(Bytes::from_static(b"config")),
+        }
+    }
+
+    #[test]
+    fn vaapi_rechecks_live_readers_and_invalidates_stale_packets_once() {
+        let sessions = VideoSessions::default();
+        let (tx, rx) = broadcast::channel(8);
+        let (first, mut first_rx) = sessions.join(&rx, true);
+        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+        assert_eq!(first_rx.try_recv().unwrap().generation, 0);
+        drop(first);
+
+        let (joiner, _) = sessions.join(&rx, true);
+        assert_eq!(sessions.allowed_generation(joiner.id), None);
+        let (other, _) = sessions.join(&rx, true);
+        assert_eq!(sessions.allowed_generation(other.id), Some(0));
+        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+        assert_eq!(sessions.allowed_generation(joiner.id), Some(0));
+
+        drop(joiner);
+        assert_eq!(sessions.allowed_generation(other.id), None);
+        assert!(!sessions.begin_first_idr(other.id, 0));
+        assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
+        assert_eq!(sessions.allowed_generation(other.id), Some(1));
+        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn half_closed_reader_remains_active_until_its_video_write_fails() {
+        use tokio::time::{sleep, timeout, Duration};
+
+        let sessions = Arc::new(VideoSessions::default());
+        let (tx, rx) = broadcast::channel(8);
+        let (mut client, server) = socket_pair().await;
+        let idr = Arc::new(AtomicBool::new(false));
+        let token = "a".repeat(64);
+        client.write_all(token.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+        let task = tokio::spawn(StreamServer::handle_client(
+            server,
+            rx,
+            sessions.clone(),
+            Some(token),
+            idr.clone(),
+        ));
+
+        timeout(Duration::from_secs(3), async {
+            while !idr.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+            let mut video = [0; 23];
+            client.read_exact(&mut video).await.unwrap();
+            assert_eq!(&video, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr");
+        })
+        .await
+        .unwrap();
+
+        let (waiter, _) = sessions.join(&tx.subscribe(), true);
+        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+        assert_eq!(sessions.allowed_generation(waiter.id), Some(0));
+
+        drop(client);
+        timeout(Duration::from_secs(3), async {
+            while !task.is_finished() {
+                let mut frame = first_packet(0);
+                frame.is_idr = false;
+                frame.codec_config = None;
+                let _ = tx.send(frame);
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(task.await.unwrap().is_err());
+        assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
+    }
+
+    #[tokio::test]
+    async fn bad_video_token_cannot_trigger_restart() {
+        let sessions = Arc::new(VideoSessions::default());
+        let (tx, rx) = broadcast::channel(8);
+        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+        let (mut client, server) = socket_pair().await;
+        client.write_all(&[b'a'; 64]).await.unwrap();
+        let idr = Arc::new(AtomicBool::new(false));
+        StreamServer::handle_client(server, rx, sessions.clone(), Some("b".repeat(64)), idr.clone())
+            .await
+            .unwrap();
+        assert!(!idr.load(Ordering::SeqCst));
+        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+        assert!(sessions.state.lock().unwrap().peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn generation_change_during_config_write_keeps_the_keyframe_pair() {
+        let sessions = VideoSessions::default();
+        let (tx, rx) = broadcast::channel(8);
+        let (session, rx) = sessions.join(&rx, true);
+        let (mut wire, mut writer) = tokio::io::duplex(1);
+        let latency = crate::latency::LatencyTracker::new();
+
+        let mut first = first_packet(0);
+        first.codec_config = Some(Bytes::from_static(b"old"));
+        first.seq = latency.on_encoded();
+        assert!(tx.send(first).is_ok());
+        let reader = async {
+            // Leave the rest of the old config write blocked while the
+            // capture manager switches encoder generations.
+            assert_eq!(wire.read_u8().await.unwrap(), 0);
+            let mut stale = first_packet(0);
+            stale.seq = latency.on_encoded();
+            assert!(tx.send(stale).is_ok());
+            sessions.close_generation();
+            let mut next = first_packet(1);
+            next.codec_config = Some(Bytes::from_static(b"new"));
+            next.seq = latency.on_encoded();
+            assert!(tx.send(next).is_ok());
+            drop(tx);
+
+            let mut rest_of_old_config = [0; 7];
+            wire.read_exact(&mut rest_of_old_config).await.unwrap();
+            assert_eq!(&rest_of_old_config, b"\0\0\x04\0old");
+            assert_eq!(wire.read_u32().await.unwrap(), 8);
+            assert_eq!(wire.read_u8().await.unwrap(), PACKET_TYPE_FRAME);
+            assert_eq!(wire.read_u32().await.unwrap(), 0);
+            let mut old_idr = [0; 3];
+            wire.read_exact(&mut old_idr).await.unwrap();
+            assert_eq!(&old_idr, b"idr");
+
+            assert_eq!(wire.read_u32().await.unwrap(), 4);
+            assert_eq!(wire.read_u8().await.unwrap(), PACKET_TYPE_CONFIG);
+            let mut config = [0; 3];
+            wire.read_exact(&mut config).await.unwrap();
+            assert_eq!(&config, b"new");
+            assert_eq!(wire.read_u32().await.unwrap(), 8);
+            assert_eq!(wire.read_u8().await.unwrap(), PACKET_TYPE_FRAME);
+            assert_eq!(wire.read_u32().await.unwrap(), 2);
+            let mut next_idr = [0; 3];
+            wire.read_exact(&mut next_idr).await.unwrap();
+            assert_eq!(&next_idr, b"idr");
+        };
+        let sender = async {
+            let result = StreamServer::send_video(&mut writer, rx, &session).await;
+            drop(writer);
+            result
+        };
+        let (result, ()) = tokio::join!(sender, reader);
+        result.unwrap();
     }
 }

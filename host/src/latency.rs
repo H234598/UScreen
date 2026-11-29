@@ -26,6 +26,8 @@ const MAX_SAMPLES: usize = 1024;
 
 #[derive(Default)]
 struct Inner {
+    /// The wire sequence belongs to the display, including encoder restarts.
+    next_seq: u32,
     /// (seq, time the access unit left the encoder), oldest first.
     sent: VecDeque<(u32, Instant)>,
     /// Round-trip latencies in microseconds, for the current report window.
@@ -51,8 +53,10 @@ impl LatencyTracker {
     }
 
     /// An access unit just left the encoder.
-    pub fn on_encoded(&self, seq: u32) {
-        let Ok(mut g) = self.inner.lock() else { return };
+    pub fn on_encoded(&self) -> u32 {
+        let mut g = self.inner.lock().unwrap();
+        let seq = g.next_seq;
+        g.next_seq = seq.wrapping_add(1);
         if g.last_report.is_none() {
             g.last_report = Some(Instant::now());
         }
@@ -61,6 +65,7 @@ impl LatencyTracker {
             g.sent.pop_front();
             g.lost += 1;
         }
+        seq
     }
 
     /// The tablet reports that this frame is on screen.

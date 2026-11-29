@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 #[cfg(not(feature = "inproc-encoder"))]
 use tokio::io::AsyncReadExt;
@@ -79,6 +79,7 @@ const HEVC_NAL_AUD: u8 = 35;
 #[cfg(not(feature = "inproc-encoder"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NalKind {
+    Vps,
     Sps,
     Pps,
     Aud,
@@ -103,8 +104,11 @@ const NAL_TYPE_PPS: u8 = 8;
 pub struct VideoPacket {
     pub data: Bytes,
     pub is_idr: bool,
-    /// Monotonically increasing per encoder run. Echoed back by the tablet once
-    /// the frame is on screen, which is how end-to-end latency is measured.
+    pub generation: u64,
+    /// Parameters from this access unit's encoder, attached only to IDRs.
+    pub codec_config: Option<Bytes>,
+    /// Advances per display across encoder runs and wraps at u32. Echoed back
+    /// by the tablet once the frame is on screen to measure latency.
     pub seq: u32,
 }
 
@@ -232,7 +236,7 @@ pub struct CaptureManager {
     config: CaptureConfig,
     helper_child: Option<Child>,
     encoder_child: Option<Child>,
-    codec_config: Arc<Mutex<Option<Bytes>>>,
+    video_sessions: Arc<crate::stream::VideoSessions>,
     /// `None` until the running helper reports a mode.
     ///
     /// The compositor is free to pick a mode other than the EDID's preferred
@@ -258,7 +262,7 @@ pub struct CaptureManager {
     /// Set by the stream server when a client attaches. The in-process encoder
     /// turns the next frame into a keyframe, so a client joining an idle screen
     /// gets a picture immediately instead of waiting for the scheduled one.
-    /// The CLI encoder has no way to honour this.
+    /// The external VAAPI encoder uses the shared session state instead.
     #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     idr_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -271,7 +275,7 @@ impl CaptureManager {
             config,
             helper_child: None,
             encoder_child: None,
-            codec_config: Arc::new(Mutex::new(None)),
+            video_sessions: Arc::default(),
             mode_tx,
             mode_rx,
             stream_tx,
@@ -302,8 +306,8 @@ impl CaptureManager {
         self.idr_wanted.clone()
     }
 
-    pub fn codec_config_arc(&self) -> Arc<Mutex<Option<Bytes>>> {
-        self.codec_config.clone()
+    pub fn video_sessions(&self) -> Arc<crate::stream::VideoSessions> {
+        self.video_sessions.clone()
     }
 
     /// Frame size the encoder must be configured for.
@@ -336,6 +340,20 @@ impl CaptureManager {
         let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error()).context("mkfifo");
+        }
+        Ok(())
+    }
+
+    fn rotate_fifo(path: &str) -> Result<()> {
+        // Reopening the same inode could give the replacement reader the
+        // tail of an NV12 frame. The helper's current fd stays on the old
+        // inode until ffmpeg goes away; on EPIPE it opens the new inode
+        // and starts its next write at the beginning of a frame.
+        let next = format!("{path}.next");
+        Self::ensure_fifo(&next)?;
+        if let Err(error) = std::fs::rename(&next, path) {
+            let _ = std::fs::remove_file(next);
+            return Err(error).context("replace capture FIFO");
         }
         Ok(())
     }
@@ -948,7 +966,14 @@ impl CaptureManager {
             ]);
             // The default of 2 keeps each frame inside the encoder until the
             // next one arrives. Older ffmpeg has no such queue and no option.
-            if crate::encoders::has_option(&encoder, "async_depth").await {
+            // Probe this installation once so a reconnect only starts the
+            // encoder itself.
+            static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> =
+                tokio::sync::OnceCell::const_new();
+            if *ASYNC_DEPTH_SUPPORTED
+                .get_or_init(|| crate::encoders::has_option("h264_vaapi", "async_depth"))
+                .await
+            {
                 encoder_args.extend_from_slice(&["-async_depth".into(), "1".into()]);
             }
         } else if encoder == "libx264" {
@@ -1015,8 +1040,10 @@ impl CaptureManager {
         // Frame size the running encoder was configured for, so a later mode
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
+        let mut recovering_encoder = false;
 
-        loop {
+        'pipeline: loop {
+            let mut recovering = std::mem::take(&mut recovering_encoder);
             // Apply the latest runtime settings before (re)starting anything
             {
                 let s = settings_rx.borrow_and_update().clone();
@@ -1090,6 +1117,9 @@ impl CaptureManager {
 
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
+                // A simultaneous settings change can replace the helper even
+                // during recovery. The new display still needs to be enabled.
+                recovering = false;
                 if let Err(e) = self.start_helper().await {
                     error!("Failed to start helper: {}. Retrying in {}ms...", e, backoff_ms);
                     // Say why, once, instead of repeating an opaque line
@@ -1117,7 +1147,7 @@ impl CaptureManager {
             // enabling it unconditionally puts a monitor on the desktop that
             // nobody can see, and KDE happily moves windows onto it. The
             // display_rx branch below enables it the moment that changes.
-            if *display_rx.borrow() {
+            if !recovering && *display_rx.borrow() {
                 Self::enable_evdi_display(self.helper_card, self.config.position).await;
             }
 
@@ -1170,6 +1200,7 @@ impl CaptureManager {
             // Both encoder paths are driven as one task returning the same
             // type, because tokio::select! cannot take #[cfg] on its branches
             // and duplicating every arm to satisfy that would be worse.
+            let generation = self.video_sessions.generation();
             let mut encode_task: tokio::task::JoinHandle<Result<()>> = {
                 #[cfg(not(feature = "inproc-encoder"))]
                 {
@@ -1180,10 +1211,13 @@ impl CaptureManager {
                         .stdout
                         .take()
                         .ok_or_else(|| anyhow::anyhow!("Encoder has no stdout"))?;
-                    let (tx2, cc, lat) =
-                        (tx.clone(), self.codec_config.clone(), self.latency.clone());
+                    let (tx2, sessions, lat) =
+                        (tx.clone(), self.video_sessions.clone(), self.latency.clone());
                     let codec = Codec::from_encoder(&self.config.encoder);
-                    tokio::spawn(async move { Self::read_loop(stdout, tx2, cc, lat, codec).await })
+                    let vaapi = matches!(self.config.encoder.as_str(), "h264_vaapi" | "vaapih264enc");
+                    tokio::spawn(async move {
+                        Self::read_loop(stdout, tx2, sessions, lat, codec, generation, vaapi).await
+                    })
                 }
                 #[cfg(feature = "inproc-encoder")]
                 {
@@ -1205,16 +1239,16 @@ impl CaptureManager {
                              encoding 8-bit. Build without --features inproc-encoder for 10-bit."
                         );
                     }
-                    let (tx2, cc, idr, stopc, lat) = (
+                    let (tx2, idr, stopc, lat) = (
                         tx.clone(),
-                        self.codec_config.clone(),
                         self.idr_wanted.clone(),
                         stop_encode.clone(),
                         self.latency.clone(),
                     );
+                    let fifo = fifo_path_for(self.config.instance);
                     tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
-                            &fifo_path_for(self.config.instance), &name, w, h, fps, bitrate, quality, tx2, cc, idr, stopc,
+                            &fifo, &name, w, h, fps, bitrate, quality, tx2, generation, idr, stopc,
                             lat,
                         )
                     })
@@ -1230,6 +1264,7 @@ impl CaptureManager {
             // so no backoff and no wait before the outer loop parks itself.
             let mut display_dropped = false;
             let card = self.helper_card;
+            let sessions = self.video_sessions.clone();
 
             // Events that need no restart at all send us back here without
             // rebuilding the encoder, which now owns the stream and must not be
@@ -1243,6 +1278,27 @@ impl CaptureManager {
                         Ok(Ok(_)) => info!("Encoder finished"),
                         Ok(Err(e)) => warn!("Encoder error: {}. Restarting...", e),
                         Err(e) => warn!("Encoder task failed: {}. Restarting...", e),
+                    }
+                }
+                _ = sessions.restart_requested() => {
+                    match sessions.restart_if_alone(|| Self::rotate_fifo(&fifo_path_for(self.config.instance))) {
+                        Ok(true) => {
+                            info!("Sole video receiver requested a fresh VAAPI IDR — restarting ffmpeg");
+                            // Discard any pending AVI access units and wait
+                            // for the old reader and child before opening again.
+                            encode_task.abort();
+                            let _ = (&mut encode_task).await;
+                            if let Some(mut child) = self.encoder_child.take() {
+                                child.kill().await.context("stop old VAAPI encoder")?;
+                            }
+                            recovering_encoder = true;
+                            continue 'pipeline;
+                        }
+                        Ok(false) => resume_same_encoder = true,
+                        Err(error) => {
+                            warn!("Could not prepare VAAPI encoder restart: {error}");
+                            resume_same_encoder = true;
+                        }
                     }
                 }
                 _ = settings_rx.changed() => {
@@ -1300,6 +1356,7 @@ impl CaptureManager {
                     // every stop. Closed, it gets EPIPE and exits at once.
                     #[cfg(feature = "inproc-encoder")]
                     stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
+                    sessions.close_generation();
                     encode_task.abort();
                     Self::disable_evdi_display(card).await;
                     self.shutdown().await;
@@ -1314,11 +1371,14 @@ impl CaptureManager {
                 continue 'session;
             }
 
+            sessions.close_generation();
             // Wind the encoder down before rebuilding it.
             #[cfg(feature = "inproc-encoder")]
             {
                 stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
-                let _ = (&mut encode_task).await;
+                if !encode_task.is_finished() {
+                    let _ = (&mut encode_task).await;
+                }
             }
             encode_task.abort();
 
@@ -1345,10 +1405,6 @@ impl CaptureManager {
                 let _ = e.start_kill();
             }
             encoder_mode = None;
-            // Reset codec config so it gets re-extracted on restart
-            if let Ok(mut config) = self.codec_config.lock() {
-                *config = None;
-            }
             if !settings_changed && !mode_changed && !display_dropped {
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
             }
@@ -1406,9 +1462,11 @@ impl CaptureManager {
     async fn read_loop(
         mut stdout: impl tokio::io::AsyncRead + Unpin,
         tx: broadcast::Sender<VideoPacket>,
-        codec_config: Arc<Mutex<Option<Bytes>>>,
+        sessions: Arc<crate::stream::VideoSessions>,
         latency: crate::latency::LatencyTracker,
         codec: Codec,
+        generation: u64,
+        vaapi: bool,
     ) -> Result<()> {
         let mut buf = vec![0u8; 512 * 1024];
         let mut total: u64 = 0;
@@ -1416,7 +1474,7 @@ impl CaptureManager {
         let mut last_log = Instant::now();
         let mut avi = crate::avi::AviDemuxer::default();
         let mut packetizer = H264AnnexBPacketizer::new(codec);
-        let mut config_extracted = codec_config.lock().ok().and_then(|g| g.clone()).is_some();
+        let mut waiting_for_vaapi_idr = vaapi;
 
         loop {
             let n = stdout
@@ -1425,6 +1483,10 @@ impl CaptureManager {
                 .context("Read error from encoder")?;
 
             if n == 0 {
+                anyhow::ensure!(
+                    !waiting_for_vaapi_idr,
+                    "VAAPI encoder exited before sending an IDR with SPS/PPS"
+                );
                 return Ok(());
             }
 
@@ -1436,23 +1498,25 @@ impl CaptureManager {
                 .flat_map(|frame| packetizer.push_frame(frame))
                 .collect();
 
-            if !config_extracted {
-                if let Some(config) = packetizer.codec_config() {
-                    info!("Extracted codec config (SPS+PPS): {} bytes", config.len());
-                    if let Ok(mut cc) = codec_config.lock() {
-                        *cc = Some(config);
-                    }
-                    config_extracted = true;
-                } else if total > 1024 * 1024 {
-                    warn!("Could not find SPS/PPS in first 1MB of stream");
-                    config_extracted = true;
+            for mut data in access_units {
+                data.generation = generation;
+                if waiting_for_vaapi_idr {
+                    let Some(config) = data.codec_config.as_ref() else {
+                        continue;
+                    };
+                    info!(
+                        "VAAPI generation {generation} ready at IDR, SPS/PPS {} bytes",
+                        config.len()
+                    );
+                    waiting_for_vaapi_idr = false;
+                    data.seq = latency.on_encoded();
+                    sessions.publish_first_vaapi_idr(&tx, data);
+                    frames += 1;
+                    continue;
                 }
-            }
-
-            for data in access_units {
                 frames += 1;
                 if tx.receiver_count() > 0 {
-                    latency.on_encoded(data.seq);
+                    data.seq = latency.on_encoded();
                     let _ = tx.send(data);
                 }
             }
@@ -1541,10 +1605,9 @@ struct H264AnnexBPacketizer {
     pending_access_unit: Vec<u8>,
     pending_has_vcl: bool,
     pending_has_idr: bool,
-    config: Vec<u8>,
-    has_sps: bool,
-    has_pps: bool,
-    next_seq: u32,
+    vps: Vec<u8>,
+    sps: Vec<u8>,
+    pps: Vec<u8>,
     codec: Codec,
 }
 
@@ -1556,10 +1619,9 @@ impl H264AnnexBPacketizer {
             pending_access_unit: Vec::new(),
             pending_has_vcl: false,
             pending_has_idr: false,
-            config: Vec::new(),
-            has_sps: false,
-            has_pps: false,
-            next_seq: 0,
+            vps: Vec::new(),
+            sps: Vec::new(),
+            pps: Vec::new(),
             codec,
         }
     }
@@ -1586,8 +1648,8 @@ impl H264AnnexBPacketizer {
     }
 
     fn codec_config(&self) -> Option<Bytes> {
-        if self.has_sps && self.has_pps {
-            Some(Bytes::copy_from_slice(&self.config))
+        if !self.sps.is_empty() && !self.pps.is_empty() {
+            Some(Bytes::from([&self.vps[..], &self.sps[..], &self.pps[..]].concat()))
         } else {
             None
         }
@@ -1659,7 +1721,8 @@ impl H264AnnexBPacketizer {
                 // Two-byte header; the type is bits 1..6 of the first byte.
                 let t = (nal[header_offset] >> 1) & 0x3f;
                 let kind = match t {
-                    HEVC_NAL_VPS | HEVC_NAL_SPS => NalKind::Sps,
+                    HEVC_NAL_VPS => NalKind::Vps,
+                    HEVC_NAL_SPS => NalKind::Sps,
                     HEVC_NAL_PPS => NalKind::Pps,
                     HEVC_NAL_AUD => NalKind::Aud,
                     0..=HEVC_NAL_VCL_MAX => NalKind::Vcl,
@@ -1676,13 +1739,20 @@ impl H264AnnexBPacketizer {
         };
 
         match kind {
-            NalKind::Sps => {
-                self.has_sps = true;
-                self.config.extend_from_slice(nal);
-            }
-            NalKind::Pps => {
-                self.has_pps = true;
-                self.config.extend_from_slice(nal);
+            NalKind::Vps | NalKind::Sps | NalKind::Pps => {
+                if self.pending_has_vcl {
+                    out.extend(self.take_pending_access_unit());
+                }
+                // FFmpeg's encoders repeat their current parameter sets at
+                // random-access points. Replace the previous copy rather
+                // than growing the decoder config on every GOP.
+                let parameter = match kind {
+                    NalKind::Vps => &mut self.vps,
+                    NalKind::Sps => &mut self.sps,
+                    _ => &mut self.pps,
+                };
+                parameter.clear();
+                parameter.extend_from_slice(nal);
             }
             NalKind::Aud => {
                 if let Some(access_unit) = self.take_pending_access_unit() {
@@ -1738,20 +1808,21 @@ impl H264AnnexBPacketizer {
 
         // Prepend SPS/PPS to IDR frames so the decoder can always decode them,
         // even if it missed the initial config packet or reconnected mid-stream.
-        let data = if was_idr && self.has_sps && self.has_pps {
-            let mut full = Vec::with_capacity(self.config.len() + au_data.len());
-            full.extend_from_slice(&self.config);
+        let codec_config = if was_idr { self.codec_config() } else { None };
+        let data = if let Some(config) = codec_config.as_ref() {
+            let mut full = Vec::with_capacity(config.len() + au_data.len());
+            full.extend_from_slice(config);
             full.extend_from_slice(&au_data);
             Bytes::from(full)
         } else {
             Bytes::from(au_data)
         };
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
         Some(VideoPacket {
             data,
             is_idr: was_idr,
-            seq,
+            generation: 0,
+            codec_config,
+            seq: 0,
         })
     }
 
@@ -1932,7 +2003,6 @@ mod tests {
         let second = packetizer.push_frame(&nal(NAL_TYPE_NON_IDR, &[0x80]));
         assert_eq!(second.len(), 1);
         assert!(!second[0].is_idr);
-        assert_eq!(second[0].seq, first[0].seq + 1);
     }
 
     #[test]
@@ -2039,6 +2109,25 @@ mod tests {
                 0, 0, 0, 1, NAL_TYPE_IDR, 0x80
             ]
         );
+    }
+
+    #[test]
+    fn repeated_parameter_sets_do_not_grow_or_leak_into_a_new_encoder() {
+        let mut first = H264AnnexBPacketizer::new(Codec::H264);
+        let sps = nal(NAL_TYPE_SPS, &[1]);
+        let pps = nal(NAL_TYPE_PPS, &[2]);
+        let idr = nal(NAL_TYPE_IDR, &[0x80]);
+        let config = [&sps[..], &pps[..]].concat();
+        let access_unit = [&sps[..], &pps[..], &idr[..]].concat();
+        for _ in 0..10 {
+            let packets = first.push_frame(&access_unit);
+            assert_eq!(&packets[0].data[..], &access_unit);
+            assert_eq!(&packets[0].codec_config.as_ref().unwrap()[..], &config);
+        }
+        let mut next = H264AnnexBPacketizer::new(Codec::H264);
+        let packets = next.push_frame(&idr);
+        assert!(packets[0].is_idr);
+        assert!(packets[0].codec_config.is_none());
     }
 
     #[test]

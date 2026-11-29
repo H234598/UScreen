@@ -184,7 +184,7 @@ pub fn run(
     bitrate_kbps: u32,
     quality: u32,
     tx: tokio::sync::broadcast::Sender<crate::capture::VideoPacket>,
-    codec_config: std::sync::Arc<std::sync::Mutex<Option<Bytes>>>,
+    generation: u64,
     idr_wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     latency: crate::latency::LatencyTracker,
@@ -213,7 +213,7 @@ pub fn run(
     );
 
     let mut buf = vec![0u8; frame_size];
-    let mut seq: u32 = 0;
+    let mut codec_config = None;
 
     while !stop.load(Ordering::Relaxed) {
         match read_frame(&mut fifo, &mut buf, &stop) {
@@ -226,18 +226,18 @@ pub fn run(
         for (data, is_idr) in enc.encode(&buf, force)? {
             if is_idr {
                 if let Some(cfg) = extract_parameter_sets(&data) {
-                    if let Ok(mut slot) = codec_config.lock() {
-                        if slot.as_ref() != Some(&cfg) {
-                            *slot = Some(cfg);
-                        }
-                    }
+                    codec_config = Some(cfg);
                 }
             }
             if tx.receiver_count() > 0 {
-                latency.on_encoded(seq);
-                let _ = tx.send(crate::capture::VideoPacket { data, is_idr, seq });
+                let _ = tx.send(crate::capture::VideoPacket {
+                    data,
+                    is_idr,
+                    seq: latency.on_encoded(),
+                    generation,
+                    codec_config: if is_idr { codec_config.clone() } else { None },
+                });
             }
-            seq = seq.wrapping_add(1);
         }
         latency.maybe_report();
     }
