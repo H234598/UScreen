@@ -16,6 +16,7 @@ use tokio::{
     net::TcpStream,
     process::{Child, Command},
     sync::{broadcast, Mutex},
+    task::JoinHandle,
 };
 use tokio::time::Instant;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
@@ -318,19 +319,54 @@ async fn send_speaker_pcm(
     }
 }
 
-/// PipeWire tracks the matching sinks as tablets join or leave. The child
-/// owns the combined sink for the lifetime of the authenticated speakers.
+/// Keeps the shared PipeWire sink available while a tablet shares its speaker.
 struct AllTabletSpeakers {
-    _process: tokio::process::Child,
+    task: JoinHandle<()>,
+}
+
+impl Drop for AllTabletSpeakers {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl AllTabletSpeakers {
     fn acquire() -> Option<Arc<Self>> {
         static OUTPUT: StdMutex<Weak<AllTabletSpeakers>> = StdMutex::new(Weak::new());
         let mut output = OUTPUT.lock().ok()?;
-        if let Some(active) = output.upgrade() {
+        if let Some(active) = output.upgrade().filter(|owner| !owner.task.is_finished()) {
             return Some(active);
         }
+        let process = Self::start()?;
+        let task = tokio::spawn(Self::maintain(process));
+        let sink = Arc::new(Self { task });
+        *output = Arc::downgrade(&sink);
+        Some(sink)
+    }
+
+    async fn maintain(mut process: Child) {
+        let mut delay = Duration::from_secs(1);
+        let max_delay = Duration::from_secs(30);
+        loop {
+            let started = Instant::now();
+            match process.wait().await {
+                Ok(status) => tracing::warn!("Play on all Tablets stopped ({status}); reopening the PipeWire sink"),
+                Err(error) => {
+                    tracing::warn!("Could not monitor Play on all Tablets: {error}");
+                    return;
+                }
+            }
+            if started.elapsed() >= max_delay {
+                delay = Duration::from_secs(1);
+            }
+            tokio::time::sleep(delay).await;
+            let Some(next) = Self::start() else { return };
+            process = next;
+            delay = (delay * 2).min(max_delay);
+        }
+    }
+
+    fn start() -> Option<Child> {
         let arguments = r#"{
             combine.mode = sink
             node.name = uscreen-speaker-all
@@ -351,11 +387,7 @@ impl AllTabletSpeakers {
             .kill_on_drop(true)
             .spawn();
         match process {
-            Ok(process) => {
-                let sink = Arc::new(Self { _process: process });
-                *output = Arc::downgrade(&sink);
-                Some(sink)
-            }
+            Ok(process) => Some(process),
             Err(error) => {
                 tracing::warn!("Could not start Play on all Tablets: {error}");
                 None
