@@ -7,12 +7,12 @@ use sha2::Sha256;
 use std::{
     io,
     path::PathBuf,
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
     sync::{broadcast, Mutex},
@@ -348,10 +348,10 @@ impl AllTabletSpeakers {
         let max_delay = Duration::from_secs(30);
         loop {
             let started = Instant::now();
-            if let Some(mut process) = Self::start() {
-                match process.wait().await {
+            if let Some(process) = Self::start() {
+                match Self::wait_for_exit(process).await {
                     Ok(status) => tracing::warn!("Play on all Tablets stopped ({status}); reopening the PipeWire sink"),
-                    Err(error) => tracing::warn!("Could not monitor Play on all Tablets: {error}"),
+                    Err(error) => tracing::warn!("Play on all Tablets failed ({error}). Reopening the PipeWire sink"),
                 }
             }
             if started.elapsed() >= max_delay {
@@ -359,6 +359,30 @@ impl AllTabletSpeakers {
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(max_delay);
+        }
+    }
+
+    async fn wait_for_exit(mut process: Child) -> Result<ExitStatus> {
+        let stderr = process.stderr.take().context("Missing pw-cli diagnostics")?;
+        let mut diagnostics = BufReader::new(stderr);
+        let load_error = async {
+            let mut line = Vec::new();
+            while diagnostics.read_until(b'\n', &mut line).await? != 0 {
+                // pw-cli -m stays alive after a failed load-module command.
+                if line.trim_ascii() == br#"Error: "Could not load module""# {
+                    bail!("Could not load the PipeWire combine-stream module");
+                }
+                eprint!("{}", String::from_utf8_lossy(&line));
+                line.clear();
+            }
+            std::future::pending().await
+        };
+        tokio::select! {
+            status = process.wait() => Ok(status?),
+            error = load_error => {
+                let _ = process.kill().await;
+                error
+            }
         }
     }
 
@@ -380,6 +404,7 @@ impl AllTabletSpeakers {
             .args(["-m", "load-module", "libpipewire-module-combine-stream", arguments])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn();
         match process {
