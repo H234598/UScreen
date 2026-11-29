@@ -10,7 +10,12 @@ use std::{
     sync::{Arc, Mutex as StdMutex, Weak},
     time::Duration,
 };
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, process::Command, sync::Mutex};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    process::{ChildStdout, Command},
+    sync::{broadcast, Mutex},
+};
 use tokio::time::Instant;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
@@ -227,29 +232,47 @@ async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32) -> R
         .kill_on_drop(true)
         .spawn()
         .context("Could not start pw-cat (install PipeWire tools on the host)")?;
-    let mut stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
+    let stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
     let _combined_output = AllTabletSpeakers::acquire();
     send_ready(ws, MediaKind::Speaker, instance).await?;
 
-    // 20 ms of 48 kHz stereo signed 16-bit PCM. A partial pipe read stays
-    // buffered here while the socket remains responsive during silence.
+    // Keep draining PipeWire through a short TCP stall. A slow tablet keeps
+    // only the latest four 20 ms packets in the host application queue.
+    let (audio, packets) = broadcast::channel(4);
+    tokio::select! {
+        status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
+        result = capture_speaker_pcm(stdout, &audio) => result,
+        result = send_speaker_pcm(ws, packets) => result,
+    }
+}
+
+async fn capture_speaker_pcm(mut stdout: ChildStdout, audio: &broadcast::Sender<Vec<u8>>) -> Result<()> {
+    // 20 ms of 48 kHz stereo signed 16-bit PCM.
     let mut pcm = [0; 3840];
-    let mut filled = 0;
+    loop {
+        stdout.read_exact(&mut pcm).await.context("Could not read the Linux speaker sink")?;
+        if audio.send(pcm.to_vec()).is_err() {
+            return Ok(());
+        }
+        // Give a writable socket a turn during a burst from the capture pipe.
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn send_speaker_pcm(
+    ws: &mut WebSocketStream<TcpStream>,
+    mut packets: broadcast::Receiver<Vec<u8>>,
+) -> Result<()> {
     loop {
         tokio::select! {
-            status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
-            read = stdout.read(&mut pcm[filled..]) => {
-                let size = read.context("Could not read the Linux speaker sink")?;
-                if size == 0 {
-                    bail!("Linux speaker sink closed its output");
-                }
-                filled += size;
-                if filled == pcm.len() {
-                    tokio::time::timeout(Duration::from_millis(250), ws.send(Message::Binary(pcm.to_vec())))
+            packet = packets.recv() => match packet {
+                Ok(packet) => {
+                    tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Binary(packet)))
                         .await.context("Tablet speaker connection stopped accepting audio")??;
-                    filled = 0;
                 }
-            }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            },
             data = ws.next() => match data {
                 Some(Ok(Message::Ping(_))) => {
                     tokio::time::timeout(Duration::from_secs(1), ws.flush()).await??;
