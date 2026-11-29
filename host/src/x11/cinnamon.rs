@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::Output;
 
 #[derive(Deserialize)]
-struct MonitorStore {
+pub(super) struct MonitorStore {
     #[serde(rename = "@version")]
     version: u8,
     #[serde(rename = "configuration", default)]
@@ -16,6 +16,19 @@ struct MonitorStore {
 struct Layout {
     #[serde(rename = "logicalmonitor", default)]
     screens: Vec<Screen>,
+}
+
+impl Layout {
+    fn can_project(&self) -> bool {
+        // Clone groups and transforms need more geometry than a position.
+        self.screens.iter().all(|screen| {
+            screen.monitors.len() == 1
+                && screen.scale == 1.0
+                && screen.transform.as_ref().is_none_or(|transform| {
+                    transform.rotation == "normal" && transform.flipped == "no"
+                })
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -96,7 +109,7 @@ fn preferred_size(output: &Output) -> Option<(i64, i64)> {
     Some((width, height))
 }
 
-pub(super) async fn saved_layout() -> Option<String> {
+pub(super) async fn saved_layout() -> Option<MonitorStore> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok()?;
     if !desktop.split(':').any(|name| {
         name.eq_ignore_ascii_case("X-Cinnamon") || name.eq_ignore_ascii_case("Cinnamon")
@@ -107,11 +120,21 @@ pub(super) async fn saved_layout() -> Option<String> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
-    tokio::fs::read_to_string(config_dir.join("cinnamon-monitors.xml")).await.ok()
+    let xml = tokio::fs::read_to_string(config_dir.join("cinnamon-monitors.xml")).await.ok()?;
+    let store: MonitorStore = quick_xml::de::from_str(&xml).ok()?;
+    (store.version == 2).then_some(store)
 }
 
-pub(super) fn saved_position(xml: &str, outputs: &[Output], target: &Output) -> Option<(i64, i64)> {
-    let store: MonitorStore = quick_xml::de::from_str(xml).ok()?;
+pub(super) fn has_saved_tablet(store: &MonitorStore, target: &Output) -> bool {
+    let Some(spec) = MonitorSpec::from_output(target).filter(MonitorSpec::is_tablet) else {
+        return false;
+    };
+    store.layouts.iter().filter(|layout| layout.can_project()).any(|layout| {
+        layout.screens.iter().any(|screen| screen.monitors[0].monitorspec == spec)
+    })
+}
+
+pub(super) fn saved_position(store: &MonitorStore, outputs: &[Output], target: &Output) -> Option<(i64, i64)> {
     let target_spec = MonitorSpec::from_output(target)?;
     if store.version != 2 || !target_spec.is_tablet() {
         return None;
@@ -125,15 +148,7 @@ pub(super) fn saved_position(xml: &str, outputs: &[Output], target: &Output) -> 
 
     let mut best = None;
     let mut ambiguous = false;
-    for layout in store.layouts {
-        // Clone groups and transforms have additional geometry outside the
-        // unscaled layouts we can safely project without reconfiguring RandR.
-        if layout.screens.iter().any(|screen| {
-            screen.monitors.len() != 1 || screen.scale != 1.0 ||
-                screen.transform.as_ref().is_some_and(|t| t.rotation != "normal" || t.flipped != "no")
-        }) {
-            continue;
-        }
+    for layout in store.layouts.iter().filter(|layout| layout.can_project()) {
         let saved = |spec: &MonitorSpec| layout.screens.iter().find_map(|screen| {
             let monitor = &screen.monitors[0];
             (&monitor.monitorspec == spec).then_some((

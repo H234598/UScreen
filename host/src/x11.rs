@@ -238,6 +238,7 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
     let matches = |o: &Output| o.connected && is_ours(o, &targets);
     let saved = cinnamon::saved_layout().await;
     let mut restoring = false;
+    let mut tried_edge = false;
     for attempt in 0..15 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -247,7 +248,7 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
         let Some(mine) = all.iter().find(|o| matches(o)) else {
             continue;
         };
-        if let Some((x, y)) = saved.as_deref().and_then(|xml| cinnamon::saved_position(xml, &all, mine)) {
+        if let Some((x, y)) = saved.as_ref().and_then(|layout| cinnamon::saved_position(layout, &all, mine)) {
             if mine.geometry.is_some_and(|(_, _, current_x, current_y)| (x, y) == (current_x, current_y)) {
                 if restoring {
                     info!("Restored saved Cinnamon position for {}", mine.name);
@@ -276,13 +277,21 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
             all = current;
         }
         if let Some(mine) = all.iter().find(|o| matches(o)) {
-            enable_at_edge(&all, mine, &targets, position).await;
+            if !tried_edge {
+                enable_at_edge(&all, mine, &targets, position).await;
+                tried_edge = true;
+            }
+            // The current layout can still be settling after a hotplug.
+            // Let a known tablet start at the edge, then retry its saved position.
+            if saved.as_ref().is_some_and(|layout| cinnamon::has_saved_tablet(layout, mine)) {
+                continue;
+            }
         }
         return;
     }
     if restoring {
         warn!("The Cinnamon position did not settle within 3s");
-    } else {
+    } else if !tried_edge {
         warn!("The EVDI output did not appear in `xrandr --prop` within 3s");
     }
 }
@@ -650,6 +659,7 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
             logical(&middle, 0, 0, 1200),
             logical(&tablet, 1920, 0, 1200),
         );
+        let saved = quick_xml::de::from_str(&saved).unwrap();
         let mut physical = crate::edid::make_edid(1920, 1080, 60);
         physical[8..10].copy_from_slice(&[0x31, 0x76]); // LKV
         physical[12..16].copy_from_slice(&16_u32.to_le_bytes());
