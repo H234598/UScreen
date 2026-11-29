@@ -327,6 +327,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         width_mm: edid::DEFAULT_WIDTH_MM,
         height_mm: edid::DEFAULT_HEIGHT_MM,
         stream_scale,
+        requested_fps: Default::default(),
+        requested_bitrate: Default::default(),
     });
 
     let mut capture_mgr = capture::CaptureManager::new(cap_config);
@@ -440,8 +442,6 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         cli.bitrate.is_some(),
         cli.width.is_some(),
         cli.height.is_some(),
-        cli.quality.is_some(),
-        cli.stream_scale.is_some(),
     );
 
     // Which tablet the settings being saved belong to, so they can be
@@ -461,12 +461,14 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let result = config::FileConfig::update_async(move |cfg| {
                 let (s, previous) = (next, before);
                 if !cli_overrides.0 && s.encoder != previous.encoder { cfg.encoder = s.encoder.clone(); }
-                if !cli_overrides.1 && s.fps != previous.fps { cfg.fps = s.fps; }
-                if !cli_overrides.2 && s.bitrate != previous.bitrate { cfg.bitrate = s.bitrate; }
+                if let Some(fps) = s.requested_fps.value.filter(|_| !cli_overrides.1 && s.requested_fps != previous.requested_fps) {
+                    cfg.fps = fps;
+                }
+                if let Some(bitrate) = s.requested_bitrate.value.filter(|_| !cli_overrides.2 && s.requested_bitrate != previous.requested_bitrate) {
+                    cfg.bitrate = bitrate;
+                }
                 if !cli_overrides.3 && s.width != previous.width { cfg.width = s.width; }
                 if !cli_overrides.4 && s.height != previous.height { cfg.height = s.height; }
-                if !cli_overrides.5 && s.quality != previous.quality { cfg.quality = s.quality; }
-                if !cli_overrides.6 && s.stream_scale != previous.stream_scale { cfg.stream_scale = s.stream_scale; }
                 // Keep this tablet's own dimensions for its next session.
                 if let Some(serial) = serial {
                     let p = cfg.tablets.entry(serial).or_default();
@@ -534,6 +536,12 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let extra = ExtraSessionTemplate {
         slot_count,
         evdi_cards,
+        cli_rates: CliRates {
+            fps: cli.fps,
+            bitrate: cli.bitrate,
+            quality: cli.quality,
+            stream_scale: cli.stream_scale,
+        },
         cap_template: capture::CaptureConfig {
             helper_path: find_helper(&cli.helper),
             edid_path: None,
@@ -769,6 +777,7 @@ fn find_helper(path: &std::path::Path) -> PathBuf {
 struct ExtraSessionTemplate {
     slot_count: u32,
     evdi_cards: Vec<u32>,
+    cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
     video_port: u16,
     input_port: u16,
@@ -832,6 +841,8 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
         width_mm: cfg.width_mm,
         height_mm: cfg.height_mm,
         stream_scale: cfg.stream_scale,
+        requested_fps: Default::default(),
+        requested_bitrate: Default::default(),
     });
     let settings_tx_keep = settings_tx.clone();
     let mut cap = capture::CaptureManager::new(cfg.clone());
@@ -1115,7 +1126,7 @@ async fn adb_monitor(
                 );
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
-                apply_tablet_profile(serial, &settings_tx);
+                apply_tablet_profile(serial, &settings_tx, &extra.cli_rates);
                 if is_fake_serial(serial) {
                     let _ = tablet_tx.send(true);
                 } else {
@@ -1141,7 +1152,7 @@ async fn adb_monitor(
                 }
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
-                apply_tablet_profile(serial, &settings_tx);
+                apply_tablet_profile(serial, &settings_tx, &extra.cli_rates);
                 if is_fake_serial(serial) {
                     let _ = tablet_tx.send(true);
                 } else {
@@ -1178,7 +1189,7 @@ async fn adb_monitor(
                 let Some(sess) = spawn_extra_session(&extra, instance) else {
                     continue;
                 };
-                apply_tablet_profile(&serial, &sess.settings_tx);
+                apply_tablet_profile(&serial, &sess.settings_tx, &extra.cli_rates);
                 // Remember what this one reports, under its own serial. The
                 // main saver only watches the first tablet's settings.
                 {
@@ -1488,9 +1499,25 @@ async fn tablet_ip(serial: &str) -> Option<String> {
 /// the app reports the real panel a second later, and the whole pipeline is
 /// torn down and rebuilt — twice, since the physical size arrives with it.
 /// On a slow machine that was half a minute of black screen at every start.
-fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture::EncoderSettings>) {
+fn apply_tablet_profile(
+    serial: &str,
+    settings_tx: &watch::Sender<capture::EncoderSettings>,
+    cli_rates: &CliRates,
+) {
     let cfg = config::FileConfig::load();
-    let Some(p) = cfg.tablets.get(serial).cloned() else {
+    let profile = cfg.tablets.get(serial);
+    let updated = capture::EncoderSettings::update(settings_tx, |settings| {
+        cli_rates.apply(settings, &cfg, profile);
+        if let Some(p) = profile.filter(|p| p.has_display()) {
+            settings.width = p.width;
+            settings.height = p.height;
+            if p.width_mm > 0 && p.height_mm > 0 {
+                settings.width_mm = p.width_mm;
+                settings.height_mm = p.height_mm;
+            }
+        }
+    });
+    let Some(p) = profile else {
         // The model name is metadata. Port forwarding can proceed while
         // the device answers this first-time query.
         if !is_fake_serial(serial) {
@@ -1515,35 +1542,37 @@ fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture::Encod
         }
         return;
     };
-    if !p.has_display() {
-        return;
-    }
-    if let Some(updated) = capture::EncoderSettings::update(settings_tx, |settings| {
-        settings.width = p.width;
-        settings.height = p.height;
-        if p.width_mm > 0 && p.height_mm > 0 {
-            settings.width_mm = p.width_mm;
-            settings.height_mm = p.height_mm;
-        }
-        if let Some(fps) = p.fps {
-            settings.fps = fps;
-        }
-        if let Some(bitrate) = p.bitrate {
-            settings.bitrate = bitrate;
-        }
-        if let Some(quality) = p.quality {
-            settings.quality = quality;
-        }
-        if let Some(scale) = p.stream_scale {
-            settings.stream_scale = scale.max(1);
-        }
-    }) {
+    if let Some(updated) = updated.filter(|_| p.has_display()) {
         info!(
             "Known tablet {}{}: {}x{} ({}x{} mm) — building the display for it straight away",
             serial,
             if p.label.is_empty() { String::new() } else { format!(" ({})", p.label) },
             updated.width, updated.height, updated.width_mm, updated.height_mm
         );
+    }
+}
+
+#[derive(Default)]
+struct CliRates {
+    fps: Option<u32>,
+    bitrate: Option<u32>,
+    quality: Option<u32>,
+    stream_scale: Option<u32>,
+}
+
+impl CliRates {
+    fn apply(
+        &self,
+        settings: &mut capture::EncoderSettings,
+        cfg: &config::FileConfig,
+        profile: Option<&config::TabletProfile>,
+    ) {
+        // A reused capture slot can still carry the previous tablet's values.
+        settings.fps = profile.and_then(|p| p.fps).or(self.fps).unwrap_or(cfg.fps);
+        settings.bitrate = profile.and_then(|p| p.bitrate).or(self.bitrate).unwrap_or(cfg.bitrate);
+        settings.quality = profile.and_then(|p| p.quality).or(self.quality).unwrap_or(cfg.quality);
+        settings.stream_scale = profile.and_then(|p| p.stream_scale)
+            .or(self.stream_scale).unwrap_or(cfg.stream_scale).max(1);
     }
 }
 
@@ -2209,6 +2238,35 @@ mod tests {
         for invalid in ["com.uscreen;id", "com.uscreen media", "com..media", "com.2media", ""] {
             assert!(!valid_android_package(invalid));
         }
+    }
+
+    #[test]
+    fn a_reused_tablet_slot_resolves_rates_from_its_own_profile_and_defaults() {
+        let cfg = config::FileConfig {
+            fps: 30, bitrate: 44_000, quality: 16, stream_scale: 1,
+            ..Default::default()
+        };
+        let profile = config::TabletProfile {
+            fps: Some(20), bitrate: Some(4_000), quality: Some(26), stream_scale: Some(2),
+            ..Default::default()
+        };
+        let mut settings = capture::EncoderSettings {
+            encoder: "h264_vaapi".into(),
+            fps: cfg.fps, bitrate: cfg.bitrate, quality: cfg.quality, stream_scale: cfg.stream_scale,
+            width: cfg.width, height: cfg.height, width_mm: 0, height_mm: 0,
+            requested_fps: Default::default(),
+            requested_bitrate: Default::default(),
+        };
+        let cli = CliRates { fps: Some(60), ..Default::default() };
+        cli.apply(&mut settings, &cfg, Some(&profile));
+        assert_eq!((settings.fps, settings.bitrate, settings.quality, settings.stream_scale),
+                   (20, 4_000, 26, 2));
+        assert_eq!(settings.requested_fps.value, None);
+        assert_eq!(settings.requested_bitrate.value, None);
+
+        cli.apply(&mut settings, &cfg, None);
+        assert_eq!((settings.fps, settings.bitrate, settings.quality, settings.stream_scale),
+                   (60, 44_000, 16, 1));
     }
 
     #[test]

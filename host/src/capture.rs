@@ -148,6 +148,22 @@ pub struct EncoderSettings {
     pub height_mm: u32,
     /// Integer downscale for the stream; see `config::FileConfig::stream_scale`.
     pub stream_scale: u32,
+    /// Explicit tablet input, kept separate from the effective profile values.
+    pub(crate) requested_fps: RateRequest,
+    pub(crate) requested_bitrate: RateRequest,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RateRequest {
+    pub(crate) value: Option<u32>,
+    revision: u64,
+}
+
+impl RateRequest {
+    pub(crate) fn record(&mut self, value: u32) {
+        self.value = Some(value);
+        self.revision = self.revision.wrapping_add(1);
+    }
 }
 
 impl EncoderSettings {

@@ -2098,11 +2098,14 @@ fn handle_event(
                 clamped
             });
             if let Some(updated) = EncoderSettings::update(tx, |settings| {
-                if let Some(bitrate) = bitrate {
+                if let Some(bitrate) = bitrate.filter(|&bitrate| bitrate != settings.bitrate) {
                     settings.bitrate = bitrate;
+                    settings.requested_bitrate.record(bitrate);
                 }
-                if let Some(fps) = fps {
-                    settings.fps = fps.clamp(crate::config::MIN_FPS, crate::config::MAX_FPS);
+                let fps = fps.map(|fps| fps.clamp(crate::config::MIN_FPS, crate::config::MAX_FPS));
+                if let Some(fps) = fps.filter(|&fps| fps != settings.fps) {
+                    settings.fps = fps;
+                    settings.requested_fps.record(fps);
                 }
                 if let Some(encoder) = encoder {
                     settings.encoder = encoder;
@@ -2485,6 +2488,8 @@ mod tests {
             width_mm: 173,
             height_mm: 108,
             stream_scale: 1,
+            requested_fps: Default::default(),
+            requested_bitrate: Default::default(),
         });
         let settings = Some(settings_tx);
         let (mode, _) = watch::channel(false);
@@ -2524,6 +2529,8 @@ mod tests {
         assert!(intercepted.load(Ordering::SeqCst));
         let applied = settings_rx.borrow_and_update().clone();
         assert_eq!((applied.fps, applied.bitrate), (60, 16_000));
+        assert_eq!(applied.requested_fps.value, Some(60));
+        assert_eq!(applied.requested_bitrate.value, Some(16_000));
 
         handle_event(
             InputEvent::Config { bitrate: Some(16_000), fps: Some(60), encoder: None },
