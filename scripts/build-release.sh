@@ -42,7 +42,9 @@ distrobox enter "$CONTAINER" -- bash -lc "
 "
 [ -f target-deb12/.build-ok ] || { echo "!! build inside $CONTAINER failed"; exit 1; }
 
-for b in target-deb12/release/uscreen target-deb12/release/uscreen-gui target-deb12/evdi_helper target-deb12/uscreen-speaker-capture; do
+for b in target-deb12/release/uscreen target-deb12/release/uscreen-gui \
+         target-deb12/evdi_helper target-deb12/uscreen-speaker-capture \
+         target-deb12/evdi-src/library/libevdi.so.1.15.0; do
   need="$(objdump -T "$b" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
   echo "  $(basename "$b"): needs $need"
   case "$need" in GLIBC_2.3[0-6]|GLIBC_2.[0-2]*|GLIBC_2.[0-9]) ;; *) echo "  !! $b needs $need — not portable"; exit 1;; esac
