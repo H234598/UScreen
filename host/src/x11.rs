@@ -225,6 +225,7 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
     let targets = targets_for(names);
     let matches = |o: &Output| o.connected && is_ours(o, &targets);
     let saved = cinnamon::saved_layout().await;
+    let mut restoring = false;
     for attempt in 0..15 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -236,6 +237,9 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
         };
         if let Some((x, y)) = saved.as_deref().and_then(|xml| cinnamon::saved_position(xml, &all, mine)) {
             if mine.geometry.is_some_and(|(_, _, current_x, current_y)| (x, y) == (current_x, current_y)) {
+                if restoring {
+                    info!("Restored saved Cinnamon position for {}", mine.name);
+                }
                 return;
             }
             let coordinates = format!("{x}x{y}");
@@ -246,8 +250,10 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
             args.extend(["--pos", &coordinates]);
             match run("xrandr", &args).await {
                 Some((true, _)) => {
-                    info!("Restored saved Cinnamon position for {}", mine.name);
-                    return;
+                    // Cinnamon can change the origin while xrandr is starting.
+                    // Verify the resulting position against the fresh layout.
+                    restoring = true;
+                    continue;
                 }
                 Some((false, text)) => warn!("Could not restore {}: {}", mine.name, text.trim()),
                 None => warn!("xrandr could not be run"),
@@ -262,7 +268,11 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
         }
         return;
     }
-    warn!("The EVDI output did not appear in `xrandr --prop` within 3s");
+    if restoring {
+        warn!("The Cinnamon position did not settle within 3s");
+    } else {
+        warn!("The EVDI output did not appear in `xrandr --prop` within 3s");
+    }
 }
 
 async fn enable_at_edge(all: &[Output], mine: &Output, targets: &[Target], position: crate::config::Position) {

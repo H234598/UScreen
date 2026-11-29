@@ -1008,6 +1008,9 @@ async fn adb_monitor(
     let mut wifi_announced = false;
     // Further tablets, by serial.
     let mut extras: std::collections::HashMap<String, ExtraSession> = std::collections::HashMap::new();
+    let mut display_slots: std::collections::HashMap<_, _> = config::FileConfig::load().tablets
+        .into_iter().filter_map(|(serial, profile)| Some((serial, profile.display_slot?)))
+        .collect();
 
     if adb_output(tokio::process::Command::new("adb").arg("version")).await.is_err() {
         warn!("Could not query the adb version. Check that adb is installed and responding.");
@@ -1059,7 +1062,13 @@ async fn adb_monitor(
         }
         let candidates = scanned.then(|| devices.clone()).unwrap_or_default();
         devices = eligible_tablets(devices, &app_states);
-        let mut found = pick_device(&devices, current.as_deref());
+        let preferred_slot = |serial: &str| {
+            let id = hardware_ids.get(serial).map_or(serial, String::as_str);
+            display_slots.get(id).copied().filter(|slot| *slot < extra.slot_count.max(1))
+        };
+        let mut found = pick_device(&devices, current.as_deref(), preferred_slot, |serial| {
+            !extras.contains_key(serial)
+        });
 
         if let Some(old) = current.as_ref() {
             if found.as_ref() != Some(old)
@@ -1157,8 +1166,11 @@ async fn adb_monitor(
                 if extras.contains_key(&serial) {
                     continue;
                 }
-                let used: Vec<u32> = extras.values().map(|s| s.instance).collect();
-                let Some(instance) = (1..extra.slot_count).find(|i| !used.contains(i)) else {
+                let used = |slot| extras.values().any(|s| s.instance == slot);
+                let Some(instance) = extra_display_slot(
+                    extra.slot_count, preferred_slot(&serial), used,
+                    |slot| devices.iter().any(|device| preferred_slot(device) == Some(slot)),
+                ) else {
                     warn!("Tablet {} attached but all {} slots are taken", serial, extra.slot_count);
                     continue;
                 };
@@ -1210,6 +1222,28 @@ async fn adb_monitor(
             on_tablet_connected(serial, *video, *input, capture, auto_launch, token.as_deref(),
                 extra.media_token.as_deref(), app_package)
         })).await;
+
+        let mut learned_slots = Vec::new();
+        for (serial, video, _, _) in &pending_attachments {
+            let id = hardware_ids.get(serial).unwrap_or(serial);
+            let slot = u32::from((video - video_port) / 2);
+            if !display_slots.contains_key(id) && !display_slots.values().any(|&assigned| assigned == slot) {
+                display_slots.insert(id.clone(), slot);
+                learned_slots.push((id.clone(), slot));
+            }
+        }
+        if !learned_slots.is_empty() {
+            if let Err(error) = config::FileConfig::update_async(move |cfg| {
+                for (id, slot) in learned_slots {
+                    if cfg.tablets.values().any(|profile| profile.display_slot == Some(slot)) {
+                        continue;
+                    }
+                    cfg.tablets.entry(id).or_default().display_slot.get_or_insert(slot);
+                }
+            }).await {
+                warn!("Failed to persist tablet display slots: {error:#}");
+            }
+        }
 
         // A restart can assign a different tablet to a slot while ADB still
         // forwards the previous tablet to it. Inspect only canonical devices:
@@ -1748,14 +1782,32 @@ fn is_fake_serial(serial: &str) -> bool {
 /// frame, and the app went black when it reconnected. That is the shape of
 /// the black screen in #10, reported with two Samsung devices attached.
 ///
-/// The eligible list already puts USB ahead of network devices.
-fn pick_device(devices: &[String], current: Option<&str>) -> Option<String> {
+/// An eligible device can have a preferred slot or no preference. A device
+/// already running in an extra slot is ineligible for promotion.
+fn pick_device(
+    devices: &[String],
+    current: Option<&str>,
+    preferred: impl Fn(&str) -> Option<u32>,
+    available: impl Fn(&str) -> bool,
+) -> Option<String> {
     if let Some(cur) = current {
         if devices.iter().any(|d| d == cur) {
             return Some(cur.to_string());
         }
     }
-    devices.first().cloned()
+    devices.iter().find(|serial| available(serial) && preferred(serial) == Some(0))
+        .or_else(|| devices.iter().find(|serial| available(serial) && preferred(serial).is_none()))
+        .cloned()
+}
+
+fn extra_display_slot(
+    capacity: u32,
+    preferred: Option<u32>,
+    used: impl Fn(u32) -> bool,
+    reserved: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    preferred.filter(|slot| (1..capacity).contains(slot) && !used(*slot))
+        .or_else(|| (1..capacity).find(|slot| !used(*slot) && !reserved(*slot)))
 }
 
 fn eligible_tablets(
@@ -2116,8 +2168,22 @@ mod tests {
         ]);
         let tablets = eligible_tablets(devices, &app_states);
         assert_eq!(tablets, ["left", "s5e", "right"]);
-        assert_eq!(pick_device(&tablets, Some("s5e")).as_deref(), Some("s5e"));
-        assert_eq!(pick_device(&tablets, None).as_deref(), Some("left"));
+        assert_eq!(pick_device(&tablets, Some("s5e"), |_| None, |_| true).as_deref(), Some("s5e"));
+        assert_eq!(pick_device(&tablets, None, |_| None, |_| true).as_deref(), Some("left"));
+    }
+
+    #[test]
+    fn assigned_tablets_keep_their_own_outputs_when_the_primary_disconnects() {
+        let attached = ["middle", "right", "left"].map(String::from);
+        let preference = |serial: &str| match serial {
+            "left" => Some(0), "middle" => Some(1), "right" => Some(2), _ => None,
+        };
+        assert_eq!(pick_device(&attached, None, preference, |_| true).as_deref(), Some("left"));
+        assert_eq!(pick_device(&attached[..2], Some("left"), preference, |_| true), None);
+        assert_eq!(pick_device(&attached, Some("middle"), preference, |_| true).as_deref(), Some("middle"));
+        assert_eq!(extra_display_slot(3, Some(2), |_| false, |_| true), Some(2));
+        assert_eq!(extra_display_slot(3, None, |_| false, |slot| slot == 1), Some(2));
+        assert_eq!(extra_display_slot(3, None, |slot| slot == 2, |_| true), None);
     }
 
     #[test]

@@ -52,6 +52,8 @@ pub struct TabletProfile {
     /// Panel size in millimetres; feeds the EDID and so the desktop's scale.
     pub width_mm: u32,
     pub height_mm: u32,
+    /// Preferred virtual output index. Its EDID is tied to the index.
+    pub display_slot: Option<u32>,
     /// Set only where this tablet should differ from the global settings.
     pub fps: Option<u32>,
     pub bitrate: Option<u32>,
