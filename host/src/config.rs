@@ -73,6 +73,25 @@ impl TabletProfile {
     pub fn has_display(&self) -> bool {
         self.width > 0 && self.height > 0
     }
+
+    /// Older daemon versions saved settings under the ADB transport name.
+    pub fn with_legacy_settings(&self, legacy: &Self) -> Self {
+        let mut profile = self.clone();
+        if !profile.has_display() {
+            (profile.width, profile.height) = (legacy.width, legacy.height);
+        }
+        if profile.width_mm == 0 || profile.height_mm == 0 {
+            (profile.width_mm, profile.height_mm) = (legacy.width_mm, legacy.height_mm);
+        }
+        if profile.label.is_empty() {
+            profile.label.clone_from(&legacy.label);
+        }
+        profile.fps = profile.fps.or(legacy.fps);
+        profile.bitrate = profile.bitrate.or(legacy.bitrate);
+        profile.quality = profile.quality.or(legacy.quality);
+        profile.stream_scale = profile.stream_scale.or(legacy.stream_scale);
+        profile
+    }
 }
 
 impl TabletLimit {

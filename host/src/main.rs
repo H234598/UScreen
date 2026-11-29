@@ -848,6 +848,7 @@ struct ExtraSessionTemplate {
 /// One extra tablet's running pipeline.
 struct ExtraSession {
     instance: u32,
+    hardware: String,
     /// This tablet's own settings, so its remembered panel can be applied to
     /// it and whatever it reports can be written back under its serial.
     settings_tx: watch::Sender<capture::EncoderSettings>,
@@ -879,7 +880,7 @@ impl ExtraSession {
 /// Bring up capture, stream and input for tablet number `instance`.
 /// Ports are the base ports plus 2 per instance; the tablet side keeps
 /// using 8890/8891, since `adb reverse` maps them per device.
-fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraSession> {
+fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) -> Option<ExtraSession> {
     let mut cfg = t.cap_template.clone();
     cfg.instance = instance;
     // The slot-to-card mapping stays the same for the lifetime of the daemon.
@@ -990,6 +991,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
     );
     Some(ExtraSession {
         instance,
+        hardware: hardware.to_owned(),
         tablet_tx,
         relaunch_rx,
         relaunch_backoff: RelaunchBackoff::default(),
@@ -1003,6 +1005,8 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
 
 const RELAUNCH_WAIT: Duration = Duration::from_secs(5);
 const RELAUNCH_WAIT_MAX: Duration = Duration::from_secs(600);
+// ADB can report neither transport briefly while enumerating the other one.
+const TRANSPORT_GRACE: Duration = Duration::from_secs(4);
 
 struct RelaunchBackoff {
     last: Option<Instant>,
@@ -1076,6 +1080,8 @@ async fn adb_monitor(
     let mut wifi_announced = false;
     // Further tablets, by serial.
     let mut extras: std::collections::HashMap<String, ExtraSession> = std::collections::HashMap::new();
+    let mut missing_since = std::collections::HashMap::new();
+    let mut retry_forwarding = std::collections::HashSet::new();
     let mut mirror_routes = std::collections::HashMap::new();
     let mut display_slots: std::collections::HashMap<_, _> = config::FileConfig::load().tablets
         .into_iter().filter_map(|(serial, profile)| Some((serial, profile.display_slot?)))
@@ -1133,6 +1139,66 @@ async fn adb_monitor(
         let (mirrors, normal): (Vec<_>, Vec<_>) = devices.into_iter()
             .partition(|serial| extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids)));
         devices = eligible_tablets(normal, &app_states);
+        let mut pending_attachments = Vec::new();
+        let replacement = |old: &str, hardware: &str| {
+            devices.iter().find(|serial| {
+                serial.as_str() != old && hardware_id(serial, &hardware_ids) == hardware
+            }).cloned()
+        };
+        let primary_hardware = serial_tx.borrow().clone();
+        if let Some((old, hardware)) = current.as_ref().zip(primary_hardware.as_deref()) {
+            if let Some(serial) = replacement(old, hardware) {
+                info!(%hardware, from = %old, to = %serial, "Changing ADB transport for tablet slot 1");
+                announce_transport(&serial);
+                pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
+                current = Some(serial);
+            }
+        }
+        // Rekey existing sessions before detach detection. Both ADB names
+        // address the same device-side listeners, so never remove the old
+        // reverse mappings after handing them to the new transport.
+        let handoffs: Vec<_> = extras.iter().filter_map(|(old, session)| {
+            replacement(old, &session.hardware).map(|serial| (old.clone(), serial))
+        }).collect();
+        for (old, serial) in handoffs {
+            let session = extras.remove(&old).expect("handoff owns an existing slot");
+            info!(hardware = %session.hardware, from = %old, to = %serial,
+                "Changing ADB transport for tablet slot {}", session.instance + 1);
+            pending_attachments.push((
+                serial.clone(), session.video_port, session.input_port, session.tablet_tx.clone(),
+            ));
+            extras.insert(serial, session);
+        }
+
+        let now = Instant::now();
+        missing_since.retain(|serial, _| current.as_ref() == Some(serial) || extras.contains_key(serial));
+        if adb_transport == "auto" {
+            for serial in current.iter().chain(extras.keys()) {
+                if devices.contains(serial) {
+                    if missing_since.remove(serial).is_some() {
+                        retry_forwarding.insert(serial.clone());
+                    }
+                } else if app_states.get(serial) == Some(&Some(false)) || is_fake_serial(serial) {
+                    missing_since.remove(serial);
+                } else {
+                    missing_since.entry(serial.clone()).or_insert(now);
+                }
+            }
+        }
+        let awaiting_transport = |serial: &str| {
+            missing_since.get(serial).is_some_and(|&since| now.duration_since(since) < TRANSPORT_GRACE)
+        };
+        // Retry the full reverse pair if forwarding was interrupted halfway.
+        // Merely listing existing ports cannot tell which transport owns them.
+        for (serial, video, input, capture) in current.as_ref().map(|serial| {
+            (serial, video_port, input_port, &tablet_tx)
+        }).into_iter().chain(extras.iter().map(|(serial, session)| {
+            (serial, session.video_port, session.input_port, &session.tablet_tx)
+        })) {
+            if retry_forwarding.contains(serial) && devices.contains(serial) {
+                pending_attachments.push((serial.clone(), video, input, capture.clone()));
+            }
+        }
         let preferred_slot = |serial: &str| {
             let id = hardware_ids.get(serial).map_or(serial, String::as_str);
             display_slots.get(id).copied().filter(|slot| *slot < extra.slot_count.max(1))
@@ -1140,6 +1206,9 @@ async fn adb_monitor(
         let mut found = pick_device(&devices, current.as_deref(), preferred_slot, |serial| {
             !extras.contains_key(serial)
         });
+        if current.as_deref().is_some_and(awaiting_transport) {
+            found = current.clone();
+        }
 
         if let Some(old) = current.as_ref() {
             if found.as_ref() != Some(old)
@@ -1154,7 +1223,7 @@ async fn adb_monitor(
         // transport is still up, keep the slot until its old ports are gone.
         let gone: Vec<_> = extras
             .keys()
-            .filter(|s| !devices.contains(*s) || found.as_ref() == Some(*s))
+            .filter(|s| (!devices.contains(*s) && !awaiting_transport(s)) || found.as_ref() == Some(*s))
             .cloned()
             .collect();
         let mut stopping = Vec::new();
@@ -1175,7 +1244,6 @@ async fn adb_monitor(
             found = None;
         }
 
-        let mut pending_attachments = Vec::new();
         match (&current, &found) {
             // Newly attached, or a different tablet than before.
             (None, Some(serial)) => {
@@ -1185,30 +1253,20 @@ async fn adb_monitor(
                     serial
                 );
                 announce_transport(serial);
-                let _ = serial_tx.send(Some(serial.clone()));
-                apply_tablet_profile(serial, &settings_tx, &extra.cli_rates);
+                let hardware = hardware_id(serial, &hardware_ids);
+                let _ = serial_tx.send(Some(hardware.to_owned()));
+                apply_tablet_profile(serial, hardware, &settings_tx, &extra.cli_rates);
                 pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 current = found.clone();
                 relaunches = 0;
                 relaunch_backoff.delay = RELAUNCH_WAIT;
             }
             (Some(old), Some(serial)) if old != serial => {
-                // Usually not a different tablet at all: pulling the cable on a
-                // tablet that also has `adb tcpip` running swaps one serial for
-                // another on the same device.
-                if transport_of(old) != transport_of(serial) {
-                    info!(
-                        "Tablet moved from {} to {} ({})",
-                        transport_of(old).label(),
-                        transport_of(serial).label(),
-                        serial
-                    );
-                } else {
-                    info!("Different tablet connected ({} → {})", old, serial);
-                }
+                info!("Different tablet connected ({} → {})", old, serial);
                 announce_transport(serial);
-                let _ = serial_tx.send(Some(serial.clone()));
-                apply_tablet_profile(serial, &settings_tx, &extra.cli_rates);
+                let hardware = hardware_id(serial, &hardware_ids);
+                let _ = serial_tx.send(Some(hardware.to_owned()));
+                apply_tablet_profile(serial, hardware, &settings_tx, &extra.cli_rates);
                 pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 current = found.clone();
                 relaunches = 0;
@@ -1238,15 +1296,16 @@ async fn adb_monitor(
                     continue;
                 };
                 info!("Tablet {} connected over {} ({})", instance + 1, transport_of(&serial).label(), serial);
-                let Some(sess) = spawn_extra_session(&extra, instance) else {
+                let hardware = hardware_id(&serial, &hardware_ids);
+                let Some(sess) = spawn_extra_session(&extra, instance, hardware) else {
                     continue;
                 };
-                apply_tablet_profile(&serial, &sess.settings_tx, &extra.cli_rates);
+                apply_tablet_profile(&serial, hardware, &sess.settings_tx, &extra.cli_rates);
                 // Remember what this one reports, under its own serial. The
                 // main saver only watches the first tablet's settings.
                 {
                     let mut rx = sess.settings_tx.subscribe();
-                    let serial_for_save = serial.clone();
+                    let serial_for_save = hardware.to_owned();
                     tokio::spawn(async move {
                         while rx.changed().await.is_ok() {
                             let s = rx.borrow().clone();
@@ -1293,10 +1352,18 @@ async fn adb_monitor(
             let _ = capture.send(true);
         }
         let physical_attachments = pending_attachments.iter().filter(|(serial, ..)| !is_fake_serial(serial));
-        futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
+        let results = futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
             on_tablet_connected(serial, *video, *input, capture, auto_launch, token.as_deref(),
                 extra.media_token.as_deref(), app_package)
         })).await;
+        for ((serial, ..), forwarded) in physical_attachments.clone().zip(results) {
+            if forwarded {
+                retry_forwarding.remove(serial);
+            } else {
+                retry_forwarding.insert(serial.clone());
+            }
+        }
+        retry_forwarding.retain(|serial| current.as_ref() == Some(serial) || extras.contains_key(serial));
 
         let mut learned_slots = Vec::new();
         for (serial, video, _, _) in physical_attachments {
@@ -1323,9 +1390,10 @@ async fn adb_monitor(
         if let Some(control_port) = extra.mirror_input_port {
             mirror_routes.retain(|serial, _| attached.contains(serial));
             let display_mode = !*extra.mode_tx.borrow();
-            let sources: Vec<_> = current.as_ref().map(|serial| (hardware_id(serial, &hardware_ids), video_port))
-                .into_iter().chain(extras.iter().map(|(serial, session)| {
-                    (hardware_id(serial, &hardware_ids), session.video_port)
+            let primary_hardware = serial_tx.borrow().clone();
+            let sources: Vec<_> = primary_hardware.as_deref().map(|hardware| (hardware, video_port))
+                .into_iter().chain(extras.values().map(|session| {
+                    (session.hardware.as_str(), session.video_port)
                 })).filter(|_| display_mode).collect();
             for serial in mirrors.iter().filter(|serial| is_network_serial(serial)) {
                 let preferred = &extra.mirror_sources[hardware_id(serial, &hardware_ids)];
@@ -1582,11 +1650,15 @@ async fn tablet_ip(serial: &str) -> Option<String> {
 /// On a slow machine that was half a minute of black screen at every start.
 fn apply_tablet_profile(
     serial: &str,
+    hardware: &str,
     settings_tx: &watch::Sender<capture::EncoderSettings>,
     cli_rates: &CliRates,
 ) {
     let cfg = config::FileConfig::load();
-    let profile = cfg.tablets.get(serial);
+    let profile = cfg.tablets.get(hardware);
+    let legacy = cfg.tablets.get(serial).filter(|_| hardware != serial);
+    let merged = profile.zip(legacy).map(|(profile, legacy)| profile.with_legacy_settings(legacy));
+    let profile = merged.as_ref().or(profile).or(legacy);
     let updated = capture::EncoderSettings::update(settings_tx, |settings| {
         cli_rates.apply(settings, &cfg, profile);
         if let Some(p) = profile.filter(|p| p.has_display()) {
@@ -1603,6 +1675,7 @@ fn apply_tablet_profile(
         // the device answers this first-time query.
         if !is_fake_serial(serial) {
             let serial = serial.to_string();
+            let hardware = hardware.to_owned();
             tokio::spawn(async move {
                 let Some((0, model)) = adb_shell_query(&serial, &["getprop", "ro.product.model"]).await else {
                     return;
@@ -1612,7 +1685,7 @@ fn apply_tablet_profile(
                     return;
                 }
                 if let Err(error) = config::FileConfig::update_async(move |cfg| {
-                    let profile = cfg.tablets.entry(serial).or_default();
+                    let profile = cfg.tablets.entry(hardware).or_default();
                     if profile.label.is_empty() {
                         profile.label = label;
                     }
@@ -1811,16 +1884,24 @@ async fn on_tablet_connected(
     token: Option<&str>,
     media_token: Option<&str>,
     app_package: &str,
-) {
+) -> bool {
     let forwarding = setup_adb_forwarding(serial, video_port, input_port, "").await;
     // The capture pipeline and Android's UI startup can now run together.
-    let _ = capture.send(true);
+    capture.send_if_modified(|present| {
+        let changed = !*present;
+        *present = true;
+        changed
+    });
     match forwarding {
         Ok(_) => {
             info!("ADB port forwarding set up ({}, {})", video_port, input_port);
             deliver_app_session(serial, token, media_token, app_package, auto_launch).await;
+            true
         }
-        Err(e) => warn!("ADB forwarding failed: {}", e),
+        Err(e) => {
+            warn!("ADB forwarding failed: {}", e);
+            false
+        }
     }
 }
 
