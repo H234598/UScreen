@@ -470,6 +470,7 @@ class VideoReceiver {
         while (owner.isActive && isRunning) {
             if (pendingSurface.value == null) pendingSurface.filterNotNull().first()
             val connection = Socket()
+            val tierBeforeSetup = decoderTier
             val retryWithoutDelay: Boolean
             try {
                 val codec = synchronized(this) {
@@ -479,7 +480,11 @@ class VideoReceiver {
                     if (surface != null && surface.isValid && setupCodec(surface)) mediaCodec else null
                 }
                 if (codec == null) {
-                    if (pendingSurface.value != null) delay(RETRY_DELAY_MS)
+                    // A rejected configuration can advance the decoder tier.
+                    // Trying that different tier is bounded by the fallback ladder.
+                    if (pendingSurface.value != null && decoderTier == tierBeforeSetup) {
+                        delay(RETRY_DELAY_MS)
+                    }
                     continue
                 }
 
