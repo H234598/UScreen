@@ -99,6 +99,7 @@ static volatile int g_buffers_ready = 0;
    The real fix is requesting an IDR on demand, which needs the in-process
    encoder rather than a pipe into the ffmpeg CLI. */
 #define IDLE_KEEPALIVE_MS 200
+#define FIFO_WRITE_STALL_MS 250
 static long long g_last_write_ms = 0;
 
 static long long now_us(void);
@@ -810,15 +811,23 @@ static void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data)
 
 /* (Re)open the capture FIFO without blocking forever: O_NONBLOCK open fails
    with ENXIO while no reader (ffmpeg) has the other end open. */
-static int try_open_fifo(void) {
+static int try_open_fifo(const struct stat *stalled) {
+    struct stat info;
+    /* The old encoder may still have the partial frame open for reading.
+       Wait for the capture manager to replace that inode. */
+    if (stalled && lstat(g_fifo_path, &info) == 0 &&
+        info.st_dev == stalled->st_dev && info.st_ino == stalled->st_ino)
+        return -1;
     /* O_NOFOLLOW: the path is in a private directory now, but a symlink
        planted there must still never redirect the screen into a file. */
     int fd = open(g_fifo_path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0)
         return -1;
-    /* Switch back to blocking writes once connected */
-    int flags = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    if (fstat(fd, &info) < 0 || !S_ISFIFO(info.st_mode) ||
+        (stalled && info.st_dev == stalled->st_dev && info.st_ino == stalled->st_ino)) {
+        close(fd);
+        return -1;
+    }
     /* A large request can be refused while a smaller increase is allowed.
        Avoid hundreds of small round-trips with the encoder in that case. */
     for (int size = 1 << 20; size >= 1 << 16; size >>= 1)
@@ -837,8 +846,8 @@ static int try_open_fifo(void) {
    frame goes out as soon as it exists, and the minimum-interval check below
    still caps the rate.
 
-   Blocking writes here never stall capture, and the FIFO is reopened
-   automatically when the encoder restarts. */
+   FIFO writes remain nonblocking after open so the writer can abandon an
+   unresponsive encoder without holding a framebuffer indefinitely. */
 static void *writer_thread(void *arg) {
     (void)arg;
     const long period_ns = 1000000000L / (g_fps > 0 ? g_fps : 60);
@@ -846,17 +855,20 @@ static void *writer_thread(void *arg) {
     clock_gettime(CLOCK_MONOTONIC, &next_allowed);
     int have_frame = 0;
     int frame_generation = -1;
+    struct stat stalled_fifo;
+    int awaiting_replacement = 0;
 
     while (g_running) {
         int opened_fifo = 0;
         if (g_capture_fifo_fd < 0) {
-            g_capture_fifo_fd = try_open_fifo();
+            g_capture_fifo_fd = try_open_fifo(awaiting_replacement ? &stalled_fifo : NULL);
             if (g_capture_fifo_fd < 0) {
                 /* No reader yet — poll slowly instead of spinning. */
                 struct timespec idle = { .tv_sec = 0, .tv_nsec = 50000000L };
                 nanosleep(&idle, NULL);
                 continue;
             }
+            awaiting_replacement = 0;
             opened_fifo = 1;
         }
 
@@ -954,15 +966,19 @@ static void *writer_thread(void *arg) {
             next_allowed.tv_sec += 1;
         }
 
-        /* Bounded write: if the encoder stops reading for >250ms per chunk
-           it is stalled or dead — close the FIFO and resync on reopen.
-           An unbounded write() here would wedge the whole helper. */
+        /* Bound the time without write progress. POLLOUT guarantees room for
+           some bytes, so keep the descriptor nonblocking for a whole frame. */
         const unsigned char *ptr = g_write;
         size_t remaining = (size_t)size;
+        long long write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         while (remaining > 0 && g_running) {
             struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
-            int pr = poll(&wfd, 1, 250);
-            if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP))) {
+            long long wait_ms = write_deadline - now_ms();
+            int pr = wait_ms > 0 ? poll(&wfd, 1, (int)wait_ms) : 0;
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                if (pr == 0)
+                    awaiting_replacement = fstat(g_capture_fifo_fd, &stalled_fifo) == 0;
                 fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
                 close(g_capture_fifo_fd);
                 g_capture_fifo_fd = -1;
@@ -970,7 +986,7 @@ static void *writer_thread(void *arg) {
             }
             ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
             if (written <= 0) {
-                if (errno == EINTR) continue;
+                if (written < 0 && (errno == EINTR || errno == EAGAIN)) continue;
                 fprintf(stderr, "[evdi-helper] FIFO write failed: %s\n", strerror(errno));
                 close(g_capture_fifo_fd);
                 g_capture_fifo_fd = -1;
@@ -978,8 +994,14 @@ static void *writer_thread(void *arg) {
             }
             ptr += written;
             remaining -= (size_t)written;
+            write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         }
         g_writer_busy = 0;
+        if (awaiting_replacement) {
+            printf("CAPTURE_FIFO_STALLED %ju %ju\n",
+                   (uintmax_t)stalled_fifo.st_dev, (uintmax_t)stalled_fifo.st_ino);
+            fflush(stdout);
+        }
 
         /* Only freshly grabbed frames say anything about capture latency;
            keepalive repeats would report the age of stale content. */

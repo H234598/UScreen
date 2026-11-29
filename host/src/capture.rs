@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -251,6 +252,8 @@ pub struct CaptureManager {
     /// the encoder must be configured for.
     stream_tx: watch::Sender<Option<(u32, u32)>>,
     stream_rx: watch::Receiver<Option<(u32, u32)>>,
+    /// Identity of the FIFO the current helper stopped writing.
+    fifo_stall_rx: watch::Receiver<Option<(u64, u64)>>,
     helper_stdout_task: Option<tokio::task::JoinHandle<()>>,
     /// DRM card index the running helper attached to, used to address the
     /// virtual output unambiguously.
@@ -280,6 +283,7 @@ impl CaptureManager {
             mode_rx,
             stream_tx,
             stream_rx,
+            fifo_stall_rx: watch::channel(None).1,
             helper_stdout_task: None,
             helper_card: None,
             card_tx: watch::channel(None).0,
@@ -737,8 +741,19 @@ impl CaptureManager {
         }
         let mode_tx = self.mode_tx.clone();
         let stream_tx = self.stream_tx.clone();
+        let (fifo_stall_tx, fifo_stall_rx) = watch::channel(None);
+        self.fifo_stall_rx = fifo_stall_rx;
         self.helper_stdout_task = Some(tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(rest) = line.strip_prefix("CAPTURE_FIFO_STALLED ") {
+                    let mut parts = rest.split_whitespace();
+                    if let (Some(Ok(device)), Some(Ok(inode)), None) =
+                        (parts.next().map(str::parse), parts.next().map(str::parse), parts.next())
+                    {
+                        let _ = fifo_stall_tx.send(Some((device, inode)));
+                    }
+                    continue;
+                }
                 if let Some(rest) = line.strip_prefix("STREAM_SIZE ") {
                     let mut p = rest.split_whitespace();
                     if let (Some(Ok(w)), Some(Ok(h))) =
@@ -1045,6 +1060,7 @@ impl CaptureManager {
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
         let mut recovering_encoder = false;
+        let mut last_fifo_repair: Option<Instant> = None;
 
         'pipeline: loop {
             let mut recovering = std::mem::take(&mut recovering_encoder);
@@ -1276,6 +1292,7 @@ impl CaptureManager {
             #[allow(unused_labels)]
             'session: loop {
             let mut resume_same_encoder = false;
+            let mut replace_encoder = false;
             tokio::select! {
                 joined = &mut encode_task => {
                     match joined {
@@ -1288,20 +1305,39 @@ impl CaptureManager {
                     match sessions.restart_if_alone(|| Self::rotate_fifo(&fifo_path_for(self.config.instance))) {
                         Ok(true) => {
                             info!("Sole video receiver requested a fresh VAAPI IDR — restarting ffmpeg");
-                            // Discard any pending AVI access units and wait
-                            // for the old reader and child before opening again.
-                            encode_task.abort();
-                            let _ = (&mut encode_task).await;
-                            if let Some(mut child) = self.encoder_child.take() {
-                                child.kill().await.context("stop old VAAPI encoder")?;
-                            }
-                            recovering_encoder = true;
-                            continue 'pipeline;
+                            replace_encoder = true;
                         }
                         Ok(false) => resume_same_encoder = true,
                         Err(error) => {
                             warn!("Could not prepare VAAPI encoder restart: {error}");
                             resume_same_encoder = true;
+                        }
+                    }
+                }
+                event = self.fifo_stall_rx.changed() => {
+                    if event.is_err() {
+                        warn!("Capture helper closed its event stream — restarting capture");
+                    } else {
+                        let stalled = *self.fifo_stall_rx.borrow_and_update();
+                        let fifo = fifo_path_for(self.config.instance);
+                        let current = std::fs::symlink_metadata(&fifo).ok().and_then(|meta| {
+                            meta.file_type().is_fifo().then(|| (meta.dev(), meta.ino()))
+                        });
+                        if stalled.is_none() || stalled != current {
+                            // A planned restart may already have replaced this inode.
+                            resume_same_encoder = true;
+                        } else if last_fifo_repair.is_some_and(|last| last.elapsed().as_millis() < u128::from(RECONNECT_DELAY_MS)) {
+                            warn!("Replacement capture FIFO stalled again — restarting the pipeline");
+                        } else {
+                            match Self::rotate_fifo(&fifo) {
+                                Ok(()) => {
+                                    info!("Capture FIFO stopped draining — restarting encoder on a new FIFO");
+                                    last_fifo_repair = Some(Instant::now());
+                                    sessions.close_generation();
+                                    replace_encoder = true;
+                                }
+                                Err(error) => warn!("Could not replace stalled capture FIFO: {error}"),
+                            }
                         }
                     }
                 }
@@ -1366,6 +1402,19 @@ impl CaptureManager {
                     self.shutdown().await;
                     return Ok(());
                 }
+            }
+
+            if replace_encoder {
+                // Finish the old reader and child before opening the new FIFO.
+                #[cfg(feature = "inproc-encoder")]
+                stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
+                encode_task.abort();
+                let _ = (&mut encode_task).await;
+                if let Some(mut child) = self.encoder_child.take() {
+                    child.kill().await.context("stop old encoder")?;
+                }
+                recovering_encoder = true;
+                continue 'pipeline;
             }
 
             if resume_same_encoder {

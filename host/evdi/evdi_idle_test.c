@@ -369,6 +369,72 @@ static void no_reference_memory(void) {
     assert(g_write[0] == 63);
 }
 
+static void stalled_fifo_releases_the_writer(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], path[PATH_MAX], next[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-stall.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(path, sizeof(path), "%s/capture.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(path) && mkfifo(path, 0600) == 0);
+    len = snprintf(next, sizeof(next), "%s/replacement.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(next) && mkfifo(next, 0600) == 0);
+
+    int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int closed = inotify_init1(IN_CLOEXEC);
+    assert(reader >= 0 && closed >= 0 && inotify_add_watch(closed, path, IN_CLOSE_WRITE) >= 0);
+    mode(1920, 1200, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    g_fifo_path = path;
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    struct pollfd ready = { .fd = reader, .events = POLLIN };
+    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    long long started = now_ms();
+    ready.fd = closed;
+    int event = poll(&ready, 1, 650);
+    long long stalled_ms = now_ms() - started;
+    fprintf(stderr, "FIFO: stalled reader produced close event %d after %lld ms\n", event, stalled_ms);
+    assert(event == 1 && (ready.revents & POLLIN));
+
+    /* The old reader stays open. It must receive EOF after the unwritten
+       part was abandoned, rather than receiving the start of another frame. */
+    usleep(120000); /* allow more than two reopen attempts on the old path */
+    unsigned char bytes[65536];
+    ssize_t n;
+    size_t total = 0;
+    while ((n = read(reader, bytes, sizeof(bytes))) > 0) total += (size_t)n;
+    assert(n == 0 && total > 0 && total < (size_t)g_packed_size);
+
+    int replacement = open(next, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(replacement >= 0 && rename(next, path) == 0);
+    total = 0;
+    long long deadline = now_ms() + 1500;
+    ready.fd = replacement;
+    while (total < (size_t)g_packed_size && now_ms() < deadline) {
+        if (poll(&ready, 1, 100) != 1 || !(ready.revents & POLLIN)) continue;
+        n = read(replacement, bytes, sizeof(bytes));
+        if (n <= 0) continue;
+        for (ssize_t i = 0; i < n; i++, total++)
+            assert(bytes[i] == (total < 1920 * 1200 ? 235 : 128));
+    }
+    assert(total == (size_t)g_packed_size);
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    pthread_cond_broadcast(&g_frame_ready);
+    pthread_mutex_unlock(&g_swap_mutex);
+    pthread_join(writer, NULL);
+    close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    g_fifo_path = NULL;
+    close(closed);
+    close(reader);
+    close(replacement);
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+}
+
 int main(int argc, char **argv) {
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
@@ -391,6 +457,7 @@ int main(int argc, char **argv) {
     }
     fifo_keepalive();
     fifo_reopen_replays_static_frame();
+    stalled_fifo_releases_the_writer();
     no_reference_memory();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;
