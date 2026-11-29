@@ -13,6 +13,12 @@
 use tracing::{info, warn};
 use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
+mod cinnamon;
+
+// All tablet sessions share one RandR screen, including its framebuffer.
+// Take a fresh snapshot under the same lock used to apply each change.
+static LAYOUT_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// One native RandR subscription for the daemon. Notify input listeners when
 /// RandR reports a new layout or the current layout cannot be read.
 pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
@@ -214,56 +220,81 @@ async fn outputs(targets: &[Target], ready: impl Fn(&[Output]) -> bool) -> Optio
     ok.then(|| parse_outputs(&text))
 }
 
-/// Switch one of `names` on if it is connected but showing nothing, on the
-/// requested side of the other screens.
+/// Restore a saved Cinnamon position or enable the output on the requested side.
 pub async fn enable_output(names: &[String], position: crate::config::Position) {
     let targets = targets_for(names);
     let matches = |o: &Output| o.connected && is_ours(o, &targets);
+    let saved = cinnamon::saved_layout().await;
     for attempt in 0..15 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        let Some(all) = outputs(&targets, |all| all.iter().any(matches)).await else { continue };
+        let _change = LAYOUT_CHANGE.lock().await;
+        let Some(mut all) = outputs(&targets, |all| all.iter().any(matches)).await else { continue };
         let Some(mine) = all.iter().find(|o| matches(o)) else {
             continue;
         };
-        if mine.geometry.is_some() {
-            return;
+        if let Some((x, y)) = saved.as_deref().and_then(|xml| cinnamon::saved_position(xml, &all, mine)) {
+            if mine.geometry.is_some_and(|(_, _, current_x, current_y)| (x, y) == (current_x, current_y)) {
+                return;
+            }
+            let coordinates = format!("{x}x{y}");
+            let mut args = vec!["--output", mine.name.as_str()];
+            if mine.geometry.is_none() {
+                args.push("--auto");
+            }
+            args.extend(["--pos", &coordinates]);
+            match run("xrandr", &args).await {
+                Some((true, _)) => {
+                    info!("Restored saved Cinnamon position for {}", mine.name);
+                    return;
+                }
+                Some((false, text)) => warn!("Could not restore {}: {}", mine.name, text.trim()),
+                None => warn!("xrandr could not be run"),
+            }
+            // RandR may have applied part of a failed change. Read its state
+            // again before deciding whether to use the usual placement.
+            let Some(current) = outputs(&targets, |all| all.iter().any(matches)).await else { return };
+            all = current;
         }
-        let active: Vec<&Output> = all
-            .iter()
-            .filter(|o| o.geometry.is_some() && !is_ours(o, &targets))
-            .collect();
-        // Relative to the screen at the edge it is going next to.
-        let edge = |key: fn(&(i64, i64, i64, i64)) -> i64, largest: bool| {
-            let mut v: Vec<&&Output> = active.iter().collect();
-            v.sort_by_key(|o| key(&o.geometry.unwrap()));
-            if largest { v.last().copied() } else { v.first().copied() }.map(|o| o.name.clone())
-        };
-        use crate::config::Position::*;
-        let (flag, reference) = match position {
-            Right => ("--right-of", edge(|g| g.2 + g.0, true)),
-            Left => ("--left-of", edge(|g| g.2, false)),
-            Above => ("--above", edge(|g| g.3, false)),
-            Below => ("--below", edge(|g| g.3 + g.1, true)),
-        };
-        let mut args = vec!["--output", mine.name.as_str(), "--auto"];
-        if let Some(r) = reference.as_deref() {
-            args.extend([flag, r]);
-        }
-        info!("X11 left {} off — xrandr {}", mine.name, args.join(" "));
-        match run("xrandr", &args).await {
-            Some((true, _)) => info!("xrandr enable {}: ok", mine.name),
-            Some((false, text)) => warn!("xrandr failed: {}", text.trim()),
-            None => warn!("xrandr could not be run"),
+        if let Some(mine) = all.iter().find(|o| matches(o)) {
+            enable_at_edge(&all, mine, &targets, position).await;
         }
         return;
     }
     warn!("The EVDI output did not appear in `xrandr --prop` within 3s");
 }
 
+async fn enable_at_edge(all: &[Output], mine: &Output, targets: &[Target], position: crate::config::Position) {
+    if mine.geometry.is_some() {
+        return;
+    }
+    let active = all.iter()
+        .filter(|o| !is_ours(o, targets))
+        .filter_map(|o| Some((o.name.as_str(), o.geometry?)));
+    // Relative to the screen at the edge it is going next to.
+    use crate::config::Position::*;
+    let (flag, reference) = match position {
+        Right => ("--right-of", active.max_by_key(|(_, (w, _, x, _))| x + w)),
+        Left => ("--left-of", active.min_by_key(|(_, (_, _, x, _))| *x)),
+        Above => ("--above", active.min_by_key(|(_, (_, _, _, y))| *y)),
+        Below => ("--below", active.max_by_key(|(_, (_, h, _, y))| y + h)),
+    };
+    let mut args = vec!["--output", mine.name.as_str(), "--auto"];
+    if let Some((name, _)) = reference {
+        args.extend([flag, name]);
+    }
+    info!("X11 left {} off — xrandr {}", mine.name, args.join(" "));
+    match run("xrandr", &args).await {
+        Some((true, _)) => info!("xrandr enable {}: ok", mine.name),
+        Some((false, text)) => warn!("xrandr failed: {}", text.trim()),
+        None => warn!("xrandr could not be run"),
+    }
+}
+
 pub async fn disable_output(names: &[String]) {
     let targets = targets_for(names);
+    let _change = LAYOUT_CHANGE.lock().await;
     let Some(all) = outputs(&targets, |all| {
         // This path may need to turn off more than one output.
         targets.iter().all(|target| all.iter().any(|o| {
@@ -549,5 +580,66 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         assert!(belongs_to("UScreen Pen 2 stylus", "UScreen Pen 2"));
         assert!(!belongs_to("UScreen Pointer", "UScreen Pen"));
         assert!(belongs_to("UScreen Pen 2", "UScreen Pen 2"));
+    }
+
+    #[test]
+    fn cinnamon_restores_tablets_above_the_same_physical_layout_in_any_order() {
+        let spec = |connector: &str, vendor: &str, product: &str, serial: &str| {
+            format!("<monitorspec><connector>{connector}</connector><vendor>{vendor}</vendor>\
+                     <product>{product}</product><serial>{serial}</serial></monitorspec>")
+        };
+        let logical = |spec: &str, x, y, height| {
+            format!("<logicalmonitor><x>{x}</x><y>{y}</y><scale>1</scale><monitor>\
+                     {spec}<mode><width>1920</width><height>{height}</height></mode>\
+                     </monitor></logicalmonitor>")
+        };
+        let left = spec("DP-1", "LKV", "Desk monitor", "0x00000010");
+        let right = spec("DP-2", "LKV", "Desk monitor", "0x00000010");
+        let middle = spec("DVI-I-2-2", "USC", "UScreen", "0x00000002");
+        let tablet = spec("DVI-I-3-3", "USC", "UScreen", "0x00000003");
+        let saved = format!(
+            "<monitors version=\"2\"><configuration>{}{}{}</configuration>\
+             <configuration>{}{}{}{}</configuration></monitors>",
+            logical(&left, 0, 1200, 1080),
+            logical(&right, 1920, 1200, 1080),
+            logical(&tablet, 320, 0, 1200),
+            logical(&left, 800, 1200, 1080),
+            logical(&right, 2720, 1200, 1080),
+            logical(&middle, 0, 0, 1200),
+            logical(&tablet, 1920, 0, 1200),
+        );
+        let mut physical = crate::edid::make_edid(1920, 1080, 60);
+        physical[8..10].copy_from_slice(&[0x31, 0x76]); // LKV
+        physical[12..16].copy_from_slice(&16_u32.to_le_bytes());
+        physical[95..108].copy_from_slice(b"Desk monitor\n");
+        let tablet_edid = |instance| crate::edid::make_edid_sized(1920, 1200, 60, 290, 179, instance);
+        let output = |name: &str, edid: Vec<u8>, geometry| Output {
+            name: name.into(), connected: true, geometry, primary: false, edid,
+        };
+        let mut outputs = vec![
+            output("DP-1", physical.clone(), Some((1920, 1080, 0, 0))),
+            output("DP-2", physical, Some((1920, 1080, 1920, 0))),
+            output("DVI-I-2-2", tablet_edid(1), None),
+            output("DVI-I-3-3", tablet_edid(2), None),
+        ];
+        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[3]), Some((1120, -1200)));
+        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, -1200)));
+
+        // After XRandR shifts the origin, the rest of the saved layout still lines up.
+        outputs[0].geometry = Some((1920, 1080, 0, 1200));
+        outputs[1].geometry = Some((1920, 1080, 1920, 1200));
+        outputs[3].geometry = Some((1920, 1200, 1120, 0));
+        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, 0)));
+        outputs[2].geometry = Some((1920, 1200, 3840, 1200));
+        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, 0)));
+
+        // An active tablet at a different position must not be overlaid.
+        outputs[3].geometry = Some((1920, 1200, 0, 0));
+        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), None);
+
+        // A replacement screen on the same port invalidates the physical anchors.
+        outputs[3].geometry = Some((1920, 1200, 1120, 0));
+        outputs[1].edid[12] = 42;
+        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), None);
     }
 }
