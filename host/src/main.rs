@@ -971,7 +971,7 @@ async fn adb_monitor(
     // Further tablets, by serial.
     let mut extras: std::collections::HashMap<String, ExtraSession> = std::collections::HashMap::new();
 
-    if adb_query_output(tokio::process::Command::new("adb").arg("version")).await.is_none() {
+    if adb_output(tokio::process::Command::new("adb").arg("version")).await.is_err() {
         warn!("Could not query the adb version. Check that adb is installed and responding.");
     }
 
@@ -1212,17 +1212,26 @@ async fn adb_monitor(
                 // it, `adb kill-server`) takes the port forwards with it while
                 // the tablet stays attached, so nothing above notices. Put
                 // them back; the app keeps retrying and reconnects by itself.
-                for (extra_serial, sess) in extras.iter() {
-                    if devices.contains(extra_serial) && !is_fake_serial(extra_serial) {
-                        restore_forwarding(extra_serial, sess.video_port, sess.input_port).await;
+                let routes: Vec<_> = extras.iter()
+                    .map(|(serial, sess)| (serial.as_str(), sess.video_port, sess.input_port))
+                    .chain(current.as_deref().map(|serial| (serial, video_port, input_port)))
+                    .filter(|(serial, _, _)| devices.iter().any(|d| d == serial) && !is_fake_serial(serial))
+                    .collect();
+                let repairs = routes.iter().map(|&(serial, video, input)| restore_forwarding(serial, video, input));
+                // An unresolved WLAN address could still be an alias for
+                // another route. Only parallelize writes across known devices.
+                if routes.iter().all(|(serial, _, _)| {
+                    !is_network_serial(serial) || hardware_ids.contains_key(*serial)
+                }) {
+                    futures_util::future::join_all(repairs).await;
+                } else {
+                    for repair in repairs {
+                        repair.await;
                     }
                 }
                 let Some(serial) = current.as_deref() else { continue };
                 if !devices.iter().any(|device| device == serial) {
                     continue;
-                }
-                if !is_fake_serial(serial) {
-                    restore_forwarding(serial, video_port, input_port).await;
                 }
                 if !auto_launch || is_fake_serial(serial) {
                     continue;
@@ -1519,14 +1528,15 @@ fn parse_app_visibility(text: &str, package: &str) -> Option<bool> {
     if observed || !has_activity { Some(false) } else { None }
 }
 
-async fn adb_query_output(command: &mut tokio::process::Command) -> Option<std::process::Output> {
+async fn adb_output(command: &mut tokio::process::Command) -> Result<std::process::Output> {
     command.kill_on_drop(true);
-    tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await.ok()?.ok()
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
+        .await.context("ADB command did not finish within 2 seconds")??)
 }
 
 async fn adb_shell_query(serial: &str, args: &[&str]) -> Option<(i32, String)> {
-    let out = adb_query_output(tokio::process::Command::new("adb")
-        .args(["-s", serial, "shell"]).args(args)).await?;
+    let out = adb_output(tokio::process::Command::new("adb")
+        .args(["-s", serial, "shell"]).args(args)).await.ok()?;
     if !out.stderr.is_empty() {
         return None;
     }
@@ -1552,7 +1562,7 @@ async fn on_tablet_connected(
     media_token: Option<&str>,
     app_package: &str,
 ) {
-    match setup_adb_forwarding(serial, video_port, input_port).await {
+    match setup_adb_forwarding(serial, video_port, input_port, "").await {
         Ok(_) => {
             info!("ADB port forwarding set up ({}, {})", video_port, input_port);
             deliver_app_session(serial, token, media_token, app_package, auto_launch).await;
@@ -1758,7 +1768,7 @@ fn dedupe_by_hardware(
 
 /// Every device in state "device", USB entries first.
 async fn adb_devices() -> Option<Vec<String>> {
-    let out = adb_query_output(tokio::process::Command::new("adb").arg("devices")).await?;
+    let out = adb_output(tokio::process::Command::new("adb").arg("devices")).await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1803,22 +1813,25 @@ async fn adb_device_serial() -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn adb_reverse_commands(serial: &str, video_port: u16, input_port: u16) -> [tokio::process::Command; 2] {
+fn reverse_ports(video_port: u16, input_port: u16) -> [(u16, u16); 2] {
     // Android always connects to these device-side ports; only the host
     // listeners change between tablet sessions (or with configured ports).
-    [(8890, video_port), (8891, input_port)].map(|(device_port, host_port)| {
-        let remote = format!("tcp:{device_port}");
-        let local = format!("tcp:{host_port}");
-        let mut command = tokio::process::Command::new("adb");
-        command.args(["-s", serial, "reverse", &remote, &local]);
-        command
-    })
+    [(8890, video_port), (8891, input_port)]
+}
+
+fn adb_reverse_command(serial: &str, device_port: u16, host_port: u16) -> tokio::process::Command {
+    let remote = format!("tcp:{device_port}");
+    let local = format!("tcp:{host_port}");
+    let mut command = tokio::process::Command::new("adb");
+    command.args(["-s", serial, "reverse", &remote, &local]);
+    command
 }
 
 /// Whether `adb reverse --list` shows the tablet's fixed ports 8890 and 8891
 /// pointing at this session's listeners.
 fn reverse_present(list: &str, video_port: u16, input_port: u16) -> bool {
-    reverse_maps(list, 8890, video_port) && reverse_maps(list, 8891, input_port)
+    reverse_ports(video_port, input_port)
+        .into_iter().all(|(device, host)| reverse_maps(list, device, host))
 }
 
 fn reverse_maps(list: &str, device: u16, host: u16) -> bool {
@@ -1833,8 +1846,8 @@ fn reverse_maps(list: &str, device: u16, host: u16) -> bool {
 }
 
 async fn adb_reverse_list(serial: &str) -> Option<String> {
-    let out = adb_query_output(tokio::process::Command::new("adb")
-        .args(["-s", serial, "reverse", "--list"])).await?;
+    let out = adb_output(tokio::process::Command::new("adb")
+        .args(["-s", serial, "reverse", "--list"])).await.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -1842,16 +1855,15 @@ async fn adb_reverse_list(serial: &str) -> Option<String> {
 /// forwards before those listener ports can be assigned to another tablet.
 async fn release_forwarding(serial: &str, video_port: u16, input_port: u16) -> bool {
     let Some(list) = adb_reverse_list(serial).await else { return false };
-    for (device_port, host_port) in [(8890, video_port), (8891, input_port)] {
+    for (device_port, host_port) in reverse_ports(video_port, input_port) {
         if !reverse_maps(&list, device_port, host_port) {
             continue;
         }
-        let mut command = tokio::process::Command::new("adb");
-        command.args(["-s", serial, "reverse", "--remove", &format!("tcp:{device_port}")])
-            .kill_on_drop(true);
-        match tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await {
-            Ok(Ok(out)) if out.status.success() => {}
-            _ => return false,
+        if !adb_output(tokio::process::Command::new("adb")
+            .args(["-s", serial, "reverse", "--remove", &format!("tcp:{device_port}")]))
+            .await.is_ok_and(|out| out.status.success())
+        {
+            return false;
         }
     }
     true
@@ -1881,7 +1893,7 @@ async fn restore_forwarding(serial: &str, video_port: u16, input_port: u16) {
     if reverse_present(&list, video_port, input_port) {
         return;
     }
-    match setup_adb_forwarding(serial, video_port, input_port).await {
+    match setup_adb_forwarding(serial, video_port, input_port, &list).await {
         Ok(_) => info!(
             "ADB port forwarding on {} was gone (adb server restarted?) — set up again",
             serial
@@ -1890,9 +1902,12 @@ async fn restore_forwarding(serial: &str, video_port: u16, input_port: u16) {
     }
 }
 
-async fn setup_adb_forwarding(serial: &str, video_port: u16, input_port: u16) -> Result<()> {
-    for mut command in adb_reverse_commands(serial, video_port, input_port) {
-        let r = command.output().await?;
+async fn setup_adb_forwarding(serial: &str, video_port: u16, input_port: u16, existing: &str) -> Result<()> {
+    for (device, host) in reverse_ports(video_port, input_port) {
+        if reverse_maps(existing, device, host) {
+            continue;
+        }
+        let r = adb_output(&mut adb_reverse_command(serial, device, host)).await?;
         if !r.status.success() {
             anyhow::bail!(
                 "adb reverse failed: {}",
@@ -2052,8 +2067,10 @@ mod tests {
     #[test]
     fn adb_reverse_keeps_android_ports_fixed_for_each_host_session() {
         for (video, input) in [(8890, 8891), (8892, 8893), (8894, 8895), (9000, 9001)] {
-            let commands = adb_reverse_commands("test-tablet", video, input);
-            for (command, device, host) in [(&commands[0], 8890, video), (&commands[1], 8891, input)] {
+            let ports = reverse_ports(video, input);
+            assert_eq!(ports, [(8890, video), (8891, input)]);
+            for (device, host) in ports {
+                let command = adb_reverse_command("test-tablet", device, host);
                 let args: Vec<_> = command.as_std().get_args().map(|a| a.to_str().unwrap()).collect();
                 assert_eq!(args, ["-s", "test-tablet", "reverse", &format!("tcp:{device}"), &format!("tcp:{host}")]);
             }
