@@ -93,12 +93,15 @@ public final class DecoderFailureCheck {
             while (old.dequeueInputBuffer(20_000) >= 0) {}
             field("softwareAvc").setBoolean(r, true);
             long waitStarted = System.nanoTime();
-            feed.invoke(r, old, new byte[4], 0, 4, false, 10000L);
+            check(Boolean.FALSE.equals(feed.invoke(r, old, new byte[4], 0, 4, false, 10000L)),
+                    "an exhausted decoder must report that the access unit was never queued");
             check(System.nanoTime() - waitStarted >= 1_500_000_000L, "software buffer deadline cut short");
             check(first.closes == 1 && field("decoderTier").getInt(r) == 0, "first soft stall");
             check(field("mediaCodec").get(r) == old, "watchdog released the codec");
             try (CountingSocket second = bind(r, next)) {
                 fail.invoke(r, old, "late", new IllegalStateException());
+                check(Boolean.FALSE.equals(feed.invoke(r, old, new byte[4], 0, 4, false, 10000L)),
+                        "an obsolete decoder must not report a successfully queued access unit");
                 check(second.closes == 0, "stale failure closed replacement socket");
                 ((AtomicInteger)field("queuedSinceOutput").get(r)).set(3);
                 field("firstQueuedNanos").setLong(r, System.nanoTime() - 2_000_000_000L);

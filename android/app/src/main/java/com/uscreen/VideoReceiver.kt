@@ -545,7 +545,7 @@ class VideoReceiver {
                             if (firstFrame && mimeType == MIME_TYPE) {
                                 parameters = parameters or (avcStartNals(packetBuf, 1, frameSize) and AVC_PARAMETERS)
                             }
-                            feedDecoder(codec, packetBuf, 1, payloadSize, true, 0L)
+                            if (!feedDecoder(codec, packetBuf, 1, payloadSize, true, 0L)) break@receiveLoop
                         }
                         PACKET_TYPE_FRAME -> {
                             if (frameSize <= FRAME_HEADER_SIZE) {
@@ -566,17 +566,21 @@ class VideoReceiver {
                                         continue@receiveLoop
                                     }
                                 }
-                                Log.i(TAG, "First stream frame seq=$seq wait_ms=${(System.nanoTime() - connectedNanos) / 1_000_000}")
-                                connection.soTimeout = STREAM_TIMEOUT_MS
-                                firstFrame = false
-                                onConnected?.invoke()
+                                val waitMs = (System.nanoTime() - connectedNanos) / 1_000_000
+                                Log.i(TAG, "First stream frame seq=$seq wait_ms=$waitMs bytes=${frameSize - FRAME_HEADER_SIZE}")
                             }
                             noteArrival(seq)
-                            feedDecoder(
+                            val queued = feedDecoder(
                                 codec, packetBuf, FRAME_HEADER_SIZE,
                                 frameSize - FRAME_HEADER_SIZE, false,
                                 ptsFor(seq)
                             )
+                            if (!queued) break@receiveLoop
+                            if (firstFrame) {
+                                connection.soTimeout = STREAM_TIMEOUT_MS
+                                firstFrame = false
+                                onConnected?.invoke()
+                            }
                         }
                         else -> {
                             Log.w(TAG, "Unknown packet type: $packetType, reconnecting")
@@ -617,15 +621,17 @@ class VideoReceiver {
     private fun feedDecoder(
         codec: MediaCodec, data: ByteArray, offset: Int, size: Int,
         isConfig: Boolean, presentationTimeUs: Long
-    ) {
+    ): Boolean {
         try {
             val waitStarted = if (softwareAvc) System.nanoTime() else 0L
             var attempts = 0
             while (true) {
-                if (!codecAlive || mediaCodec !== codec) return
+                if (!codecAlive || mediaCodec !== codec) return false
                 val inputIndex = codec.dequeueInputBuffer(20_000) // 20ms
                 if (inputIndex >= 0) {
-                    val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
+                    val inputBuffer = checkNotNull(codec.getInputBuffer(inputIndex)) {
+                        "Decoder returned no buffer for input index $inputIndex"
+                    }
                     inputBuffer.clear()
                     inputBuffer.put(data, offset, size)
 
@@ -642,7 +648,7 @@ class VideoReceiver {
                     if (!isConfig) {
                         frameQueued(codec)
                     }
-                    return
+                    return true
                 }
                 attempts++
                 // The Lenovo software decoder resumed by itself after 29
@@ -654,7 +660,7 @@ class VideoReceiver {
                 }
                 if (expired) {
                     failCodec(codec, "input stall after $attempts buffer waits")
-                    return
+                    return false
                 }
             }
         } catch (e: IllegalStateException) {
@@ -664,6 +670,7 @@ class VideoReceiver {
         } catch (e: Exception) {
             failCodec(codec, "decoder feed error", e)
         }
+        return false
     }
 
     @Synchronized
