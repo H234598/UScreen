@@ -5,6 +5,8 @@ import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.SparseBooleanArray
+import android.util.SparseIntArray
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -20,9 +22,9 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
     private var focused = false
     private var covered = false
     private val heldKeys = mutableSetOf<Pair<Int, Int>>()
-    private var mouseId: Int? = null
-    private var ignoreActivationButton = false
-    private var consumeEscapeUp = false
+    private val mouseButtons = SparseIntArray()
+    private val activationPresses = SparseBooleanArray()
+    private var escapeReleaseDevice: Int? = null
 
     fun start() {
         inputs?.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
@@ -69,15 +71,15 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
 
     private fun clearLocalState() {
         heldKeys.clear()
-        consumeEscapeUp = false
-        mouseId = null
-        ignoreActivationButton = false
+        escapeReleaseDevice = null
+        mouseButtons.clear()
+        activationPresses.clear()
         surface?.releasePointerCapture()
     }
 
     fun key(event: KeyEvent): Boolean {
-        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && consumeEscapeUp) {
-            if (event.action == KeyEvent.ACTION_UP) consumeEscapeUp = false
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && event.deviceId == escapeReleaseDevice) {
+            if (event.action == KeyEvent.ACTION_UP) escapeReleaseDevice = null
             return true
         }
         if (control.externalInputState != ExternalInputState.READY ||
@@ -87,7 +89,7 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
 
         if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
             event.isCtrlPressed && event.isAltPressed && surface?.hasPointerCapture() == true) {
-            consumeEscapeUp = true
+            escapeReleaseDevice = event.deviceId
             surface?.releasePointerCapture()
             return true
         }
@@ -122,8 +124,8 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
         if (event.actionMasked == MotionEvent.ACTION_DOWN && !view.hasPointerCapture()) {
             view.isFocusableInTouchMode = true
             if (view.requestFocus()) {
-                mouseId = event.deviceId
-                ignoreActivationButton = true
+                mouseButtons.put(event.deviceId, 0)
+                activationPresses.put(event.deviceId, true)
                 view.requestPointerCapture()
             }
         }
@@ -135,9 +137,9 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
             if (control.externalInputState != ExternalInputState.READY) surface?.releasePointerCapture()
             return
         }
-        if (mouseId == null) return
-        mouseId = null
-        ignoreActivationButton = false
+        if (mouseButtons.size() == 0) return
+        mouseButtons.clear()
+        activationPresses.clear()
         sendMouse()
     }
 
@@ -145,17 +147,20 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
         if (control.externalInputState != ExternalInputState.READY || !isExternal(event.device) ||
             (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) &&
                 event.device?.supportsSource(InputDevice.SOURCE_MOUSE) != true)) return false
-        mouseId = event.deviceId
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
             surface?.releasePointerCapture()
             pointerCaptureChanged(false)
             return true
         }
-        var buttons = event.buttonState and 31
-        if (ignoreActivationButton) {
-            ignoreActivationButton = buttons and MotionEvent.BUTTON_PRIMARY != 0
-            buttons = buttons and MotionEvent.BUTTON_PRIMARY.inv()
+        val deviceId = event.deviceId
+        var deviceButtons = event.buttonState and 31
+        if (activationPresses.get(deviceId)) {
+            if (deviceButtons and MotionEvent.BUTTON_PRIMARY == 0) activationPresses.delete(deviceId)
+            deviceButtons = deviceButtons and MotionEvent.BUTTON_PRIMARY.inv()
         }
+        // Each Android event reports one mouse. Linux receives one combined pointer.
+        mouseButtons.put(deviceId, deviceButtons)
+        val buttons = combinedMouseButtons()
         when (event.actionMasked) {
             MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
                 var dx = event.x
@@ -178,6 +183,12 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
         return true
     }
 
+    private fun combinedMouseButtons(): Int {
+        var buttons = 0
+        for (i in 0 until mouseButtons.size()) buttons = buttons or mouseButtons.valueAt(i)
+        return buttons
+    }
+
     private fun sendMouse(
         dx: Float = 0f,
         dy: Float = 0f,
@@ -194,9 +205,18 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
     override fun onInputDeviceAdded(deviceId: Int) = Unit
     override fun onInputDeviceChanged(deviceId: Int) = onInputDeviceRemoved(deviceId)
     override fun onInputDeviceRemoved(deviceId: Int) {
-        if (heldKeys.none { it.first == deviceId } && mouseId != deviceId) return
-        control.sendExternalEvent(JSONObject().put("kind", "release"))
-        clearLocalState()
+        if (escapeReleaseDevice == deviceId) escapeReleaseDevice = null
+        for (key in heldKeys.filter { it.first == deviceId }) {
+            heldKeys.remove(key)
+            val code = key.second
+            if (heldKeys.none { it.second == code }) sendKey(code, false)
+        }
+        val index = mouseButtons.indexOfKey(deviceId)
+        if (index < 0) return
+        mouseButtons.removeAt(index)
+        activationPresses.delete(deviceId)
+        sendMouse(buttons = combinedMouseButtons())
+        if (mouseButtons.size() == 0) surface?.releasePointerCapture()
     }
 
     private fun isExternal(device: InputDevice?): Boolean =
