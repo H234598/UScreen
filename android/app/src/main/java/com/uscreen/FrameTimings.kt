@@ -57,8 +57,11 @@ internal class FrameTimings {
         }
         val decodeUs = (release - arrival) / 1000L
         val afterReleaseUs = (callbackNanos - release) / 1000L
-        // Some codecs echo our synthetic media timestamp instead of monotonic time.
-        if (renderNanos !in release..callbackNanos || renderNanos == ptsUs || renderNanos == ptsUs * 1000L) {
+        // Some codecs echo the media PTS or the requested display time.
+        // Neither is a measurement of when the surface showed the frame.
+        if (renderNanos <= release || renderNanos > callbackNanos ||
+            renderNanos == ptsUs || renderNanos == ptsUs * 1000L
+        ) {
             return Sample(ackUs, decodeUs, afterReleaseUs)
         }
         return Sample(

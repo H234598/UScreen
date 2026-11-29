@@ -25,7 +25,7 @@ class FrameTimingsTest {
         val timings = FrameTimings()
         timings.arrived(5, 30_000_000)
         timings.releasing(5, 40_000_000)
-        for (renderNanos in listOf(50_000_000L, 39_999_999L, 81_000_000L)) {
+        for (renderNanos in listOf(50_000_000L, 39_999_999L, 40_000_000L, 81_000_000L)) {
             val sample = requireNotNull(timings.observed(5, 50_000, renderNanos, 80_000_000))
             assertEquals(50_000, sample.acknowledgementUs)
             assertEquals(40_000L, sample.releaseToCallbackUs)

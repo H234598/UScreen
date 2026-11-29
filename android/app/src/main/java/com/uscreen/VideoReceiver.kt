@@ -353,10 +353,12 @@ class VideoReceiver {
     private fun renderOutput(codec: MediaCodec, index: Int, seq: Int, timings: FrameTimings): Boolean {
         // surfaceDestroyed() must have exclusive access before it returns.
         if (!codecAlive || mediaCodec !== codec || pendingSurface.value == null) return false
-        timings.releasing(seq, System.nanoTime())
-        // The media PTS identifies the frame. Use an explicit timestamp outside
-        // SurfaceView's scheduling window so the surface presents it promptly.
-        codec.releaseOutputBuffer(index, 0L)
+        // The codec PTS still identifies the frame. Give SurfaceView the
+        // current time so it can select the newest output when several
+        // decoded frames arrive within one refresh interval.
+        val displayTime = System.nanoTime()
+        timings.releasing(seq, displayTime)
+        codec.releaseOutputBuffer(index, displayTime)
         softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
         if (++outputsSinceStall >= STABLE_OUTPUT_FRAMES) outputStalls = 0
