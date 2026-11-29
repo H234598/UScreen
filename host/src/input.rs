@@ -132,6 +132,7 @@ impl DeviceIdentity {
 const RESOLUTION_UNITS_PER_MM: i32 = 211;
 /// The virtual pen's pressure axis runs 0..=PEN_PRESSURE_MAX.
 const PEN_PRESSURE_MAX: i32 = 4096;
+const UINPUT_DISCOVERY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -355,7 +356,6 @@ impl UInputDevice {
         }
 
         info!("uinput touchscreen '{}' created", name);
-        std::thread::sleep(std::time::Duration::from_millis(200));
         Ok(Self { file })
     }
 
@@ -394,7 +394,6 @@ impl UInputDevice {
         }
 
         info!("uinput pen tablet '{}' created", name);
-        std::thread::sleep(std::time::Duration::from_millis(200));
         Ok(Self { file })
     }
 
@@ -424,7 +423,6 @@ impl UInputDevice {
         }
 
         info!("uinput pointer '{}' created", name);
-        std::thread::sleep(std::time::Duration::from_millis(200));
         Ok(Self { file })
     }
 
@@ -448,7 +446,7 @@ impl UInputDevice {
         }
 
         info!("uinput mouse '{}' created", name);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(UINPUT_DISCOVERY_DELAY);
         Ok(Self { file })
     }
 
@@ -1308,8 +1306,7 @@ impl InputServer {
         // each time, so KDE reran input configuration and the output mapping
         // below had nothing stable to attach to.
         //
-        // Device creation sleeps to let udev settle, so it runs off the async
-        // runtime rather than blocking a worker thread.
+        // Run the device setup ioctls off the async runtime.
         let mut ident = DeviceIdentity::for_instance(self.config.instance);
         if !self.config.pointer_handoff {
             ident.device_count = 2;
@@ -1377,6 +1374,11 @@ impl InputServer {
             pen_button: false,
             pointer_area: None,
         });
+        if devices.touch.is_some() || devices.pen.is_some() || devices.pointer.is_some() {
+            // Let udev discover the newly created devices before mapping
+            // them or accepting input. They can all settle together.
+            tokio::time::sleep(UINPUT_DISCOVERY_DELAY).await;
+        }
         let uinput = Arc::new(std::sync::Mutex::new(devices));
         let mut tasks = JoinSet::new();
 
