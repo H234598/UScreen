@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -746,8 +746,10 @@ impl Drop for UInputDevice {
     }
 }
 
-/// The pair of virtual input devices backing one tablet connection.
+/// Virtual input devices shared by successive connections for a tablet slot.
+#[cfg_attr(test, derive(Default))]
 struct InjectDevices {
+    session_generation: u64,
     touch: Option<UInputDevice>,
     pen: Option<UInputDevice>,
     /// Takes over the cursor when the pen leaves proximity, so it stays where
@@ -782,6 +784,36 @@ struct InjectDevices {
     /// S Pen side button currently held (BTN_STYLUS). Tracked so a held
     /// button is released cleanly if the connection drops.
     pen_button: bool,
+}
+
+struct InputSession {
+    devices: Arc<Mutex<InjectDevices>>,
+    generation: u64,
+}
+
+impl InputSession {
+    fn claim(devices: Arc<Mutex<InjectDevices>>) -> Result<Self> {
+        let generation = {
+            let mut state = devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
+            // Reset the old session before another connection can inject events.
+            state.release_all();
+            state.session_generation = state.session_generation.wrapping_add(1);
+            state.session_generation
+        };
+        Ok(Self { devices, generation })
+    }
+
+    fn lock_current(&self) -> Option<MutexGuard<'_, InjectDevices>> {
+        self.devices.lock().ok().filter(|state| state.session_generation == self.generation)
+    }
+}
+
+impl Drop for InputSession {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.lock_current() {
+            state.release_all();
+        }
+    }
 }
 
 impl InjectDevices {
@@ -1341,6 +1373,7 @@ impl InputServer {
                 }
             };
             InjectDevices {
+                session_generation: 0,
                 touch,
                 pen,
                 pointer,
@@ -1359,6 +1392,7 @@ impl InputServer {
         })
         .await
         .unwrap_or(InjectDevices {
+            session_generation: 0,
             touch: None,
             pen: None,
             pointer: None,
@@ -1564,6 +1598,7 @@ async fn handle_connection(
     ws_sender
         .send(Message::Text(serde_json::to_string(&resp)?))
         .await?;
+    let input_session = InputSession::claim(uinput)?;
 
     loop {
         let msg = tokio::select! {
@@ -1643,7 +1678,7 @@ async fn handle_connection(
         match msg {
             Ok(Message::Text(text)) => match serde_json::from_str::<InputEvent>(&text) {
                 Ok(event) => {
-                    handle_event(event, &uinput, &settings_tx, &mode_tx, &latency);
+                    handle_event(event, &input_session, &settings_tx, &mode_tx, &latency);
                 }
                 Err(e) => {
                     warn!("Invalid input: {} - {}", e, text);
@@ -1655,14 +1690,6 @@ async fn handle_connection(
             }
             _ => {}
         }
-    }
-
-    // Release any stuck MT slots or pen proximity. The devices themselves now
-    // outlive the connection, so without this the next client inherits a
-    // phantom finger or a pen stuck in proximity — which shows up as
-    // unstoppable scrolling.
-    if let Ok(mut guard) = uinput.lock() {
-        guard.release_all();
     }
 
     Ok(())
@@ -1697,11 +1724,12 @@ fn note_pen_action(action: u8) {
 
 fn handle_event(
     event: InputEvent,
-    uinput: &Arc<std::sync::Mutex<InjectDevices>>,
+    input_session: &InputSession,
     settings_tx: &Option<watch::Sender<EncoderSettings>>,
     mode_tx: &watch::Sender<bool>,
     latency: &crate::latency::LatencyTracker,
 ) {
+    let Some(mut guard) = input_session.lock_current() else { return };
     match event {
         InputEvent::Touch {
             x,
@@ -1714,27 +1742,25 @@ fn handle_event(
             let abs_y = (y * COORD_MAX as f64) as i32;
             let abs_pressure = (pressure * 4096.0) as i32;
 
-            if let Ok(mut guard) = uinput.lock() {
-                let ok = if let Some(ref mut dev) = guard.touch {
-                    match dev.inject_touch(abs_x, abs_y, abs_pressure, action, slot) {
-                        Ok(_) => true,
-                        Err(e) => { warn!("Failed to inject touch: {}", e); false }
-                    }
-                } else {
-                    match action {
-                        0 => info!("Touch DOWN at ({}, {})", abs_x, abs_y),
-                        1 => info!("Touch UP   at ({}, {})", abs_x, abs_y),
-                        _ => {}
-                    }
-                    false
-                };
-                if ok {
-                    let bit = 1u16 << (slot.min(15) as u16);
-                    match action {
-                        0 => guard.active_slots |= bit,
-                        1 => guard.active_slots &= !bit,
-                        _ => {}
-                    }
+            let ok = if let Some(ref mut dev) = guard.touch {
+                match dev.inject_touch(abs_x, abs_y, abs_pressure, action, slot) {
+                    Ok(_) => true,
+                    Err(e) => { warn!("Failed to inject touch: {}", e); false }
+                }
+            } else {
+                match action {
+                    0 => info!("Touch DOWN at ({}, {})", abs_x, abs_y),
+                    1 => info!("Touch UP   at ({}, {})", abs_x, abs_y),
+                    _ => {}
+                }
+                false
+            };
+            if ok {
+                let bit = 1u16 << (slot.min(15) as u16);
+                match action {
+                    0 => guard.active_slots |= bit,
+                    1 => guard.active_slots &= !bit,
+                    _ => {}
                 }
             }
         }
@@ -1757,54 +1783,52 @@ fn handle_event(
             let tilt_x_deg = (tilt_x.round() as i32).clamp(-90, 90);
             let tilt_y_deg = (tilt_y.round() as i32).clamp(-90, 90);
 
-            if let Ok(mut guard) = uinput.lock() {
-                let ok = if let Some(ref mut dev) = guard.pen {
-                    match dev.inject_pen(abs_x, abs_y, abs_pressure, tilt_x_deg, tilt_y_deg, action, eraser) {
-                        Ok(_) => true,
-                        Err(e) => { warn!("Failed to inject pen: {}", e); false }
-                    }
-                } else {
-                    match action {
-                        0 => info!("Pen DOWN at ({}, {}), eraser={}, tilt=({:.1},{:.1})", abs_x, abs_y, eraser, tilt_x, tilt_y),
-                        1 => info!("Pen UP   at ({}, {})", abs_x, abs_y),
-                        _ => {}
-                    }
-                    false
-                };
-                if ok {
-                    // Lift included: its position is the last the pen was seen at.
-                    if matches!(action, 0..=3) {
-                        guard.last_pen_pos = (abs_x, abs_y);
-                    }
-                    // Leaving proximity hides the tablet cursor, so hand the
-                    // position to the plain pointer and let an ordinary cursor
-                    // stay where the pen last was.
-                    if action == 4 {
-                        let (px, py) = guard.last_pen_pos;
-                        let (px, py) = match guard.pointer_area {
-                            Some((ox, oy, ow, oh)) => {
-                                let u = px as f64 / COORD_MAX as f64;
-                                let v = py as f64 / COORD_MAX as f64;
-                                (
-                                    ((ox + u * ow) * COORD_MAX as f64) as i32,
-                                    ((oy + v * oh) * COORD_MAX as f64) as i32,
-                                )
-                            }
-                            None => (px, py),
-                        };
-                        if let Some(ref mut dev) = guard.pointer {
-                            let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
-                            let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
-                            let _ = dev.syn();
+            let ok = if let Some(ref mut dev) = guard.pen {
+                match dev.inject_pen(abs_x, abs_y, abs_pressure, tilt_x_deg, tilt_y_deg, action, eraser) {
+                    Ok(_) => true,
+                    Err(e) => { warn!("Failed to inject pen: {}", e); false }
+                }
+            } else {
+                match action {
+                    0 => info!("Pen DOWN at ({}, {}), eraser={}, tilt=({:.1},{:.1})", abs_x, abs_y, eraser, tilt_x, tilt_y),
+                    1 => info!("Pen UP   at ({}, {})", abs_x, abs_y),
+                    _ => {}
+                }
+                false
+            };
+            if ok {
+                // Lift included: its position is the last the pen was seen at.
+                if matches!(action, 0..=3) {
+                    guard.last_pen_pos = (abs_x, abs_y);
+                }
+                // Leaving proximity hides the tablet cursor, so hand the
+                // position to the plain pointer and let an ordinary cursor
+                // stay where the pen last was.
+                if action == 4 {
+                    let (px, py) = guard.last_pen_pos;
+                    let (px, py) = match guard.pointer_area {
+                        Some((ox, oy, ow, oh)) => {
+                            let u = px as f64 / COORD_MAX as f64;
+                            let v = py as f64 / COORD_MAX as f64;
+                            (
+                                ((ox + u * ow) * COORD_MAX as f64) as i32,
+                                ((oy + v * oh) * COORD_MAX as f64) as i32,
+                            )
                         }
+                        None => (px, py),
+                    };
+                    if let Some(ref mut dev) = guard.pointer {
+                        let _ = dev.emit(EV_ABS, ABS_X, px.clamp(0, COORD_MAX));
+                        let _ = dev.emit(EV_ABS, ABS_Y, py.clamp(0, COORD_MAX));
+                        let _ = dev.syn();
                     }
-                    match action {
-                        0 | 3 => guard.pen_proximity = true,
-                        1 | 4 => guard.pen_proximity = false,
-                        5 => guard.pen_button = true,
-                        6 => guard.pen_button = false,
-                        _ => {}
-                    }
+                }
+                match action {
+                    0 | 3 => guard.pen_proximity = true,
+                    1 | 4 => guard.pen_proximity = false,
+                    5 => guard.pen_button = true,
+                    6 => guard.pen_button = false,
+                    _ => {}
                 }
             }
         }
@@ -1814,6 +1838,7 @@ fn handle_event(
             width_mm,
             height_mm,
         } => {
+            drop(guard);
             info!(
                 "Tablet reports native resolution: {}x{} ({}x{} mm)",
                 width, height, width_mm, height_mm
@@ -1850,6 +1875,7 @@ fn handle_event(
             }
         }
         InputEvent::Rendered { seq, decode_us, surface_us } => {
+            drop(guard);
             latency.on_rendered(seq, decode_us, surface_us);
         }
         InputEvent::Config {
@@ -1857,6 +1883,7 @@ fn handle_event(
             fps,
             encoder,
         } => {
+            drop(guard);
             let Some(tx) = settings_tx else {
                 warn!("Received config from tablet but live settings are disabled");
                 return;
@@ -1897,42 +1924,36 @@ fn handle_event(
         InputEvent::Auth { .. } => {}
 
         InputEvent::Rel { dx, dy } => {
-            if let Ok(mut guard) = uinput.lock() {
-                // Keep the fraction: slow movements are often well under one
-                // pixel per sample and would otherwise never move at all.
-                let fx = guard.rel_rest.0 + dx;
-                let fy = guard.rel_rest.1 + dy;
-                let (ix, iy) = (fx.trunc(), fy.trunc());
-                guard.rel_rest = (fx - ix, fy - iy);
-                if let Some(dev) = guard.mouse() {
-                    if let Err(e) = dev.move_by(ix as i32, iy as i32) {
-                        warn!("Failed to move the touchpad pointer: {}", e);
-                    }
+            // Keep the fraction: slow movements are often well under one
+            // pixel per sample and would otherwise never move at all.
+            let fx = guard.rel_rest.0 + dx;
+            let fy = guard.rel_rest.1 + dy;
+            let (ix, iy) = (fx.trunc(), fy.trunc());
+            guard.rel_rest = (fx - ix, fy - iy);
+            if let Some(dev) = guard.mouse() {
+                if let Err(e) = dev.move_by(ix as i32, iy as i32) {
+                    warn!("Failed to move the touchpad pointer: {}", e);
                 }
             }
         }
         InputEvent::Button { button, down } => {
-            if let Ok(mut guard) = uinput.lock() {
-                let bit = match button { 1 => 2u8, 2 => 4, _ => 1 };
-                if let Some(dev) = guard.mouse() {
-                    if dev.press(button, down).is_ok() {
-                        if down { guard.mouse_buttons |= bit } else { guard.mouse_buttons &= !bit }
-                    }
+            let bit = match button { 1 => 2u8, 2 => 4, _ => 1 };
+            if let Some(dev) = guard.mouse() {
+                if dev.press(button, down).is_ok() {
+                    if down { guard.mouse_buttons |= bit } else { guard.mouse_buttons &= !bit }
                 }
             }
         }
         InputEvent::Scroll { dx, dy } => {
-            if let Ok(mut guard) = uinput.lock() {
-                let ux = (dx * SCROLL_UNITS_PER_PX) as i32;
-                let uy = (dy * SCROLL_UNITS_PER_PX) as i32;
-                let mut rest = guard.scroll_rest;
-                if let Some(dev) = guard.mouse() {
-                    if let Err(e) = dev.scroll_by(ux, uy, &mut rest) {
-                        warn!("Failed to scroll: {}", e);
-                    }
+            let ux = (dx * SCROLL_UNITS_PER_PX) as i32;
+            let uy = (dy * SCROLL_UNITS_PER_PX) as i32;
+            let mut rest = guard.scroll_rest;
+            if let Some(dev) = guard.mouse() {
+                if let Err(e) = dev.scroll_by(ux, uy, &mut rest) {
+                    warn!("Failed to scroll: {}", e);
                 }
-                guard.scroll_rest = rest;
             }
+            guard.scroll_rest = rest;
         }
 
         InputEvent::Mode { pen_only } => {
@@ -1942,11 +1963,12 @@ fn handle_event(
             if *mode_tx.borrow() == pen_only {
                 return;
             }
+            let _ = mode_tx.send(pen_only);
+            drop(guard);
             info!(
                 "Tablet switched to {}",
                 if pen_only { "pen-only mode" } else { "second-screen mode" }
             );
-            let _ = mode_tx.send(pen_only);
         }
     }
 }
@@ -1977,6 +1999,93 @@ mod tests {
         let path = std::env::temp_dir().join(format!("uscreen-{}-{}", name, std::process::id()));
         let file = OpenOptions::new().create(true).truncate(true).write(true).open(&path).unwrap();
         (UInputDevice { file }, path)
+    }
+
+    #[tokio::test]
+    async fn late_close_cannot_release_the_replacement_tablets_touch() {
+        use std::time::Duration;
+
+        let (touch, path) = device_over_file("input-handoff");
+        let devices = Arc::new(std::sync::Mutex::new(InjectDevices {
+            touch: Some(touch),
+            ..Default::default()
+        }));
+        let (mode_tx, _) = watch::channel(false);
+        let config = InputConfig { token: Some("test-token".into()), ..Default::default() };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let connect = |credential: &'static str| {
+            let endpoint = endpoint.clone();
+            let listener = &listener;
+            let config = config.clone();
+            let mode_tx = mode_tx.clone();
+            let devices = devices.clone();
+            async move {
+                let accept = async {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let (ws, kind) = accept_connection(socket).await.unwrap();
+                    assert!(kind.is_none());
+                    tokio::spawn(handle_connection(
+                        ws, config, None, mode_tx, crate::latency::LatencyTracker::new(0),
+                        devices, watch::channel(()).0,
+                    ))
+                };
+                let (client, handler) = tokio::join!(tokio_tungstenite::connect_async(endpoint), accept);
+                let (mut client, _) = client.unwrap();
+                let auth = serde_json::json!({"type": "auth", "token": credential});
+                client.send(Message::Text(auth.to_string())).await.unwrap();
+                let reply = client.next().await.unwrap().unwrap();
+                if credential == "test-token" {
+                    let greeting: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                    assert_eq!(greeting["status"], "connected");
+                } else {
+                    assert!(reply.is_close());
+                }
+                (client, handler)
+            }
+        };
+
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let (mut old, old_handler) = connect("test-token").await;
+            let down = |slot| Message::Text(serde_json::json!({
+                "type": "touch", "x": 0.25, "y": 0.5, "pressure": 0.8, "action": 0, "slot": slot
+            }).to_string());
+            old.send(down(1)).await.unwrap();
+            old.send(Message::Ping(vec![1])).await.unwrap();
+            assert_eq!(old.next().await.unwrap().unwrap(), Message::Pong(vec![1]));
+
+            let (mut replacement, replacement_handler) = connect("test-token").await;
+            replacement.send(down(2)).await.unwrap();
+            replacement.send(Message::Ping(vec![2])).await.unwrap();
+            assert_eq!(replacement.next().await.unwrap().unwrap(), Message::Pong(vec![2]));
+            let (_, rejected_handler) = connect("bad-token!").await;
+            rejected_handler.await.unwrap().unwrap();
+
+            // This packet arrived after the replacement took control.
+            old.send(down(3)).await.unwrap();
+            old.send(Message::Close(None)).await.unwrap();
+            old_handler.await.unwrap().unwrap();
+            assert_eq!(devices.lock().unwrap().active_slots, 1 << 2,
+                       "late close must preserve the replacement's active touch");
+
+            replacement.send(Message::Close(None)).await.unwrap();
+            replacement_handler.await.unwrap().unwrap();
+            assert_eq!(devices.lock().unwrap().active_slots, 0);
+            let slot_events: Vec<_> = frames(&path).into_iter()
+                .flat_map(|frame| frame.into_iter().filter(|&(kind, code, _)| {
+                    kind == EV_ABS && (code == ABS_MT_SLOT || code == ABS_MT_TRACKING_ID)
+                }))
+                .map(|(_, code, value)| (code, value))
+                .collect();
+            assert_eq!(slot_events, vec![
+                (ABS_MT_SLOT, 1), (ABS_MT_TRACKING_ID, 1),
+                (ABS_MT_SLOT, 1), (ABS_MT_TRACKING_ID, -1),
+                (ABS_MT_SLOT, 2), (ABS_MT_TRACKING_ID, 2),
+                (ABS_MT_SLOT, 2), (ABS_MT_TRACKING_ID, -1),
+            ]);
+        }).await;
+        let _ = std::fs::remove_file(path);
+        result.expect("input handoff completed");
     }
 
     #[test]
@@ -2062,28 +2171,14 @@ mod tests {
         let settings = Some(settings_tx);
         let (mode, _) = watch::channel(false);
         let latency = crate::latency::LatencyTracker::new(0);
-        let devices = Arc::new(std::sync::Mutex::new(InjectDevices {
-            touch: None,
-            pen: None,
-            pointer: None,
-            mouse: None,
-            mouse_name: String::new(),
-            mouse_product: 0,
-            mouse_buttons: 0,
-            scroll_rest: (0, 0),
-            rel_rest: (0.0, 0.0),
-            last_pen_pos: (0, 0),
-            pointer_area: None,
-            active_slots: 0,
-            pen_proximity: false,
-            pen_button: false,
-        }));
+        let devices = Arc::new(Mutex::new(InjectDevices::default()));
+        let session = Arc::new(InputSession::claim(devices).unwrap());
 
         let intercepted = Arc::new(AtomicBool::new(false));
         let subscriber = tracing_subscriber::fmt()
             .with_writer({
-                let (devices, settings, mode, latency, intercepted) = (
-                    devices.clone(), settings.clone(), mode.clone(), latency.clone(), intercepted.clone()
+                let (session, settings, mode, latency, intercepted) = (
+                    session.clone(), settings.clone(), mode.clone(), latency.clone(), intercepted.clone()
                 );
                 move || {
                     // Apply the second partial update while the first handler
@@ -2093,7 +2188,7 @@ mod tests {
                             scope.spawn(|| {
                                 handle_event(
                                     InputEvent::Config { bitrate: Some(16_000), fps: None, encoder: None },
-                                    &devices, &settings, &mode, &latency,
+                                    &session, &settings, &mode, &latency,
                                 );
                             });
                         });
@@ -2105,7 +2200,7 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             handle_event(
                 InputEvent::Config { bitrate: None, fps: Some(60), encoder: None },
-                &devices, &settings, &mode, &latency,
+                &session, &settings, &mode, &latency,
             );
         });
         assert!(intercepted.load(Ordering::SeqCst));
@@ -2114,7 +2209,7 @@ mod tests {
 
         handle_event(
             InputEvent::Config { bitrate: Some(16_000), fps: Some(60), encoder: None },
-            &devices, &settings, &mode, &latency,
+            &session, &settings, &mode, &latency,
         );
         assert!(!settings_rx.has_changed().unwrap(), "unchanged settings woke the encoder");
     }
