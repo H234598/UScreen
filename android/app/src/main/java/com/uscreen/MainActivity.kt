@@ -538,6 +538,7 @@ fun UScreenMain(
     var showOverlay by remember { mutableStateOf(true) }
     var showSettings by remember { mutableStateOf(false) }
     var showStats by remember { mutableStateOf(prefs?.showStats ?: false) }
+    var showMediaIndicator by remember { mutableStateOf(prefs?.showMediaIndicator ?: true) }
     var touchOn by remember { mutableStateOf(prefs?.touchEnabled ?: true) }
     var touchpadOn by remember { mutableStateOf(prefs?.touchpadMode ?: false) }
     var touchpadSpeedPct by remember { mutableStateOf(prefs?.touchpadSpeed ?: 100) }
@@ -643,7 +644,11 @@ fun UScreenMain(
             }
         }
 
-        val sharedDevices = TabletMediaKind.values().filter { mediaStatus[it]?.active == true }
+        val sharedDevices = if (showMediaIndicator) {
+            TabletMediaKind.values().filter { mediaStatus[it]?.active == true }
+        } else {
+            emptyList()
+        }
         if (sharedDevices.isNotEmpty()) {
             Surface(
                 color = Color(0xE620202C),
@@ -792,7 +797,17 @@ fun UScreenMain(
                     touchCapture?.sendConfig(bitrateKbps, newFps)
                 },
                 mediaControls = {
-                    TabletMediaControls(mediaStatus, frontMediaCamera, onMediaCameraFacing, onMediaToggle)
+                    TabletMediaControls(
+                        status = mediaStatus,
+                        frontCamera = frontMediaCamera,
+                        onCameraFacing = onMediaCameraFacing,
+                        onToggle = onMediaToggle,
+                        showIndicator = showMediaIndicator,
+                        onShowIndicator = {
+                            showMediaIndicator = it
+                            prefs?.showMediaIndicator = it
+                        },
+                    )
                 },
                 onDismiss = { showSettings = false }
             )

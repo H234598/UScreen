@@ -23,6 +23,8 @@ internal fun TabletMediaControls(
     frontCamera: Boolean,
     onCameraFacing: (Boolean) -> Unit,
     onToggle: (TabletMediaKind, Boolean) -> Unit,
+    showIndicator: Boolean,
+    onShowIndicator: (Boolean) -> Unit,
 ) {
     Text("Share with computer", style = MaterialTheme.typography.titleSmall)
     Text("Allowed devices start automatically when UScreen connects.",
@@ -53,6 +55,18 @@ internal fun TabletMediaControls(
                     enabled = enabled, label = { Text("Rear camera") })
             }
         }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text("Show sharing indicator", modifier = Modifier.weight(1f))
+        Switch(
+            checked = showIndicator,
+            onCheckedChange = onShowIndicator,
+            modifier = Modifier.semantics { contentDescription = "Show sharing indicator" },
+        )
     }
     Spacer(Modifier.height(16.dp))
 }
