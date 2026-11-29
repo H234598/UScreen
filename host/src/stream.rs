@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Notify};
 use tracing::{error, info, info_span, warn, Instrument};
@@ -288,9 +288,16 @@ impl StreamServer {
         // A small buffer makes a slow link show up immediately as a blocked
         // write, which is exactly what the backlog handling needs to react to.
         Self::set_send_buffer(&socket, SEND_BUFFER_BYTES);
-        // The protocol is receive-only after the token. A peer can close its
-        // write half while continuing to read; retire it on a write failure.
-        Self::send_video(&mut socket, rx, &session).await
+        // A FIN only closes the peer's write half. A pending socket error
+        // does retire it, including resets between two idle keepalive frames.
+        let (reader, mut writer) = socket.split();
+        let socket = reader.as_ref();
+        tokio::select! {
+            error = socket.async_io(Interest::ERROR, || {
+                socket.take_error()?.ok_or_else(|| std::io::ErrorKind::WouldBlock.into())
+            }) => Err(error?.into()),
+            result = Self::send_video(&mut writer, rx, &session) => result,
+        }
     }
 
     async fn send_video(
@@ -505,7 +512,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn half_closed_reader_remains_active_until_its_video_write_fails() {
+    async fn half_closed_reader_remains_active_until_disconnect() {
         use tokio::time::{sleep, timeout, Duration};
 
         let sessions = Arc::new(VideoSessions::default());
@@ -553,6 +560,46 @@ mod tests {
         .unwrap();
         assert!(task.await.unwrap().is_err());
         assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
+    }
+
+    #[tokio::test]
+    async fn tcp_reset_retires_authenticated_reader_without_waiting_for_video() {
+        use tokio::time::{timeout, Duration};
+
+        let sessions = Arc::new(VideoSessions::default());
+        let (_tx, rx) = broadcast::channel(8);
+        let (mut client, server) = socket_pair().await;
+        let idr = Arc::new(AtomicBool::new(false));
+        let token = "a".repeat(64);
+        client.write_all(token.as_bytes()).await.unwrap();
+        let task = tokio::spawn(StreamServer::handle_client(
+            server,
+            rx,
+            sessions.clone(),
+            Some(token),
+            idr.clone(),
+        ));
+        timeout(Duration::from_secs(3), async {
+            while !idr.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(sessions.state.lock().unwrap().peers.len(), 1);
+
+        client.set_zero_linger().unwrap();
+        drop(client);
+        let error = timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+        assert!(sessions.state.lock().unwrap().peers.is_empty());
     }
 
     #[tokio::test]

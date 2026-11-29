@@ -833,6 +833,10 @@ impl CaptureManager {
             encoder_args.extend_from_slice(&[
                 "-vaapi_device".into(),
                 crate::encoders::vaapi_device(),
+                // The raw FIFO's dimensions, format and rate are known.
+                // With nobuffer, probing consumes the first complete frame,
+                // which costs a keepalive interval on an idle display.
+                "-nofind_stream_info".into(),
             ]);
         }
 
