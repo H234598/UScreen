@@ -50,7 +50,7 @@ pub struct VideoSessions {
 #[derive(Default)]
 struct VideoSessionState {
     /// Each connected reader and the generation it can request a restart in
-    /// while it still waits for its first keyframe.
+    /// while it waits for a decodable keyframe.
     peers: HashMap<u64, Option<u64>>,
     next_peer: u64,
     requested: Option<u64>,
@@ -62,6 +62,22 @@ struct VideoSession<'a> {
     sessions: &'a VideoSessions,
     id: u64,
     joined: Instant,
+    authenticated: bool,
+}
+
+impl VideoSession<'_> {
+    fn request_resync(&self, generation: u64) -> bool {
+        if !self.authenticated {
+            return false;
+        }
+        let mut state = self.sessions.state.lock().unwrap();
+        if !state.vaapi_ready || state.generation != generation || state.peers.len() != 1 {
+            return false;
+        }
+        state.peers.insert(self.id, Some(generation));
+        self.sessions.request_if_sole(&mut state);
+        true
+    }
 }
 
 impl Drop for VideoSession<'_> {
@@ -94,6 +110,7 @@ impl VideoSessions {
                 sessions: self,
                 id,
                 joined,
+                authenticated,
             },
             rx,
         )
@@ -163,7 +180,7 @@ impl VideoSessions {
 
     /// The natural keyframe and a deferred restart race for the same waiter.
     /// Once a keyframe write starts, finish it without scheduling a restart.
-    fn begin_first_idr(&self, id: u64, generation: u64) -> bool {
+    fn begin_idr(&self, id: u64, generation: u64) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.generation != generation || state.requested == Some(id) {
             return false;
@@ -313,6 +330,7 @@ impl StreamServer {
         // New clients can only start decoding at an IDR
         let mut wait_for_idr = true;
         let mut dropped: u64 = 0;
+        let mut resync_requested = false;
 
         let mut pending = VecDeque::new();
         loop {
@@ -375,11 +393,19 @@ impl StreamServer {
             if wait_for_idr {
                 if !packet.is_idr {
                     dropped += 1;
+                    // Give a sole VAAPI reader one fresh start after losing
+                    // its reference chain. Persistent congestion must not
+                    // turn into a stream of encoder restarts.
+                    if first_idr_sent
+                        && !resync_requested
+                        && !pending.iter().any(|packet| packet.is_idr)
+                        && rx.is_empty()
+                    {
+                        resync_requested = session.request_resync(packet.generation);
+                    }
                     continue;
                 }
-                if !first_idr_sent
-                    && !session.sessions.begin_first_idr(session.id, packet.generation)
-                {
+                if !session.sessions.begin_idr(session.id, packet.generation) {
                     continue;
                 }
                 if dropped > 0 {
@@ -519,7 +545,7 @@ mod tests {
 
         drop(joiner);
         assert_eq!(sessions.allowed_generation(other.id), None);
-        assert!(!sessions.begin_first_idr(other.id, 0));
+        assert!(!sessions.begin_idr(other.id, 0));
         assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
         assert_eq!(sessions.allowed_generation(other.id), Some(1));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
@@ -677,6 +703,54 @@ mod tests {
             Duration::from_secs(3),
             async { tokio::join!(StreamServer::send_video(&mut writer, rx, &session), reader) },
         )
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sole_vaapi_reader_requests_a_fresh_keyframe_after_losing_its_chain() {
+        use tokio::time::{timeout, Duration};
+
+        let sessions = VideoSessions::default();
+        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (session, rx) = sessions.join(&rx, true);
+        let (mut wire, mut writer) = tokio::io::duplex(1);
+        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+
+        let reader = async {
+            let mut video = [0; 23];
+            wire.read_exact(&mut video).await.unwrap();
+            assert_eq!(&video, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr");
+            // A full broadcast ring of dependent frames remains after a
+            // blocked write. There is no decodable frame left in it.
+            for _ in 0..=VIDEO_QUEUE_CAPACITY {
+                let mut packet = first_packet(0);
+                packet.is_idr = false;
+                packet.codec_config = None;
+                assert!(tx.send(packet).is_ok());
+            }
+
+            timeout(Duration::from_secs(1), sessions.restart_requested())
+                .await
+                .expect("receiver waited for the regular GOP after dropping pictures");
+            // A viewer that joined in the meantime still gets to keep
+            // the current generation until they disconnect.
+            let (other, _) = sessions.join(&tx.subscribe(), true);
+            assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+            drop(other);
+            assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
+            let mut restart = first_packet(1);
+            restart.seq = 19;
+            sessions.publish_first_vaapi_idr(&tx, restart);
+            wire.read_exact(&mut video).await.unwrap();
+            assert_eq!(&video, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x13idr");
+            drop(tx);
+        };
+
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(StreamServer::send_video(&mut writer, rx, &session), reader)
+        })
         .await
         .unwrap();
         result.unwrap();
