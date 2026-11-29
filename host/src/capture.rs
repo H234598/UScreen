@@ -1112,7 +1112,11 @@ impl CaptureManager {
         } else if encoder == "h264_vaapi" {
             // CQP ignores maxrate. With quality and bitrate set, FFmpeg
             // prefers QVBR and falls back to modes the driver supports.
-            let bufsize_k = (bitrate.saturating_mul(2) / fps.max(1)).max(200);
+            // A two-frame window at low bitrates starves text-heavy frames.
+            // Give the rate controller a 125 ms window, capped at 500 kbit.
+            let two_frames_k = bitrate.saturating_mul(2) / fps.max(1);
+            let low_rate_window_k = (bitrate / 8).min(500);
+            let bufsize_k = two_frames_k.max(low_rate_window_k).max(200);
             encoder_args.extend_from_slice(&[
                 "-global_quality".into(),
                 self.config.quality.to_string(),
