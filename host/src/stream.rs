@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{broadcast, watch, Notify};
+use tokio::task::JoinSet;
 use tracing::{error, info, info_span, warn, Instrument};
 
 const PACKET_TYPE_CONFIG: u8 = 0;
@@ -196,7 +197,6 @@ impl VideoSessions {
 
 pub struct StreamServer {
     config: StreamConfig,
-    running: Arc<AtomicBool>,
     sessions: Arc<VideoSessions>,
     /// Raised when a client attaches so the encoder makes the next frame a
     /// keyframe. Without it a client joining an idle screen waits for the
@@ -212,15 +212,12 @@ impl StreamServer {
     ) -> Self {
         Self {
             config,
-            running: Arc::new(AtomicBool::new(false)),
             sessions,
             idr_wanted,
         }
     }
 
-    pub async fn run(&self, video_rx: broadcast::Receiver<VideoPacket>) -> Result<()> {
-        self.running.store(true, Ordering::SeqCst);
-
+    pub async fn run(&self, video_rx: broadcast::Receiver<VideoPacket>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         // Loopback only. The tablet reaches us through `adb reverse`, where the
         // adb server on this machine opens the connection locally — binding all
         // interfaces would put an unauthenticated live view of the screen on
@@ -230,16 +227,13 @@ impl StreamServer {
 
         info!("Stream server on tcp://{}", addr);
 
-        let running = self.running.clone();
-
+        let mut clients = JoinSet::new();
         loop {
             let accept = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                _ = clients.join_next(), if !clients.is_empty() => continue,
                 res = listener.accept() => res,
-                _ = async {
-                    while running.load(Ordering::SeqCst) {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    }
-                } => break,
             };
 
             let (socket, peer) = match accept {
@@ -256,7 +250,7 @@ impl StreamServer {
             let token = self.config.token.clone();
             let idr_wanted = self.idr_wanted.clone();
             let span = info_span!("video_session", port = self.config.video_port, %peer);
-            tokio::spawn(
+            clients.spawn(
                 async move {
                     if let Err(e) =
                         Self::handle_client(socket, rx, sessions, token, idr_wanted).await
@@ -269,6 +263,8 @@ impl StreamServer {
             );
         }
 
+        drop(listener);
+        clients.shutdown().await;
         Ok(())
     }
 
@@ -522,12 +518,6 @@ impl StreamServer {
         Ok(())
     }
 
-    /// Counterpart to `run`; shutdown currently goes through task
-    /// cancellation instead, but leaving this makes the lifecycle explicit.
-    #[allow(dead_code)]
-    pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-    }
 }
 
 #[cfg(test)]

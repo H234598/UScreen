@@ -417,14 +417,16 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     });
 
     let video_rx = video_tx.subscribe();
+    let stream_stop = shutdown_tx.subscribe();
     let stream_handle = tokio::spawn(async move {
-        if let Err(e) = stream_srv.run(video_rx).await {
+        if let Err(e) = stream_srv.run(video_rx, stream_stop).await {
             error!("Stream server failed: {}", e);
         }
     });
 
+    let input_stop = shutdown_tx.subscribe();
     let input_handle = tokio::spawn(async move {
-        if let Err(e) = input_srv.run().await {
+        if let Err(e) = input_srv.run(input_stop).await {
             error!("Input server failed: {}", e);
         }
     });
@@ -795,16 +797,16 @@ struct ExtraSession {
 
 impl ExtraSession {
     async fn stop(self) {
-        let _ = self.tablet_tx.send(false);
         let _ = self.stop_tx.send(true);
-        // Let the capture manager disable its output and reap its children
-        // before the tasks are dropped.
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        for t in &self.tasks {
-            t.abort();
-        }
-        for t in self.tasks {
-            let _ = t.await;
+        // Wait for the capture teardown and for the old listeners and their
+        // clients to go away before this slot can be assigned again.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        for mut task in self.tasks {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                warn!("Tablet slot {} did not shut down within 5s; cancelling task", self.instance + 1);
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -873,6 +875,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
                 let _ = gate_tx.send(active);
             }
             tokio::select! {
+                _ = gate_tx.closed() => break,
                 r = tablet_rx.changed() => if r.is_err() { break },
                 r = mode_rx.changed() => if r.is_err() { break },
             }
@@ -883,27 +886,30 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
     // Either the whole daemon stopping or this session being torn down
     // must wind the capture pipeline down cleanly.
     let mut daemon_stop = t.shutdown_rx.clone();
-    let (cap_stop_tx, cap_stop_rx) = watch::channel(false);
+    let daemon_stop_tx = stop_tx.clone();
     let mut stop_rx_c = stop_rx.clone();
     tasks.push(tokio::spawn(async move {
         tokio::select! {
-            _ = daemon_stop.changed() => {}
-            _ = stop_rx_c.changed() => {}
+            _ = daemon_stop.wait_for(|stop| *stop) => {
+                let _ = daemon_stop_tx.send(true);
+            }
+            _ = stop_rx_c.wait_for(|stop| *stop) => {}
         }
-        let _ = cap_stop_tx.send(true);
     }));
+    let cap_stop_rx = stop_rx.clone();
     tasks.push(tokio::spawn(async move {
         if let Err(e) = cap.stream_frames(video_tx, settings_rx, gate_rx, cap_stop_rx).await {
             error!("Capture manager {} failed: {}", instance, e);
         }
     }));
+    let stream_stop = stop_rx.clone();
     tasks.push(tokio::spawn(async move {
-        if let Err(e) = stream_srv.run(video_rx).await {
+        if let Err(e) = stream_srv.run(video_rx, stream_stop).await {
             error!("Stream server {} failed: {}", instance, e);
         }
     }));
     tasks.push(tokio::spawn(async move {
-        if let Err(e) = input_srv.run().await {
+        if let Err(e) = input_srv.run(stop_rx).await {
             error!("Input server {} failed: {}", instance, e);
         }
     }));
@@ -1071,6 +1077,7 @@ async fn adb_monitor(
             .filter(|s| !devices.contains(*s) || found.as_ref() == Some(*s))
             .cloned()
             .collect();
+        let mut stopping = Vec::new();
         for serial in gone {
             let session = &extras[&serial];
             if attached.contains(&serial)
@@ -1080,9 +1087,10 @@ async fn adb_monitor(
             }
             if let Some(session) = extras.remove(&serial) {
                 info!("Tablet {} disconnected ({})", session.instance + 1, serial);
-                session.stop().await;
+                stopping.push(session.stop());
             }
         }
+        futures_util::future::join_all(stopping).await;
         if found.as_ref().is_some_and(|s| extras.contains_key(s)) {
             found = None;
         }

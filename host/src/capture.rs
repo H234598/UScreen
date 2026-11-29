@@ -4,7 +4,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 #[cfg(not(feature = "inproc-encoder"))]
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -640,7 +640,7 @@ impl CaptureManager {
         }
     }
 
-    async fn start_helper(&mut self) -> Result<()> {
+    async fn start_helper(&mut self, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
         let fifo = fifo_path_for(self.config.instance);
         Self::ensure_fifo(&fifo)?;
 
@@ -730,7 +730,15 @@ impl CaptureManager {
 
         let card: u32;
         loop {
-            match lines.next_line().await {
+            let line = tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => None,
+                line = lines.next_line() => Some(line),
+            };
+            let Some(line) = line else {
+                Self::terminate(&mut child, "evdi_helper").await;
+                return Ok(());
+            };
+            match line {
                 Ok(Some(l)) => {
                     if let Some(rest) = l.strip_prefix("EVDI_CONNECTED card") {
                         card = rest.trim().parse()?;
@@ -1063,6 +1071,13 @@ impl CaptureManager {
         Ok(())
     }
 
+    async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown.wait_for(|stop| *stop) => {}
+        }
+    }
+
     pub async fn stream_frames(
         &mut self,
         tx: broadcast::Sender<VideoPacket>,
@@ -1084,6 +1099,13 @@ impl CaptureManager {
         let mut last_fifo_repair: Option<Instant> = None;
 
         'pipeline: loop {
+            if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+                if self.helper_child.is_some() {
+                    Self::disable_evdi_display(self.helper_card).await;
+                }
+                self.shutdown().await;
+                return Ok(());
+            }
             let mut recovering = std::mem::take(&mut recovering_encoder);
             // Apply the latest runtime settings before (re)starting anything
             {
@@ -1114,7 +1136,10 @@ impl CaptureManager {
                         let _ = h.start_kill();
                     }
                     // Give the compositor a moment to process the unplug
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    Self::wait_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await;
+                    if *shutdown_rx.borrow() {
+                        continue 'pipeline;
+                    }
                 }
                 self.config.encoder = s.encoder;
                 self.config.fps = s.fps;
@@ -1161,7 +1186,7 @@ impl CaptureManager {
                 // A simultaneous settings change can replace the helper even
                 // during recovery. The new display still needs to be enabled.
                 recovering = false;
-                if let Err(e) = self.start_helper().await {
+                if let Err(e) = self.start_helper(&mut shutdown_rx).await {
                     error!("Failed to start helper: {}. Retrying in {}ms...", e, backoff_ms);
                     // Say why, once, instead of repeating an opaque line
                     // forever. Retrying is right for a transient failure and
@@ -1173,9 +1198,12 @@ impl CaptureManager {
                             error!("{}", reason);
                         }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
+                }
+                if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+                    continue 'pipeline;
                 }
                 explained_evdi = false;
                 pipeline_started_at = Instant::now();
@@ -1202,13 +1230,11 @@ impl CaptureManager {
             // just add three seconds and a warning to every daemon start.
             if *display_rx.borrow() && self.stream_rx.borrow().is_none() {
                 let mut wait_rx = self.stream_rx.clone();
-                if tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    wait_rx.changed(),
-                )
-                .await
-                .is_err()
-                {
+                let wait = tokio::select! {
+                    _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
+                    result = tokio::time::timeout(Duration::from_secs(3), wait_rx.changed()) => result,
+                };
+                if wait.is_err() {
                     warn!(
                         "Compositor reported no mode within 3s — encoding at the requested {}x{}",
                         self.config.width, self.config.height
@@ -1225,7 +1251,7 @@ impl CaptureManager {
                     if let Some(mut h) = self.helper_child.take() {
                         let _ = h.start_kill();
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
@@ -1417,6 +1443,7 @@ impl CaptureManager {
                     encode_task.abort();
                     Self::disable_evdi_display(card).await;
                     self.shutdown().await;
+                    let _ = encode_task.await;
                     return Ok(());
                 }
             }
@@ -1485,7 +1512,7 @@ impl CaptureManager {
             }
             encoder_mode = None;
             if !display_dropped {
-                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
             }
         }
     }

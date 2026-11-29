@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio_tungstenite::{
     accept_hdr_async_with_config,
     tungstenite::{handshake::server::{Request, Response}, protocol::WebSocketConfig},
@@ -1244,7 +1244,6 @@ async fn target_output(
 
 pub struct InputServer {
     config: InputConfig,
-    running: Arc<AtomicBool>,
     settings_tx: Option<watch::Sender<EncoderSettings>>,
     /// Which mode the daemon is in, and how the tablet changes it. Owned as a
     /// channel rather than a field because the mode is switchable at runtime
@@ -1272,7 +1271,6 @@ impl InputServer {
     ) -> Self {
         Self {
             config,
-            running: Arc::new(AtomicBool::new(false)),
             settings_tx,
             mode_tx,
             latency,
@@ -1281,8 +1279,7 @@ impl InputServer {
         }
     }
 
-    pub async fn run(&self) -> Result<()> {
-        self.running.store(true, Ordering::SeqCst);
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         // Loopback only — see the note in stream.rs. This socket injects real
         // mouse/pen/touch events into the desktop through uinput, so exposing
         // it on the network hands over control of the machine.
@@ -1369,6 +1366,7 @@ impl InputServer {
             pointer_area: None,
         });
         let uinput = Arc::new(std::sync::Mutex::new(devices));
+        let mut tasks = JoinSet::new();
 
         // Follow the mode for as long as the daemon runs. A switch has to move
         // the pen and touch devices onto the other output, and drop anything
@@ -1385,7 +1383,7 @@ impl InputServer {
             // The first mapping waits for the virtual display to be enabled
             // like every later one, so it runs in the background rather than
             // holding up the accept loop below.
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 map_and_note_area(initial, &ident_map, card0, &devices).await;
                 loop {
                     tokio::select! {
@@ -1418,19 +1416,14 @@ impl InputServer {
         }
 
         let config = self.config.clone();
-        let running = self.running.clone();
         let media = Arc::new(MediaSessions::default());
-        // The accept task's lifetime also bounds its media publishers.
-        let (media_lifetime, _) = watch::channel(());
 
         loop {
             let accept = tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => break,
+                _ = tasks.join_next(), if !tasks.is_empty() => continue,
                 res = listener.accept() => res,
-                _ = async {
-                    while running.load(Ordering::SeqCst) {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                    }
-                } => break,
             };
 
             let (socket, peer) = match accept {
@@ -1449,15 +1442,11 @@ impl InputServer {
             let devices = uinput.clone();
             let relaunch = self.relaunch.clone();
             let media = media.clone();
-            let mut media_stop = media_lifetime.subscribe();
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let handler = async {
                     let (ws, kind) = accept_connection(socket).await?;
                     if let Some(kind) = kind {
-                        return tokio::select! {
-                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref()) => result,
-                            _ = media_stop.changed() => Ok(()),
-                        };
+                        return media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref()).await;
                     }
                     handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch).await
                 };
@@ -1467,14 +1456,12 @@ impl InputServer {
             });
         }
 
+        drop(listener);
+        tasks.shutdown().await;
+        if let Ok(mut devices) = uinput.lock() {
+            devices.release_all();
+        }
         Ok(())
-    }
-
-    /// Counterpart to `run`; shutdown currently goes through task
-    /// cancellation instead, but leaving this makes the lifecycle explicit.
-    #[allow(dead_code)]
-    pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1953,6 +1940,7 @@ fn handle_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The event frames (split at SYN_REPORT) a device wrote into `path`.
     fn frames(path: &std::path::Path) -> Vec<Vec<(u16, u16, i32)>> {
