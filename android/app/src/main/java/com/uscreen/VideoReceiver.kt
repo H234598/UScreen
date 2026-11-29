@@ -8,15 +8,17 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceView
 import kotlinx.coroutines.*
-import java.io.InputStream
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.atomic.AtomicBoolean
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 class VideoReceiver {
     companion object {
@@ -227,8 +229,7 @@ class VideoReceiver {
     @Volatile var currentFps = 0f; private set
     @Volatile var currentMbps = 0f; private set
 
-    private val surfaceReady = AtomicBoolean(false)
-    private val pendingSurface = AtomicReference<Surface?>(null)
+    private val pendingSurface = MutableStateFlow<Surface?>(null)
 
     /**
      * Recreated on every [start].
@@ -249,15 +250,13 @@ class VideoReceiver {
             Log.w(TAG, "Surface not ready yet")
             return
         }
-        pendingSurface.set(surface)
-        surfaceReady.set(true)
+        pendingSurface.value = surface
         Log.i(TAG, "Surface stored, ready for codec setup")
     }
 
     @Synchronized
     fun onSurfaceDestroyed() {
-        surfaceReady.set(false)
-        pendingSurface.set(null)
+        pendingSurface.value = null
         codecAlive = false
         retryImmediately = false
         socket?.close()
@@ -416,7 +415,7 @@ class VideoReceiver {
     @Synchronized
     private fun renderOutput(codec: MediaCodec, index: Int): Boolean {
         // surfaceDestroyed() must have exclusive access before it returns.
-        if (!codecAlive || mediaCodec !== codec || !surfaceReady.get()) return false
+        if (!codecAlive || mediaCodec !== codec || pendingSurface.value == null) return false
         codec.releaseOutputBuffer(index, true)
         softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
@@ -427,7 +426,7 @@ class VideoReceiver {
     /** Record a failure once. The receive coroutine owns both resources. */
     @Synchronized
     private fun failCodec(codec: MediaCodec, reason: String, fatal: Exception? = null) {
-        if (!isRunning || !surfaceReady.get() || !codecAlive || mediaCodec !== codec) return
+        if (!isRunning || pendingSurface.value == null || !codecAlive || mediaCodec !== codec) return
         codecAlive = false
         lastFailureNanos = System.nanoTime()
         // A decoder that was already producing video can retry without
@@ -469,18 +468,18 @@ class VideoReceiver {
     private suspend fun connectAndReceive() {
         val owner = currentCoroutineContext()
         while (owner.isActive && isRunning) {
-            while (owner.isActive && isRunning && !surfaceReady.get()) delay(200)
+            if (pendingSurface.value == null) pendingSurface.filterNotNull().first()
             val connection = Socket()
             val retryWithoutDelay: Boolean
             try {
                 val codec = synchronized(this) {
                     if (!isRunning || !owner.isActive) return
-                    val surface = pendingSurface.get()
+                    val surface = pendingSurface.value
                     socket = connection
                     if (surface != null && surface.isValid && setupCodec(surface)) mediaCodec else null
                 }
                 if (codec == null) {
-                    delay(RETRY_DELAY_MS)
+                    if (pendingSurface.value != null) delay(RETRY_DELAY_MS)
                     continue
                 }
 
@@ -488,7 +487,7 @@ class VideoReceiver {
                 // With another viewer, VAAPI keeps running. Each idle frame
                 // takes 200 ms and an IDR can be two GOPs apart (12 s at 30).
                 val idleIdrMs = 2 * streamFps.coerceIn(1, 90) * 200
-                connection.soTimeout = STREAM_TIMEOUT_MS + if (mimeType == MIME_TYPE) idleIdrMs else 0
+                val startupTimeoutMs = STREAM_TIMEOUT_MS + if (mimeType == MIME_TYPE) idleIdrMs else 0
                 connection.receiveBufferSize = 128 * 1024
                 connection.connect(InetSocketAddress(HOST, PORT))
                 val inputStream = connection.getInputStream()
@@ -499,6 +498,7 @@ class VideoReceiver {
                     }
                 }
                 val connectedNanos = System.nanoTime()
+                val startupDeadline = connectedNanos + startupTimeoutMs * 1_000_000L
                 Log.i(TAG, "Connected to video stream")
 
                 val sizeHeader = ByteArray(4)
@@ -508,7 +508,8 @@ class VideoReceiver {
                 var parameters = 0
 
                 receiveLoop@ while (owner.isActive && isRunning && codecAlive) {
-                    readExact(inputStream, sizeHeader, 4)
+                    val deadline = if (firstFrame) startupDeadline else null
+                    readExact(connection, inputStream, sizeHeader, 4, deadline)
 
                     val frameSize = ((sizeHeader[0].toInt() and 0xFF) shl 24) or
                             ((sizeHeader[1].toInt() and 0xFF) shl 16) or
@@ -523,7 +524,7 @@ class VideoReceiver {
                     if (packetBuf.size < frameSize) {
                         packetBuf = ByteArray(frameSize + frameSize / 2)
                     }
-                    readExact(inputStream, packetBuf, frameSize)
+                    readExact(connection, inputStream, packetBuf, frameSize, deadline)
                     byteCounter.addAndGet(frameSize.toLong())
 
                     val packetType = packetBuf[0].toInt() and 0xFF
@@ -685,9 +686,18 @@ class VideoReceiver {
         frameCallbackThread = null
     }
 
-    private fun readExact(stream: InputStream, buffer: ByteArray, length: Int) {
+    private fun readExact(
+        connection: Socket, stream: InputStream, buffer: ByteArray, length: Int, deadlineNanos: Long?
+    ) {
         var offset = 0
         while (offset < length) {
+            if (deadlineNanos != null) {
+                // SO_TIMEOUT applies to one read. Recompute it even after a
+                // partial read so incoming bytes cannot extend the AVC sync budget.
+                val remaining = deadlineNanos - System.nanoTime()
+                if (remaining <= 0) throw SocketTimeoutException("Video stream startup timed out")
+                connection.soTimeout = ((remaining + 999_999L) / 1_000_000L).toInt()
+            }
             val read = stream.read(buffer, offset, length - offset)
             if (read < 0) throw java.io.EOFException("Stream closed")
             offset += read

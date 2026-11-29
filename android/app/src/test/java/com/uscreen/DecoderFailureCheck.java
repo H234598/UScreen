@@ -1,14 +1,22 @@
 package com.uscreen;
 
+import android.graphics.SurfaceTexture;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
+import android.view.Surface;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import kotlinx.coroutines.flow.MutableStateFlow;
 
 /** Exercise the receiver's real codec, watchdog and lifecycle paths on Android. */
 public final class DecoderFailureCheck {
@@ -28,6 +36,8 @@ public final class DecoderFailureCheck {
         if (!ok) throw new AssertionError(message);
     }
 
+    private static Surface testSurface;
+
     private static final class CountingSocket extends Socket {
         int closes;
         @Override public synchronized void close() throws java.io.IOException {
@@ -36,13 +46,14 @@ public final class DecoderFailureCheck {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private static CountingSocket bind(VideoReceiver r, MediaCodec codec) throws Exception {
         CountingSocket s = new CountingSocket();
         field("mediaCodec").set(r, codec);
         field("socket").set(r, s);
         field("codecAlive").set(r, true);
         field("isRunning").set(r, true);
-        ((AtomicBoolean)field("surfaceReady").get(r)).set(true);
+        ((MutableStateFlow<Surface>)field("pendingSurface").get(r)).setValue(testSurface);
         return s;
     }
 
@@ -156,13 +167,80 @@ public final class DecoderFailureCheck {
         }
     }
 
+    private static void startupDeadline() throws Exception {
+        VideoReceiver r = new VideoReceiver();
+        Method read = method("readExact", Socket.class, InputStream.class,
+                byte[].class, int.class, Long.class);
+        byte[] bytes = new byte[4];
+        try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             Socket client = new Socket(listener.getInetAddress(), listener.getLocalPort());
+             Socket peer = listener.accept()) {
+            client.setSoTimeout(2000);
+            // The first byte arrives immediately. No remaining byte can arrive
+            // before the startup budget. A per-read timeout alone accepts it.
+            peer.getOutputStream().write(1);
+            CountDownLatch go = new CountDownLatch(1);
+            AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+            Thread sender = new Thread(() -> {
+                try {
+                    go.await();
+                    Thread.sleep(350);
+                    peer.getOutputStream().write(new byte[]{2, 3, 4});
+                } catch (Throwable t) {
+                    writerFailure.set(t);
+                }
+            });
+            sender.start();
+            try {
+                long deadline = System.nanoTime() + 160_000_000L;
+                go.countDown();
+                try {
+                    read.invoke(r, client, client.getInputStream(), bytes, bytes.length, deadline);
+                    throw new AssertionError("partial packet extended the startup deadline");
+                } catch (InvocationTargetException e) {
+                    check(e.getCause() instanceof SocketTimeoutException, "unexpected read failure");
+                }
+            } finally {
+                sender.join(2000);
+                check(!sender.isAlive() && writerFailure.get() == null, "peer did not finish");
+            }
+
+            InputStream buffered = new ByteArrayInputStream(new byte[]{9});
+            try {
+                read.invoke(r, client, buffered, bytes, 1, System.nanoTime() - 1L);
+                throw new AssertionError("buffered data extended an expired startup deadline");
+            } catch (InvocationTargetException e) {
+                check(e.getCause() instanceof SocketTimeoutException, "expired deadline should time out");
+            }
+            check(buffered.available() == 1, "expired startup consumed the next byte");
+
+            // With no startup deadline the ordinary read path still receives
+            // the complete remaining data.
+            client.setSoTimeout(2000);
+            read.invoke(r, client, client.getInputStream(), bytes, 3, null);
+            check(bytes[0] == 2 && bytes[1] == 3 && bytes[2] == 4, "ordinary read lost bytes");
+        }
+    }
+
     public static void main(String[] args) {
         try {
-            fatal(false, false);
-            fatal(true, false);
-            fatal(false, true);
-            stalls();
-            retryAfterHealthyOutput();
+            startupDeadline();
+            if (args.length > 0 && args[0].equals("startup")) {
+                System.out.println("PASS: startup read deadline");
+                return;
+            }
+            SurfaceTexture texture = new SurfaceTexture(false);
+            testSurface = new Surface(texture);
+            try {
+                fatal(false, false);
+                fatal(true, false);
+                fatal(false, true);
+                stalls();
+                retryAfterHealthyOutput();
+            } finally {
+                testSurface.release();
+                texture.release();
+            }
             System.out.println("PASS: input/output stalls, concurrent, fatal, stale, stop and surface teardown");
         } catch (Throwable failure) {
             failure.printStackTrace();
