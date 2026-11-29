@@ -14,8 +14,9 @@ use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
-// Native helper device discovery alone can take five seconds.
-const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+// libevdi can scan /proc while waiting for the DRM master, then retry open.
+// Allow for both waits and the helper's device discovery.
+const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const ENCODER_START_STALL: Duration = Duration::from_secs(3);
 const RAW_PROGRESS_MAX_GAP: Duration = Duration::from_secs(2);
 const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
