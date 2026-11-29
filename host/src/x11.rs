@@ -325,9 +325,19 @@ pub(crate) async fn wait_active(
 ) -> Option<String> {
     let targets = targets_for(names);
     let matches = |o: &Output| o.geometry.is_some() && is_ours(o, &targets);
+    // A connected output with a matching EDID is already registered with
+    // RandR. Its CRTC can appear later; polling the hardware cannot assign it.
+    let current_is_enough = |all: &[Output]| {
+        all.iter().any(|o| {
+            matches(o)
+                || (o.connected && !o.edid.is_empty() && targets.iter().any(|t| {
+                    t.edid == o.edid && is_ours(o, std::slice::from_ref(t))
+                }))
+        })
+    };
     let deadline = tokio::time::Instant::now() + timeout;
     while !updates.pending() {
-        if let Some(o) = outputs(&targets, |all| all.iter().any(matches))
+        if let Some(o) = outputs(&targets, current_is_enough)
             .await
             .and_then(|all| all.into_iter().find(matches))
         {
