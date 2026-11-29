@@ -231,6 +231,12 @@ internal class TabletMediaUpload(
             audio?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 ?.let { playback.setPreferredDevice(it) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                // Start after at most three packets while keeping the full buffer for jitter.
+                val threshold = playback.startThresholdInFrames
+                val startupFrames = 3 * SPEAKER_PACKET_FRAMES
+                if (threshold > startupFrames) playback.setStartThresholdInFrames(startupFrames)
+            }
             playback.play()
             onActive()
             for (packet in frames) {
@@ -425,7 +431,8 @@ internal class TabletMediaUpload(
 
     companion object {
         private const val SPEAKER_RATE = 48_000
-        private const val SPEAKER_PACKET_BYTES = SPEAKER_RATE / 50 * 2 * 2
+        private const val SPEAKER_PACKET_FRAMES = SPEAKER_RATE / 50
+        private const val SPEAKER_PACKET_BYTES = SPEAKER_PACKET_FRAMES * 2 * 2
         private val secureRandom = SecureRandom()
 
         private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
