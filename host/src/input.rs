@@ -1826,7 +1826,6 @@ fn handle_event(
                 warn!("Ignoring implausible resolution {}x{}", width, height);
                 return;
             }
-            let mut new = tx.borrow().clone();
             // Reject nonsense physical sizes rather than baking them into an
             // EDID: a bad DPI makes the desktop come up at a absurd scale.
             let (mm_w, mm_h) = if (50..=1000).contains(&width_mm) && (50..=1000).contains(&height_mm)
@@ -1835,20 +1834,18 @@ fn handle_event(
             } else {
                 (crate::edid::DEFAULT_WIDTH_MM, crate::edid::DEFAULT_HEIGHT_MM)
             };
-            if new.width != width
-                || new.height != height
-                || new.width_mm != mm_w
-                || new.height_mm != mm_h
+            if EncoderSettings::update(tx, |settings| {
+                settings.width = width;
+                settings.height = height;
+                settings.width_mm = mm_w;
+                settings.height_mm = mm_h;
+            })
+            .is_some()
             {
-                new.width = width;
-                new.height = height;
-                new.width_mm = mm_w;
-                new.height_mm = mm_h;
                 info!(
                     "Auto-resolution: switching virtual display to {}x{} ({}x{} mm)",
                     width, height, mm_w, mm_h
                 );
-                let _ = tx.send(new);
             }
         }
         InputEvent::Rendered { seq, decode_us } => {
@@ -1863,32 +1860,35 @@ fn handle_event(
                 warn!("Received config from tablet but live settings are disabled");
                 return;
             };
-            let mut new = tx.borrow().clone();
-            if let Some(b) = bitrate {
+            let bitrate = bitrate.map(|requested| {
                 // Clamped to the same ceiling the config file uses: an
                 // unclamped value here would be persisted and poison every
                 // later run, which is exactly how installs ended up pinned at
                 // 200 Mbps with seconds of queueing delay.
-                new.bitrate = b.clamp(
+                let clamped = requested.clamp(
                     crate::config::MIN_BITRATE_KBPS,
                     crate::config::MAX_BITRATE_KBPS,
                 );
-                if new.bitrate != b {
-                    warn!("Tablet asked for {} kbps — clamped to {}", b, new.bitrate);
+                if clamped != requested {
+                    warn!("Tablet asked for {} kbps — clamped to {}", requested, clamped);
                 }
-            }
-            if let Some(f) = fps {
-                new.fps = f.clamp(crate::config::MIN_FPS, crate::config::MAX_FPS);
-            }
-            if let Some(e) = encoder {
-                new.encoder = e;
-            }
-            if *tx.borrow() != new {
+                clamped
+            });
+            if let Some(updated) = EncoderSettings::update(tx, |settings| {
+                if let Some(bitrate) = bitrate {
+                    settings.bitrate = bitrate;
+                }
+                if let Some(fps) = fps {
+                    settings.fps = fps.clamp(crate::config::MIN_FPS, crate::config::MAX_FPS);
+                }
+                if let Some(encoder) = encoder {
+                    settings.encoder = encoder;
+                }
+            }) {
                 info!(
                     "Tablet pushed settings: encoder={} {}kbps @{}fps",
-                    new.encoder, new.bitrate, new.fps
+                    updated.encoder, updated.bitrate, updated.fps
                 );
-                let _ = tx.send(new);
             }
         }
 
@@ -2016,6 +2016,79 @@ mod tests {
         let without = InputResponse { fps: None, bitrate_kbps: None, ..with };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&without).unwrap()).unwrap();
         assert!(v.get("fps").is_none() && v.get("bitrate_kbps").is_none());
+    }
+
+    #[test]
+    fn overlapping_control_updates_preserve_both_requested_values() {
+        let (settings_tx, mut settings_rx) = watch::channel(EncoderSettings {
+            encoder: "h264_vaapi".into(),
+            fps: 30,
+            bitrate: 10_000,
+            width: 1920,
+            height: 1200,
+            quality: 23,
+            width_mm: 173,
+            height_mm: 108,
+            stream_scale: 1,
+        });
+        let settings = Some(settings_tx);
+        let (mode, _) = watch::channel(false);
+        let latency = crate::latency::LatencyTracker::new();
+        let devices = Arc::new(std::sync::Mutex::new(InjectDevices {
+            touch: None,
+            pen: None,
+            pointer: None,
+            mouse: None,
+            mouse_name: String::new(),
+            mouse_product: 0,
+            mouse_buttons: 0,
+            scroll_rest: (0, 0),
+            rel_rest: (0.0, 0.0),
+            last_pen_pos: (0, 0),
+            pointer_area: None,
+            active_slots: 0,
+            pen_proximity: false,
+            pen_button: false,
+        }));
+
+        let intercepted = Arc::new(AtomicBool::new(false));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let (devices, settings, mode, latency, intercepted) = (
+                    devices.clone(), settings.clone(), mode.clone(), latency.clone(), intercepted.clone()
+                );
+                move || {
+                    // Apply the second partial update while the first handler
+                    // is publishing its change log.
+                    if !intercepted.swap(true, Ordering::SeqCst) {
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                handle_event(
+                                    InputEvent::Config { bitrate: Some(16_000), fps: None, encoder: None },
+                                    &devices, &settings, &mode, &latency,
+                                );
+                            });
+                        });
+                    }
+                    std::io::sink()
+                }
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            handle_event(
+                InputEvent::Config { bitrate: None, fps: Some(60), encoder: None },
+                &devices, &settings, &mode, &latency,
+            );
+        });
+        assert!(intercepted.load(Ordering::SeqCst));
+        let applied = settings_rx.borrow_and_update().clone();
+        assert_eq!((applied.fps, applied.bitrate), (60, 16_000));
+
+        handle_event(
+            InputEvent::Config { bitrate: Some(16_000), fps: Some(60), encoder: None },
+            &devices, &settings, &mode, &latency,
+        );
+        assert!(!settings_rx.has_changed().unwrap(), "unchanged settings woke the encoder");
     }
 
     #[test]

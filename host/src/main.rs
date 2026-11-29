@@ -1410,28 +1410,33 @@ async fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture:
     if !p.has_display() {
         return;
     }
-    let mut s = settings_tx.borrow().clone();
-    let before = (s.width, s.height, s.width_mm, s.height_mm, s.fps, s.bitrate, s.quality, s.stream_scale);
-    s.width = p.width;
-    s.height = p.height;
-    if p.width_mm > 0 && p.height_mm > 0 {
-        s.width_mm = p.width_mm;
-        s.height_mm = p.height_mm;
+    if let Some(updated) = capture::EncoderSettings::update(settings_tx, |settings| {
+        settings.width = p.width;
+        settings.height = p.height;
+        if p.width_mm > 0 && p.height_mm > 0 {
+            settings.width_mm = p.width_mm;
+            settings.height_mm = p.height_mm;
+        }
+        if let Some(fps) = p.fps {
+            settings.fps = fps;
+        }
+        if let Some(bitrate) = p.bitrate {
+            settings.bitrate = bitrate;
+        }
+        if let Some(quality) = p.quality {
+            settings.quality = quality;
+        }
+        if let Some(scale) = p.stream_scale {
+            settings.stream_scale = scale.max(1);
+        }
+    }) {
+        info!(
+            "Known tablet {}{}: {}x{} ({}x{} mm) — building the display for it straight away",
+            serial,
+            if p.label.is_empty() { String::new() } else { format!(" ({})", p.label) },
+            updated.width, updated.height, updated.width_mm, updated.height_mm
+        );
     }
-    if let Some(v) = p.fps { s.fps = v; }
-    if let Some(v) = p.bitrate { s.bitrate = v; }
-    if let Some(v) = p.quality { s.quality = v; }
-    if let Some(v) = p.stream_scale { s.stream_scale = v.max(1); }
-    if before == (s.width, s.height, s.width_mm, s.height_mm, s.fps, s.bitrate, s.quality, s.stream_scale) {
-        return;
-    }
-    info!(
-        "Known tablet {}{}: {}x{} ({}x{} mm) — building the display for it straight away",
-        serial,
-        if p.label.is_empty() { String::new() } else { format!(" ({})", p.label) },
-        s.width, s.height, s.width_mm, s.height_mm
-    );
-    let _ = settings_tx.send(s);
 }
 
 fn valid_android_package(package: &str) -> bool {

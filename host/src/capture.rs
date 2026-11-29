@@ -132,6 +132,27 @@ pub struct EncoderSettings {
     pub stream_scale: u32,
 }
 
+impl EncoderSettings {
+    /// Apply a partial update to the current settings and notify only on change.
+    pub(crate) fn update(
+        sender: &watch::Sender<Self>,
+        apply: impl FnOnce(&mut Self),
+    ) -> Option<Self> {
+        let mut applied = None;
+        sender.send_if_modified(|current| {
+            let mut next = current.clone();
+            apply(&mut next);
+            if *current == next {
+                return false;
+            }
+            *current = next.clone();
+            applied = Some(next);
+            true
+        });
+        applied
+    }
+}
+
 /// Why the helper cannot get an EVDI device, in the words of someone who can
 /// fix it. Returns None when the state looks fine and the failure was
 /// something else.
