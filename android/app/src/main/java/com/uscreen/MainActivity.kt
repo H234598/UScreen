@@ -340,20 +340,21 @@ class MainActivity : ComponentActivity() {
         val fromIntent = intent.getStringExtra("token")
         if (fromIntent != null) prefs.hostToken = fromIntent
         val token = prefs.hostToken ?: return
-        val changed = touchCapture?.token != token
-        touchCapture?.token = token
+        val control = touchCapture
+        val changed = control?.token != token
+        control?.token = token
         videoReceiver?.token = token
         if (changed) stopMedia()
-        // Only rebuild live connections. If we are in the background, onStart
-        // will connect with the new token anyway; reconnecting here as well
-        // would leave a second socket behind.
-        if (restart && changed && touchCapture?.isControlConnected() == true) {
+        // A corrected token can arrive while the old control socket still
+        // awaits its greeting. onStart owns connecting when backgrounded.
+        if (restart && changed && control?.wantsControlConnection() == true) {
+            val controlWasReady = control.isControlConnected()
             Log.i("UScreen", "New session token — reconnecting")
-            touchCapture?.disconnect()
-            touchCapture?.connect()
+            control.disconnect()
+            control.connect()
             if (!penOnlyMode) {
                 videoReceiver?.stop()
-                videoReceiver?.start()
+                if (controlWasReady) videoReceiver?.start()
             }
         }
     }

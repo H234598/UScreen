@@ -45,9 +45,9 @@ class TouchCapture {
     /// socket; without it the host closes the connection unanswered.
     @Volatile var token: String? = null
 
-    /** Only unsent settings; guarded by this instance's monitor. */
+    /** Only unsent changes; guarded by this instance's monitor. */
     private var pendingConfig: JSONObject? = null
-    @Volatile private var pendingMode: JSONObject? = null
+    private var pendingMode: JSONObject? = null
 
     /** Tablet's native landscape resolution, reported to the host on connect
      *  so the virtual display can match it automatically. */
@@ -80,16 +80,14 @@ class TouchCapture {
                     webSocket.cancel()
                     return
                 }
-                isConnected = true
-                Log.i(TAG, "Connected")
-                // Authenticate before anything else. If we have no token yet the
-                // host will drop us and relaunch the app with one, and the
-                // reconnect logic takes it from there.
+                // Pipeline the native resolution so the host can prepare
+                // capture early. Pending user changes wait for its greeting.
                 token?.let { t ->
-                    webSocket.send(JSONObject().apply {
+                    val auth = JSONObject().apply {
                         put("type", "auth")
                         put("token", t)
-                    }.toString())
+                    }
+                    if (!queueOpeningMessage(webSocket, auth)) return
                 } ?: Log.w(TAG, "No session token yet — the host will send one")
                 if (nativeWidth > 0 && nativeHeight > 0) {
                     val res = JSONObject().apply {
@@ -101,14 +99,9 @@ class TouchCapture {
                             put("height_mm", nativeHeightMm)
                         }
                     }
-                    webSocket.send(res.toString())
+                    if (!queueOpeningMessage(webSocket, res)) return
                     Log.i(TAG, "Reported native resolution: ${nativeWidth}x${nativeHeight} " +
                             "(${nativeWidthMm}x${nativeHeightMm} mm)")
-                }
-                sendPendingConfig(webSocket)
-                pendingMode?.let {
-                    webSocket.send(it.toString())
-                    pendingMode = null
                 }
             }
         }
@@ -119,11 +112,20 @@ class TouchCapture {
             // ignored, this channel is otherwise ours to talk on.
             try {
                 val o = JSONObject(text)
-                if (o.optString("status") == "connected") {
-                    synchronized(this@TouchCapture) {
-                        if (wantConnection && this@TouchCapture.webSocket === webSocket) {
-                            setMediaAvailable(o.optBoolean("media"))
+                synchronized(this@TouchCapture) {
+                    if (!wantConnection || this@TouchCapture.webSocket !== webSocket) return
+                    if (o.optString("status") == "connected") {
+                        if (!isConnected) {
+                            sendPendingConfig(webSocket)
+                            if (this@TouchCapture.webSocket !== webSocket) return
+                            sendPendingMode(webSocket)
+                            if (this@TouchCapture.webSocket !== webSocket) return
+                            isConnected = true
+                            Log.i(TAG, "Connected")
                         }
+                        setMediaAvailable(o.optBoolean("media"))
+                    } else if (!isConnected) {
+                        return
                     }
                 }
                 if (o.has("codec")) {
@@ -233,6 +235,14 @@ class TouchCapture {
         isConnected = false
         setMediaAvailable(false)
         if (wantConnection) scheduleReconnect()
+    }
+
+    private fun queueOpeningMessage(socket: WebSocket, message: JSONObject): Boolean {
+        if (!socket.send(message.toString())) {
+            connectionLost(socket)
+            socket.cancel()
+        }
+        return webSocket === socket
     }
 
     private fun setMediaAvailable(available: Boolean) {
@@ -606,7 +616,7 @@ class TouchCapture {
     @Synchronized
     private fun sendPendingConfig(socket: WebSocket) {
         val msg = pendingConfig ?: return
-        if (socket.send(msg.toString())) {
+        if (socket.send(msg.toString()) && webSocket === socket && pendingConfig === msg) {
             pendingConfig = null
             Log.i(TAG, "Sent config: $msg")
         }
@@ -635,19 +645,23 @@ class TouchCapture {
      * graphics tablet. The host applies it and answers with its new mode, so
      * the UI follows [onModeKnown] rather than assuming this succeeded.
      */
+    @Synchronized
     fun sendMode(penOnly: Boolean) {
-        val msg = JSONObject().apply {
+        pendingMode = JSONObject().apply {
             put("type", "mode")
             put("pen_only", penOnly)
         }
         if (isConnected) {
-            webSocket?.send(msg.toString())
+            webSocket?.let { sendPendingMode(it) }
+        }
+    }
+
+    private fun sendPendingMode(socket: WebSocket) {
+        val msg = pendingMode ?: return
+        if (socket.send(msg.toString()) && webSocket === socket && pendingMode === msg) {
+            pendingMode = null
+            val penOnly = msg.getBoolean("pen_only")
             Log.i(TAG, "Requested mode: ${if (penOnly) "pen-only" else "display"}")
-        } else {
-            // Held rather than replayed forever: the host is the source of
-            // truth for the mode, and re-asserting a stale choice on every
-            // reconnect would fight whatever it was set to in the meantime.
-            pendingMode = msg
         }
     }
 
@@ -749,6 +763,8 @@ class TouchCapture {
         event.getToolType(index) == TOOL_TYPE_PALM
 
     fun isControlConnected(): Boolean = isConnected
+
+    fun wantsControlConnection(): Boolean = wantConnection
 
     @Synchronized
     fun disconnect() {

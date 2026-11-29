@@ -25,6 +25,9 @@ public final class PendingConfigCheck {
         final List<JSONObject> configs = new CopyOnWriteArrayList<>();
         final List<String> types = new CopyOnWriteArrayList<>();
         boolean acceptConfig = true;
+        boolean acceptAuth = true;
+        boolean acceptMode = true;
+        boolean cancelled;
         int rejectedBitrate = -1;
         volatile Runnable beforeConfigSend;
         volatile Runnable beforeAuthSend;
@@ -34,8 +37,9 @@ public final class PendingConfigCheck {
         @Override public boolean send(String text) {
             try {
                 JSONObject message = new JSONObject(text);
-                if ("auth".equals(message.optString("type")) && beforeAuthSend != null) {
-                    beforeAuthSend.run();
+                if ("auth".equals(message.optString("type"))) {
+                    if (beforeAuthSend != null) beforeAuthSend.run();
+                    if (!acceptAuth) return false;
                 }
                 if ("config".equals(message.optString("type"))) {
                     Runnable hook = beforeConfigSend;
@@ -44,13 +48,14 @@ public final class PendingConfigCheck {
                     if (!acceptConfig || message.getInt("bitrate") == rejectedBitrate) return false;
                     configs.add(message);
                 }
+                if ("mode".equals(message.optString("type")) && !acceptMode) return false;
                 types.add(message.optString("type"));
                 return true;
             } catch (Exception e) { throw new AssertionError(e); }
         }
         @Override public boolean send(ByteString bytes) { throw new AssertionError("Unexpected binary message"); }
         @Override public boolean close(int code, String reason) { return true; }
-        @Override public void cancel() {}
+        @Override public void cancel() { cancelled = true; }
     }
 
     private static Field field(String name) throws Exception {
@@ -70,10 +75,19 @@ public final class PendingConfigCheck {
     }
 
     private static void open(TouchCapture capture, Socket socket) throws Exception {
+        transportOpened(capture, socket);
+        greet(capture, socket);
+    }
+
+    private static void transportOpened(TouchCapture capture, Socket socket) throws Exception {
         field("wantConnection").setBoolean(capture, true);
         field("webSocket").set(capture, socket);
         capture.setToken("test-token");
         listener(capture).onOpen(socket, RESPONSE);
+    }
+
+    private static void greet(TouchCapture capture, Socket socket) throws Exception {
+        listener(capture).onMessage(socket, "{\"status\":\"connected\"}");
     }
 
     private static void check(boolean condition, String message) {
@@ -219,7 +233,7 @@ public final class PendingConfigCheck {
             } catch (Exception e) { throw new AssertionError(e); }
         };
         try {
-            open(capture, socket);
+            transportOpened(capture, socket);
             check(!capture.isControlConnected(), "onOpen revived a failed control connection");
         } finally { capture.disconnect(); }
         Socket retry = open(capture);
@@ -229,8 +243,76 @@ public final class PendingConfigCheck {
         capture.disconnect();
     }
 
+    private static void hostRejectionMustNotConsumePendingChanges() throws Exception {
+        TouchCapture capture = new TouchCapture();
+        capture.setNativeResolution(1920, 1200, 0, 0);
+        capture.sendConfig(30000, 30);
+        capture.sendMode(true);
+        Socket rejected = new Socket();
+        try {
+            transportOpened(capture, rejected);
+            check(rejected.configs.isEmpty() && !rejected.types.contains("mode"),
+                    "queued authentication consumed pending changes before the host accepted it");
+            check(!capture.isControlConnected(), "unconfirmed transport was marked ready");
+            check(rejected.types.toString().equals("[auth, resolution]"),
+                    "native resolution must remain pipelined with authentication");
+            listener(capture).onClosed(rejected, 1000, "synthetic rejected token");
+        } finally {
+            capture.disconnect();
+        }
+
+        Socket retry = new Socket();
+        try {
+            transportOpened(capture, retry);
+            capture.sendConfig(25000, 60);
+            greet(capture, rejected);
+            check(retry.configs.isEmpty() && !capture.isControlConnected(),
+                    "a stale greeting readied the replacement connection");
+            greet(capture, retry);
+            greet(capture, retry);
+            check(capture.isControlConnected(), "current host greeting did not ready the connection");
+            check(retry.configs.size() == 1 && retry.configs.get(0).getInt("bitrate") == 25000,
+                    "the latest pending change did not survive authentication");
+            check(retry.types.toString().equals("[auth, resolution, config, mode]"),
+                    "the host greeting must release pending changes once");
+        } finally {
+            capture.disconnect();
+        }
+    }
+
+    private static void rejectedSendsMustRemainPending() throws Exception {
+        TouchCapture capture = new TouchCapture();
+        capture.sendConfig(30000, 30);
+        Socket rejected = new Socket();
+        rejected.acceptAuth = false;
+        try {
+            transportOpened(capture, rejected);
+            check(rejected.cancelled && rejected.configs.isEmpty() && !capture.isControlConnected(),
+                    "rejected auth send must cancel only its socket");
+        } finally {
+            capture.disconnect();
+        }
+        Socket active = open(capture);
+        try {
+            check(active.configs.size() == 1, "rejected auth send consumed pending config");
+            active.acceptMode = false;
+            capture.sendMode(true);
+        } finally {
+            capture.disconnect();
+        }
+        Socket retry = open(capture);
+        try {
+            check(retry.configs.isEmpty() && retry.types.toString().equals("[auth, mode]"),
+                    "an unsent mode must survive without replaying delivered config");
+        } finally {
+            capture.disconnect();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         try {
+            hostRejectionMustNotConsumePendingChanges();
+            rejectedSendsMustRemainPending();
             failedAuthenticationMustRemainDisconnected();
             sentConfigMustNotOverrideNewHostSettings();
             offlineChangeMustBeSentOnlyOnce();
