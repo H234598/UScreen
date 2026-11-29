@@ -96,7 +96,12 @@ pub fn active() -> bool {
 }
 
 async fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
-    let out = tokio::process::Command::new(program).args(args).output().await.ok()?;
+    let out = tokio::process::Command::new(program)
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -203,21 +208,28 @@ fn parse_outputs(text: &str) -> Vec<Output> {
     outs
 }
 
-async fn outputs(targets: &[Target], ready: impl Fn(&[Output]) -> bool) -> Option<Vec<Output>> {
-    if let Some((true, text)) = run("xrandr", &["--current", "--prop"]).await {
-        let all = parse_outputs(&text);
-        // A matching name without its expected EDID can be a different
-        // connector. Ask RandR to probe before relying on that snapshot.
-        let ambiguous = all.iter().any(|o| {
-            (o.connected || o.geometry.is_some()) && o.edid.is_empty()
-                && targets.iter().any(|t| !t.edid.is_empty() && is_ours(o, std::slice::from_ref(t)))
-        });
-        if !ambiguous && ready(&all) {
-            return Some(all);
-        }
-    }
+async fn current_outputs(targets: &[Target], ready: impl Fn(&[Output]) -> bool) -> Option<Vec<Output>> {
+    let (true, text) = run("xrandr", &["--current", "--prop"]).await? else { return None };
+    let all = parse_outputs(&text);
+    // A matching name without its expected EDID can be a different
+    // connector. Ask RandR to probe before relying on that snapshot.
+    let ambiguous = all.iter().any(|o| {
+        (o.connected || o.geometry.is_some()) && o.edid.is_empty()
+            && targets.iter().any(|t| !t.edid.is_empty() && is_ours(o, std::slice::from_ref(t)))
+    });
+    (!ambiguous && ready(&all)).then_some(all)
+}
+
+async fn probe_outputs() -> Option<Vec<Output>> {
     let (ok, text) = run("xrandr", &["--prop"]).await?;
     ok.then(|| parse_outputs(&text))
+}
+
+async fn outputs(targets: &[Target], ready: impl Fn(&[Output]) -> bool) -> Option<Vec<Output>> {
+    match current_outputs(targets, ready).await {
+        Some(all) => Some(all),
+        None => probe_outputs().await,
+    }
 }
 
 /// Restore a saved Cinnamon position or enable the output on the requested side.
@@ -337,10 +349,20 @@ pub(crate) async fn wait_active(
     };
     let deadline = tokio::time::Instant::now() + timeout;
     while !updates.pending() {
-        if let Some(o) = outputs(&targets, current_is_enough)
-            .await
-            .and_then(|all| all.into_iter().find(matches))
-        {
+        // A snapshot started during a layout change can still be stale when
+        // the change finishes. Retry it before deciding to poll the hardware.
+        let layout_was_idle = LAYOUT_CHANGE.try_lock().is_ok();
+        let all = match current_outputs(&targets, current_is_enough).await {
+            Some(all) => Some(all),
+            None if layout_was_idle => match LAYOUT_CHANGE.try_lock() {
+                // A hardware poll covers the whole screen. Let other
+                // mappers retry the current state while this poll runs.
+                Ok(_change) => tokio::time::timeout_at(deadline, probe_outputs()).await.ok().flatten(),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if let Some(o) = all.and_then(|all| all.into_iter().find(matches)) {
             return Some(o.name);
         }
         if tokio::time::Instant::now() >= deadline || !updates.retry().await {
