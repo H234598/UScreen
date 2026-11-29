@@ -1163,6 +1163,11 @@ async fn map_devices_on_x11(
     card: Option<u32>,
     updates: &MappingUpdates,
 ) -> Option<String> {
+    // The card watch wakes the mapper when capture connects. Probing before
+    // then can map input to a different tablet and repeatedly rescan RandR.
+    if !pen_only && card.is_none() {
+        return None;
+    }
     let connectors = crate::vdisplay::evdi_connectors();
     let output = if pen_only {
         let all: Vec<String> = connectors.into_iter().map(|c| c.name).collect();
