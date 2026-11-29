@@ -344,7 +344,9 @@ class VideoReceiver {
         // surfaceDestroyed() must have exclusive access before it returns.
         if (!codecAlive || mediaCodec !== codec || pendingSurface.value == null) return false
         timings.releasing(seq, System.nanoTime())
-        codec.releaseOutputBuffer(index, true)
+        // The media PTS identifies the frame. Use an explicit timestamp outside
+        // SurfaceView's scheduling window so the surface presents it promptly.
+        codec.releaseOutputBuffer(index, 0L)
         softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
         if (++outputsSinceStall >= STABLE_OUTPUT_FRAMES) outputStalls = 0
