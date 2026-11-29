@@ -140,6 +140,15 @@ pub struct EncoderSettings {
 }
 
 impl EncoderSettings {
+    fn changes_capture_mode(&self, config: &CaptureConfig) -> bool {
+        self.fps != config.fps
+            || self.width != config.width
+            || self.height != config.height
+            || self.width_mm != config.width_mm
+            || self.height_mm != config.height_mm
+            || self.stream_scale != config.stream_scale
+    }
+
     /// Apply a partial update to the current settings and notify only on change.
     pub(crate) fn update(
         sender: &watch::Sender<Self>,
@@ -659,6 +668,7 @@ impl CaptureManager {
         &mut self,
         shutdown: &mut watch::Receiver<bool>,
         display: &mut watch::Receiver<bool>,
+        mut settings: watch::Receiver<EncoderSettings>,
     ) -> Result<()> {
         let fifo = fifo_path_for(self.config.instance);
         Self::ensure_fifo(&fifo)?;
@@ -764,6 +774,7 @@ impl CaptureManager {
             biased;
             _ = shutdown.wait_for(|stop| *stop) => Ok(None),
             _ = display.wait_for(|active| !*active) => Ok(None),
+            Ok(_) = settings.wait_for(|s| s.changes_capture_mode(&self.config)) => Ok(None),
             result = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, wait_for_card) => {
                 result.with_context(|| format!(
                     "evdi-helper did not report a connected card within {}s",
@@ -1144,13 +1155,8 @@ impl CaptureManager {
                 let s = settings_rx.borrow_and_update().clone();
                 // The physical size is baked into the EDID alongside the mode,
                 // so a change there needs a fresh helper too.
-                let needs_helper_restart = (s.fps != self.config.fps
-                    || s.width != self.config.width
-                    || s.height != self.config.height
-                    || s.width_mm != self.config.width_mm
-                    || s.height_mm != self.config.height_mm
-                    || s.stream_scale != self.config.stream_scale)
-                    && self.helper_child.is_some();
+                let needs_helper_restart = self.helper_child.is_some()
+                    && s.changes_capture_mode(&self.config);
                 if needs_helper_restart {
                     // fps is baked into the helper's pacing, and the
                     // resolution into the EDID — restart with a fresh EDID
@@ -1218,7 +1224,10 @@ impl CaptureManager {
                 // A simultaneous settings change can replace the helper even
                 // during recovery. The new display still needs to be enabled.
                 recovering = false;
-                if let Err(e) = self.start_helper(&mut shutdown_rx, &mut display_rx).await {
+                if let Err(e) = self
+                    .start_helper(&mut shutdown_rx, &mut display_rx, settings_rx.clone())
+                    .await
+                {
                     error!("Failed to start helper: {}. Retrying in {}ms...", e, backoff_ms);
                     // Say why, once, instead of repeating an opaque line
                     // forever. Retrying is right for a transient failure and
@@ -1234,7 +1243,9 @@ impl CaptureManager {
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
-                if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() || !*display_rx.borrow() {
+                if self.helper_child.is_none() || *shutdown_rx.borrow()
+                    || shutdown_rx.has_changed().is_err() || !*display_rx.borrow()
+                {
                     continue 'pipeline;
                 }
                 explained_evdi = false;
@@ -1262,9 +1273,11 @@ impl CaptureManager {
             // just add three seconds and a warning to every daemon start.
             if *display_rx.borrow() && self.stream_rx.borrow().is_none() {
                 let mut wait_rx = self.stream_rx.clone();
+                let mut mode_settings = settings_rx.clone();
                 let wait = tokio::select! {
                     _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
                     _ = display_rx.wait_for(|active| !*active) => continue 'pipeline,
+                    Ok(_) = mode_settings.wait_for(|s| s.changes_capture_mode(&self.config)) => continue 'pipeline,
                     result = tokio::time::timeout(Duration::from_secs(3), wait_rx.wait_for(Option::is_some)) => result,
                 };
                 if wait.is_err() {
@@ -1282,6 +1295,12 @@ impl CaptureManager {
 
             // Start encoder if not running
             if self.encoder_child.is_none() {
+                // The app can report its settings while the helper starts.
+                // Apply them before spawning an encoder or replacing a mode.
+                if settings_rx.has_changed().unwrap_or(false) {
+                    recovering_encoder = true;
+                    continue 'pipeline;
+                }
                 if let Err(e) = self.start_encoder().await {
                     error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
                     if let Some(mut h) = self.helper_child.take() {
