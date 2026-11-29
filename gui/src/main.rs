@@ -11,6 +11,8 @@ use std::time::Duration;
 mod tablet_limit;
 #[path = "../../shared/config_store.rs"]
 mod config_store;
+#[path = "../../shared/daemon_process.rs"]
+mod daemon_process;
 use tablet_limit::TabletLimit;
 
 /// Mirror of the daemon's config file (~/.config/uscreen/config.toml).
@@ -238,7 +240,7 @@ fn poll_status() -> Status {
 
     if let Ok(pid_str) = std::fs::read_to_string(pid_path()) {
         if let Ok(pid) = pid_str.trim().parse::<u32>() {
-            if PathBuf::from(format!("/proc/{}", pid)).exists() {
+            if daemon_process::uscreen_proc(pid).is_some() {
                 s.daemon_running = true;
                 s.daemon_pid = pid;
             }
@@ -317,11 +319,57 @@ fn start_daemon() -> Result<(), String> {
 
 fn stop_daemon() -> Result<(), String> {
     let bin = find_uscreen_bin().ok_or("uscreen binary not found")?;
-    Command::new(bin)
+    let out = Command::new(bin)
         .arg("stop")
         .output()
         .map_err(|e| format!("Failed to stop daemon: {}", e))?;
-    Ok(())
+    if out.status.success() {
+        Ok(())
+    } else {
+        let reason = String::from_utf8_lossy(&out.stderr);
+        Err(if reason.trim().is_empty() {
+            format!("Failed to stop daemon: {}", out.status)
+        } else {
+            reason.trim().into()
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DaemonAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl DaemonAction {
+    fn run(self) -> Result<(), String> {
+        let verb = match self {
+            Self::Start => return start_daemon(),
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        };
+        let managed = Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "uscreen.service"])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if managed {
+            let out = Command::new("systemctl")
+                .args(["--user", verb, "uscreen.service"])
+                .output()
+                .map_err(|e| format!("systemctl {verb} failed: {e}"))?;
+            return if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!("systemctl {verb} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+            };
+        }
+        stop_daemon()?;
+        if matches!(self, Self::Restart) {
+            start_daemon()?;
+        }
+        Ok(())
+    }
 }
 
 fn check_encoder(encoder: &str, vaapi_device: &str) -> Result<(), String> {
@@ -349,12 +397,14 @@ struct EncoderCheck {
 }
 
 struct App {
+    ctx: egui::Context,
     cfg: FileConfig,
     saved_cfg: FileConfig,
     status: Arc<Mutex<Status>>,
     message: String,
     encoder_check: Option<EncoderCheck>,
     encoder_error: Option<String>,
+    daemon_action: Option<(DaemonAction, mpsc::Receiver<Result<(), String>>)>,
     /// Newer release, if the check made when the window opened found one.
     update: Arc<Mutex<Option<String>>>,
 }
@@ -400,7 +450,7 @@ fn check_for_update() -> Option<String> {
 }
 
 impl App {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let cfg = FileConfig::load();
         let status = Arc::new(Mutex::new(Status::default()));
 
@@ -425,18 +475,20 @@ impl App {
         });
 
         Self {
+            ctx: cc.egui_ctx.clone(),
             saved_cfg: cfg.clone(),
             cfg,
             status,
             message: String::new(),
             encoder_check: None,
             encoder_error: None,
+            daemon_action: None,
             update,
         }
     }
 
     fn apply(&mut self, restart: bool) {
-        if self.encoder_check.is_some() {
+        if self.encoder_check.is_some() || self.daemon_action.is_some() {
             return;
         }
         let file_contents = std::fs::read(config_path()).map_err(|e| e.kind());
@@ -458,8 +510,10 @@ impl App {
         let encoder = applied.encoder.clone();
         let vaapi_device = applied.vaapi_device.clone();
         let (tx, result) = mpsc::channel();
+        let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(check_encoder(&encoder, &vaapi_device));
+            ctx.request_repaint();
         });
         self.encoder_check = Some(EncoderCheck {
             cfg: self.cfg.clone(),
@@ -484,6 +538,7 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => Err("Encoder check stopped without a result".into()),
         };
         let check = self.encoder_check.take().unwrap();
+        self.ctx.request_repaint();
         if check.stale {
             self.message = "Settings changed during the encoder check. Apply again.".into();
             return;
@@ -515,16 +570,44 @@ impl App {
                 self.saved_cfg = self.cfg.clone();
                 self.message = "Settings saved".into();
                 if check.restart {
-                    let _ = stop_daemon();
-                    std::thread::sleep(Duration::from_millis(500));
-                    match start_daemon() {
-                        Ok(_) => self.message = "Settings saved — daemon restarted".into(),
-                        Err(e) => self.message = e,
-                    }
+                    self.begin_daemon_action(DaemonAction::Restart);
                 }
             }
             Err(e) => self.message = format!("Save failed: {}", e),
         }
+    }
+
+    fn begin_daemon_action(&mut self, action: DaemonAction) {
+        let (tx, result) = mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(action.run());
+            ctx.request_repaint();
+        });
+        self.daemon_action = Some((action, result));
+        self.message = match action {
+            DaemonAction::Start => "Starting daemon…",
+            DaemonAction::Stop => "Stopping daemon…",
+            DaemonAction::Restart => "Settings saved — restarting daemon…",
+        }.into();
+    }
+
+    fn poll_daemon_action(&mut self) {
+        let Some((action, result)) = self.daemon_action.as_ref() else { return };
+        self.message = match result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => "Daemon action stopped without a result".into(),
+            Ok(Err(error)) if matches!(action, DaemonAction::Restart) => {
+                format!("Settings saved — restart failed: {error}")
+            }
+            Ok(Err(error)) => error,
+            Ok(Ok(())) => match action {
+                DaemonAction::Start => "Daemon start requested",
+                DaemonAction::Stop => "Daemon stopped",
+                DaemonAction::Restart => "Settings saved — daemon start requested",
+            }.into(),
+        };
+        self.daemon_action = None;
     }
 }
 
@@ -554,6 +637,8 @@ fn status_dot(ui: &mut egui::Ui, on: bool, label: &str, detail: &str) {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_secs(1));
+        self.poll_daemon_action();
+        let busy = self.encoder_check.is_some() || self.daemon_action.is_some();
         let status = self.status.lock().map(|s| s.clone()).unwrap_or_default();
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -674,26 +759,20 @@ impl eframe::App for App {
 
             // ----- Start / Stop -----
             ui.horizontal(|ui| {
-                if self.encoder_check.is_some() { ui.disable(); }
+                if busy { ui.disable(); }
                 let big = egui::vec2(ui.available_width(), 34.0);
                 if status.daemon_running {
                     if ui
                         .add_sized(big, egui::Button::new(egui::RichText::new("Stop").size(16.0)))
                         .clicked()
                     {
-                        match stop_daemon() {
-                            Ok(_) => self.message = "Daemon stopped".into(),
-                            Err(e) => self.message = e,
-                        }
+                        self.begin_daemon_action(DaemonAction::Stop);
                     }
                 } else if ui
                     .add_sized(big, egui::Button::new(egui::RichText::new("Start").size(16.0)))
                     .clicked()
                 {
-                    match start_daemon() {
-                        Ok(_) => self.message = "Daemon starting…".into(),
-                        Err(e) => self.message = e,
-                    }
+                    self.begin_daemon_action(DaemonAction::Start);
                 }
             });
 
@@ -998,7 +1077,7 @@ impl eframe::App for App {
                         );
                         let mut auto = status.autostart;
                         if ui
-                            .add_enabled(self.encoder_check.is_none(),
+                            .add_enabled(!busy && self.daemon_action.is_none(),
                                 egui::Checkbox::new(&mut auto, "Start UScreen with the desktop"))
                             .changed()
                         {
@@ -1027,7 +1106,7 @@ impl eframe::App for App {
                     "Save"
                 };
                 if ui
-                    .add_enabled(dirty && self.encoder_check.is_none(), egui::Button::new(label))
+                    .add_enabled(dirty && !busy && self.daemon_action.is_none(), egui::Button::new(label))
                     .clicked()
                 {
                     self.apply(status.daemon_running);
@@ -1137,12 +1216,14 @@ mod tests {
         let saved = FileConfig { encoder: "libx264".into(), ..FileConfig::default() };
         saved.save().unwrap();
         App {
+            ctx: egui::Context::default(),
             cfg: FileConfig { encoder: encoder.into(), ..saved.clone() },
             saved_cfg: saved,
             status: Arc::new(Mutex::new(Status::default())),
             message: String::new(),
             encoder_check: None,
             encoder_error: None,
+            daemon_action: None,
             update: Arc::new(Mutex::new(None)),
         }
     }
@@ -1152,6 +1233,15 @@ mod tests {
         while app.encoder_check.is_some() {
             app.poll_encoder_check();
             assert!(std::time::Instant::now() < deadline, "Encoder check did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for_daemon_action(app: &mut App) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.daemon_action.is_some() {
+            app.poll_daemon_action();
+            assert!(std::time::Instant::now() < deadline, "Daemon action did not finish");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1180,12 +1270,14 @@ mod tests {
         saved.save().unwrap();
         let original = std::fs::read(config_path()).unwrap();
         let mut app = App {
+            ctx: egui::Context::default(),
             cfg: FileConfig { encoder: "h264_nvenc".into(), ..saved.clone() },
             saved_cfg: saved.clone(),
             status: Arc::new(Mutex::new(Status::default())),
             message: String::new(),
             encoder_check: None,
             encoder_error: None,
+            daemon_action: None,
             update: Arc::new(Mutex::new(None)),
         };
         app.apply(false);
@@ -1217,6 +1309,47 @@ mod tests {
         assert_eq!(FileConfig::load().encoder, "h264_nvenc");
         assert_eq!(app.saved_cfg, app.cfg);
         assert!(app.encoder_error.is_none());
+    }
+
+    #[test]
+    fn failed_stop_prevents_restart() {
+        if !isolated("failed_stop_prevents_restart", r#"#!/bin/sh
+case "$1" in
+    stop) echo 'Daemon did not exit' >&2; exit 1 ;;
+    start) echo start > "$HOME/daemon-actions" ;;
+esac
+"#) { return; }
+        let mut app = app_with_encoder("h264_nvenc");
+        app.apply(true);
+        wait_for_check(&mut app);
+        wait_for_daemon_action(&mut app);
+        assert_eq!(FileConfig::load().encoder, "h264_nvenc");
+        assert!(app.message.contains("Daemon did not exit"), "{}", app.message);
+        assert!(!PathBuf::from(home()).join("daemon-actions").exists());
+    }
+
+    #[test]
+    fn managed_restart_stays_with_systemd() {
+        if !isolated("managed_restart_stays_with_systemd", "#!/bin/sh\nexit 1\n") {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(home());
+        let systemctl = root.join("systemctl");
+        std::fs::write(&systemctl, r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/daemon-actions"
+case "$2" in
+    is-active | restart) exit 0 ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut app = app_with_encoder("libx264");
+        app.begin_daemon_action(DaemonAction::Restart);
+        wait_for_daemon_action(&mut app);
+        assert_eq!(app.message, "Settings saved — daemon start requested");
+        assert_eq!(std::fs::read_to_string(root.join("daemon-actions")).unwrap(),
+            "--user is-active --quiet uscreen.service\n--user restart uscreen.service\n");
     }
 
     #[test]

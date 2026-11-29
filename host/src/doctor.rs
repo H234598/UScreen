@@ -204,17 +204,13 @@ async fn check_tools(r: &mut Report, cfg: &FileConfig) {
 /// The check that matters most: more than one helper or encoder means several
 /// processes are writing/reading the same FIFO and every frame is corrupt.
 async fn check_processes(r: &mut Report) {
-    let daemons = pids_exact("uscreen").await;
+    let daemons = crate::other_daemons();
     let helpers = pids_exact("evdi_helper").await;
     let encoders = pids_full(&format!("ffmpeg.*{}", fifo_path())).await;
 
-    // The PID file is the daemon's single slot; anything running beside it is
-    // untracked and `uscreen stop` will never reach it.
+    // The PID file records one daemon. Report any others as untracked.
     let pid_file = crate::get_pid_path();
-    let tracked: Option<u32> = std::fs::read_to_string(&pid_file)
-        .ok()
-        .and_then(|t| t.trim().parse().ok())
-        .filter(|pid| Path::new(&format!("/proc/{}", pid)).exists());
+    let tracked = crate::read_daemon_pid(&pid_file).filter(|pid| daemons.contains(pid));
 
     match tracked {
         Some(pid) => r.line(Level::Ok, "daemon", &format!("running, PID {}", pid)),
@@ -225,14 +221,10 @@ async fn check_processes(r: &mut Report) {
         None => r.line(Level::Ok, "daemon", "not running"),
     }
 
-    // `pgrep -x uscreen` also matches this very process — excluding it is not
-    // cosmetic: reporting ourselves as an orphan would send the user off to
-    // `pkill -x uscreen` chasing a process that never existed.
-    let self_pid = std::process::id();
     let untracked: Vec<u32> = daemons
         .iter()
         .copied()
-        .filter(|p| *p != self_pid && Some(*p) != tracked)
+        .filter(|p| Some(*p) != tracked)
         .collect();
     if !untracked.is_empty() {
         r.line(
@@ -240,7 +232,7 @@ async fn check_processes(r: &mut Report) {
             "orphaned uscreen daemons",
             &format!("{:?}", untracked),
         );
-        r.hint("these fight over the same FIFO and ports — kill them: pkill -x uscreen");
+        r.hint("these can contend for the same FIFO and ports — run uscreen stop, then recheck");
     }
 
     // Several helpers are fine with several tablets — each writes its own

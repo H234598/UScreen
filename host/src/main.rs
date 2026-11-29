@@ -5,6 +5,8 @@ mod config;
 #[path = "../../shared/config_store.rs"]
 mod config_store;
 mod cosmic;
+#[path = "../../shared/daemon_process.rs"]
+mod daemon_process;
 mod doctor;
 mod edid;
 #[cfg(feature = "inproc-encoder")]
@@ -24,9 +26,11 @@ mod update;
 mod vdisplay;
 mod x11;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use tokio::signal;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
@@ -166,21 +170,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         let _ = std::fs::create_dir_all(parent);
     }
 
-    // Refuse to start a second daemon on top of a live one: the PID file is
-    // a single slot, so `uscreen stop` only ever kills the most recently
-    // started process — any earlier instance still running would become
-    // permanently untracked, and both would keep writing/reading the same
-    // EVDI FIFO, corrupting frames and starving the encoder.
-    if let Ok(existing) = std::fs::read_to_string(&pid_path) {
-        if let Ok(existing_pid) = existing.trim().parse::<i32>() {
-            let alive = std::path::Path::new(&format!("/proc/{}", existing_pid)).exists();
-            if alive {
-                anyhow::bail!(
-                    "uscreen daemon already running (PID: {}). Run `uscreen stop` first.",
-                    existing_pid
-                );
-            }
-        }
+    if let Some(pid) = read_daemon_pid(&pid_path).filter(|pid| is_daemon(*pid)) {
+        anyhow::bail!("uscreen daemon already running (PID: {pid}). Run `uscreen stop` first.");
     }
 
     // A daemon that lost its PID file (see remove_pid_file_if_ours) is still
@@ -635,44 +626,46 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-/// PIDs of every other `uscreen start` process of this user, found by
-/// process name plus argument rather than by grepping full command lines -
-/// `pgrep -f 'uscreen start'` also matched the shells running it, which is
-/// how `uscreen stop` used to kill the terminal it was typed into.
 fn other_daemons() -> Vec<u32> {
-    use std::os::unix::fs::MetadataExt;
-    let me = std::process::id();
-    let uid = unsafe { libc::getuid() };
-    let mut out = Vec::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else { return out };
-    for e in dir.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
-        if pid == me { continue; }
-        let base = e.path();
-        let Ok(comm) = std::fs::read_to_string(base.join("comm")) else { continue };
-        if comm.trim() != "uscreen" { continue; }
-        let Ok(cmd) = std::fs::read(base.join("cmdline")) else { continue };
-        // A daemon is `uscreen start` — or plain `uscreen`, since no
-        // subcommand means start. Only the other subcommands are not daemons.
-        let args: Vec<&[u8]> = cmd.split(|b| *b == 0).skip(1).collect();
-        let other_subcommand = args.iter().any(|a| {
-            matches!(*a, b"stop" | b"status" | b"list-displays" | b"doctor" | b"wifi" | b"check-encoder" | b"--help" | b"-h" | b"--version" | b"-V")
-        });
-        if other_subcommand { continue; }
-        // Same user only: another account's daemon is not ours to touch.
-        if std::fs::metadata(&base).map(|m| m.uid()).unwrap_or(u32::MAX) != uid { continue; }
-        out.push(pid);
-    }
-    out
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries.flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+        .filter(|pid| is_daemon(*pid))
+        .collect()
 }
 
-fn remove_pid_file_if_ours(pid_path: &std::path::Path, pid: u32) {
-    let ours = std::fs::read_to_string(pid_path)
-        .ok()
-        .and_then(|t| t.trim().parse::<u32>().ok())
-        .map(|p| p == pid)
-        .unwrap_or(false);
-    if ours {
+fn is_daemon(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return false;
+    }
+    let Some(base) = daemon_process::uscreen_proc(pid) else { return false };
+    let Ok(cmdline) = std::fs::read(base.join("cmdline")) else { return false };
+    // Procfs appends a NUL after the final argument. Interior empty arguments
+    // still count, for example an explicit empty option value.
+    let Some(args) = cmdline.strip_suffix(b"\0") else { return false };
+    let args = args.split(|byte| *byte == 0).map(std::ffi::OsStr::from_bytes);
+    matches!(Cli::try_parse_from(args), Ok(Cli { command: None | Some(Commands::Start { .. }), .. }))
+}
+
+fn read_daemon_pid(pid_path: &Path) -> Option<u32> {
+    std::fs::read_to_string(pid_path).ok()?.trim().parse().ok()
+}
+
+fn same_daemon_home(pid: u32) -> bool {
+    let Ok(env) = std::fs::read(format!("/proc/{pid}/environ")) else { return false };
+    let home = env.split(|byte| *byte == 0).find_map(|entry| entry.strip_prefix(b"HOME="));
+    home == std::env::var_os("HOME").as_deref().map(OsStrExt::as_bytes)
+}
+
+fn daemon_pids() -> Vec<u32> {
+    if let Some(pid) = read_daemon_pid(&get_pid_path()).filter(|pid| is_daemon(*pid) && same_daemon_home(*pid)) {
+        return vec![pid];
+    }
+    other_daemons().into_iter().filter(|pid| same_daemon_home(*pid)).collect()
+}
+
+fn remove_pid_file_if_ours(pid_path: &Path, pid: u32) {
+    if read_daemon_pid(pid_path) == Some(pid) {
         let _ = std::fs::remove_file(pid_path);
     }
 }
@@ -1913,72 +1906,62 @@ async fn setup_adb_forwarding(serial: &str, video_port: u16, input_port: u16) ->
 }
 
 async fn stop_daemon() -> Result<()> {
-    let pid_path = get_pid_path();
+    use std::io::Error;
+    use tokio::io::{unix::AsyncFd, Interest};
 
-    if pid_path.exists() {
-        let pid_str = std::fs::read_to_string(&pid_path)?;
-        let pid: u32 = pid_str.trim().parse()?;
-        info!("Stopping uscreen daemon (PID: {})", pid);
-
-        let result = tokio::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .output()
-            .await?;
-
-        if result.status.success() {
-            let _ = std::fs::remove_file(&pid_path);
-            info!("uscreen daemon stopped");
-        } else {
-            // Fallback: try pkill but exclude our own PID
-            for p in other_daemons() {
-                unsafe { libc::kill(p as i32, libc::SIGTERM); }
+    let mut exiting = Vec::new();
+    for pid in daemon_pids() {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0u32) };
+        if fd < 0 {
+            let error = Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
             }
-            let _ = std::fs::remove_file(&pid_path);
-            info!("uscreen daemon stopped (fallback)");
+            return Err(error).with_context(|| format!("Cannot open uscreen process {pid}"));
         }
-    } else {
-        // No PID file, try pkill but exclude self
-        for p in other_daemons() {
-            unsafe { libc::kill(p as i32, libc::SIGTERM); }
+        // Recheck after opening the descriptor. The process found during
+        // discovery may have exited and its PID may already have been reused.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+        if !is_daemon(pid) || !same_daemon_home(pid) {
+            continue;
         }
-        info!("uscreen daemon stopped (no PID file)");
+        let fd = AsyncFd::with_interest(fd, Interest::READABLE)?;
+        let sent = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.get_ref().as_raw_fd(),
+                libc::SIGTERM,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if sent < 0 {
+            let error = Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(error).with_context(|| format!("Cannot stop uscreen process {pid}"));
+        }
+        exiting.push((pid, fd));
     }
 
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    for (pid, fd) in exiting {
+        let _ready = tokio::time::timeout_at(deadline, fd.readable())
+            .await
+            .with_context(|| format!("uscreen process {pid} did not exit within 15 seconds"))??;
+        info!("uscreen daemon stopped (PID: {pid})");
+    }
     Ok(())
 }
 
 async fn show_status() -> Result<()> {
-    let pid_path = get_pid_path();
-    let my_pid = std::process::id();
-
-    if pid_path.exists() {
-        let pid_str = std::fs::read_to_string(&pid_path)?;
-        let pid: u32 = pid_str.trim().parse().unwrap_or(0);
-
-        if pid > 0 && pid != my_pid {
-            // Check if the process is actually running
-            let proc_path = format!("/proc/{}", pid);
-            if std::path::Path::new(&proc_path).exists() {
-                println!("uscreen is running (PID: {})", pid);
-            } else {
-                println!("uscreen is not running (stale PID file)");
-                let _ = std::fs::remove_file(&pid_path);
-            }
-        } else {
-            println!("uscreen is not running");
-        }
+    let pids = daemon_pids();
+    if pids.is_empty() {
+        println!("uscreen is not running");
     } else {
-        // Fallback: pgrep excluding self
-        let pids = other_daemons()
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !pids.is_empty() {
-            println!("uscreen is running (PID: {})", pids);
-        } else {
-            println!("uscreen is not running");
-        }
+        let pids = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+        println!("uscreen is running (PID: {pids})");
     }
     Ok(())
 }
