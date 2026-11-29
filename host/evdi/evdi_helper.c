@@ -735,6 +735,9 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     evdi_register_buffer(g_handle, buf);
     g_buffer_registered = 1;
 
+    printf("STREAM_SIZE %d %d\n", g_out_w, g_out_h);
+    fflush(stdout);
+
     pthread_mutex_lock(&g_swap_mutex);
     g_buffers_ready = 1;
     pthread_cond_signal(&g_frame_ready);
