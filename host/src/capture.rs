@@ -1275,11 +1275,6 @@ impl CaptureManager {
                 }
             };
 
-            let mut settings_changed = false;
-            // Distinct from `settings_changed`: the mode moved under us, so the
-            // encoder must be rebuilt but the helper and the virtual display
-            // are fine and must not be torn down.
-            let mut mode_changed = false;
             // The tablet stopped being a screen: a clean stop, not a crash,
             // so no backoff and no wait before the outer loop parks itself.
             let mut display_dropped = false;
@@ -1293,6 +1288,7 @@ impl CaptureManager {
             'session: loop {
             let mut resume_same_encoder = false;
             let mut replace_encoder = false;
+            let mut reconfigure_encoder = false;
             tokio::select! {
                 joined = &mut encode_task => {
                     match joined {
@@ -1343,7 +1339,7 @@ impl CaptureManager {
                 }
                 _ = settings_rx.changed() => {
                     info!("Settings changed — restarting encoder");
-                    settings_changed = true;
+                    reconfigure_encoder = true;
                 }
                 _ = stream_rx.changed() => {
                     let now = self.active_mode();
@@ -1351,7 +1347,7 @@ impl CaptureManager {
                         resume_same_encoder = true;
                     } else {
                         info!("Stream size is now {}x{} — restarting encoder", now.0, now.1);
-                        mode_changed = true;
+                        reconfigure_encoder = true;
                     }
                 }
                 _ = mode_rx.changed() => {
@@ -1364,7 +1360,7 @@ impl CaptureManager {
                             "Virtual output changed to {}x{} — restarting encoder to match",
                             now.0, now.1
                         );
-                        mode_changed = true;
+                        reconfigure_encoder = true;
                     }
                 }
                 _ = display_rx.changed() => {
@@ -1401,6 +1397,18 @@ impl CaptureManager {
                     Self::disable_evdi_display(card).await;
                     self.shutdown().await;
                     return Ok(());
+                }
+            }
+
+            if reconfigure_encoder {
+                // The old FIFO may still hold part of a raw frame. Isolate it
+                // before starting the next reader.
+                match Self::rotate_fifo(&fifo_path_for(self.config.instance)) {
+                    Ok(()) => {
+                        sessions.close_generation();
+                        replace_encoder = true;
+                    }
+                    Err(error) => warn!("Could not replace capture FIFO for reconfiguration: {error}"),
                 }
             }
 
@@ -1442,23 +1450,20 @@ impl CaptureManager {
             // A pipeline that died within seconds is crash-looping — back off.
             if pipeline_started_at.elapsed().as_secs() >= 30 {
                 backoff_ms = RECONNECT_DELAY_MS;
-            } else if !settings_changed && !mode_changed && !display_dropped {
+            } else if !display_dropped {
                 backoff_ms = (backoff_ms * 2).min(30_000);
             }
 
-            // Clean up and retry. On a settings or mode change, keep the helper
-            // alive (an fps/resolution change is handled at the top of the loop)
-            // so the virtual display doesn't flicker off.
-            if !settings_changed && !mode_changed {
-                if let Some(mut h) = self.helper_child.take() {
-                    let _ = h.start_kill();
-                }
+            // Planned reconfiguration takes the encoder-only path above.
+            // A failed transition or a detached display tears down the pipeline.
+            if let Some(mut h) = self.helper_child.take() {
+                let _ = h.start_kill();
             }
             if let Some(mut e) = self.encoder_child.take() {
                 let _ = e.start_kill();
             }
             encoder_mode = None;
-            if !settings_changed && !mode_changed && !display_dropped {
+            if !display_dropped {
                 tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
             }
         }
