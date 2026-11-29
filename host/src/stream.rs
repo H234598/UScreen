@@ -1,6 +1,6 @@
 use crate::capture::VideoPacket;
 use anyhow::Result;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -388,17 +388,18 @@ impl StreamServer {
                 }
                 wait_for_idr = false;
             }
-            if let Some(config) = packet.codec_config {
-                if last_sent_config.as_ref() != Some(&config) {
-                    info!("Sending codec config to client ({} bytes)", config.len());
-                    // If a settings change happens during this write,
-                    // finish the paired IDR before inspecting the next
-                    // generation. TCP cannot retract a partial packet.
-                    Self::write_packet(socket, PACKET_TYPE_CONFIG, &config).await?;
-                    last_sent_config = Some(config);
-                }
+            let config = packet
+                .codec_config
+                .filter(|config| last_sent_config.as_ref() != Some(config));
+            if let Some(config) = &config {
+                info!("Sending codec config to client ({} bytes)", config.len());
             }
-            Self::write_frame(socket, packet.seq, &packet.data).await?;
+            // Once a config write starts, finish its paired IDR even if the
+            // encoder changes generation before the write resumes.
+            Self::write_frame(socket, packet.seq, &packet.data, config.as_deref()).await?;
+            if config.is_some() {
+                last_sent_config = config;
+            }
             socket.flush().await?;
             if !first_idr_sent && packet.is_idr {
                 first_idr_sent = true;
@@ -435,19 +436,6 @@ impl StreamServer {
         }
     }
 
-    async fn write_packet(
-        socket: &mut (impl AsyncWrite + Unpin),
-        packet_type: u8,
-        payload: &[u8],
-    ) -> Result<()> {
-        let packet_len = payload.len() + 1;
-        let len_buf = (packet_len as u32).to_be_bytes();
-        socket.write_all(&len_buf).await?;
-        socket.write_all(&[packet_type]).await?;
-        socket.write_all(payload).await?;
-        Ok(())
-    }
-
     /// Frame packets carry a 4-byte big-endian sequence number after the type
     /// byte. The tablet hands it to the decoder as the presentation timestamp
     /// and echoes it back once the frame is on screen, which is what makes
@@ -456,12 +444,28 @@ impl StreamServer {
         socket: &mut (impl AsyncWrite + Unpin),
         seq: u32,
         payload: &[u8],
+        config: Option<&[u8]>,
     ) -> Result<()> {
-        let packet_len = payload.len() + 1 + 4;
-        socket.write_all(&(packet_len as u32).to_be_bytes()).await?;
-        socket.write_all(&[PACKET_TYPE_FRAME]).await?;
-        socket.write_all(&seq.to_be_bytes()).await?;
-        socket.write_all(payload).await?;
+        let mut frame_header = [0; 9];
+        frame_header[..4].copy_from_slice(&((payload.len() + 5) as u32).to_be_bytes());
+        frame_header[4] = PACKET_TYPE_FRAME;
+        frame_header[5..].copy_from_slice(&seq.to_be_bytes());
+
+        let mut config_header = [0; 5];
+        let config_prefix: &[u8] = if let Some(config) = config {
+            config_header[..4].copy_from_slice(&((config.len() + 1) as u32).to_be_bytes());
+            config_header[4] = PACKET_TYPE_CONFIG;
+            &config_header
+        } else {
+            &[]
+        };
+
+        // Let TCP send the slices together. The buffer chain tracks partial
+        // writes without copying the encoded frame, including under backpressure.
+        let mut wire = Buf::chain(config_prefix, config.unwrap_or_default())
+            .chain(frame_header.as_slice())
+            .chain(payload);
+        socket.write_all_buf(&mut wire).await?;
         Ok(())
     }
 
@@ -676,6 +680,72 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uses_one_vectored_write_per_video_frame_with_a_ready_socket() {
+        use std::io::{self, IoSlice};
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        #[derive(Default)]
+        struct ReadyWriter {
+            calls: usize,
+            wire: Vec<u8>,
+        }
+
+        impl AsyncWrite for ReadyWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>, _: &mut Context<'_>, bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.calls += 1;
+                self.wire.extend_from_slice(bytes);
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>, _: &mut Context<'_>, chunks: &[IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.calls += 1;
+                let start = self.wire.len();
+                for chunk in chunks {
+                    self.wire.extend_from_slice(chunk);
+                }
+                Poll::Ready(Ok(self.wire.len() - start))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let sessions = VideoSessions::default();
+        let (tx, rx) = broadcast::channel(8);
+        let (session, rx) = sessions.join(&rx, true);
+        let idr = first_packet(0);
+        let mut next = idr.clone();
+        next.seq = 1;
+        next.is_idr = false;
+        next.data = Bytes::from_static(b"p");
+        assert!(tx.send(idr).is_ok());
+        assert!(tx.send(next).is_ok());
+        drop(tx);
+
+        let mut writer = ReadyWriter::default();
+        StreamServer::send_video(&mut writer, rx, &session).await.unwrap();
+        assert_eq!(
+            writer.wire,
+            b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr\0\0\0\x06\x01\0\0\0\x01p"
+        );
+        assert_eq!(writer.calls, 2);
     }
 
     #[tokio::test]
