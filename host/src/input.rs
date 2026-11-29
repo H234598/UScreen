@@ -1591,6 +1591,48 @@ async fn accept_connection(
     Ok((ws_stream, media_kind))
 }
 
+// A blocking read can outlive its connection. Limit it across replacements
+// and tablet slots, since they all read the same host configuration.
+static AUTO_RESOLUTION_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+struct ReportedResolution {
+    width: u32,
+    height: u32,
+    width_mm: u32,
+    height_mm: u32,
+}
+
+impl ReportedResolution {
+    fn apply(
+        self,
+        input_session: &InputSession,
+        settings_tx: &watch::Sender<EncoderSettings>,
+        enabled: bool,
+    ) {
+        // The authenticated connection might have been replaced during I/O.
+        let Some(guard) = input_session.lock_current() else { return };
+        if !enabled {
+            drop(guard);
+            info!("auto_resolution is off — keeping configured resolution");
+            return;
+        }
+        let Self { width, height, width_mm, height_mm } = self;
+        let applied = EncoderSettings::update(settings_tx, |settings| {
+            settings.width = width;
+            settings.height = height;
+            settings.width_mm = width_mm;
+            settings.height_mm = height_mm;
+        });
+        drop(guard);
+        if applied.is_some() {
+            info!(
+                "Auto-resolution: switching virtual display to {}x{} ({}x{} mm)",
+                width, height, width_mm, height_mm
+            );
+        }
+    }
+}
+
 async fn handle_connection(
     ws_stream: WebSocketStream<tokio::net::TcpStream>,
     config: InputConfig,
@@ -1655,9 +1697,40 @@ async fn handle_connection(
         .send(Message::Text(serde_json::to_string(&resp)?))
         .await?;
     let input_session = InputSession::claim(uinput)?;
+    let mut resolution_checks = JoinSet::new();
+    let mut pending_resolution: Option<ReportedResolution> = None;
 
     loop {
+        if resolution_checks.is_empty() {
+            if let Some(resolution) = pending_resolution.take() {
+                resolution_checks.spawn(async move {
+                    let permit = AUTO_RESOLUTION_READ.acquire().await?;
+                    let enabled = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::config::FileConfig::load().auto_resolution
+                    })
+                    .await
+                    .context("read auto-resolution setting")?;
+                    Ok::<_, anyhow::Error>((resolution, enabled))
+                });
+            }
+        }
         let msg = tokio::select! {
+            Some(result) = resolution_checks.join_next(), if !resolution_checks.is_empty() => {
+                // The newest report gets its own policy read. Do not publish
+                // an obsolete size while a newer report is waiting.
+                if pending_resolution.is_none() {
+                    match result.context("resolution check").and_then(|result| result) {
+                        Ok((resolution, enabled)) => {
+                            if let Some(tx) = &settings_tx {
+                                resolution.apply(&input_session, tx, enabled);
+                            }
+                        }
+                        Err(error) => warn!("Could not check auto-resolution: {error:#}"),
+                    }
+                }
+                continue;
+            }
             incoming = ws_receiver.next() => match incoming {
                 Some(m) => m,
                 None => break,
@@ -1733,6 +1806,31 @@ async fn handle_connection(
 
         match msg {
             Ok(Message::Text(text)) => match serde_json::from_str::<InputEvent>(&text) {
+                Ok(InputEvent::Resolution { width, height, width_mm, height_mm }) => {
+                    if settings_tx.is_none() || input_session.lock_current().is_none() {
+                        continue;
+                    }
+                    info!(
+                        "Tablet reports native resolution: {}x{} ({}x{} mm)",
+                        width, height, width_mm, height_mm
+                    );
+                    if !(640..=8192).contains(&width) || !(480..=8192).contains(&height) {
+                        warn!("Ignoring implausible resolution {}x{}", width, height);
+                        continue;
+                    }
+                    let (width_mm, height_mm) =
+                        if (50..=1000).contains(&width_mm) && (50..=1000).contains(&height_mm) {
+                            (width_mm, height_mm)
+                        } else {
+                            (crate::edid::DEFAULT_WIDTH_MM, crate::edid::DEFAULT_HEIGHT_MM)
+                        };
+                    pending_resolution = Some(ReportedResolution {
+                        width,
+                        height,
+                        width_mm,
+                        height_mm,
+                    });
+                }
                 Ok(event) => {
                     handle_event(event, &input_session, &settings_tx, &mode_tx, &latency);
                 }
@@ -1888,48 +1986,6 @@ fn handle_event(
                 }
             }
         }
-        InputEvent::Resolution {
-            width,
-            height,
-            width_mm,
-            height_mm,
-        } => {
-            drop(guard);
-            info!(
-                "Tablet reports native resolution: {}x{} ({}x{} mm)",
-                width, height, width_mm, height_mm
-            );
-            let Some(tx) = settings_tx else { return };
-            if !crate::config::FileConfig::load().auto_resolution {
-                info!("auto_resolution is off — keeping configured resolution");
-                return;
-            }
-            if !(640..=8192).contains(&width) || !(480..=8192).contains(&height) {
-                warn!("Ignoring implausible resolution {}x{}", width, height);
-                return;
-            }
-            // Reject nonsense physical sizes rather than baking them into an
-            // EDID: a bad DPI makes the desktop come up at a absurd scale.
-            let (mm_w, mm_h) = if (50..=1000).contains(&width_mm) && (50..=1000).contains(&height_mm)
-            {
-                (width_mm, height_mm)
-            } else {
-                (crate::edid::DEFAULT_WIDTH_MM, crate::edid::DEFAULT_HEIGHT_MM)
-            };
-            if EncoderSettings::update(tx, |settings| {
-                settings.width = width;
-                settings.height = height;
-                settings.width_mm = mm_w;
-                settings.height_mm = mm_h;
-            })
-            .is_some()
-            {
-                info!(
-                    "Auto-resolution: switching virtual display to {}x{} ({}x{} mm)",
-                    width, height, mm_w, mm_h
-                );
-            }
-        }
         InputEvent::Rendered { seq, decode_us, surface_us } => {
             drop(guard);
             latency.on_rendered(seq, decode_us, surface_us);
@@ -1976,8 +2032,8 @@ fn handle_event(
             }
         }
 
-        // Already consumed by handle_connection; a second one is harmless.
-        InputEvent::Auth { .. } => {}
+        // The connection handles authentication and asynchronous resolution reads.
+        InputEvent::Auth { .. } | InputEvent::Resolution { .. } => {}
 
         InputEvent::Rel { dx, dy } => {
             // Keep the fraction: slow movements are often well under one
