@@ -203,14 +203,35 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
     }
 
     override fun onInputDeviceAdded(deviceId: Int) = Unit
-    override fun onInputDeviceChanged(deviceId: Int) = onInputDeviceRemoved(deviceId)
+
+    override fun onInputDeviceChanged(deviceId: Int) {
+        val device = inputs?.getInputDevice(deviceId)
+        if (device == null || !isExternal(device)) {
+            onInputDeviceRemoved(deviceId)
+            return
+        }
+        if (device.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC ||
+            !device.supportsSource(InputDevice.SOURCE_KEYBOARD)) releaseKeys(deviceId)
+        // Android changes the mouse source when pointer capture starts or ends.
+        if (!device.supportsSource(InputDevice.SOURCE_MOUSE) &&
+            !device.supportsSource(InputDevice.SOURCE_MOUSE_RELATIVE)) releaseMouse(deviceId)
+    }
+
     override fun onInputDeviceRemoved(deviceId: Int) {
+        releaseKeys(deviceId)
+        releaseMouse(deviceId)
+    }
+
+    private fun releaseKeys(deviceId: Int) {
         if (escapeReleaseDevice == deviceId) escapeReleaseDevice = null
         for (key in heldKeys.filter { it.first == deviceId }) {
             heldKeys.remove(key)
             val code = key.second
             if (heldKeys.none { it.second == code }) sendKey(code, false)
         }
+    }
+
+    private fun releaseMouse(deviceId: Int) {
         val index = mouseButtons.indexOfKey(deviceId)
         if (index < 0) return
         mouseButtons.removeAt(index)

@@ -9,10 +9,11 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.SurfaceView
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
@@ -31,6 +32,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -166,7 +168,8 @@ class MainActivity : ComponentActivity() {
             videoReceiver?.formatHeight = h
         }
 
-        setContent {
+        val content = ComposeView(this)
+        content.setContent {
             UScreenTheme {
                 UScreenMain(
                     penOnly = penOnlyMode,
@@ -201,6 +204,15 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        val inputRoot = object : FrameLayout(this) {
+            override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean =
+                externalInput.key(event) || super.dispatchKeyEventPreIme(event)
+        }.apply {
+            isFocusableInTouchMode = true
+            addView(content, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        setContentView(inputRoot)
+        inputRoot.requestFocus()
 
         // Start foreground service to prevent Samsung from killing us
         val serviceIntent = Intent(this, StreamingService::class.java)
