@@ -170,7 +170,19 @@ fn parse_outputs(text: &str) -> Vec<Output> {
     outs
 }
 
-async fn outputs() -> Option<Vec<Output>> {
+async fn outputs(targets: &[Target], ready: impl Fn(&[Output]) -> bool) -> Option<Vec<Output>> {
+    if let Some((true, text)) = run("xrandr", &["--current", "--prop"]).await {
+        let all = parse_outputs(&text);
+        // A matching name without its expected EDID can be a different
+        // connector. Ask RandR to probe before relying on that snapshot.
+        let ambiguous = all.iter().any(|o| {
+            (o.connected || o.geometry.is_some()) && o.edid.is_empty()
+                && targets.iter().any(|t| !t.edid.is_empty() && is_ours(o, std::slice::from_ref(t)))
+        });
+        if !ambiguous && ready(&all) {
+            return Some(all);
+        }
+    }
     let (ok, text) = run("xrandr", &["--prop"]).await?;
     ok.then(|| parse_outputs(&text))
 }
@@ -179,12 +191,13 @@ async fn outputs() -> Option<Vec<Output>> {
 /// requested side of the other screens.
 pub async fn enable_output(names: &[String], position: crate::config::Position) {
     let targets = targets_for(names);
+    let matches = |o: &Output| o.connected && is_ours(o, &targets);
     for attempt in 0..15 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
-        let Some(all) = outputs().await else { continue };
-        let Some(mine) = all.iter().find(|o| o.connected && is_ours(o, &targets)) else {
+        let Some(all) = outputs(&targets, |all| all.iter().any(matches)).await else { continue };
+        let Some(mine) = all.iter().find(|o| matches(o)) else {
             continue;
         };
         if mine.geometry.is_some() {
@@ -224,7 +237,12 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
 
 pub async fn disable_output(names: &[String]) {
     let targets = targets_for(names);
-    let Some(all) = outputs().await else { return };
+    let Some(all) = outputs(&targets, |all| {
+        // This path may need to turn off more than one output.
+        targets.iter().all(|target| all.iter().any(|o| {
+            o.connected && is_ours(o, std::slice::from_ref(target))
+        }))
+    }).await else { return };
     for o in all.iter().filter(|o| is_ours(o, &targets) && o.geometry.is_some()) {
         info!("Disabling X11 output {}", o.name);
         let _ = run("xrandr", &["--output", &o.name, "--off"]).await;
@@ -234,11 +252,12 @@ pub async fn disable_output(names: &[String]) {
 /// The first of `names` that is showing something, waiting up to `timeout`.
 pub async fn wait_active(names: &[String], timeout: std::time::Duration) -> Option<String> {
     let targets = targets_for(names);
+    let matches = |o: &Output| o.geometry.is_some() && is_ours(o, &targets);
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Some(o) = outputs()
+        if let Some(o) = outputs(&targets, |all| all.iter().any(matches))
             .await
-            .and_then(|all| all.into_iter().find(|o| o.geometry.is_some() && is_ours(o, &targets)))
+            .and_then(|all| all.into_iter().find(matches))
         {
             return Some(o.name);
         }
@@ -253,8 +272,9 @@ pub async fn wait_active(names: &[String], timeout: std::time::Duration) -> Opti
 /// one unless it is ours, else the first real one that is on.
 pub async fn primary_output(ours: &[String]) -> Option<String> {
     let targets = targets_for(ours);
-    let all = outputs().await?;
-    let real: Vec<&Output> = all.iter().filter(|o| o.geometry.is_some() && !is_ours(o, &targets)).collect();
+    let is_real = |o: &Output| o.geometry.is_some() && !is_ours(o, &targets);
+    let all = outputs(&targets, |all| all.iter().any(is_real)).await?;
+    let real: Vec<&Output> = all.iter().filter(|o| is_real(o)).collect();
     real.iter().find(|o| o.primary).or_else(|| real.first()).map(|o| o.name.clone())
 }
 
