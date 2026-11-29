@@ -191,11 +191,14 @@ class VideoReceiver {
     private fun setupCodec(surface: Surface, timings: FrameTimings): Boolean {
         var created: MediaCodec? = null
         try {
-            val format = MediaFormat.createVideoFormat(mimeType, formatWidth, formatHeight)
+            val width = formatWidth
+            val height = formatHeight
+            val fps = streamFps
+            val format = MediaFormat.createVideoFormat(mimeType, width, height)
             // Follow the stream's real frame rate rather than a hardcoded
             // guess: telling the decoder 90 when the host sends 60 skews its
             // internal pacing and power/clock decisions.
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, streamFps)
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
 
             // State the colour space explicitly rather than relying on the SPS
@@ -221,19 +224,20 @@ class VideoReceiver {
             created = codec
 
             if (decoderTier == 0) {
+                val capabilities = codec.codecInfo.getCapabilitiesForType(mimeType)
                 // Some decoders reject configure() when asked for an unsupported mode.
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    codec.codecInfo.getCapabilitiesForType(mimeType)
-                        .isFeatureSupported(CodecCapabilities.FEATURE_LowLatency)
+                    capabilities.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency)
                 ) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
-                try {
-                    // Ask the decoder to run flat out rather than pace to the
-                    // frame rate — headroom above the stream rate, so a late
-                    // frame is caught up on instead of waiting for the next slot.
-                    format.setInteger("operating-rate", streamFps * 2)
-                } catch (_: Exception) {}
+                // Keep catch-up headroom where the decoder supports it at this
+                // size. A legacy Qualcomm decoder may accept configure() and
+                // then fail on its first buffer if the operating rate is too high.
+                val operatingRate = fps * 2
+                if (capabilities.videoCapabilities?.areSizeAndRateSupported(width, height, operatingRate.toDouble()) == true) {
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
+                }
                 try {
                     format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
                 } catch (_: Exception) {}
