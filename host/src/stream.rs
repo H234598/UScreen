@@ -44,6 +44,9 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// Allow slow readers to finish a frame while the socket can still accept bytes.
 const VIDEO_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Require sustained delivery before granting another midstream restart.
+const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
+
 /// Authentication, restart decisions and first-IDR publication are serialized
 /// per display. A session registered during startup can use the initial IDR.
 #[derive(Default)]
@@ -345,6 +348,7 @@ impl StreamServer {
         let mut wait_for_idr = true;
         let mut dropped: u64 = 0;
         let mut resync_requested = false;
+        let mut healthy_delivery = None;
 
         let mut pending = VecDeque::new();
         loop {
@@ -379,9 +383,14 @@ impl StreamServer {
             let generation = session.sessions.allowed_generation(session.id);
             pending.retain(|packet| Some(packet.generation) == generation);
             if pending.len() > MAX_BACKLOG {
-                if let Some(pos) = pending.iter().rposition(|packet| packet.is_idr) {
+                if let Some(pos) = pending
+                    .iter()
+                    .rposition(|packet| packet.is_idr)
+                    .filter(|&pos| pos > 0)
+                {
                     dropped += pos as u64;
                     pending.drain(..pos);
+                    healthy_delivery = None;
                 }
             }
             // Keep the private queue as shallow as the broadcast ring. If
@@ -405,11 +414,11 @@ impl StreamServer {
                 wait_for_idr = true;
             }
             if wait_for_idr {
+                healthy_delivery = None;
                 if !packet.is_idr {
                     dropped += 1;
-                    // Give a sole VAAPI reader one fresh start after losing
-                    // its reference chain. Persistent congestion must not
-                    // turn into a stream of encoder restarts.
+                    // Give a sole VAAPI reader a fresh start after losing
+                    // its reference chain. Rearm only after healthy delivery.
                     if first_idr_sent
                         && !resync_requested
                         && !pending.iter().any(|packet| packet.is_idr)
@@ -441,6 +450,22 @@ impl StreamServer {
                 last_sent_config = config;
             }
             socket.flush().await?;
+            if resync_requested {
+                if pending.len() + rx.len() <= MAX_BACKLOG
+                    && session.sessions.allowed_generation(session.id) == Some(packet.generation)
+                {
+                    let (since, frames) =
+                        healthy_delivery.get_or_insert_with(|| (Instant::now(), 0));
+                    *frames += 1;
+                    // A quiet socket by itself is no evidence of recovery.
+                    if *frames >= VIDEO_QUEUE_CAPACITY && since.elapsed() >= RESYNC_REARM_DELAY {
+                        resync_requested = false;
+                        healthy_delivery = None;
+                    }
+                } else {
+                    healthy_delivery = None;
+                }
+            }
             if !first_idr_sent && packet.is_idr {
                 first_idr_sent = true;
                 info!(
@@ -853,6 +878,92 @@ mod tests {
         let (result, ()) = timeout(Duration::from_secs(3), async {
             tokio::join!(StreamServer::send_video(&mut writer, rx, &session), reader)
         })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sole_vaapi_reader_can_resync_after_healthy_delivery() {
+        use tokio::time::{sleep, timeout};
+
+        async fn read_frame(wire: &mut tokio::io::DuplexStream, seq: u32) {
+            let mut len = wire.read_u32().await.unwrap();
+            let mut kind = wire.read_u8().await.unwrap();
+            if kind == PACKET_TYPE_CONFIG {
+                assert_eq!(len, 7);
+                let mut config = [0; 6];
+                wire.read_exact(&mut config).await.unwrap();
+                assert_eq!(&config, b"config");
+                len = wire.read_u32().await.unwrap();
+                kind = wire.read_u8().await.unwrap();
+            }
+            assert_eq!(len, 8);
+            assert_eq!(kind, PACKET_TYPE_FRAME);
+            assert_eq!(wire.read_u32().await.unwrap(), seq);
+            let mut payload = [0; 3];
+            wire.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"idr");
+        }
+
+        let sessions = VideoSessions::default();
+        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (session, rx) = sessions.join(&rx, true);
+        let (mut wire, mut writer) = tokio::io::duplex(1);
+        let packet = |generation, seq, is_idr| {
+            let mut packet = first_packet(generation);
+            packet.seq = seq;
+            packet.is_idr = is_idr;
+            if !is_idr {
+                packet.codec_config = None;
+            }
+            packet
+        };
+        sessions.publish_first_vaapi_idr(&tx, packet(0, 0, true));
+
+        let reader = async {
+            let burst = |generation| {
+                for seq in 100..=100 + VIDEO_QUEUE_CAPACITY as u32 {
+                    assert!(tx.send(packet(generation, seq, false)).is_ok());
+                }
+            };
+            read_frame(&mut wire, 0).await;
+            burst(0);
+            sessions.restart_requested().await;
+            assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
+            sessions.publish_first_vaapi_idr(&tx, packet(1, 1, true));
+            read_frame(&mut wire, 1).await;
+
+            // Waiting alone does not prove the client is draining frames.
+            // A natural IDR can still resume playback after another overrun.
+            sleep(Duration::from_millis(1050)).await;
+            burst(1);
+            assert!(timeout(Duration::from_millis(75), sessions.restart_requested())
+                .await
+                .is_err());
+            assert!(tx.send(packet(1, 2, true)).is_ok());
+            read_frame(&mut wire, 2).await;
+
+            // Prove the same connection regularly drains complete frames.
+            for seq in 3..11 {
+                sleep(Duration::from_millis(150)).await;
+                assert!(tx.send(packet(1, seq, false)).is_ok());
+                read_frame(&mut wire, seq).await;
+            }
+            sleep(Duration::from_millis(25)).await;
+            burst(1);
+            timeout(Duration::from_secs(1), sessions.restart_requested())
+                .await
+                .expect("another overrun after healthy delivery must be recoverable");
+            assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
+            sessions.publish_first_vaapi_idr(&tx, packet(2, 11, true));
+            read_frame(&mut wire, 11).await;
+            drop(tx);
+        };
+        let (result, ()) = timeout(
+            Duration::from_secs(5),
+            async { tokio::join!(StreamServer::send_video(&mut writer, rx, &session), reader) },
+        )
         .await
         .unwrap();
         result.unwrap();
