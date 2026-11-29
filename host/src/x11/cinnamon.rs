@@ -29,6 +29,16 @@ impl Layout {
                 })
         })
     }
+
+    fn geometry(&self, spec: &MonitorSpec) -> Option<Geometry> {
+        self.screens.iter().find_map(|screen| {
+            let monitor = &screen.monitors[0];
+            (&monitor.monitorspec == spec).then_some((
+                i64::from(monitor.mode.width), i64::from(monitor.mode.height),
+                i64::from(screen.x), i64::from(screen.y),
+            ))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -97,6 +107,37 @@ impl MonitorSpec {
     fn is_tablet(&self) -> bool {
         self.vendor == "USC" && self.product == "UScreen"
     }
+
+    fn tablet_slot(&self) -> Option<u32> {
+        if !self.is_tablet() {
+            return None;
+        }
+        u32::from_str_radix(self.serial.strip_prefix("0x")?, 16).ok()?.checked_sub(1)
+    }
+}
+
+pub(super) type Geometry = (i64, i64, i64, i64);
+type ActiveMonitor = (Option<MonitorSpec>, Geometry);
+
+fn physical_shift(layout: &Layout, active: &[ActiveMonitor]) -> Option<(i64, i64)> {
+    let saved_physical = layout.screens.iter()
+        .filter(|screen| !screen.monitors[0].monitorspec.is_tablet())
+        .count();
+    let physical = active.iter().filter(|(spec, _)| !spec.as_ref().is_some_and(MonitorSpec::is_tablet));
+    if physical.clone().count() != saved_physical {
+        return None;
+    }
+    // The physical monitors must agree on one shift of the RandR origin.
+    let mut offsets = physical.map(|(spec, (w, h, x, y))| {
+        let (sw, sh, sx, sy) = layout.geometry(spec.as_ref()?)?;
+        ((*w, *h) == (sw, sh)).then_some((x - sx, y - sy))
+    });
+    let offset = offsets.next()??;
+    offsets.all(|other| other == Some(offset)).then_some(offset)
+}
+
+fn overlaps((w, h, x, y): Geometry, (ow, oh, ox, oy): Geometry) -> bool {
+    x < ox + ow && x + w > ox && y < oy + oh && y + h > oy
 }
 
 fn preferred_size(output: &Output) -> Option<(i64, i64)> {
@@ -134,6 +175,87 @@ pub(super) fn has_saved_tablet(store: &MonitorStore, target: &Output) -> bool {
     })
 }
 
+pub(super) fn active_tablet_slots(outputs: &[Output]) -> Vec<u32> {
+    let mut slots: Vec<_> = outputs.iter().filter(|output| output.geometry.is_some())
+        .filter_map(|output| MonitorSpec::from_output(output)?.tablet_slot()).collect();
+    slots.sort_unstable();
+    slots
+}
+
+/// Project the configuration for the assigned tablet slots. During startup
+/// some of those slots may still be off. Move the visible tablets together so
+/// a tablet can take a position that its sibling is about to leave.
+pub(super) fn exact_positions<'a>(
+    store: &MonitorStore,
+    outputs: &'a [Output],
+    target: Option<&Output>,
+    slots: &[u32],
+) -> Option<Vec<(&'a Output, Geometry)>> {
+    if slots.is_empty() {
+        return None;
+    }
+    let active: Vec<_> = outputs.iter()
+        .filter_map(|output| Some((MonitorSpec::from_output(output), output.geometry?)))
+        .collect();
+    let mut tablets = Vec::new();
+    let mut occupied = Vec::new();
+    for output in outputs {
+        let enabling = target.is_some_and(|target| target.name == output.name);
+        if !enabling && output.geometry.is_none() {
+            continue;
+        }
+        let spec = MonitorSpec::from_output(output);
+        if let Some(spec) = spec.filter(|spec| spec.tablet_slot().is_some_and(|slot| slots.contains(&slot))) {
+            let size = output.geometry.map(|(w, h, _, _)| (w, h)).or_else(|| preferred_size(output))?;
+            tablets.push((output, spec, size));
+        } else if enabling {
+            return None;
+        } else if let Some(geometry) = output.geometry {
+            occupied.push(geometry);
+        }
+    }
+    if tablets.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<(usize, Vec<(&Output, Geometry)>)> = None;
+    let mut ambiguous = false;
+    for layout in store.layouts.iter().filter(|layout| layout.can_project()) {
+        let saved_tablets = layout.screens.iter().map(|screen| &screen.monitors[0].monitorspec)
+            .filter(|spec| spec.is_tablet());
+        let mut saved_slots: Vec<_> = saved_tablets.map(MonitorSpec::tablet_slot).collect();
+        saved_slots.sort_unstable();
+        if !saved_slots.into_iter().eq(slots.iter().copied().map(Some)) {
+            continue;
+        }
+        let Some((dx, dy)) = physical_shift(layout, &active) else { continue };
+        let positions: Option<Vec<_>> = tablets.iter().map(|(output, spec, size)| {
+            let (w, h, x, y) = layout.geometry(spec)?;
+            ((w, h) == *size).then_some((*output, (w, h, x + dx, y + dy)))
+        }).collect();
+        let Some(positions) = positions else { continue };
+        if positions.iter().enumerate().any(|(index, (_, geometry))| {
+            occupied.iter().any(|other| overlaps(*geometry, *other))
+                || positions[..index].iter().any(|(_, other)| overlaps(*geometry, *other))
+        }) {
+            continue;
+        }
+        let score = positions.iter().filter(|(output, geometry)| output.geometry == Some(*geometry)).count();
+        match &best {
+            Some((previous, _)) if score < *previous => {}
+            Some((previous, other)) if score == *previous => {
+                ambiguous |= positions.iter().map(|(_, g)| g)
+                    .ne(other.iter().map(|(_, g)| g));
+            }
+            _ => {
+                best = Some((score, positions));
+                ambiguous = false;
+            }
+        }
+    }
+    best.filter(|_| !ambiguous).map(|(_, positions)| positions)
+}
+
 pub(super) fn saved_position(store: &MonitorStore, outputs: &[Output], target: &Output) -> Option<(i64, i64)> {
     let target_spec = MonitorSpec::from_output(target)?;
     if store.version != 2 || !target_spec.is_tablet() {
@@ -149,46 +271,19 @@ pub(super) fn saved_position(store: &MonitorStore, outputs: &[Output], target: &
     let mut best = None;
     let mut ambiguous = false;
     for layout in store.layouts.iter().filter(|layout| layout.can_project()) {
-        let saved = |spec: &MonitorSpec| layout.screens.iter().find_map(|screen| {
-            let monitor = &screen.monitors[0];
-            (&monitor.monitorspec == spec).then_some((
-                i64::from(monitor.mode.width), i64::from(monitor.mode.height),
-                i64::from(screen.x), i64::from(screen.y),
-            ))
-        });
-        let Some((saved_width, saved_height, tx, ty)) = saved(&target_spec) else { continue };
+        let Some((saved_width, saved_height, tx, ty)) = layout.geometry(&target_spec) else { continue };
         if (saved_width, saved_height) != (width, height) {
             continue;
         }
-        let saved_physical = layout.screens.iter()
-            .filter(|screen| !screen.monitors[0].monitorspec.is_tablet())
-            .count();
-        let active_physical = active.iter().filter(|(spec, _)| {
-            !spec.as_ref().is_some_and(MonitorSpec::is_tablet)
-        });
-        if active_physical.clone().count() != saved_physical {
-            continue;
-        }
-        // All physical monitors must agree on a single shift of the origin.
-        // RandR renormalizes it when an output above or to the left disappears.
-        let mut offsets = active_physical.map(|(spec, (w, h, x, y))| {
-            let (sw, sh, sx, sy) = saved(spec.as_ref()?)?;
-            ((*w, *h) == (sw, sh)).then_some((x - sx, y - sy))
-        });
-        let Some(Some((dx, dy))) = offsets.next() else { continue };
-        if !offsets.all(|offset| offset == Some((dx, dy))) {
-            continue;
-        }
+        let Some((dx, dy)) = physical_shift(layout, &active) else { continue };
         let (x, y) = (tx + dx, ty + dy);
-        if active.iter().any(|(_, (w, h, ox, oy))| {
-            x < ox + w && x + width > *ox && y < oy + h && y + height > *oy
-        }) {
+        if active.iter().any(|(_, geometry)| overlaps((width, height, x, y), *geometry)) {
             continue;
         }
         // Honor existing positions first. Among compatible layouts keep the
         // larger arrangement so removing a tablet does not reshuffle its peers.
         let agreeing_tablets = active.iter().filter(|(spec, (w, h, ox, oy))| {
-            spec.as_ref().filter(|s| s.is_tablet()).and_then(saved)
+            spec.as_ref().filter(|s| s.is_tablet()).and_then(|spec| layout.geometry(spec))
                 == Some((*w, *h, ox - dx, oy - dy))
         }).count();
         let score = (agreeing_tablets, layout.screens.len());

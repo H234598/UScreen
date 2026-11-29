@@ -299,6 +299,7 @@ pub struct DetectedMode {
 
 pub struct CaptureManager {
     config: CaptureConfig,
+    assigned_tablets: watch::Receiver<Vec<u32>>,
     helper_child: Option<Child>,
     encoder_child: Option<Child>,
     fifo_size_link: Option<String>,
@@ -337,12 +338,17 @@ pub struct CaptureManager {
 }
 
 impl CaptureManager {
-    pub fn new(config: CaptureConfig, cache_for_joiners: bool) -> Self {
+    pub fn new(
+        config: CaptureConfig,
+        cache_for_joiners: bool,
+        assigned_tablets: watch::Receiver<Vec<u32>>,
+    ) -> Self {
         let (mode_tx, mode_rx) = watch::channel(None);
         let (stream_tx, stream_rx) = watch::channel(None);
         let latency = crate::latency::LatencyTracker::new(config.instance);
         Self {
             config,
+            assigned_tablets,
             helper_child: None,
             encoder_child: None,
             fifo_size_link: None,
@@ -471,6 +477,7 @@ impl CaptureManager {
         card: Option<u32>,
         position: crate::config::Position,
         x11_layout: &mut JoinSet<()>,
+        assigned_tablets: &watch::Receiver<Vec<u32>>,
     ) {
         let evdi_names: Vec<String> = crate::vdisplay::evdi_connectors()
             .into_iter()
@@ -498,8 +505,9 @@ impl CaptureManager {
             if x11_layout.is_empty() {
                 // The compositor may already be sending frames while RandR
                 // restores the saved position. Let the encoder start meanwhile.
+                let assigned_tablets = assigned_tablets.clone();
                 x11_layout.spawn(async move {
-                    crate::x11::enable_output(&evdi_names, position).await;
+                    crate::x11::enable_output(&evdi_names, position, assigned_tablets).await;
                 });
             }
             return;
@@ -1358,7 +1366,7 @@ impl CaptureManager {
             // nobody can see, and KDE happily moves windows onto it. The
             // display_rx branch below enables it the moment that changes.
             if !recovering && *display_rx.borrow() {
-                Self::enable_evdi_display(self.helper_card, self.config.position, &mut x11_layout).await;
+                Self::enable_evdi_display(self.helper_card, self.config.position, &mut x11_layout, &self.assigned_tablets).await;
             }
 
             // Wait (briefly) for the helper to report the mode the compositor
@@ -1626,7 +1634,7 @@ impl CaptureManager {
                     let wanted = *display_rx.borrow();
                     if wanted {
                         info!("Tablet is a screen — enabling the virtual display");
-                        Self::enable_evdi_display(card, self.config.position, &mut x11_layout).await;
+                        Self::enable_evdi_display(card, self.config.position, &mut x11_layout, &self.assigned_tablets).await;
                         resume_same_encoder = true;
                     } else {
                         // Disable first so KWin moves the windows off it, then

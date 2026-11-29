@@ -233,7 +233,11 @@ async fn outputs(targets: &[Target], ready: impl Fn(&[Output]) -> bool) -> Optio
 }
 
 /// Restore a saved Cinnamon position or enable the output on the requested side.
-pub async fn enable_output(names: &[String], position: crate::config::Position) {
+pub async fn enable_output(
+    names: &[String],
+    position: crate::config::Position,
+    assigned: tokio::sync::watch::Receiver<Vec<u32>>,
+) {
     let targets = targets_for(names);
     let matches = |o: &Output| o.connected && is_ours(o, &targets);
     let saved = cinnamon::saved_layout().await;
@@ -248,6 +252,19 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
         let Some(mine) = all.iter().find(|o| matches(o)) else {
             continue;
         };
+        let exact = saved.as_ref().and_then(|layout| {
+            cinnamon::exact_positions(layout, &all, Some(mine), &assigned.borrow())
+        });
+        if let Some(positions) = exact {
+            if positions.iter().all(|(output, geometry)| output.geometry == Some(*geometry)) {
+                if restoring {
+                    info!("Restored saved Cinnamon layout for assigned tablets");
+                }
+                return;
+            }
+            restoring |= apply_tablet_positions(&positions).await;
+            continue;
+        }
         if let Some((x, y)) = saved.as_ref().and_then(|layout| cinnamon::saved_position(layout, &all, mine)) {
             if mine.geometry.is_some_and(|(_, _, current_x, current_y)| (x, y) == (current_x, current_y)) {
                 if restoring {
@@ -295,6 +312,71 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
         warn!("The Cinnamon position did not settle within 3s");
     } else if !tried_edge {
         warn!("The EVDI output did not appear in `xrandr --prop` within 3s");
+    }
+}
+
+async fn apply_tablet_positions(positions: &[(&Output, cinnamon::Geometry)]) -> bool {
+    let mut args = vec!["--current".to_owned()];
+    for (output, geometry @ (_, _, x, y)) in positions {
+        if output.geometry == Some(*geometry) {
+            continue;
+        }
+        args.extend(["--output".into(), output.name.clone()]);
+        if output.geometry.is_none() {
+            args.push("--auto".into());
+        }
+        args.extend(["--pos".into(), format!("{x}x{y}")]);
+    }
+    if args.len() == 1 {
+        return true;
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    match run("xrandr", &args).await {
+        Some((true, _)) => true,
+        Some((false, text)) => {
+            warn!("Could not restore saved Cinnamon tablet layout: {}", text.trim());
+            false
+        }
+        None => false,
+    }
+}
+
+/// A removal may leave an exact saved arrangement for the surviving outputs.
+/// Additions are handled by the task that enables the new output.
+pub async fn restore_after_tablet_removals(mut assigned: tokio::sync::watch::Receiver<Vec<u32>>) {
+    let mut previous = assigned.borrow_and_update().clone();
+    while assigned.changed().await.is_ok() {
+        let slots = assigned.borrow_and_update().clone();
+        let removed = previous.iter().any(|slot| !slots.contains(slot));
+        previous = slots.clone();
+        if !removed || slots.is_empty() {
+            continue;
+        }
+        let Some(saved) = cinnamon::saved_layout().await else { continue };
+        for attempt in 0..15 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            let _change = LAYOUT_CHANGE.lock().await;
+            if assigned.has_changed().unwrap_or(true) {
+                break;
+            }
+            let Some(all) = current_outputs(&[], |all| all.iter().any(|output| output.geometry.is_some())).await
+                else { continue };
+            if assigned.has_changed().unwrap_or(true) {
+                break;
+            }
+            if cinnamon::active_tablet_slots(&all) != slots {
+                continue;
+            }
+            let Some(positions) = cinnamon::exact_positions(&saved, &all, None, &slots) else { break };
+            if positions.iter().all(|(output, geometry)| output.geometry == Some(*geometry)) {
+                break;
+            }
+            if apply_tablet_positions(&positions).await {
+                info!("Restored saved Cinnamon layout after tablet removal");
+            }
+        }
     }
 }
 
@@ -682,6 +764,23 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         // After XRandR shifts the origin, the rest of the saved layout still lines up.
         outputs[0].geometry = Some((1920, 1080, 0, 1200));
         outputs[1].geometry = Some((1920, 1080, 1920, 1200));
+        // The running tablet keeps its smaller arrangement when tablet 2
+        // was not assigned, even though the larger one is also saved.
+        outputs[3].geometry = Some((1920, 1200, 1120, 0));
+        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[3]), Some((1120, 0)));
+        let one_tablet = cinnamon::exact_positions(&saved, &outputs, None, &[2]).unwrap();
+        assert_eq!(one_tablet[0].1, (1920, 1200, 320, 0));
+
+        // On reattachment the new tablet's position overlaps the other tablet's
+        // old position. Apply both saved positions together.
+        outputs[3].geometry = Some((1920, 1200, 320, 0));
+        let both = cinnamon::exact_positions(&saved, &outputs, Some(&outputs[2]), &[1, 2]).unwrap();
+        assert_eq!((both[0].0.name.as_str(), both[0].1), ("DVI-I-2-2", (1920, 1200, -800, 0)));
+        assert_eq!((both[1].0.name.as_str(), both[1].1), ("DVI-I-3-3", (1920, 1200, 1120, 0)));
+
+        outputs[2].geometry = Some((1920, 1200, 0, 0));
+        assert!(cinnamon::exact_positions(&saved, &outputs, None, &[2]).is_none());
+        outputs[2].geometry = None;
         outputs[3].geometry = Some((1920, 1200, 1120, 0));
         assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, 0)));
         outputs[2].geometry = Some((1920, 1200, 3840, 1200));

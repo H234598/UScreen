@@ -341,7 +341,11 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         requested_bitrate: Default::default(),
     });
 
-    let mut capture_mgr = capture::CaptureManager::new(cap_config, mirror_token.is_some());
+    let (assigned_tablets, layout_assignments) = watch::channel(Vec::new());
+    let mut capture_mgr = capture::CaptureManager::new(cap_config, mirror_token.is_some(), layout_assignments.clone());
+    let layout_handle = x11::active().then(|| {
+        tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
+    });
     let card_rx = capture_mgr.card_rx();
     let latency = capture_mgr.latency_tracker();
     let stream_srv = stream::StreamServer::new(
@@ -572,6 +576,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     };
     let extra = ExtraSessionTemplate {
         slot_count,
+        assigned_tablets,
         evdi_cards,
         input_slots: input_slots.clone(),
         pointer_handoff: file_cfg.pointer_handoff,
@@ -649,6 +654,9 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // Ask the capture pipeline to wind down, and give it a bounded moment to
     // actually reap its children before pulling the rug out.
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = layout_handle {
+        handle.abort();
+    }
     if tokio::time::timeout(std::time::Duration::from_secs(5), cap_handle)
         .await
         .is_err()
@@ -818,6 +826,7 @@ fn find_helper(path: &std::path::Path) -> PathBuf {
 /// it goes.
 struct ExtraSessionTemplate {
     slot_count: u32,
+    assigned_tablets: watch::Sender<Vec<u32>>,
     evdi_cards: Vec<u32>,
     input_slots: Vec<input::InputDeviceSlot>,
     pointer_handoff: bool,
@@ -892,7 +901,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
         requested_bitrate: Default::default(),
     });
     let settings_tx_keep = settings_tx.clone();
-    let mut cap = capture::CaptureManager::new(cfg.clone(), t.mirror_input_port.is_some());
+    let mut cap = capture::CaptureManager::new(cfg.clone(), t.mirror_input_port.is_some(), t.assigned_tablets.subscribe());
     let card_rx = cap.card_rx();
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
@@ -1178,11 +1187,7 @@ async fn adb_monitor(
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
                 apply_tablet_profile(serial, &settings_tx, &extra.cli_rates);
-                if is_fake_serial(serial) {
-                    let _ = tablet_tx.send(true);
-                } else {
-                    pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
-                }
+                pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 current = found.clone();
                 relaunches = 0;
                 relaunch_backoff.delay = RELAUNCH_WAIT;
@@ -1204,11 +1209,7 @@ async fn adb_monitor(
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
                 apply_tablet_profile(serial, &settings_tx, &extra.cli_rates);
-                if is_fake_serial(serial) {
-                    let _ = tablet_tx.send(true);
-                } else {
-                    pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
-                }
+                pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 current = found.clone();
                 relaunches = 0;
                 relaunch_backoff.delay = RELAUNCH_WAIT;
@@ -1267,26 +1268,38 @@ async fn adb_monitor(
                         }
                     });
                 }
-                if is_fake_serial(&serial) {
-                    let _ = sess.tablet_tx.send(true);
-                } else {
-                    pending_attachments.push((
-                        serial.clone(), sess.video_port, sess.input_port, sess.tablet_tx.clone(),
-                    ));
-                }
+                pending_attachments.push((
+                    serial.clone(), sess.video_port, sess.input_port, sess.tablet_tx.clone(),
+                ));
                 extras.insert(serial, sess);
             }
         }
 
+        // Publish the complete assignment before enabling any new output.
+        let mut slots: Vec<_> = current.iter().map(|_| 0)
+            .chain(extras.values().map(|session| session.instance)).collect();
+        slots.sort_unstable();
+        extra.assigned_tablets.send_if_modified(|previous| {
+            if *previous == slots {
+                return false;
+            }
+            *previous = slots;
+            true
+        });
+
         // The device-side ports are per tablet. Keep the newly assigned slots
         // independent while adb prepares their forwarding and app sessions.
-        futures_util::future::join_all(pending_attachments.iter().map(|(serial, video, input, capture)| {
+        for (_, _, _, capture) in pending_attachments.iter().filter(|(serial, ..)| is_fake_serial(serial)) {
+            let _ = capture.send(true);
+        }
+        let physical_attachments = pending_attachments.iter().filter(|(serial, ..)| !is_fake_serial(serial));
+        futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
             on_tablet_connected(serial, *video, *input, capture, auto_launch, token.as_deref(),
                 extra.media_token.as_deref(), app_package)
         })).await;
 
         let mut learned_slots = Vec::new();
-        for (serial, video, _, _) in &pending_attachments {
+        for (serial, video, _, _) in physical_attachments {
             let id = hardware_ids.get(serial).unwrap_or(serial);
             let slot = u32::from((video - video_port) / 2);
             if !display_slots.contains_key(id) && !display_slots.values().any(|&assigned| assigned == slot) {
