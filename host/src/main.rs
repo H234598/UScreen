@@ -361,7 +361,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // dutifully receive all of it instead of skipping to something current.
     // At 8, `RecvError::Lagged` fires early and the skip-to-newest-IDR path in
     // the stream server actually gets a chance to run.
-    let (video_tx, _) = broadcast::channel(8);
+    let (video_tx, _) = broadcast::channel(stream::VIDEO_QUEUE_CAPACITY);
 
     // The tablet is a touchscreen as far as the desktop is concerned, so the
     // virtual keyboard would pop up over the screen being used as a monitor.
@@ -874,7 +874,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
             }
         }
     }));
-    let (video_tx, _) = broadcast::channel(8);
+    let (video_tx, _) = broadcast::channel(stream::VIDEO_QUEUE_CAPACITY);
     let video_rx = video_tx.subscribe();
     // Either the whole daemon stopping or this session being torn down
     // must wind the capture pipeline down cleanly.

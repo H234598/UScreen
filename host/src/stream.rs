@@ -1,7 +1,7 @@
 use crate::capture::VideoPacket;
 use anyhow::Result;
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,7 @@ const PACKET_TYPE_FRAME: u8 = 1;
 /// If more than this many frames are queued for a client, skip ahead to the
 /// most recent IDR instead of letting latency accumulate.
 const MAX_BACKLOG: usize = 2;
+pub(crate) const VIDEO_QUEUE_CAPACITY: usize = 8;
 
 /// Kernel send-buffer cap, in bytes. Roughly a couple of frames' worth at the
 /// rates this streams at — enough to absorb scheduling jitter, too small to
@@ -313,92 +314,101 @@ impl StreamServer {
         let mut wait_for_idr = true;
         let mut dropped: u64 = 0;
 
+        let mut pending = VecDeque::new();
         loop {
-            let first = match rx.recv().await {
-                Ok(d) => d,
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!("Client lagged {} frames, resuming at next IDR", n);
-                    wait_for_idr = true;
-                    continue;
+            if pending.is_empty() {
+                match rx.recv().await {
+                    Ok(packet) => pending.push_back(packet),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!("Client lagged {} frames, resuming at next IDR", n);
+                        wait_for_idr = true;
+                        dropped += n;
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
-            };
+            }
 
-            // Drain whatever else is already queued so we can see how far
-            // behind this client is.
-            let mut batch = vec![first];
-            loop {
+            // Backpressure can keep a single write pending long enough for a
+            // newer IDR to arrive. Check again before committing another frame.
+            for _ in 0..VIDEO_QUEUE_CAPACITY {
                 match rx.try_recv() {
-                    Ok(p) => batch.push(p),
+                    Ok(packet) => pending.push_back(packet),
                     Err(broadcast::error::TryRecvError::Lagged(n)) => {
                         warn!("Client lagged {} frames, resuming at next IDR", n);
                         wait_for_idr = true;
-                        batch.clear();
+                        dropped += n + pending.len() as u64;
+                        pending.clear();
                     }
                     Err(_) => break,
                 }
             }
 
             let generation = session.sessions.allowed_generation(session.id);
-            batch.retain(|p| Some(p.generation) == generation);
-            // Too far behind: jump to the freshest IDR if one is queued.
-            // Frames before an IDR are never needed to decode what follows it.
-            if batch.len() > MAX_BACKLOG {
-                if let Some(pos) = batch.iter().rposition(|p| p.is_idr) {
+            pending.retain(|packet| Some(packet.generation) == generation);
+            if pending.len() > MAX_BACKLOG {
+                if let Some(pos) = pending.iter().rposition(|packet| packet.is_idr) {
                     dropped += pos as u64;
-                    batch.drain(..pos);
+                    pending.drain(..pos);
                 }
             }
+            // Keep the private queue as shallow as the broadcast ring. If
+            // pictures must be discarded, wait for an independent entry point.
+            if pending.len() > VIDEO_QUEUE_CAPACITY {
+                let excess = pending.len() - VIDEO_QUEUE_CAPACITY;
+                pending.drain(..excess);
+                dropped += excess as u64;
+                wait_for_idr = true;
+            }
 
-            for packet in batch {
-                if session.sessions.allowed_generation(session.id) != Some(packet.generation) {
+            let Some(packet) = pending.pop_front() else {
+                continue;
+            };
+            if session.sessions.allowed_generation(session.id) != Some(packet.generation) {
+                continue;
+            }
+            if last_generation != Some(packet.generation) {
+                last_generation = Some(packet.generation);
+                last_sent_config = None;
+                wait_for_idr = true;
+            }
+            if wait_for_idr {
+                if !packet.is_idr {
+                    dropped += 1;
                     continue;
                 }
-                if last_generation != Some(packet.generation) {
-                    last_generation = Some(packet.generation);
-                    last_sent_config = None;
-                    wait_for_idr = true;
+                if !first_idr_sent
+                    && !session.sessions.begin_first_idr(session.id, packet.generation)
+                {
+                    continue;
                 }
-                if wait_for_idr {
-                    if !packet.is_idr {
-                        dropped += 1;
-                        continue;
-                    }
-                    if !first_idr_sent
-                        && !session.sessions.begin_first_idr(session.id, packet.generation)
-                    {
-                        continue;
-                    }
-                    if dropped > 0 {
-                        info!("Resumed at IDR after dropping {} frames", dropped);
-                        dropped = 0;
-                    }
-                    wait_for_idr = false;
+                if dropped > 0 {
+                    info!("Resumed at IDR after dropping {} frames", dropped);
+                    dropped = 0;
                 }
-                if let Some(config) = packet.codec_config {
-                    if last_sent_config.as_ref() != Some(&config) {
-                        info!("Sending codec config to client ({} bytes)", config.len());
-                        // If a settings change happens during this write,
-                        // finish the paired IDR before inspecting the next
-                        // generation. TCP cannot retract a partial packet.
-                        Self::write_packet(socket, PACKET_TYPE_CONFIG, &config).await?;
-                        last_sent_config = Some(config);
-                    }
-                }
-                Self::write_frame(socket, packet.seq, &packet.data).await?;
-                if !first_idr_sent && packet.is_idr {
-                    first_idr_sent = true;
-                    info!(
-                        generation = packet.generation,
-                        seq = packet.seq,
-                        elapsed_ms = session.joined.elapsed().as_millis() as u64,
-                        "First IDR sent after opening video session"
-                    );
+                wait_for_idr = false;
+            }
+            if let Some(config) = packet.codec_config {
+                if last_sent_config.as_ref() != Some(&config) {
+                    info!("Sending codec config to client ({} bytes)", config.len());
+                    // If a settings change happens during this write,
+                    // finish the paired IDR before inspecting the next
+                    // generation. TCP cannot retract a partial packet.
+                    Self::write_packet(socket, PACKET_TYPE_CONFIG, &config).await?;
+                    last_sent_config = Some(config);
                 }
             }
-
-            // Flush once per batch for lowest latency without extra syscalls
+            Self::write_frame(socket, packet.seq, &packet.data).await?;
             socket.flush().await?;
+            if !first_idr_sent && packet.is_idr {
+                first_idr_sent = true;
+                info!(
+                    generation = packet.generation,
+                    seq = packet.seq,
+                    elapsed_ms = session.joined.elapsed().as_millis() as u64,
+                    "First IDR sent after opening video session"
+                );
+            }
         }
 
         Ok(())
@@ -616,6 +626,56 @@ mod tests {
         assert!(!idr.load(Ordering::SeqCst));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
         assert!(sessions.state.lock().unwrap().peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocked_client_rechecks_backlog_after_each_complete_packet() {
+        use tokio::time::{timeout, Duration};
+
+        let sessions = VideoSessions::default();
+        let (tx, rx) = broadcast::channel(8);
+        let (session, rx) = sessions.join(&rx, true);
+        let (mut wire, mut writer) = tokio::io::duplex(1);
+        let publish = |tx: &broadcast::Sender<VideoPacket>, seq, is_idr| {
+            let mut packet = first_packet(0);
+            packet.seq = seq;
+            packet.is_idr = is_idr;
+            packet.codec_config = None;
+            assert!(tx.send(packet).is_ok());
+        };
+        publish(&tx, 10, true);
+        publish(&tx, 11, false);
+        publish(&tx, 12, false);
+
+        let reader = async {
+            assert_eq!(wire.read_u8().await.unwrap(), 0);
+            // A newer IDR arrives while the first packet is only partly
+            // written. Commit that packet, then jump past the stale batch.
+            publish(&tx, 13, true);
+            publish(&tx, 14, false);
+            publish(&tx, 15, false);
+
+            let mut rest_of_first_frame = [0; 11];
+            wire.read_exact(&mut rest_of_first_frame).await.unwrap();
+            assert_eq!(&rest_of_first_frame, b"\0\0\x08\x01\0\0\0\x0aidr");
+            for seq in [13, 14, 15] {
+                assert_eq!(wire.read_u32().await.unwrap(), 8);
+                assert_eq!(wire.read_u8().await.unwrap(), PACKET_TYPE_FRAME);
+                assert_eq!(wire.read_u32().await.unwrap(), seq);
+                let mut payload = [0; 3];
+                wire.read_exact(&mut payload).await.unwrap();
+                assert_eq!(&payload, b"idr");
+            }
+            drop(tx);
+        };
+
+        let (result, ()) = timeout(
+            Duration::from_secs(3),
+            async { tokio::join!(StreamServer::send_video(&mut writer, rx, &session), reader) },
+        )
+        .await
+        .unwrap();
+        result.unwrap();
     }
 
     #[tokio::test]
