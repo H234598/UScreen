@@ -13,9 +13,11 @@
 use tracing::{info, warn};
 use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
-/// One native RandR subscription for the daemon. Polling the connection is
-/// nonblocking and sends no X requests; remapping runs only after an event.
+/// One native RandR subscription for the daemon. Notify input listeners when
+/// RandR reports a new layout or the current layout cannot be read.
 pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+    use std::os::fd::{AsFd, OwnedFd};
+    use tokio::io::{Interest, unix::{AsyncFd, AsyncFdReadyGuard}};
     use x11rb::connection::Connection;
     use x11rb::protocol::{randr::{ConnectionExt, NotifyMask}, Event};
     static CHANGES: std::sync::OnceLock<Option<tokio::sync::watch::Receiver<()>>> = std::sync::OnceLock::new();
@@ -25,10 +27,15 @@ pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
         let root = conn.setup().roots[screen].root;
         conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE)
             .ok()?.check().ok()?;
+        let fd = conn.stream().as_fd().try_clone_to_owned().ok()?;
+        let socket = AsyncFd::with_interest(fd, Interest::READABLE).ok()?;
         let (tx, rx) = tokio::sync::watch::channel(());
         tokio::spawn(async move {
+            let mut last_layout = None;
+            let mut readable: Option<AsyncFdReadyGuard<'_, OwnedFd>> = None;
             loop {
                 let mut changed = false;
+                // Start by draining events buffered during subscription setup.
                 loop {
                     match conn.poll_for_event() {
                         Ok(Some(Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_))) => changed = true,
@@ -37,12 +44,32 @@ pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
                         Err(error) => { warn!("X11 monitor subscription ended: {}", error); return; }
                     }
                 }
-                if changed { let _ = tx.send(()); }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                if let Some(mut ready) = readable.take() { ready.clear_ready(); }
+                if changed {
+                    // Keep the full current output, including the screen size
+                    // and rotation, which also affect input mapping.
+                    let layout = match run("xrandr", &["--current", "--prop"]).await {
+                        Some((true, text)) if !parse_outputs(&text).is_empty() => Some(text),
+                        _ => None,
+                    };
+                    if layout.is_none() || layout != last_layout {
+                        let _ = tx.send(());
+                    }
+                    last_layout = layout;
+                }
+                match socket.readable().await {
+                    Ok(ready) => readable = Some(ready),
+                    Err(error) => { warn!("X11 monitor subscription ended: {}", error); return; }
+                }
             }
         });
         Some(rx)
-    }).clone()
+    }).as_ref().map(|rx| {
+        let mut rx = rx.clone();
+        // Each input listener reads the layout once before waiting for changes.
+        rx.borrow_and_update();
+        rx
+    })
 }
 
 fn command_exists(name: &str) -> bool {
