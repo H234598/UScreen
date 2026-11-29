@@ -1,0 +1,211 @@
+package com.uscreen
+
+import android.content.Context
+import android.hardware.input.InputManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceView
+import org.json.JSONObject
+
+/** Owns foreground keyboard input and the pointer capture of the video surface. */
+internal class ExternalInputCapture(context: Context, private val control: TouchCapture) :
+    InputManager.InputDeviceListener {
+    private val inputs = context.getSystemService(InputManager::class.java)
+    private var surface: SurfaceView? = null
+    private var allowed = false
+    private var focused = false
+    private var covered = false
+    private val heldKeys = mutableSetOf<Pair<Int, Int>>()
+    private var mouseId: Int? = null
+    private var ignoreActivationButton = false
+    private var consumeEscapeUp = false
+
+    fun start() {
+        inputs?.registerInputDeviceListener(this, Handler(Looper.getMainLooper()))
+    }
+
+    fun stop() {
+        inputs?.unregisterInputDeviceListener(this)
+    }
+
+    fun attach(view: SurfaceView?) {
+        if (surface === view) return
+        surface?.releasePointerCapture()
+        surface?.setOnCapturedPointerListener(null)
+        surface = view
+        view?.setOnCapturedPointerListener { _, event -> capturedMouse(event) }
+        updateScope()
+    }
+
+    fun allow(value: Boolean) {
+        allowed = value
+        updateScope()
+    }
+
+    fun focus(value: Boolean) {
+        focused = value
+        updateScope()
+    }
+
+    fun cover(value: Boolean) {
+        if (covered == value) return
+        covered = value
+        updateScope()
+    }
+
+    private fun updateScope() {
+        val active = allowed && focused && !covered && surface != null
+        control.requestExternalInput(active)
+        if (!active) clearLocalState()
+    }
+
+    fun connectionChanged(state: ExternalInputState) {
+        if (state != ExternalInputState.READY) clearLocalState()
+    }
+
+    private fun clearLocalState() {
+        heldKeys.clear()
+        consumeEscapeUp = false
+        mouseId = null
+        ignoreActivationButton = false
+        surface?.releasePointerCapture()
+    }
+
+    fun key(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && consumeEscapeUp) {
+            if (event.action == KeyEvent.ACTION_UP) consumeEscapeUp = false
+            return true
+        }
+        if (control.externalInputState != ExternalInputState.READY ||
+            !event.isFromSource(InputDevice.SOURCE_KEYBOARD) ||
+            event.device?.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC ||
+            !isExternal(event.device)) return false
+
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
+            event.isCtrlPressed && event.isAltPressed && surface?.hasPointerCapture() == true) {
+            consumeEscapeUp = true
+            surface?.releasePointerCapture()
+            return true
+        }
+
+        // Android exposes the Linux scan code for physical HID keys. Preserve
+        // the key position so the Linux desktop applies its own layout.
+        val code = event.scanCode
+        if (!keyboardKey(code)) return false
+        val key = event.deviceId to code
+        when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (key in heldKeys) return true
+                if (heldKeys.none { it.second == code } && !sendKey(code, true)) return false
+                heldKeys.add(key)
+            }
+            KeyEvent.ACTION_UP -> {
+                if (!heldKeys.remove(key)) return false
+                if (heldKeys.none { it.second == code }) sendKey(code, false)
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    private fun sendKey(code: Int, down: Boolean) =
+        control.sendExternalEvent(JSONObject().put("kind", "key").put("code", code).put("down", down))
+
+    fun mouseClick(event: MotionEvent): Boolean {
+        if (control.externalInputState != ExternalInputState.READY ||
+            !event.isFromSource(InputDevice.SOURCE_MOUSE) || !isExternal(event.device)) return false
+        val view = surface ?: return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && !view.hasPointerCapture()) {
+            view.isFocusableInTouchMode = true
+            if (view.requestFocus()) {
+                mouseId = event.deviceId
+                ignoreActivationButton = true
+                view.requestPointerCapture()
+            }
+        }
+        return true
+    }
+
+    fun pointerCaptureChanged(captured: Boolean) {
+        if (captured) {
+            if (control.externalInputState != ExternalInputState.READY) surface?.releasePointerCapture()
+            return
+        }
+        if (mouseId == null) return
+        mouseId = null
+        ignoreActivationButton = false
+        sendMouse()
+    }
+
+    private fun capturedMouse(event: MotionEvent): Boolean {
+        if (control.externalInputState != ExternalInputState.READY || !isExternal(event.device) ||
+            (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) &&
+                event.device?.supportsSource(InputDevice.SOURCE_MOUSE) != true)) return false
+        mouseId = event.deviceId
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            surface?.releasePointerCapture()
+            pointerCaptureChanged(false)
+            return true
+        }
+        var buttons = event.buttonState and 31
+        if (ignoreActivationButton) {
+            ignoreActivationButton = buttons and MotionEvent.BUTTON_PRIMARY != 0
+            buttons = buttons and MotionEvent.BUTTON_PRIMARY.inv()
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+                var dx = event.x
+                var dy = event.y
+                for (i in 0 until event.historySize) {
+                    dx += event.getHistoricalX(i)
+                    dy += event.getHistoricalY(i)
+                }
+                sendMouse(dx = dx, dy = dy, buttons = buttons)
+            }
+            MotionEvent.ACTION_SCROLL -> sendMouse(
+                horizontal = event.getAxisValue(MotionEvent.AXIS_HSCROLL),
+                vertical = event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                buttons = buttons,
+            )
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE ->
+                sendMouse(buttons = buttons)
+        }
+        return true
+    }
+
+    private fun sendMouse(
+        dx: Float = 0f,
+        dy: Float = 0f,
+        horizontal: Float = 0f,
+        vertical: Float = 0f,
+        buttons: Int = 0,
+    ) {
+        control.sendExternalEvent(JSONObject().put("kind", "mouse")
+            .put("dx", dx.toDouble()).put("dy", dy.toDouble())
+            .put("horizontal", horizontal.toDouble()).put("vertical", vertical.toDouble())
+            .put("buttons", buttons))
+    }
+
+    override fun onInputDeviceAdded(deviceId: Int) = Unit
+    override fun onInputDeviceChanged(deviceId: Int) = onInputDeviceRemoved(deviceId)
+    override fun onInputDeviceRemoved(deviceId: Int) {
+        if (heldKeys.none { it.first == deviceId } && mouseId != deviceId) return
+        control.sendExternalEvent(JSONObject().put("kind", "release"))
+        clearLocalState()
+    }
+
+    private fun isExternal(device: InputDevice?): Boolean =
+        device != null && !device.isVirtual &&
+            (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || device.isExternal)
+
+    // Keep in sync with the allowlist that the Linux device advertises.
+    private fun keyboardKey(code: Int): Boolean = when (code) {
+        in 1..83, in 85..98, in 100..111, in 117..119, in 121..127, 139, in 183..194 -> true
+        else -> false
+    }
+}

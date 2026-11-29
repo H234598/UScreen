@@ -18,6 +18,8 @@ use crate::tablet_media::{MediaKind, MediaSessions};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
+mod external;
+
 // Linux input event constants
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
@@ -225,6 +227,10 @@ pub enum InputEvent {
     /// content moving right; the tablet picks the direction it wants.
     #[serde(rename = "scroll")]
     Scroll { dx: f64, dy: f64 },
+    #[serde(rename = "external_control")]
+    ExternalControl { request: i32, enabled: bool },
+    #[serde(rename = "external_event")]
+    ExternalEvent { event: external::Event },
     /// Must be the first message on the socket. Proves the client is the
     /// tablet this daemon launched, not some other process on the loopback.
     #[serde(rename = "auth")]
@@ -258,6 +264,7 @@ pub struct InputResponse {
     /// This daemon offers mutually authenticated tablet media.
     pub media: bool,
     pub media_speaker: bool,
+    pub external_input: bool,
     /// The computer's current stream settings. The tablet shows these and
     /// sends settings back only when the user presses Apply; until it knew
     /// them it re-sent its own remembered copy on every connect, which
@@ -429,7 +436,7 @@ impl UInputDevice {
 
     /// A plain relative mouse. Created the first time touchpad mode sends
     /// something, so people who never use it never get the extra device.
-    fn new_mouse(name: &str, product: u16) -> Result<Self> {
+    fn new_mouse(name: &str, product: u16, buttons: &[u16]) -> Result<Self> {
         let file = Self::open_uinput()?;
         let fd = file.as_raw_fd();
 
@@ -437,8 +444,8 @@ impl UInputDevice {
             Self::ioctl_val(fd, UI_SET_EVBIT, EV_SYN as i32)?;
             Self::ioctl_val(fd, UI_SET_EVBIT, EV_KEY as i32)?;
             Self::ioctl_val(fd, UI_SET_EVBIT, EV_REL as i32)?;
-            for b in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
-                Self::ioctl_val(fd, UI_SET_KEYBIT, b as i32)?;
+            for &button in buttons {
+                Self::ioctl_val(fd, UI_SET_KEYBIT, button.into())?;
             }
             for r in [REL_X, REL_Y, REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES] {
                 Self::ioctl_val(fd, UI_SET_RELBIT, r as i32)?;
@@ -447,7 +454,6 @@ impl UInputDevice {
         }
 
         info!("uinput mouse '{}' created", name);
-        std::thread::sleep(UINPUT_DISCOVERY_DELAY);
         Ok(Self { file })
     }
 
@@ -751,6 +757,7 @@ impl Drop for UInputDevice {
 #[cfg_attr(test, derive(Default))]
 struct InjectDevices {
     session_generation: u64,
+    external: external::ExternalInput,
     touch: Option<UInputDevice>,
     pen: Option<UInputDevice>,
     /// Takes over the cursor when the pen leaves proximity, so it stays where
@@ -797,6 +804,7 @@ impl InputSession {
         let generation = {
             let mut state = devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
             // Reset the old session before another connection can inject events.
+            state.external.disable();
             state.release_all();
             state.session_generation = state.session_generation.wrapping_add(1);
             state.session_generation
@@ -812,6 +820,7 @@ impl InputSession {
 impl Drop for InputSession {
     fn drop(&mut self) {
         if let Some(mut state) = self.lock_current() {
+            state.external.disable();
             state.release_all();
         }
     }
@@ -876,8 +885,11 @@ impl InjectDevices {
     /// by the failed creation).
     fn mouse(&mut self) -> Option<&mut UInputDevice> {
         if self.mouse.is_none() {
-            match UInputDevice::new_mouse(&self.mouse_name, self.mouse_product) {
-                Ok(dev) => self.mouse = Some(dev),
+            match UInputDevice::new_mouse(&self.mouse_name, self.mouse_product, &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]) {
+                Ok(dev) => {
+                    std::thread::sleep(UINPUT_DISCOVERY_DELAY);
+                    self.mouse = Some(dev);
+                }
                 Err(e) => {
                     warn!("No touchpad device: {}. Touchpad mode will do nothing.", e);
                     return None;
@@ -1431,6 +1443,7 @@ impl InputServer {
             };
             InjectDevices {
                 session_generation: 0,
+                external: external::ExternalInput::default(),
                 touch,
                 pen,
                 pointer,
@@ -1450,6 +1463,7 @@ impl InputServer {
         .await
         .unwrap_or(InjectDevices {
             session_generation: 0,
+            external: external::ExternalInput::default(),
             touch: None,
             pen: None,
             pointer: None,
@@ -1564,6 +1578,7 @@ impl InputServer {
         drop(listener);
         tasks.shutdown().await;
         if let Ok(mut devices) = uinput.lock() {
+            devices.external.disable();
             devices.release_all();
         }
         Ok(())
@@ -1596,6 +1611,15 @@ async fn accept_connection(
 // A blocking read can outlive its connection. Limit it across replacements
 // and tablet slots, since they all read the same host configuration.
 static AUTO_RESOLUTION_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static EXTERNAL_DEVICE_SETUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+fn external_status(request: i32, ready: bool) -> Message {
+    Message::Text(serde_json::json!({
+        "status": "external_input",
+        "request": request,
+        "ready": ready,
+    }).to_string())
+}
 
 struct ReportedResolution {
     width: u32,
@@ -1684,6 +1708,7 @@ async fn handle_connection(
         }
     }
 
+    let supports_external = config.token.is_some();
     let resp = InputResponse {
         status: "connected".to_string(),
         width: config.virtual_width,
@@ -1692,6 +1717,7 @@ async fn handle_connection(
         pen_only: *mode_rx.borrow_and_update(),
         media: config.media_token.is_some(),
         media_speaker: config.media_token.is_some(),
+        external_input: supports_external,
         fps: last_sent.map(|(f, _)| f),
         bitrate_kbps: last_sent.map(|(_, b)| b),
     };
@@ -1702,6 +1728,8 @@ async fn handle_connection(
     let input_session = InputSession::claim(uinput)?;
     let mut resolution_checks = JoinSet::new();
     let mut pending_resolution: Option<ReportedResolution> = None;
+    let mut external_setup = JoinSet::new();
+    let mut external_request = None;
 
     loop {
         if resolution_checks.is_empty() {
@@ -1719,6 +1747,25 @@ async fn handle_connection(
             }
         }
         let msg = tokio::select! {
+            Some(result) = external_setup.join_next(), if !external_setup.is_empty() => {
+                let devices = match result.context("external input setup").and_then(|result| result) {
+                    Ok(devices) => Some(devices),
+                    Err(error) => {
+                        warn!("Could not set up external input: {error:#}");
+                        None
+                    }
+                };
+                let Some(ready) = input_session.lock_current().map(|mut state| {
+                    state.external.devices = devices;
+                    state.external.enabled = external_request.is_some() && state.external.devices.is_some();
+                    state.external.enabled
+                }) else { break };
+                if let Some(request) = external_request {
+                    tokio::time::timeout(std::time::Duration::from_secs(1),
+                        ws_sender.send(external_status(request, ready))).await??;
+                }
+                continue;
+            }
             Some(result) = resolution_checks.join_next(), if !resolution_checks.is_empty() => {
                 // The newest report gets its own policy read. Do not publish
                 // an obsolete size while a newer report is waiting.
@@ -1755,6 +1802,7 @@ async fn handle_connection(
                     pen_only,
                     media: config.media_token.is_some(),
                     media_speaker: config.media_token.is_some(),
+                    external_input: supports_external,
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1795,6 +1843,7 @@ async fn handle_connection(
                     pen_only: *mode_rx.borrow(),
                     media: config.media_token.is_some(),
                     media_speaker: config.media_token.is_some(),
+                    external_input: supports_external,
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1811,6 +1860,30 @@ async fn handle_connection(
 
         match msg {
             Ok(Message::Text(text)) => match serde_json::from_str::<InputEvent>(&text) {
+                Ok(InputEvent::ExternalControl { request, enabled }) if supports_external => {
+                    external_request = enabled.then_some(request);
+                    let Some(ready) = input_session.lock_current().map(|mut state| {
+                        if !enabled {
+                            state.external.disable();
+                        } else if state.external.devices.is_some() {
+                            state.external.enabled = true;
+                        }
+                        state.external.enabled
+                    }) else { break };
+                    if ready {
+                        tokio::time::timeout(std::time::Duration::from_secs(1),
+                            ws_sender.send(external_status(request, true))).await??;
+                    } else if enabled && external_setup.is_empty() {
+                        let instance = config.instance;
+                        external_setup.spawn(async move {
+                            let permit = EXTERNAL_DEVICE_SETUP.acquire().await?;
+                            tokio::task::spawn_blocking(move || {
+                                let _permit = permit;
+                                external::Devices::create(instance)
+                            }).await.context("create uinput keyboard and mouse")?
+                        });
+                    }
+                }
                 Ok(InputEvent::Resolution { width, height, width_mm, height_mm }) => {
                     if settings_tx.is_none() || input_session.lock_current().is_none() {
                         continue;
@@ -2038,7 +2111,13 @@ fn handle_event(
         }
 
         // The connection handles authentication and asynchronous resolution reads.
-        InputEvent::Auth { .. } | InputEvent::Resolution { .. } => {}
+        InputEvent::Auth { .. } | InputEvent::Resolution { .. } | InputEvent::ExternalControl { .. } => {}
+
+        InputEvent::ExternalEvent { event } => {
+            if let Err(error) = guard.external.handle(event) {
+                warn!("Failed to inject external input: {error:#}");
+            }
+        }
 
         InputEvent::Rel { dx, dy } => {
             // Keep the fraction: slow movements are often well under one
@@ -2116,6 +2195,119 @@ mod tests {
         let path = std::env::temp_dir().join(format!("uscreen-{}-{}", name, std::process::id()));
         let file = OpenOptions::new().create(true).truncate(true).write(true).open(&path).unwrap();
         (UInputDevice { file }, path)
+    }
+
+    #[tokio::test]
+    async fn external_input_releases_only_the_authorized_session() {
+        use serde_json::{json, Value};
+        use std::time::Duration;
+        type Client = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+        async fn send(client: &mut Client, data: Value) {
+            client.send(Message::Text(data.to_string())).await.unwrap();
+        }
+
+        async fn control(client: &mut Client, request: i32, enabled: bool) {
+            send(client, json!({"type":"external_control", "request":request, "enabled":enabled})).await;
+            if enabled {
+                let response = client.next().await.unwrap().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(response.to_text().unwrap()).unwrap(),
+                    json!({"status":"external_input", "request":request, "ready":true}));
+            }
+        }
+
+        async fn barrier(client: &mut Client) {
+            client.send(Message::Ping(vec![7])).await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), Message::Pong(vec![7]));
+        }
+
+        let (keyboard, keyboard_path) = device_over_file("forwarded-keyboard");
+        let (mouse, mouse_path) = device_over_file("forwarded-mouse");
+        let devices = Arc::new(Mutex::new(InjectDevices {
+            external: external::ExternalInput::over_files(keyboard, mouse),
+            ..Default::default()
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let connect = |token: &'static str| {
+            let endpoint = endpoint.clone();
+            let listener = &listener;
+            let devices = devices.clone();
+            async move {
+                let accept = async {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let (socket, kind) = accept_connection(tcp).await.unwrap();
+                    assert!(kind.is_none());
+                    tokio::spawn(handle_connection(
+                        socket, InputConfig { token: Some("credential".into()), ..Default::default() },
+                        None, watch::channel(false).0, crate::latency::LatencyTracker::new(0),
+                        devices, watch::channel(()).0,
+                    ))
+                };
+                let (connection, handler) = tokio::join!(tokio_tungstenite::connect_async(endpoint), accept);
+                let (mut client, _) = connection.unwrap();
+                send(&mut client, json!({"type":"auth","token":token})).await;
+                let response = client.next().await.unwrap().unwrap();
+                if token == "credential" {
+                    let greeting: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+                    assert_eq!(greeting["external_input"], true);
+                } else {
+                    assert!(response.is_close());
+                }
+                (client, handler)
+            }
+        };
+
+        let key = |code| json!({"type":"external_event","event":{"kind":"key","code":code,"down":true}});
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let (_denied, denied_handler) = connect("wrong").await;
+            denied_handler.await.unwrap().unwrap();
+
+            let (mut first, first_handler) = connect("credential").await;
+            send(&mut first, key(30)).await;
+            barrier(&mut first).await;
+            assert!(frames(&keyboard_path).is_empty());
+            control(&mut first, 1, true).await;
+            send(&mut first, key(42)).await;
+            send(&mut first, key(42)).await;
+            send(&mut first, key(99)).await; // SysRq
+            send(&mut first, key(116)).await; // Power
+            send(&mut first, json!({"type":"external_event","event":{
+                "kind":"mouse","dx":2.0,"dy":-1.0,"horizontal":1.0,"vertical":-1.0,"buttons":9,
+            }})).await;
+            control(&mut first, 2, false).await;
+            send(&mut first, key(30)).await;
+            barrier(&mut first).await;
+            assert_eq!(frames(&keyboard_path), vec![vec![(EV_KEY, 42, 1)], vec![(EV_KEY, 42, 0)]]);
+            assert_eq!(frames(&mouse_path), vec![
+                vec![(EV_KEY, BTN_LEFT, 1), (EV_KEY, BTN_LEFT + 3, 1)],
+                vec![(EV_REL, REL_X, 2), (EV_REL, REL_Y, -1)],
+                vec![(EV_REL, REL_WHEEL_HI_RES, -120), (EV_REL, REL_WHEEL, -1),
+                     (EV_REL, REL_HWHEEL_HI_RES, 120), (EV_REL, REL_HWHEEL, 1)],
+                vec![(EV_KEY, BTN_LEFT, 0), (EV_KEY, BTN_LEFT + 3, 0)],
+            ]);
+            control(&mut first, 3, true).await;
+            send(&mut first, key(30)).await;
+            barrier(&mut first).await;
+
+            let (mut second, second_handler) = connect("credential").await;
+            control(&mut second, 4, true).await;
+            send(&mut second, key(48)).await;
+            barrier(&mut second).await;
+            send(&mut first, key(46)).await;
+            first.close(None).await.unwrap();
+            first_handler.await.unwrap().unwrap();
+            assert_eq!(frames(&keyboard_path).last(), Some(&vec![(EV_KEY, 48, 1)]));
+            second.close(None).await.unwrap();
+            second_handler.await.unwrap().unwrap();
+            assert_eq!(frames(&keyboard_path)[2..], [
+                vec![(EV_KEY, 30, 1)], vec![(EV_KEY, 30, 0)],
+                vec![(EV_KEY, 48, 1)], vec![(EV_KEY, 48, 0)],
+            ]);
+        }).await;
+        let _ = std::fs::remove_file(keyboard_path);
+        let _ = std::fs::remove_file(mouse_path);
+        result.expect("external input sessions finished");
     }
 
     #[tokio::test]
@@ -2261,6 +2453,7 @@ mod tests {
             pen_only: false,
             media: true,
             media_speaker: true,
+            external_input: true,
             fps: Some(90),
             bitrate_kbps: Some(30000),
         };
@@ -2268,6 +2461,7 @@ mod tests {
         assert_eq!(v["fps"], 90);
         assert_eq!(v["bitrate_kbps"], 30000);
         assert_eq!(v["media_speaker"], true);
+        assert_eq!(v["external_input"], true);
         // An older tablet app, or a session without settings, sees no new keys.
         let without = InputResponse { fps: None, bitrate_kbps: None, ..with };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&without).unwrap()).unwrap();

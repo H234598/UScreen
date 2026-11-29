@@ -1,6 +1,7 @@
 package com.uscreen
 
 import android.util.Log
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.SurfaceView
 import kotlin.math.atan2
@@ -14,6 +15,8 @@ import java.net.Socket
 import java.net.SocketException
 import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
+
+internal enum class ExternalInputState { DISCONNECTED, UNSUPPORTED, IDLE, STARTING, READY, FAILED }
 
 class TouchCapture {
     companion object {
@@ -34,6 +37,12 @@ class TouchCapture {
     @Volatile var mediaSpeakerAvailable = false
         private set
     var onMediaConnectionChanged: (() -> Unit)? = null
+    @Volatile internal var externalInputState = ExternalInputState.DISCONNECTED
+        private set
+    internal var onExternalInputStateChanged: ((ExternalInputState) -> Unit)? = null
+    private var externalInputSupported = false
+    private var externalInputWanted = false
+    private var externalInputRequest = 0
     private var reconnectJob: Job? = null
     private var surfaceView: SurfaceView? = null
 
@@ -112,7 +121,7 @@ class TouchCapture {
                         put("type", "auth")
                         put("token", t)
                     }
-                    if (!queueOpeningMessage(webSocket, auth)) return
+                    if (!sendControlMessage(webSocket, auth)) return
                 } ?: Log.w(TAG, "No session token yet — the host will send one")
                 if (nativeWidth > 0 && nativeHeight > 0) {
                     val res = JSONObject().apply {
@@ -124,7 +133,7 @@ class TouchCapture {
                             put("height_mm", nativeHeightMm)
                         }
                     }
-                    if (!queueOpeningMessage(webSocket, res)) return
+                    if (!sendControlMessage(webSocket, res)) return
                     Log.i(TAG, "Reported native resolution: ${nativeWidth}x${nativeHeight} " +
                             "(${nativeWidthMm}x${nativeHeightMm} mm)")
                 }
@@ -139,17 +148,27 @@ class TouchCapture {
                 val o = JSONObject(text)
                 synchronized(this@TouchCapture) {
                     if (!wantConnection || this@TouchCapture.webSocket !== webSocket) return
-                    if (o.optString("status") == "connected") {
+                    val status = o.optString("status")
+                    if (status == "connected") {
                         if (!isConnected) {
                             sendPendingConfig(webSocket)
                             if (this@TouchCapture.webSocket !== webSocket) return
                             sendPendingMode(webSocket)
                             if (this@TouchCapture.webSocket !== webSocket) return
                             isConnected = true
+                            externalInputSupported = o.optBoolean("external_input")
+                            updateExternalInput(webSocket)
+                            if (this@TouchCapture.webSocket !== webSocket) return
                             Log.i(TAG, "Connected")
                         }
                         setMediaAvailable(o.optBoolean("media"), o.optBoolean("media_speaker"))
                     } else if (!isConnected) {
+                        return
+                    } else if (status == "external_input") {
+                        if (externalInputWanted && externalInputState == ExternalInputState.STARTING &&
+                            o.optInt("request") == externalInputRequest) {
+                            setExternalInputState(if (o.optBoolean("ready")) ExternalInputState.READY else ExternalInputState.FAILED)
+                        }
                         return
                     }
                 }
@@ -184,14 +203,19 @@ class TouchCapture {
         }
     }
 
-    // The surface only forwards touches to the host; there is no click to perform.
+    // The video surface handles touch and arms relative mouse capture separately.
     @android.annotation.SuppressLint("ClickableViewAccessibility")
-    fun setSurfaceView(sv: SurfaceView) {
+    fun setSurfaceView(sv: SurfaceView, onMouseClick: (MotionEvent) -> Boolean = { false }) {
         surfaceView = sv
 
         sv.setOnTouchListener { view, event ->
-            handleMotionEvent(event, view.width, view.height)
-            true
+            if (event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+                (event.pointerCount == 0 || event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)) {
+                onMouseClick(event)
+            } else {
+                handleMotionEvent(event, view.width, view.height)
+                true
+            }
         }
 
         // S-Pen hover: pen near screen moves cursor without clicking.
@@ -258,16 +282,52 @@ class TouchCapture {
         if (webSocket !== socket) return
         webSocket = null
         isConnected = false
+        setExternalInputState(ExternalInputState.DISCONNECTED)
         setMediaAvailable(false)
         if (wantConnection) scheduleReconnect()
     }
 
-    private fun queueOpeningMessage(socket: WebSocket, message: JSONObject): Boolean {
+    private fun sendControlMessage(socket: WebSocket, message: JSONObject): Boolean {
         if (!socket.send(message.toString())) {
             connectionLost(socket)
             socket.cancel()
         }
         return webSocket === socket
+    }
+
+    @Synchronized
+    internal fun requestExternalInput(wanted: Boolean) {
+        if (externalInputWanted == wanted) return
+        externalInputWanted = wanted
+        if (isConnected) webSocket?.let(::updateExternalInput)
+    }
+
+    private fun updateExternalInput(socket: WebSocket) {
+        if (!externalInputSupported) {
+            setExternalInputState(ExternalInputState.UNSUPPORTED)
+            return
+        }
+        val hadRequest = externalInputState == ExternalInputState.STARTING ||
+            externalInputState == ExternalInputState.READY || externalInputState == ExternalInputState.FAILED
+        setExternalInputState(if (externalInputWanted) ExternalInputState.STARTING else ExternalInputState.IDLE)
+        if (externalInputWanted || hadRequest) {
+            val request = JSONObject().put("type", "external_control")
+                .put("request", ++externalInputRequest).put("enabled", externalInputWanted)
+            sendControlMessage(socket, request)
+        }
+    }
+
+    @Synchronized
+    internal fun sendExternalEvent(event: JSONObject): Boolean {
+        val socket = webSocket ?: return false
+        if (externalInputState != ExternalInputState.READY) return false
+        return sendControlMessage(socket, JSONObject().put("type", "external_event").put("event", event))
+    }
+
+    private fun setExternalInputState(state: ExternalInputState) {
+        if (externalInputState == state) return
+        externalInputState = state
+        onExternalInputStateChanged?.invoke(state)
     }
 
     private fun setMediaAvailable(available: Boolean, speakerAvailable: Boolean = false) {
@@ -799,6 +859,7 @@ class TouchCapture {
         webSocket?.close(1000, "Client closing")
         webSocket = null
         isConnected = false
+        setExternalInputState(ExternalInputState.DISCONNECTED)
         setMediaAvailable(false)
     }
 }

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.KeyEvent
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowInsetsController
@@ -22,6 +23,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -45,6 +48,8 @@ class MainActivity : ComponentActivity() {
     private var showThanks by mutableStateOf(false)
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
+    private lateinit var externalInput: ExternalInputCapture
+    private var externalInputState by mutableStateOf(ExternalInputState.DISCONNECTED)
     private lateinit var prefs: Prefs
     private val mediaUploads = mutableMapOf<TabletMediaKind, TabletMediaUpload>()
     private val mediaStatus = mutableStateMapOf<TabletMediaKind, MediaShareStatus>()
@@ -78,6 +83,13 @@ class MainActivity : ComponentActivity() {
         applyOrientation()
         videoReceiver = VideoReceiver()
         touchCapture = TouchCapture().also {
+            externalInput = ExternalInputCapture(this, it).apply { allow(prefs.shareExternalInput) }
+            it.onExternalInputStateChanged = { state ->
+                runOnUiThread {
+                    externalInput.connectionChanged(state)
+                    externalInputState = state
+                }
+            }
             it.onMediaConnectionChanged = { runOnUiThread { refreshMedia() } }
             it.setTouchEnabled(prefs.touchEnabled)
             it.setTouchpadMode(prefs.touchpadMode)
@@ -171,11 +183,17 @@ class MainActivity : ComponentActivity() {
                         prefs.frontMediaCamera = it
                     },
                     onMediaToggle = ::toggleMedia,
+                    externalInput = externalInput,
+                    externalInputState = externalInputState,
                     onSurfaceReady = { surfaceView ->
                         videoReceiver?.setSurface(surfaceView)
-                        touchCapture?.setSurfaceView(surfaceView)
+                        externalInput.attach(surfaceView)
+                        touchCapture?.setSurfaceView(surfaceView, externalInput::mouseClick)
                     },
-                    onSurfaceDestroyed = { videoReceiver?.onSurfaceDestroyed() },
+                    onSurfaceDestroyed = {
+                        externalInput.attach(null)
+                        videoReceiver?.onSurfaceDestroyed()
+                    },
                     onOrientationChange = { choice ->
                         prefs.orientation = choice
                         applyOrientation()
@@ -444,8 +462,12 @@ class MainActivity : ComponentActivity() {
         return super.onGenericMotionEvent(event)
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        (::externalInput.isInitialized && externalInput.key(event)) || super.dispatchKeyEvent(event)
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (::externalInput.isInitialized) externalInput.focus(hasFocus && mediaForeground)
         if (hasFocus) {
             enableImmersiveMode()
             // Re-assert once the window is actually attached: a request made in
@@ -456,6 +478,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        externalInput.start()
         mediaSecret = prefs.mediaSecret
         prefs.addMediaSecretListener(mediaSecretListener)
         // One check per process, when the app comes to the front. It is a
@@ -477,17 +500,20 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         mediaForeground = true
+        externalInput.focus(hasWindowFocus())
         refreshMedia()
     }
 
     override fun onPause() {
         mediaForeground = false
+        externalInput.focus(false)
         stopMedia()
         super.onPause()
     }
 
     override fun onStop() {
         super.onStop()
+        externalInput.stop()
         prefs.removeMediaSecretListener(mediaSecretListener)
         stopMedia()
         videoReceiver?.stop()
@@ -523,7 +549,7 @@ fun UScreenTheme(content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun UScreenMain(
+internal fun UScreenMain(
     onSurfaceReady: (SurfaceView) -> Unit,
     penOnly: Boolean = false,
     updateAvailable: String? = null,
@@ -538,6 +564,8 @@ fun UScreenMain(
     frontMediaCamera: Boolean = true,
     onMediaCameraFacing: (Boolean) -> Unit = {},
     onMediaToggle: (TabletMediaKind, Boolean) -> Unit = { _, _ -> },
+    externalInput: ExternalInputCapture? = null,
+    externalInputState: ExternalInputState = ExternalInputState.DISCONNECTED,
 ) {
     var isConnected by remember { mutableStateOf(false) }
     var fps by remember { mutableStateOf(0f) }
@@ -546,6 +574,7 @@ fun UScreenMain(
     var showSettings by remember { mutableStateOf(false) }
     var showStats by remember { mutableStateOf(prefs?.showStats ?: false) }
     var showMediaIndicator by remember { mutableStateOf(prefs?.showMediaIndicator ?: true) }
+    var shareExternalInput by remember { mutableStateOf(prefs?.shareExternalInput ?: false) }
     var touchOn by remember { mutableStateOf(prefs?.touchEnabled ?: true) }
     var touchpadOn by remember { mutableStateOf(prefs?.touchpadMode ?: false) }
     var touchpadSpeedPct by remember { mutableStateOf(prefs?.touchpadSpeed ?: 100) }
@@ -553,6 +582,7 @@ fun UScreenMain(
     var orientationChoice by remember { mutableStateOf(prefs?.orientation ?: Prefs.ORIENTATION_AUTO) }
 
     val context = LocalContext.current
+    SideEffect { externalInput?.cover(showSettings || showThanks) }
 
     LaunchedEffect(videoReceiver) {
         videoReceiver?.onConnected = {
@@ -589,7 +619,12 @@ fun UScreenMain(
         // Video surface — fills entire screen
         AndroidView(
             factory = { ctx ->
-                SurfaceView(ctx).apply {
+                object : SurfaceView(ctx) {
+                    override fun onPointerCaptureChange(hasCapture: Boolean) {
+                        super.onPointerCaptureChange(hasCapture)
+                        externalInput?.pointerCaptureChanged(hasCapture)
+                    }
+                }.apply {
                     holder.setFormat(android.graphics.PixelFormat.OPAQUE)
                     holder.addCallback(
                         object : android.view.SurfaceHolder.Callback {
@@ -651,8 +686,11 @@ fun UScreenMain(
             }
         }
 
-        val sharedDevices = if (showMediaIndicator) {
-            TabletMediaKind.values().filter { mediaStatus[it]?.active == true }
+        val sharedDevices = if (showMediaIndicator) buildList {
+            for (kind in TabletMediaKind.values()) {
+                if (mediaStatus[kind]?.active == true) add(kind.title.lowercase())
+            }
+            if (externalInputState == ExternalInputState.READY) add("keyboard and mouse")
         } else {
             emptyList()
         }
@@ -663,7 +701,7 @@ fun UScreenMain(
                 modifier = Modifier.align(Alignment.TopCenter).padding(12.dp).clickable { showSettings = true },
             ) {
                 Text(
-                    text = "Sharing ${sharedDevices.joinToString(" and ") { it.title.lowercase() }}",
+                    text = "Sharing ${sharedDevices.joinToString(" and ")}",
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
@@ -815,6 +853,33 @@ fun UScreenMain(
                             prefs?.showMediaIndicator = it
                         },
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Share keyboard and mouse")
+                            if (shareExternalInput) {
+                                val hint = when (externalInputState) {
+                                    ExternalInputState.UNSUPPORTED -> "Update the UScreen host to share input."
+                                    ExternalInputState.DISCONNECTED -> "Waiting for UScreen."
+                                    else -> "Click the display to capture the mouse. Tap Settings on the tablet or press Ctrl+Alt+Esc to release it."
+                                }
+                                Text(hint, style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                        Switch(
+                            checked = shareExternalInput,
+                            onCheckedChange = {
+                                shareExternalInput = it
+                                prefs?.shareExternalInput = it
+                                externalInput?.allow(it)
+                            },
+                            modifier = Modifier.semantics { contentDescription = "Share keyboard and mouse" },
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
                 },
                 onDismiss = { showSettings = false }
             )
