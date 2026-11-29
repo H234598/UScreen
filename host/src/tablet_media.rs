@@ -409,8 +409,9 @@ fn camera_command(instance: u32, rotation: u16) -> Result<Command> {
         format!("No V4L2 loopback device named {label}; set up v4l2loopback on the host")
     })?;
     let mut command = Command::new("ffmpeg");
+    // Tablet H.264 starts with codec parameters. Bound probing even when a quiet scene sends few bytes.
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-probesize", "32768",
-                  "-analyzeduration", "0", "-flags", "low_delay", "-f", "h264", "-i", "pipe:0",
+                  "-analyzeduration", "120000", "-flags", "low_delay", "-f", "h264", "-i", "pipe:0",
                   "-an"]);
     if let Some(filter) = filter {
         command.args(["-vf", filter]);
