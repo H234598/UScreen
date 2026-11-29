@@ -235,6 +235,9 @@ pub enum InputEvent {
         /// Microseconds between receiving the frame and the render callback.
         #[serde(default)]
         decode_us: i64,
+        /// Microseconds from video arrival to the validated surface timestamp.
+        #[serde(default)]
+        surface_us: Option<i64>,
     },
 }
 
@@ -1832,8 +1835,8 @@ fn handle_event(
                 );
             }
         }
-        InputEvent::Rendered { seq, decode_us } => {
-            latency.on_rendered(seq, decode_us);
+        InputEvent::Rendered { seq, decode_us, surface_us } => {
+            latency.on_rendered(seq, decode_us, surface_us);
         }
         InputEvent::Config {
             bitrate,

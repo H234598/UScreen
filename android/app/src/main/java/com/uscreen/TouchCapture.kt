@@ -615,7 +615,7 @@ class TouchCapture {
     /**
      * Acknowledge frame [seq] after the decoder's render callback.
      */
-    fun sendRendered(seq: Int, decodeUs: Int) {
+    fun sendRendered(seq: Int, tabletAckUs: Int, surfaceUs: Long?) {
         if (!isConnected) return
         val msg = JSONObject().apply {
             put("type", "rendered")
@@ -624,7 +624,8 @@ class TouchCapture {
             // 60 fps, but free to get right).
             put("seq", seq.toLong() and 0xFFFFFFFFL)
             // Keep the wire field name for the arrival → callback duration.
-            if (decodeUs >= 0) put("decode_us", decodeUs)
+            if (tabletAckUs >= 0) put("decode_us", tabletAckUs)
+            if (surfaceUs != null) put("surface_us", surfaceUs)
         }
         webSocket?.send(msg.toString())
     }

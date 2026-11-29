@@ -15,6 +15,7 @@ internal class FrameTimings {
         val releaseToCallbackUs: Long? = null,
         val releaseToSurfaceUs: Long? = null,
         val callbackDeliveryUs: Long? = null,
+        val arrivalToSurfaceUs: Long? = null,
     )
 
     @Synchronized
@@ -60,8 +61,12 @@ internal class FrameTimings {
         if (renderNanos !in release..callbackNanos || renderNanos == ptsUs || renderNanos == ptsUs * 1000L) {
             return Sample(ackUs, decodeUs, afterReleaseUs)
         }
-        return Sample(ackUs, decodeUs, afterReleaseUs,
-            (renderNanos - release) / 1000L, (callbackNanos - renderNanos) / 1000L)
+        return Sample(
+            ackUs, decodeUs, afterReleaseUs,
+            releaseToSurfaceUs = (renderNanos - release) / 1000L,
+            callbackDeliveryUs = (callbackNanos - renderNanos) / 1000L,
+            arrivalToSurfaceUs = (renderNanos - arrival) / 1000L,
+        )
     }
 
     // The following aggregate is only used by this decoder's callback thread.

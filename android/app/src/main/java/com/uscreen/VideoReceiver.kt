@@ -86,7 +86,7 @@ class VideoReceiver {
      * actually on screen. The host times the round trip on its own clock, so
      * no clock synchronisation between the two devices is needed.
      */
-    var onFrameRendered: ((seq: Int, decodeUs: Int) -> Unit)? = null
+    var onFrameRendered: ((seq: Int, tabletAckUs: Int, surfaceUs: Long?) -> Unit)? = null
 
     /// Which bitstream the host is sending. Set from the host's greeting
     /// before the stream starts; the frames carry nothing that says which
@@ -268,7 +268,7 @@ class VideoReceiver {
                 if (renderedCount.incrementAndGet() % ACK_EVERY == 0L) {
                     val sample = timings.observed(seq, presentationTimeUs, renderNanos, callbackNanos)
                     if (sample != null) timings.report(sample, callbackNanos)?.let { Log.i(TAG, it) }
-                    onFrameRendered?.invoke(seq, sample?.acknowledgementUs ?: -1)
+                    onFrameRendered?.invoke(seq, sample?.acknowledgementUs ?: -1, sample?.arrivalToSurfaceUs)
                 }
             }, Handler(cbThread.looper))
 
