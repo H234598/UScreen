@@ -1092,10 +1092,10 @@ static void run_event_loop(evdi_handle handle, int card) {
                its housekeeping (statistics, the fallback grab). */
             timeout_ms = 1000;
         } else {
+            /* DRM and frame-rate changes can wake poll before this deadline. */
             long long due = g_last_request_ms + 1000 / atomic_load(&g_fps);
             timeout_ms = (int)(due - now_ms());
             if (timeout_ms < 0) timeout_ms = 0;
-            if (timeout_ms > 4) timeout_ms = 4;   /* stay responsive to events */
         }
 
         int ret = poll(fds, 2, timeout_ms);
