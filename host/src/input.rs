@@ -1623,6 +1623,59 @@ async fn accept_connection(
     Ok((ws_stream, media_kind))
 }
 
+/// The Android app starts the decoder after its authenticated greeting.
+/// A mirror gets that greeting without access to input, settings or media.
+pub async fn serve_mirror(
+    listener: TcpListener,
+    token: String,
+    codec: String,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let greeting = Message::Text(serde_json::to_string(&serde_json::json!({
+        "status": "connected",
+        "codec": codec,
+        "pen_only": false,
+    }))?);
+    let mut clients = JoinSet::new();
+    loop {
+        let (socket, _) = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            _ = clients.join_next(), if !clients.is_empty() => continue,
+            result = listener.accept() => result?,
+        };
+        let token = token.clone();
+        let greeting = greeting.clone();
+        clients.spawn(async move {
+            let (mut ws, media) = accept_connection(socket).await?;
+            if media.is_none() && authenticate_input(&mut ws, &token).await {
+                ws.send(greeting).await?;
+                while let Some(message) = ws.next().await {
+                    if message?.is_close() {
+                        break;
+                    }
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+}
+
+async fn authenticate_input(
+    stream: &mut (impl futures_util::Stream<
+        Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
+    > + Unpin),
+    expected: &str,
+) -> bool {
+    match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => matches!(
+            serde_json::from_str::<InputEvent>(&text),
+            Ok(InputEvent::Auth { token }) if crate::runtime::token_matches(expected, &token)
+        ),
+        _ => false,
+    }
+}
+
 // A blocking read can outlive its connection. Limit it across replacements
 // and tablet slots, since they all read the same host configuration.
 static AUTO_RESOLUTION_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -1697,15 +1750,7 @@ async fn handle_connection(
 
     // Authenticate before anything else happens: no greeting, no events.
     if let Some(expected) = config.token.as_deref() {
-        let first = tokio::time::timeout(std::time::Duration::from_secs(3), ws_receiver.next()).await;
-        let ok = match first {
-            Ok(Some(Ok(Message::Text(text)))) => matches!(
-                serde_json::from_str::<InputEvent>(&text),
-                Ok(InputEvent::Auth { token }) if crate::runtime::token_matches(expected, &token)
-            ),
-            _ => false,
-        };
-        if !ok {
+        if !authenticate_input(&mut ws_receiver, expected).await {
             // The app reconnects every two seconds; after a handful of these
             // the log has made its point.
             static DROPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

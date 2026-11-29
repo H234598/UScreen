@@ -316,6 +316,9 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // the tablet's own settings, so it lives in a channel the input server,
     // the capture manager and the config writer all follow.
     let (mode_tx, _) = watch::channel(pen_only);
+    let mirror_sources: std::collections::HashMap<_, _> = file_cfg.tablets.iter()
+        .filter_map(|(tablet, profile)| Some((tablet.clone(), profile.mirror_source.clone()?)))
+        .collect();
 
     // Live-tunable settings (from the tablet app or by editing the config
     // file). A change restarts the encoder on the fly.
@@ -536,11 +539,39 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // and launch the app whenever it's (re)connected.
     let auto_launch = file_cfg.auto_launch_app;
     let adb_token = token.clone();
+    let mirror_input_port = if mirror_sources.is_empty() {
+        None
+    } else if let Some(mirror_token) = token.clone() {
+        let listener = loop {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let port = listener.local_addr()?.port();
+            if !(0..slot_count.max(1)).any(|slot| {
+                let offset = 2 * slot as u16;
+                port == video_port + offset || port == input_port + offset
+            }) {
+                break listener;
+            }
+        };
+        let port = listener.local_addr()?.port();
+        let codec = capture::Codec::from_encoder(&encoder).name().to_string();
+        let shutdown = shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            if let Err(error) = input::serve_mirror(listener, mirror_token, codec, shutdown).await {
+                error!("Mirror control server failed: {error:#}");
+            }
+        });
+        Some(port)
+    } else {
+        warn!("Tablet mirroring requires session token authentication");
+        None
+    };
     let extra = ExtraSessionTemplate {
         slot_count,
         evdi_cards,
         input_slots: input_slots.clone(),
         pointer_handoff: file_cfg.pointer_handoff,
+        mirror_sources,
+        mirror_input_port,
         cli_rates: CliRates {
             fps: cli.fps,
             bitrate: cli.bitrate,
@@ -784,6 +815,8 @@ struct ExtraSessionTemplate {
     evdi_cards: Vec<u32>,
     input_slots: Vec<input::InputDeviceSlot>,
     pointer_handoff: bool,
+    mirror_sources: std::collections::HashMap<String, String>,
+    mirror_input_port: Option<u16>,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
     video_port: u16,
@@ -1027,6 +1060,7 @@ async fn adb_monitor(
     let mut wifi_announced = false;
     // Further tablets, by serial.
     let mut extras: std::collections::HashMap<String, ExtraSession> = std::collections::HashMap::new();
+    let mut mirror_routes = std::collections::HashMap::new();
     let mut display_slots: std::collections::HashMap<_, _> = config::FileConfig::load().tablets
         .into_iter().filter_map(|(serial, profile)| Some((serial, profile.display_slot?)))
         .collect();
@@ -1061,7 +1095,7 @@ async fn adb_monitor(
                 }
             }
         }
-        devices = select_devices(devices, &adb_transport, &mut hardware_ids).await;
+        devices = select_devices(devices, &adb_transport, &mut hardware_ids, &extra.mirror_sources).await;
         app_states.retain(|serial, _| devices.contains(serial));
         let refresh = last_app_scan.elapsed() >= std::time::Duration::from_secs(10);
         if refresh {
@@ -1080,7 +1114,9 @@ async fn adb_monitor(
             }
         }
         let candidates = scanned.then(|| devices.clone()).unwrap_or_default();
-        devices = eligible_tablets(devices, &app_states);
+        let (mirrors, normal): (Vec<_>, Vec<_>) = devices.into_iter()
+            .partition(|serial| extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids)));
+        devices = eligible_tablets(normal, &app_states);
         let preferred_slot = |serial: &str| {
             let id = hardware_ids.get(serial).map_or(serial, String::as_str);
             display_slots.get(id).copied().filter(|slot| *slot < extra.slot_count.max(1))
@@ -1264,12 +1300,29 @@ async fn adb_monitor(
             }
         }
 
+        if let Some(control_port) = extra.mirror_input_port {
+            mirror_routes.retain(|serial, _| attached.contains(serial));
+            let display_mode = !*extra.mode_tx.borrow();
+            let sources: Vec<_> = current.as_ref().map(|serial| (hardware_id(serial, &hardware_ids), video_port))
+                .into_iter().chain(extras.iter().map(|(serial, session)| {
+                    (hardware_id(serial, &hardware_ids), session.video_port)
+                })).filter(|_| display_mode).collect();
+            for serial in mirrors.iter().filter(|serial| is_network_serial(serial)) {
+                let preferred = &extra.mirror_sources[hardware_id(serial, &hardware_ids)];
+                let source = app_states.get(serial).is_some_and(|available| *available == Some(true))
+                    .then(|| mirror_source(preferred, &sources)).flatten();
+                reconcile_mirror(serial, source, control_port, &mut mirror_routes, refresh,
+                    auto_launch, &extra).await;
+            }
+        }
+
         // A restart can assign a different tablet to a slot while ADB still
         // forwards the previous tablet to it. Inspect only canonical devices:
         // both transports of one tablet can share the same reverse listeners.
         let unassigned = candidates.iter().filter(|serial| {
             current.as_ref() != Some(*serial)
                 && !extras.contains_key(*serial)
+                && !extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
                 && !is_fake_serial(serial)
                 && (!is_network_serial(serial) || hardware_ids.contains_key(*serial))
         });
@@ -1677,6 +1730,58 @@ fn announce_transport(serial: &str) {
     }
 }
 
+fn mirror_source<'a>(preferred: &str, sources: &[(&'a str, u16)]) -> Option<(&'a str, u16)> {
+    sources.iter().copied().find(|&(id, _)| id == preferred)
+        .or_else(|| sources.iter().copied().min_by_key(|&(_, port)| port))
+}
+
+async fn reconcile_mirror(
+    serial: &str,
+    source: Option<(&str, u16)>,
+    control_port: u16,
+    routes: &mut std::collections::HashMap<String, u16>,
+    refresh: bool,
+    auto_launch: bool,
+    config: &ExtraSessionTemplate,
+) {
+    let previous = routes.get(serial).copied();
+    let Some((source, video_port)) = source else {
+        if let Some(old) = previous {
+            if release_forwarding(serial, old, control_port).await {
+                routes.remove(serial);
+            }
+        }
+        return;
+    };
+    let switched = previous != Some(video_port);
+    if !switched && !refresh {
+        return;
+    }
+
+    let Some(list) = adb_reverse_list(serial).await else { return };
+    let repair = !reverse_present(&list, video_port, control_port);
+    if repair {
+        if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, &list).await {
+            warn!(%serial, "Could not route tablet mirror: {error:#}");
+            return;
+        }
+    }
+    let package = config.app_package.as_str();
+    if switched {
+        // ADB can redirect new connections while the old decoder socket
+        // remains open. Restart only the mirror so it follows the new route.
+        if !matches!(adb_shell_query(serial, &["am", "force-stop", package]).await, Some((0, _))) {
+            warn!(%serial, "Could not restart tablet mirror after changing its source");
+            return;
+        }
+        routes.insert(serial.to_owned(), video_port);
+        info!(%serial, %source, video_port, "Tablet mirror routed to active display");
+    }
+    if switched || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
+        deliver_app_session(serial, config.token.as_deref(), None, package, true).await;
+    }
+}
+
 async fn on_tablet_connected(
     serial: &str,
     video_port: u16,
@@ -1869,8 +1974,9 @@ async fn select_devices(
     devices: Vec<String>,
     transport: &str,
     hardware_ids: &mut std::collections::HashMap<String, String>,
+    mirror_sources: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
-    let devices = filter_by_transport(devices, transport);
+    let mut devices = filter_by_transport(devices, transport);
     let probes = devices.iter()
         .filter(|d| is_network_serial(d) && !is_fake_serial(d) && !hardware_ids.contains_key(*d))
         .map(|serial| async move {
@@ -1881,6 +1987,13 @@ async fn select_devices(
     let probed_ids = futures_util::future::join_all(probes).await;
     hardware_ids.extend(probed_ids.into_iter().flatten());
     hardware_ids.retain(|k, _| devices.contains(k));
+    if !mirror_sources.is_empty() {
+        // A configured mirror stays a mirror if its USB cable is also present.
+        // Wait for network identities to resolve before assigning display slots.
+        devices.retain(|serial| !is_network_serial(serial) || is_fake_serial(serial) || hardware_ids.contains_key(serial));
+        devices.sort_by_key(|serial| !hardware_ids.get(serial)
+            .is_some_and(|id| mirror_sources.contains_key(id)));
+    }
     dedupe_by_hardware(devices, hardware_ids)
 }
 
@@ -1893,6 +2006,10 @@ fn filter_by_transport(devices: Vec<String>, transport: &str) -> Vec<String> {
             _ => true,
         })
         .collect()
+}
+
+fn hardware_id<'a>(serial: &'a str, ids: &'a std::collections::HashMap<String, String>) -> &'a str {
+    ids.get(serial).map_or(serial, String::as_str)
 }
 
 /// Keep the first entry of every physical tablet. A USB serial is its own

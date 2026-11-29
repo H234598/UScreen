@@ -54,6 +54,10 @@ pub struct TabletProfile {
     pub height_mm: u32,
     /// Preferred virtual output index. Its EDID is tied to the index.
     pub display_slot: Option<u32>,
+    /// Mirror this tablet's display over Wi-Fi ADB. Use another active
+    /// display if the preferred source is absent. The mirror uses no slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_source: Option<String>,
     /// Set only where this tablet should differ from the global settings.
     pub fps: Option<u32>,
     pub bitrate: Option<u32>,
