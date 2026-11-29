@@ -248,6 +248,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let pen_only = cli.pen_only || file_cfg.pen_only;
     let evdi_cards = vdisplay::evdi_cards();
     let slot_count = file_cfg.max_tablets.capacity(evdi_cards.len(), video_port, input_port);
+    // Pen-only mode still needs the primary input server without an EVDI card.
+    let input_slots: Vec<_> = (0..slot_count.max(1)).map(input::InputDeviceSlot::new).collect();
 
     let cap_config = capture::CaptureConfig {
         helper_path: find_helper(&cli.helper),
@@ -346,6 +348,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         latency,
         relaunch,
         card_rx,
+        input_slots[0].clone(),
     );
 
     // Deliberately shallow. This ring is pure latency when it fills: 256 frames
@@ -536,6 +539,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let extra = ExtraSessionTemplate {
         slot_count,
         evdi_cards,
+        input_slots: input_slots.clone(),
+        pointer_handoff: file_cfg.pointer_handoff,
         cli_rates: CliRates {
             fps: cli.fps,
             bitrate: cli.bitrate,
@@ -777,6 +782,8 @@ fn find_helper(path: &std::path::Path) -> PathBuf {
 struct ExtraSessionTemplate {
     slot_count: u32,
     evdi_cards: Vec<u32>,
+    input_slots: Vec<input::InputDeviceSlot>,
+    pointer_handoff: bool,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
     video_port: u16,
@@ -863,13 +870,14 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
             codec: t.codec.clone(),
             virtual_width: cfg.width,
             virtual_height: cfg.height,
-            pointer_handoff: config::FileConfig::load().pointer_handoff,
+            pointer_handoff: t.pointer_handoff,
         },
         Some(settings_tx),
         t.mode_tx.clone(),
         latency,
         relaunch,
         card_rx,
+        t.input_slots.get(instance as usize)?.clone(),
     );
 
     let (tablet_tx, mut tablet_rx) = watch::channel(false);

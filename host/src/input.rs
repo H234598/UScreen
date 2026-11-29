@@ -804,10 +804,7 @@ impl InputSession {
         let generation = {
             let mut state = devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
             // Reset the old session before another connection can inject events.
-            state.external.disable();
-            state.release_all();
-            state.session_generation = state.session_generation.wrapping_add(1);
-            state.session_generation
+            state.replace_session()
         };
         Ok(Self { devices, generation })
     }
@@ -827,6 +824,69 @@ impl Drop for InputSession {
 }
 
 impl InjectDevices {
+    fn new(ident: &DeviceIdentity) -> Self {
+        Self {
+            session_generation: 0,
+            external: external::ExternalInput::default(),
+            touch: None,
+            pen: None,
+            pointer: None,
+            mouse: None,
+            mouse_name: ident.touchpad.clone(),
+            mouse_product: ident.product_touchpad,
+            mouse_buttons: 0,
+            scroll_rest: (0, 0),
+            rel_rest: (0.0, 0.0),
+            last_pen_pos: (0, 0),
+            active_slots: 0,
+            pen_proximity: false,
+            pen_button: false,
+            pointer_area: None,
+        }
+    }
+
+    fn ensure_devices(&mut self, ident: &DeviceIdentity, pointer_handoff: bool) {
+        let mut created = false;
+        if self.touch.is_none() {
+            match UInputDevice::new_touch(&ident.touch, ident.product_touch) {
+                Ok(dev) => {
+                    self.touch = Some(dev);
+                    created = true;
+                }
+                Err(error) => warn!("No touch device: {error}. Touch will be logged only."),
+            }
+        }
+        if self.pen.is_none() {
+            match UInputDevice::new_pen(&ident.pen, ident.product_pen) {
+                Ok(dev) => {
+                    self.pen = Some(dev);
+                    created = true;
+                }
+                Err(error) => warn!("No pen device: {error}. Pen will be logged only."),
+            }
+        }
+        if pointer_handoff && self.pointer.is_none() {
+            match UInputDevice::new_pointer(&ident.pointer, ident.product_pointer) {
+                Ok(dev) => {
+                    self.pointer = Some(dev);
+                    created = true;
+                }
+                Err(error) => warn!("No pointer device: {error}. The cursor will vanish when the pen lifts."),
+            }
+        }
+        if created {
+            // Let udev discover the new devices before accepting input.
+            std::thread::sleep(UINPUT_DISCOVERY_DELAY);
+        }
+    }
+
+    fn replace_session(&mut self) -> u64 {
+        self.external.disable();
+        self.release_all();
+        self.session_generation = self.session_generation.wrapping_add(1);
+        self.session_generation
+    }
+
     /// Release all active contacts cleanly before the connection closes.
     /// Without this, a stuck MT slot or a pen left in proximity causes
     /// the next connection to inherit phantom input events.
@@ -1358,8 +1418,20 @@ async fn target_output(
     None
 }
 
+/// Owns a slot's devices even when it has no input server or tablet attached.
+/// Removing any device from an X11 seat can invalidate GTK's logical touch device.
+#[derive(Clone)]
+pub(crate) struct InputDeviceSlot(Arc<Mutex<InjectDevices>>);
+
+impl InputDeviceSlot {
+    pub(crate) fn new(instance: u32) -> Self {
+        Self(Arc::new(Mutex::new(InjectDevices::new(&DeviceIdentity::for_instance(instance)))))
+    }
+}
+
 pub struct InputServer {
     config: InputConfig,
+    device_slot: InputDeviceSlot,
     settings_tx: Option<watch::Sender<EncoderSettings>>,
     /// Which mode the daemon is in, and how the tablet changes it. Owned as a
     /// channel rather than a field because the mode is switchable at runtime
@@ -1384,9 +1456,11 @@ impl InputServer {
         latency: crate::latency::LatencyTracker,
         relaunch: watch::Sender<()>,
         card_rx: watch::Receiver<Option<u32>>,
+        device_slot: InputDeviceSlot,
     ) -> Self {
         Self {
             config,
+            device_slot,
             settings_tx,
             mode_tx,
             latency,
@@ -1407,89 +1481,25 @@ impl InputServer {
 
         info!("Input server on ws://{}", addr);
 
-        // Created once for the lifetime of the daemon, not per connection.
-        // Recreating them on every reconnect gave the devices a fresh identity
-        // each time, so KDE reran input configuration and the output mapping
-        // below had nothing stable to attach to.
-        //
-        // Run the device setup ioctls off the async runtime.
         let mut ident = DeviceIdentity::for_instance(self.config.instance);
         if !self.config.pointer_handoff {
             ident.device_count = 2;
         }
+        let uinput = self.device_slot.0.clone();
+        let slot = uinput.clone();
         let ident_bg = ident.clone();
         let pointer_handoff = self.config.pointer_handoff;
-        let devices = tokio::task::spawn_blocking(move || {
-            let touch = match UInputDevice::new_touch(&ident_bg.touch, ident_bg.product_touch) {
-                Ok(dev) => Some(dev),
-                Err(e) => {
-                    warn!("No touch device: {}. Touch will be logged only.", e);
-                    None
-                }
-            };
-            let pen = match UInputDevice::new_pen(&ident_bg.pen, ident_bg.product_pen) {
-                Ok(dev) => Some(dev),
-                Err(e) => {
-                    warn!("No pen device: {}. Pen will be logged only.", e);
-                    None
-                }
-            };
-            let pointer = if !pointer_handoff {
-                info!("pointer_handoff is off — the pen will not move the desktop cursor");
-                None
-            } else {
-                match UInputDevice::new_pointer(&ident_bg.pointer, ident_bg.product_pointer) {
-                    Ok(dev) => Some(dev),
-                    Err(e) => {
-                        warn!("No pointer device: {}. The cursor will vanish when the pen lifts.", e);
-                        None
-                    }
-                }
-            };
-            InjectDevices {
-                session_generation: 0,
-                external: external::ExternalInput::default(),
-                touch,
-                pen,
-                pointer,
-                mouse: None,
-                mouse_name: ident_bg.touchpad.clone(),
-                mouse_product: ident_bg.product_touchpad,
-                mouse_buttons: 0,
-                scroll_rest: (0, 0),
-                rel_rest: (0.0, 0.0),
-                last_pen_pos: (0, 0),
-                active_slots: 0,
-                pen_proximity: false,
-                pen_button: false,
-                pointer_area: None,
-            }
-        })
-        .await
-        .unwrap_or(InjectDevices {
-            session_generation: 0,
-            external: external::ExternalInput::default(),
-            touch: None,
-            pen: None,
-            pointer: None,
-            mouse: None,
-            mouse_name: TOUCHPAD_DEVICE_NAME.into(),
-            mouse_product: PRODUCT_TOUCHPAD,
-            mouse_buttons: 0,
-            scroll_rest: (0, 0),
-            rel_rest: (0.0, 0.0),
-            last_pen_pos: (0, 0),
-            active_slots: 0,
-            pen_proximity: false,
-            pen_button: false,
-            pointer_area: None,
-        });
-        if devices.touch.is_some() || devices.pen.is_some() || devices.pointer.is_some() {
-            // Let udev discover the newly created devices before mapping
-            // them or accepting input. They can all settle together.
-            tokio::time::sleep(UINPUT_DISCOVERY_DELAY).await;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut devices = slot.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
+            devices.ensure_devices(&ident_bg, pointer_handoff);
+            Ok(())
+        }).await.context("initialize uinput devices")??;
+        {
+            let mut devices = uinput.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
+            devices.replace_session();
+            devices.last_pen_pos = (0, 0);
+            devices.pointer_area = None;
         }
-        let uinput = Arc::new(std::sync::Mutex::new(devices));
         let mut tasks = JoinSet::new();
 
         // Follow the mode for as long as the daemon runs. A switch has to move
@@ -1753,15 +1763,10 @@ async fn handle_connection(
         }
         let msg = tokio::select! {
             Some(result) = external_setup.join_next(), if !external_setup.is_empty() => {
-                let devices = match result.context("external input setup").and_then(|result| result) {
-                    Ok(devices) => Some(devices),
-                    Err(error) => {
-                        warn!("Could not set up external input: {error:#}");
-                        None
-                    }
-                };
+                if let Err(error) = result.context("external input setup").and_then(|result| result) {
+                    warn!("Could not set up external input: {error:#}");
+                }
                 let Some(ready) = input_session.lock_current().map(|mut state| {
-                    state.external.devices = devices;
                     state.external.enabled = external_request.is_some() && state.external.devices.is_some();
                     state.external.enabled
                 }) else { break };
@@ -1880,11 +1885,21 @@ async fn handle_connection(
                             ws_sender.send(external_status(request, true))).await??;
                     } else if enabled && external_setup.is_empty() {
                         let instance = config.instance;
+                        let devices = input_session.devices.clone();
                         external_setup.spawn(async move {
                             let permit = EXTERNAL_DEVICE_SETUP.acquire().await?;
                             tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
-                                external::Devices::create(instance)
+                                // A blocking worker can outlive its connection. Store
+                                // the devices in the slot before returning so they are
+                                // retained even if no connection awaits the result.
+                                let lock = || devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"));
+                                let initialized = lock()?.external.devices.is_some();
+                                if !initialized {
+                                    let external = external::Devices::create(instance)?;
+                                    lock()?.external.devices = Some(external);
+                                }
+                                Ok(())
                             }).await.context("create uinput keyboard and mouse")?
                         });
                     }
