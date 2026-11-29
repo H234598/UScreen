@@ -13,6 +13,8 @@ use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
+// Native helper device discovery alone can take five seconds.
+const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Capture FIFO, in the per-user runtime directory. It used to be
 /// /tmp/uscreen_capture.fifo with mode 0666, which let any local account read
 /// the raw frames off it.
@@ -641,7 +643,11 @@ impl CaptureManager {
         }
     }
 
-    async fn start_helper(&mut self, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
+    async fn start_helper(
+        &mut self,
+        shutdown: &mut watch::Receiver<bool>,
+        display: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
         let fifo = fifo_path_for(self.config.instance);
         Self::ensure_fifo(&fifo)?;
 
@@ -729,32 +735,38 @@ impl CaptureManager {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
 
-        let card: u32;
-        loop {
-            let line = tokio::select! {
-                _ = shutdown.wait_for(|stop| *stop) => None,
-                line = lines.next_line() => Some(line),
-            };
-            let Some(line) = line else {
-                Self::terminate(&mut child, "evdi_helper").await;
-                return Ok(());
-            };
-            match line {
-                Ok(Some(l)) => {
-                    if let Some(rest) = l.strip_prefix("EVDI_CONNECTED card") {
-                        card = rest.trim().parse()?;
-                        info!("Helper connected on card{}", card);
-                        break;
+        let configured_card = self.config.card;
+        let wait_for_card = async {
+            while let Some(line) = lines.next_line().await.context("evdi-helper stdout error")? {
+                if let Some(rest) = line.strip_prefix("EVDI_CONNECTED card") {
+                    let card: u32 = rest.trim().parse().context("Invalid card reported by evdi-helper")?;
+                    if let Some(expected) = configured_card {
+                        anyhow::ensure!(card == expected, "evdi-helper reported card{card}; slot expects card{expected}");
                     }
-                }
-                Ok(None) => {
-                    anyhow::bail!("evdi-helper exited prematurely");
-                }
-                Err(e) => {
-                    anyhow::bail!("evdi-helper stdout error: {}", e);
+                    return Ok(card);
                 }
             }
-        }
+            anyhow::bail!("evdi-helper exited before reporting a connected card")
+        };
+        let ready = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => Ok(None),
+            _ = display.wait_for(|active| !*active) => Ok(None),
+            result = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, wait_for_card) => {
+                result.with_context(|| format!(
+                    "evdi-helper did not report a connected card within {}s",
+                    HELPER_CONNECT_TIMEOUT.as_secs(),
+                )).and_then(|result| result).map(Some)
+            }
+        };
+        let card = match ready {
+            Ok(Some(card)) => card,
+            stopped_or_failed => {
+                Self::terminate(&mut child, "evdi_helper").await;
+                return stopped_or_failed.map(|_| ());
+            }
+        };
+        info!("Helper connected on card{}", card);
 
         self.helper_card = Some(card);
         let _ = self.card_tx.send(Some(card));
@@ -1187,7 +1199,7 @@ impl CaptureManager {
                 // A simultaneous settings change can replace the helper even
                 // during recovery. The new display still needs to be enabled.
                 recovering = false;
-                if let Err(e) = self.start_helper(&mut shutdown_rx).await {
+                if let Err(e) = self.start_helper(&mut shutdown_rx, &mut display_rx).await {
                     error!("Failed to start helper: {}. Retrying in {}ms...", e, backoff_ms);
                     // Say why, once, instead of repeating an opaque line
                     // forever. Retrying is right for a transient failure and
@@ -1203,7 +1215,7 @@ impl CaptureManager {
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
-                if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+                if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() || !*display_rx.borrow() {
                     continue 'pipeline;
                 }
                 explained_evdi = false;
@@ -1233,7 +1245,8 @@ impl CaptureManager {
                 let mut wait_rx = self.stream_rx.clone();
                 let wait = tokio::select! {
                     _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
-                    result = tokio::time::timeout(Duration::from_secs(3), wait_rx.changed()) => result,
+                    _ = display_rx.wait_for(|active| !*active) => continue 'pipeline,
+                    result = tokio::time::timeout(Duration::from_secs(3), wait_rx.wait_for(Option::is_some)) => result,
                 };
                 if wait.is_err() {
                     warn!(
@@ -1241,6 +1254,9 @@ impl CaptureManager {
                         self.config.width, self.config.height
                     );
                 }
+            }
+            if !*display_rx.borrow() {
+                continue 'pipeline;
             }
             mode_rx.borrow_and_update();
             stream_rx.borrow_and_update();

@@ -1218,6 +1218,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (handle == EVDI_INVALID_HANDLE && g_pin_card >= 0) {
+        fprintf(stderr, "[evdi-helper] Failed to open pinned EVDI card%d\n", g_pin_card);
+        return 1;
+    }
     if (handle == EVDI_INVALID_HANDLE) {
         fprintf(stderr, "[evdi-helper] Creating EVDI device...\n");
         int written = evdi_add_device();
