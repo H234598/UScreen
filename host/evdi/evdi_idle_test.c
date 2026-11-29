@@ -300,7 +300,7 @@ static void fifo_keepalive(void) {
 
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
-    pthread_cond_broadcast(&g_frame_ready);
+    notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     pthread_join(writer, NULL);
     fprintf(stderr, "FIFO: writer voluntarily slept %ld times\n", writer_sleeps);
@@ -319,8 +319,6 @@ static void fifo_reopen_replays_static_frame(void) {
 
     int next_reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(next_reader >= 0);
-    int opened = inotify_init1(IN_CLOEXEC);
-    assert(opened >= 0 && inotify_add_watch(opened, path, IN_OPEN) >= 0);
 
     int original[2];
     assert(pipe2(original, O_CLOEXEC) == 0);
@@ -339,11 +337,9 @@ static void fifo_reopen_replays_static_frame(void) {
     assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
     assert(read(original[0], first, sizeof(first)) == (ssize_t)sizeof(first));
     assert(first[0] == 235);
+    long long start = now_ms();
     close(original[0]);
 
-    ready.fd = opened;
-    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
-    long long start = now_ms();
     ready.fd = next_reader;
     assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
     assert(read(next_reader, replay, sizeof(replay)) == (ssize_t)sizeof(replay));
@@ -353,17 +349,16 @@ static void fifo_reopen_replays_static_frame(void) {
 
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
-    pthread_cond_broadcast(&g_frame_ready);
+    notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     pthread_join(writer, NULL);
     close(g_capture_fifo_fd);
     g_capture_fifo_fd = -1;
     g_fifo_path = NULL;
-    close(opened);
     close(next_reader);
     assert(unlink(path) == 0 && rmdir(dir) == 0);
-    fprintf(stderr, "FIFO: reopened reader received the static frame in %lld ms\n", replay_ms);
-    assert(replay_ms < 120 && "new FIFO reader must not wait for a keepalive");
+    fprintf(stderr, "FIFO: previous reader closed to static replay took %lld ms\n", replay_ms);
+    assert(replay_ms < 120 && "reader loss must wake the writer before its keepalive");
 }
 
 static void no_reference_memory(void) {
@@ -432,7 +427,7 @@ static void stalled_fifo_releases_the_writer(void) {
     assert(total == (size_t)g_packed_size);
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
-    pthread_cond_broadcast(&g_frame_ready);
+    notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     pthread_join(writer, NULL);
     close(g_capture_fifo_fd);
@@ -507,7 +502,7 @@ static void fifo_never_sends_a_new_geometry_to_the_old_reader(void) {
 
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
-    pthread_cond_broadcast(&g_frame_ready);
+    notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     pthread_join(writer, NULL);
     close(g_capture_fifo_fd);
@@ -545,7 +540,7 @@ static void fifo_uses_latest_frame_at_pacing_deadline(void) {
 
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
-    pthread_cond_broadcast(&g_frame_ready);
+    notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     pthread_join(writer, NULL);
     close(pipe_fds[0]);
@@ -562,11 +557,8 @@ int main(int argc, char **argv) {
     assert(capture_percentile(small_sample, 2, 50) == 19000);
     assert(capture_percentile(small_sample, 2, 95) == 19000);
 
-    pthread_condattr_t attr;
-    pthread_condattr_init(&attr);
-    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
-    pthread_cond_init(&g_frame_ready, &attr);
-    pthread_condattr_destroy(&attr);
+    g_writer_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(g_writer_event >= 0);
     if (argc > 1 && (strcmp(argv[1], "pool") == 0 || strcmp(argv[1], "pool2") == 0)) {
         if (strcmp(argv[1], "pool2") == 0) g_conv_thread_limit = 2;
         conv_pool_init();
@@ -592,6 +584,7 @@ int main(int argc, char **argv) {
     pthread_cond_broadcast(&g_pool_go);
     pthread_mutex_unlock(&g_pool_mtx);
     for (int i = 1; i < g_nthreads; i++) pthread_join(g_pool[i], NULL);
+    close(g_writer_event);
     puts("PASS: false damage stays idle; RGB changes, buffer rotation, modes and scaling remain correct");
     return 0;
 }

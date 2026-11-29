@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <stdint.h>
 #include <limits.h>
@@ -47,16 +48,9 @@ static int g_dpms_on = 0;
    g_latest; writer swaps g_latest into g_write and streams it out.
    Pointer swaps only — no copies between threads, no stalls. */
 static pthread_mutex_t g_swap_mutex = PTHREAD_MUTEX_INITIALIZER;
-/* Signalled by publish_frame() so the writer wakes the moment a frame exists
-   rather than on its own timer — see writer_thread(). */
-/* Initialised in main() against CLOCK_MONOTONIC.
-   NOT PTHREAD_COND_INITIALIZER: that condvar measures absolute timeouts
-   against CLOCK_REALTIME, while the deadlines here come from
-   CLOCK_MONOTONIC. Monotonic time is seconds-since-boot and realtime is
-   seconds-since-1970, so every deadline looked decades overdue,
-   pthread_cond_timedwait returned ETIMEDOUT immediately and the writer
-   thread spun at ~65% of a core doing nothing. */
-static pthread_cond_t g_frame_ready;
+/* Pollable alongside the FIFO so either a new frame or a departed reader
+   can wake the writer. */
+static int g_writer_event = -1;
 static unsigned char *g_fill = NULL;
 static unsigned char *g_latest = NULL;
 static unsigned char *g_write = NULL;
@@ -574,6 +568,11 @@ static int framebuffer_changed(void) {
     return 1;
 }
 
+static void notify_writer(void) {
+    if (g_writer_event < 0) return;
+    while (eventfd_write(g_writer_event, 1) < 0 && errno == EINTR) {}
+}
+
 /* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer and
    publish it as the latest frame. Called from the event-loop thread. */
 static void publish_frame(void) {
@@ -598,7 +597,7 @@ static void publish_frame(void) {
     g_latest_grab_us = g_grab_us;
     if (!g_latest_valid) {
         g_latest_valid = 1;
-        pthread_cond_signal(&g_frame_ready);
+        notify_writer();
     }
     pthread_mutex_unlock(&g_swap_mutex);
 }
@@ -748,7 +747,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
     pthread_mutex_lock(&g_swap_mutex);
     g_buffers_ready = 1;
-    pthread_cond_signal(&g_frame_ready);
+    notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     publish_frame();
 
@@ -869,6 +868,32 @@ static int try_open_fifo(int width, int height, const struct stat *stalled) {
     return fd;
 }
 
+/* Called with the swap mutex held. A running reader adds no poll events:
+   POLLERR, even without POLLOUT requested, signals that it went away. */
+static void wait_for_writer_event(long long ns) {
+    const long long ns_per_second = 1000000000LL;
+    struct timespec delay = {
+        .tv_sec = ns < 0 ? 0 : ns / ns_per_second,
+        .tv_nsec = ns < 0 ? 0 : ns % ns_per_second,
+    };
+    struct pollfd fds[] = {
+        { .fd = g_writer_event, .events = POLLIN },
+        { .fd = g_capture_fifo_fd, .events = 0 },
+    };
+    pthread_mutex_unlock(&g_swap_mutex);
+    if (ppoll(fds, 2, ns < 0 ? NULL : &delay, NULL) > 0) {
+        if (fds[0].revents & POLLIN) {
+            eventfd_t count;
+            (void)eventfd_read(g_writer_event, &count);
+        }
+        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            close(g_capture_fifo_fd);
+            g_capture_fifo_fd = -1;
+        }
+    }
+    pthread_mutex_lock(&g_swap_mutex);
+}
+
 /* Writer thread: choose the newest frame when the rate limiter allows a write.
    The grabber can replace a pending frame until then. An idle writer sleeps
    until it has work or owes the encoder a keepalive.
@@ -899,7 +924,7 @@ static void *writer_thread(void *arg) {
                 have_frame = 0;
             }
             if (!g_buffers_ready || (!g_latest_valid && !have_frame)) {
-                pthread_cond_wait(&g_frame_ready, &g_swap_mutex);
+                wait_for_writer_event(-1);
                 continue;
             }
             const int width = size_bound ? g_out_w : 0;
@@ -937,10 +962,7 @@ static void *writer_thread(void *arg) {
                 last_write_ns = now_ns;
                 break;
             }
-            struct timespec wait_until = {
-                .tv_sec = deadline / ns_per_second, .tv_nsec = deadline % ns_per_second,
-            };
-            pthread_cond_timedwait(&g_frame_ready, &g_swap_mutex, &wait_until);
+            wait_for_writer_event(deadline - now_ns);
         }
         if (!g_running) {
             pthread_mutex_unlock(&g_swap_mutex);
@@ -1245,12 +1267,12 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    {
-        pthread_condattr_t ca;
-        pthread_condattr_init(&ca);
-        pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
-        pthread_cond_init(&g_frame_ready, &ca);
-        pthread_condattr_destroy(&ca);
+    if (fifo_path) {
+        g_writer_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (g_writer_event < 0) {
+            perror("[evdi-helper] Create writer event");
+            return 1;
+        }
     }
 
     struct sigaction sa;
@@ -1359,11 +1381,12 @@ int main(int argc, char *argv[]) {
     run_event_loop(handle, dev_idx);
 
     g_running = 0;
-    /* Wake the writer out of its condition wait so shutdown is immediate. */
+    /* Wake the writer even if no new frame or keepalive is due. */
     pthread_mutex_lock(&g_swap_mutex);
-    pthread_cond_broadcast(&g_frame_ready);
+    notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     if (writer) pthread_join(writer, NULL);
+    if (g_writer_event >= 0) close(g_writer_event);
     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
     free(g_framebuffer);
     free(g_reference_frame);
