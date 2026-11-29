@@ -31,16 +31,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ChannelResult
-import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.onTimeout
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -90,7 +84,7 @@ internal class TabletMediaUpload(
                 val ready = CompletableDeferred<String>()
                 val disconnected = CompletableDeferred<Throwable>()
                 val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
-                    Channel<ByteString>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                    SpeakerPcmQueue(4 * SPEAKER_PACKET_BYTES)
                 } else {
                     null
                 }
@@ -159,7 +153,7 @@ internal class TabletMediaUpload(
                                 webSocket.cancel()
                                 return
                             }
-                            speakerFrames?.trySend(bytes)
+                            speakerFrames?.offer(bytes)
                         }
 
                         private fun fail(error: Throwable) {
@@ -221,7 +215,7 @@ internal class TabletMediaUpload(
         upload = null
     }
 
-    private suspend fun streamSpeaker(frames: ReceiveChannel<ByteString>, onActive: () -> Unit) {
+    private suspend fun streamSpeaker(frames: SpeakerPcmQueue, onActive: () -> Unit) {
         val format = AudioFormat.Builder()
             .setSampleRate(SPEAKER_RATE)
             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
@@ -262,7 +256,7 @@ internal class TabletMediaUpload(
                 val currentUnderruns = playback.underrunCount
                 val underrun = currentUnderruns != underruns
                 underruns = currentUnderruns
-                var next: ChannelResult<ByteString>? = null
+                var next: ByteString? = null
                 if (primingHead != null || underrun) {
                     val head = playback.playbackHeadPosition
                     if (underrun) primingHead = head
@@ -271,10 +265,7 @@ internal class TabletMediaUpload(
                     if (head != primingHead || queued >= startFrames) {
                         primingHead = null
                     } else if (queued > 0) {
-                        next = select<ChannelResult<ByteString>?> {
-                            frames.onReceiveCatching { it }
-                            onTimeout(40) { null }
-                        }
+                        next = frames.receiveWithin(40)
                         if (next == null) {
                             // A short burst can stall below the threshold at startup or after an underrun.
                             if (playback.playbackHeadPosition == head) {
@@ -286,9 +277,7 @@ internal class TabletMediaUpload(
                         }
                     }
                 }
-                val received = next ?: frames.receiveCatching()
-                received.exceptionOrNull()?.let { throw it }
-                val packet = received.getOrNull() ?: break
+                val packet = next ?: frames.receive()
                 writeSpeakerPcm(playback, packet.toByteArray())
                 writtenFrames += packet.size / SPEAKER_FRAME_BYTES
             }
