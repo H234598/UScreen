@@ -1574,6 +1574,7 @@ impl InputServer {
 async fn accept_connection(
     raw_stream: tokio::net::TcpStream,
 ) -> Result<(WebSocketStream<tokio::net::TcpStream>, Option<MediaKind>)> {
+    raw_stream.set_nodelay(true).context("set TCP_NODELAY on tablet WebSocket")?;
     // Input events are small, and media uploads are split into 32 KiB chunks.
     let ws_cfg = WebSocketConfig {
         max_message_size: Some(64 * 1024),

@@ -9,7 +9,11 @@ import kotlin.math.sin
 import kotlinx.coroutines.*
 import okhttp3.*
 import org.json.JSONObject
+import java.net.InetAddress
+import java.net.Socket
+import java.net.SocketException
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 class TouchCapture {
     companion object {
@@ -66,7 +70,26 @@ class TouchCapture {
         nativeHeightMm = heightMm
     }
 
+    private object ControlSocketFactory : SocketFactory() {
+        override fun createSocket() = Socket().withoutSendDelay()
+        override fun createSocket(host: String, port: Int) = Socket(host, port).withoutSendDelay()
+        override fun createSocket(host: InetAddress, port: Int) = Socket(host, port).withoutSendDelay()
+        override fun createSocket(host: String, port: Int, local: InetAddress?, localPort: Int) =
+            Socket(host, port, local, localPort).withoutSendDelay()
+        override fun createSocket(host: InetAddress, port: Int, local: InetAddress?, localPort: Int) =
+            Socket(host, port, local, localPort).withoutSendDelay()
+
+        private fun Socket.withoutSendDelay(): Socket = apply {
+            try {
+                tcpNoDelay = true
+            } catch (e: SocketException) {
+                Log.w(TAG, "Could not enable TCP_NODELAY on the control connection", e)
+            }
+        }
+    }
+
     private val client = OkHttpClient.Builder()
+        .socketFactory(ControlSocketFactory)
         .readTimeout(0, TimeUnit.SECONDS)
         .connectTimeout(5, TimeUnit.SECONDS)
         .build()
