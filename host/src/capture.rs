@@ -1113,10 +1113,21 @@ impl CaptureManager {
             // CQP ignores maxrate. With quality and bitrate set, FFmpeg
             // prefers QVBR and falls back to modes the driver supports.
             // A two-frame window at low bitrates starves text-heavy frames.
-            // Give the rate controller a 125 ms window, capped at 500 kbit.
+            // On constrained streams, give text a little more room and spend
+            // fewer bits on intermediate intra frames. Keep the IDR cadence.
+            let low_bitrate = bitrate <= 4_000;
             let two_frames_k = bitrate.saturating_mul(2) / fps.max(1);
-            let low_rate_window_k = (bitrate / 8).min(500);
+            let low_rate_window_k = if low_bitrate {
+                bitrate * 11 / 80
+            } else {
+                (bitrate / 8).min(500)
+            };
             let bufsize_k = two_frames_k.max(low_rate_window_k).max(200);
+            let (gop, idr_interval) = if low_bitrate {
+                (gop.saturating_mul(2), "0")
+            } else {
+                (gop, "1")
+            };
             encoder_args.extend_from_slice(&[
                 "-global_quality".into(),
                 self.config.quality.to_string(),
@@ -1131,7 +1142,7 @@ impl CaptureManager {
                 "-g".into(),
                 gop.to_string(),
                 "-idr_interval".into(),
-                "1".into(),
+                idr_interval.into(),
             ]);
             if vaapi_async_depth {
                 encoder_args.extend_from_slice(&["-async_depth".into(), "1".into()]);
