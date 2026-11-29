@@ -930,7 +930,7 @@ mod tests {
         let (tx, rx) = broadcast::channel(8);
         let (session, rx) = sessions.join(&rx, true);
         let (mut wire, mut writer) = tokio::io::duplex(1);
-        let latency = crate::latency::LatencyTracker::new();
+        let latency = crate::latency::LatencyTracker::new(0);
 
         let mut first = first_packet(0);
         first.codec_config = Some(Bytes::from_static(b"old"));

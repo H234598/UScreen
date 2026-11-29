@@ -479,6 +479,11 @@ static void fifo_uses_latest_frame_at_pacing_deadline(void) {
 }
 
 int main(int argc, char **argv) {
+    const int small_sample[] = {4000, 19000};
+    assert(capture_percentile(small_sample, 1, 95) == 4000);
+    assert(capture_percentile(small_sample, 2, 50) == 19000);
+    assert(capture_percentile(small_sample, 2, 95) == 19000);
+
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
     pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);

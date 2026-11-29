@@ -227,15 +227,12 @@ pub enum InputEvent {
     /// tablet this daemon launched, not some other process on the loopback.
     #[serde(rename = "auth")]
     Auth { token: String },
-    /// The tablet has this frame on screen. Closes the latency measurement
-    /// loop — the host timed the frame out, so the round trip needs no clock
-    /// agreement between the two devices.
+    /// The tablet acknowledged the frame from its render callback. The host
+    /// measures the round trip on one clock.
     #[serde(rename = "rendered")]
     Rendered {
         seq: u32,
-        /// Microseconds the tablet spent between receiving the frame and
-        /// putting it on screen. Subtracting it from the round trip isolates
-        /// what the transport actually costs.
+        /// Microseconds between receiving the frame and the render callback.
         #[serde(default)]
         decode_us: i64,
     },
@@ -2021,7 +2018,7 @@ mod tests {
         });
         let settings = Some(settings_tx);
         let (mode, _) = watch::channel(false);
-        let latency = crate::latency::LatencyTracker::new();
+        let latency = crate::latency::LatencyTracker::new(0);
         let devices = Arc::new(std::sync::Mutex::new(InjectDevices {
             touch: None,
             pen: None,

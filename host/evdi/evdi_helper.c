@@ -116,6 +116,11 @@ static int cmp_int(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+/* Use the same rounded rank for every percentile, including small samples. */
+static int capture_percentile(const int *sorted, int count, int percent) {
+    return sorted[((count - 1) * percent + 50) / 100];
+}
+
 static volatile int g_update_pending = 0;  /* request_update sent, waiting for update_ready */
 static volatile int g_writer_busy = 0;     /* writer is streaming g_write to the FIFO */
 static volatile int g_mode_generation = 0; /* bumped on every mode change */
@@ -969,7 +974,7 @@ static void *writer_thread(void *arg) {
     return NULL;
 }
 
-static void run_event_loop(evdi_handle handle) {
+static void run_event_loop(evdi_handle handle, int card) {
     struct evdi_event_context evtctx = {
         .dpms_handler = on_dpms,
         .mode_changed_handler = on_mode_changed,
@@ -1071,12 +1076,12 @@ static void run_event_loop(evdi_handle handle) {
         if (now - last_stats_ms >= 5000) {
             double elapsed = (now - last_stats_ms) / 1000.0;
             long long grabs = g_grab_count - stats_grab_base;
-            fprintf(stderr, "[evdi-helper] %.1f grabs/s (total %lld), mode:%d dpms:%d pending:%d\n",
+            fprintf(stderr, "[evdi-helper] %.1f grabs/s (total %lld), mode:%d dpms:%d pending:%d card=%d\n",
                     elapsed > 0 ? grabs / elapsed : 0,
-                    g_grab_count, g_have_mode, g_dpms_on, g_update_pending);
-            fprintf(stderr, "[evdi-helper] cycle: request→ready avg %.1fms (%d waited, %d immediate), grab avg %.1fms (%d, %d empty)\n",
+                    g_grab_count, g_have_mode, g_dpms_on, g_update_pending, card);
+            fprintf(stderr, "[evdi-helper] cycle: request→ready avg %.1fms (%d waited, %d immediate), grab avg %.1fms (%d, %d empty) card=%d\n",
                     g_wait_n ? g_wait_sum_us / 1000.0 / g_wait_n : 0.0, g_wait_n, g_immediate_n,
-                    g_grab_n ? g_grab_sum_us / 1000.0 / g_grab_n : 0.0, g_grab_n, g_empty_n);
+                    g_grab_n ? g_grab_sum_us / 1000.0 / g_grab_n : 0.0, g_grab_n, g_empty_n, card);
             g_wait_sum_us = 0; g_wait_n = 0; g_grab_sum_us = 0; g_grab_n = 0;
             g_immediate_n = 0; g_empty_n = 0;
 
@@ -1090,9 +1095,9 @@ static void run_event_loop(evdi_handle handle) {
             if (n > 0) {
                 qsort(snapshot, (size_t)n, sizeof(int), cmp_int);
                 fprintf(stderr,
-                        "[evdi-helper] capture→fifo p50 %.1fms p95 %.1fms (%d frames)\n",
-                        snapshot[n / 2] / 1000.0,
-                        snapshot[(int)((n - 1) * 0.95)] / 1000.0, n);
+                        "[evdi-helper] capture→fifo p50 %.1fms p95 %.1fms (%d frames) card=%d\n",
+                        capture_percentile(snapshot, n, 50) / 1000.0,
+                        capture_percentile(snapshot, n, 95) / 1000.0, n, card);
             }
 
             stats_grab_base = g_grab_count;
@@ -1293,7 +1298,7 @@ int main(int argc, char *argv[]) {
     }
 
     fprintf(stderr, "[evdi-helper] Connected. Capture at %d fps. Entering event loop.\n", g_fps);
-    run_event_loop(handle);
+    run_event_loop(handle, dev_idx);
 
     g_running = 0;
     /* Wake the writer out of its condition wait so shutdown is immediate. */

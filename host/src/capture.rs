@@ -295,6 +295,7 @@ impl CaptureManager {
     pub fn new(config: CaptureConfig) -> Self {
         let (mode_tx, mode_rx) = watch::channel(None);
         let (stream_tx, stream_rx) = watch::channel(None);
+        let latency = crate::latency::LatencyTracker::new(config.instance);
         Self {
             config,
             helper_child: None,
@@ -308,7 +309,7 @@ impl CaptureManager {
             helper_stdout_task: None,
             helper_card: None,
             card_tx: watch::channel(None).0,
-            latency: crate::latency::LatencyTracker::new(),
+            latency,
             idr_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
