@@ -33,6 +33,7 @@ class VideoReceiver {
         private const val STREAM_TIMEOUT_MS = 10_000
         private const val RETRY_DELAY_MS = 500L
         private const val STABLE_OUTPUT_FRAMES = 30
+        private const val OUTPUT_STALL_MIN_FRAMES = 4
         private const val DECODER_STALL_NANOS = 1_500_000_000L
         const val PACKET_TYPE_CONFIG = 0
         const val PACKET_TYPE_FRAME = 1
@@ -327,6 +328,11 @@ class VideoReceiver {
                         if (rendered <= 2) Log.i(TAG, "Rendered output frame #$rendered")
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         Log.i(TAG, "Decoder output format: ${codec.outputFormat}")
+                    } else if (index == MediaCodec.INFO_TRY_AGAIN_LATER &&
+                        queuedSinceOutput.get() >= OUTPUT_STALL_MIN_FRAMES
+                    ) {
+                        // The receive coroutine may be blocked on the socket.
+                        checkOutputStall(codec, System.nanoTime())
                     }
                 } catch (e: Exception) {
                     failCodec(codec, "codec error", e)
@@ -606,8 +612,18 @@ class VideoReceiver {
         val queued = queuedSinceOutput.incrementAndGet()
         val now = System.nanoTime()
         if (queued == 1) firstQueuedNanos = now
-        if (queued < 4) return
-        if (queued == 4 && softwareStartupWatchNanos != null) softwareStartupWatchNanos = now
+        if (queued < OUTPUT_STALL_MIN_FRAMES) return
+        if (queued == OUTPUT_STALL_MIN_FRAMES && softwareStartupWatchNanos != null) {
+            softwareStartupWatchNanos = now
+        }
+        checkOutputStall(codec, now)
+    }
+
+    @Synchronized
+    private fun checkOutputStall(codec: MediaCodec, now: Long) {
+        if (!codecAlive || mediaCodec !== codec) return
+        val queued = queuedSinceOutput.get()
+        if (queued < OUTPUT_STALL_MIN_FRAMES) return
         val silence = now - (softwareStartupWatchNanos ?: firstQueuedNanos)
         if (silence > DECODER_STALL_NANOS) {
             val sinceFirstMs = (now - firstQueuedNanos) / 1_000_000

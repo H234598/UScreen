@@ -39,7 +39,7 @@ public final class DecoderFailureCheck {
     private static Surface testSurface;
 
     private static final class CountingSocket extends Socket {
-        int closes;
+        volatile int closes;
         @Override public synchronized void close() throws java.io.IOException {
             closes++;
             super.close();
@@ -136,6 +136,53 @@ public final class DecoderFailureCheck {
         } finally {
             old.release();
             next.release();
+        }
+    }
+
+    private static void outputStallInterruptsQuietRead() throws Exception {
+        VideoReceiver r = new VideoReceiver();
+        MediaCodec codec = MediaCodec.createByCodecName("c2.android.avc.decoder");
+        Method queued = method("frameQueued", MediaCodec.class);
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                CountingSocket socket = bind(r, codec)) {
+            socket.connect(server.getLocalSocketAddress());
+            socket.setSoTimeout(3_000);
+            try (Socket peer = server.accept()) {
+                codec.configure(MediaFormat.createVideoFormat("video/avc", 320, 240), null, null, 0);
+                codec.start();
+                // Model frames accepted by a wedged decoder. Drive the real
+                // output thread with a started codec that produces no buffers.
+                field("softwareStartupWatchNanos").set(r, 0L);
+                for (int i = 0; i < 3; i++) queued.invoke(r, codec);
+                field("firstQueuedNanos").setLong(r, System.nanoTime() - 2_000_000_000L);
+                method("startOutputThread", MediaCodec.class, FrameTimings.class)
+                        .invoke(r, codec, new FrameTimings());
+                Thread.sleep(80);
+                check(socket.closes == 0, "watchdog fired before the fourth C2 picture");
+
+                long started = System.nanoTime();
+                queued.invoke(r, codec);
+                try {
+                    socket.getInputStream().read();
+                    throw new AssertionError("expected the watchdog to interrupt the quiet read");
+                } catch (SocketTimeoutException e) {
+                    throw new AssertionError("quiet read reached socket timeout before decoder recovery", e);
+                } catch (java.net.SocketException expected) {
+                    long elapsed = System.nanoTime() - started;
+                    check(socket.closes == 1, "the decoder must close the blocked socket once");
+                    check(elapsed >= 1_500_000_000L, "the fourth C2 picture was not given time");
+                    System.out.println("quiet_read_interrupted_ms=" + elapsed / 1_000_000L);
+                }
+                check(field("mediaCodec").get(r) == codec, "watchdog took ownership of decoder teardown");
+            }
+        } finally {
+            r.stop();
+            Thread thread = (Thread) field("outputThread").get(r);
+            if (thread != null) {
+                thread.join(3_000);
+                check(!thread.isAlive(), "render thread did not terminate");
+            }
+            codec.release();
         }
     }
 
@@ -237,10 +284,16 @@ public final class DecoderFailureCheck {
             SurfaceTexture texture = new SurfaceTexture(false);
             testSurface = new Surface(texture);
             try {
+                if (args.length > 0 && args[0].equals("quiet-output")) {
+                    outputStallInterruptsQuietRead();
+                    System.out.println("PASS: output watchdog interrupts a quiet socket");
+                    return;
+                }
                 fatal(false, false);
                 fatal(true, false);
                 fatal(false, true);
                 stalls();
+                outputStallInterruptsQuietRead();
                 retryAfterHealthyOutput();
             } finally {
                 testSurface.release();
