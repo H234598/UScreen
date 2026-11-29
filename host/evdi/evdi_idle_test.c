@@ -447,6 +447,55 @@ static unsigned char read_test_frame(int fd) {
     return nv12[0];
 }
 
+static void mode_change_does_not_wait_for_an_inflight_frame(void) {
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    const int width = 1920, height = 1200;
+    mode(width, height, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    size_t old_size = (size_t)g_packed_size;
+    int capacity = fcntl(pipes[0], F_GETPIPE_SZ);
+    assert(capacity > 0 && (size_t)capacity < old_size);
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    struct pollfd ready = { .fd = pipes[0], .events = POLLIN };
+    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    /* The previous frame is still in flight. Leave the pipe full while
+       replacing the capture buffers twice. */
+    long long started = now_us();
+    mode(8, 2, FOURCC('X','R','2','4'));
+    mode(4, 4, FOURCC('X','R','2','4'));
+    long long switch_us = now_us() - started;
+    fprintf(stderr, "FIFO: two mode changes with an in-flight write took %lld us\n", switch_us);
+    assert(switch_us < 120000 && "changing modes must not wait for a blocked writer");
+
+    /* The writer must finish the old white frame from its original buffer,
+       then return to the latest mode and send a new gray frame. */
+    unsigned char bytes[65536];
+    for (size_t offset = 0; offset < old_size;) {
+        assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+        size_t count = old_size - offset;
+        ssize_t n = read(pipes[0], bytes, count < sizeof(bytes) ? count : sizeof(bytes));
+        assert(n > 0);
+        for (ssize_t i = 0; i < n; i++, offset++)
+            assert(bytes[i] == (offset < (size_t)width * height ? 235 : 128));
+    }
+    assert(read_test_frame(pipes[0]) == 37);
+
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    notify_writer();
+    pthread_mutex_unlock(&g_swap_mutex);
+    pthread_join(writer, NULL);
+    close(pipes[0]);
+    close(pipes[1]);
+    g_capture_fifo_fd = -1;
+}
+
 static void fifo_never_sends_a_new_geometry_to_the_old_reader(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], path[PATH_MAX], old_size[PATH_MAX], new_size[PATH_MAX], next[PATH_MAX];
@@ -577,6 +626,7 @@ int main(int argc, char **argv) {
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
     fifo_uses_latest_frame_at_pacing_deadline();
+    mode_change_does_not_wait_for_an_inflight_frame();
     fifo_never_sends_a_new_geometry_to_the_old_reader();
     no_reference_memory();
     pthread_mutex_lock(&g_pool_mtx);

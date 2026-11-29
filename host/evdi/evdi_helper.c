@@ -45,8 +45,8 @@ static int g_pin_card = -1;
 static int g_dpms_on = 0;
 
 /* Triple buffer for FIFO writes: grabber packs into g_fill, swaps with
-   g_latest; writer swaps g_latest into g_write and streams it out.
-   Pointer swaps only — no copies between threads, no stalls. */
+   g_latest; writer takes g_write while streaming it out and returns the
+   buffer only if it still belongs to the active mode. */
 static pthread_mutex_t g_swap_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Pollable alongside the FIFO so either a new frame or a departed reader
    can wake the writer. */
@@ -117,8 +117,7 @@ static int capture_percentile(const int *sorted, int count, int percent) {
 }
 
 static volatile int g_update_pending = 0;  /* request_update sent, waiting for update_ready */
-static volatile int g_writer_busy = 0;     /* writer is streaming g_write to the FIFO */
-static volatile int g_mode_generation = 0; /* bumped on every mode change */
+static unsigned int g_mode_generation = 0; /* protected by g_swap_mutex */
 static volatile long long g_grab_count = 0;
 
 /* Where the capture cycle spends its time, printed with the 5s stats. The
@@ -653,21 +652,6 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     g_mode_generation++;
     pthread_mutex_unlock(&g_swap_mutex);
 
-    /* Wait (bounded) for the writer to finish any in-flight write before
-       freeing the buffer it's reading. Writer stalls are bounded because
-       FIFO writes poll with a timeout, but never spin here forever — a
-       stuck event loop blocks KWin's output handling. */
-    for (int i = 0; i < 1000 && g_writer_busy; i++)
-        usleep(1000);
-    if (g_writer_busy) {
-        fprintf(stderr, "[evdi-helper] Writer stuck during mode change — leaking old buffers\n");
-        /* Deliberately leak instead of freeing under the writer: a one-off
-           leak beats a use-after-free. */
-        g_fill = NULL;
-        g_latest = NULL;
-        g_write = NULL;
-    }
-
     /* The kernel must drop its reference to the old framebuffer BEFORE we
        free it — freeing first is a use-after-free during a pending grab. */
     if (g_buffer_registered) {
@@ -909,7 +893,7 @@ static void *writer_thread(void *arg) {
     long long last_write_ns = 0;
     long long next_progress_ms = 0;
     int have_frame = 0;
-    int frame_generation = -1;
+    unsigned int frame_generation = 0;
     struct stat stalled_fifo;
     int awaiting_replacement = 0;
     const int size_bound = getenv("USCREEN_SIZE_BOUND_FIFO") != NULL;
@@ -981,8 +965,9 @@ static void *writer_thread(void *arg) {
             have_frame = 1;
         }
         size_t remaining = (size_t)g_packed_size;
-        const unsigned char *ptr = g_write;
-        g_writer_busy = 1;
+        unsigned char *frame = g_write;
+        g_write = NULL;
+        const unsigned char *ptr = frame;
         pthread_mutex_unlock(&g_swap_mutex);
 
         /* Keep the absolute send schedule through small delays. Reset it
@@ -1019,7 +1004,20 @@ static void *writer_thread(void *arg) {
             remaining -= (size_t)written;
             write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         }
-        g_writer_busy = 0;
+        /* Keepalive replays don't contribute to capture latency. */
+        long long latency_us = fresh && remaining == 0 && grab_us > 0 ? now_us() - grab_us : -1;
+        pthread_mutex_lock(&g_swap_mutex);
+        /* Give the buffer back only if the grabber still uses its
+           generation. Its dirty mask was tracked until the mode changed. */
+        if (frame_generation == g_mode_generation) {
+            g_write = frame;
+            frame = NULL;
+        }
+        if (latency_us >= 0 && latency_us < 1000000 && g_lat_count < LAT_SAMPLES)
+            g_lat_us[g_lat_count++] = (int)latency_us;
+        pthread_mutex_unlock(&g_swap_mutex);
+        if (frame) free(frame);
+
         if (awaiting_replacement) {
             printf("CAPTURE_FIFO_STALLED %ju %ju\n",
                    (uintmax_t)stalled_fifo.st_dev, (uintmax_t)stalled_fifo.st_ino);
@@ -1036,15 +1034,6 @@ static void *writer_thread(void *arg) {
                 }
                 next_progress_ms = now + 1000;
             }
-        }
-
-        /* Only freshly grabbed frames say anything about capture latency;
-           keepalive repeats would report the age of stale content. */
-        if (fresh && remaining == 0 && grab_us > 0
-                && g_lat_count < LAT_SAMPLES) {
-            long long d = now_us() - grab_us;
-            if (d >= 0 && d < 1000000)
-                g_lat_us[g_lat_count++] = (int)d;
         }
     }
     return NULL;
