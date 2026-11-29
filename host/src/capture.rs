@@ -868,20 +868,30 @@ impl CaptureManager {
     }
 
     /// With the in-process encoder there is no child to spawn; the encode loop
-    /// is started per session instead.
+    /// is started per session with the selected dimensions instead.
     #[cfg(feature = "inproc-encoder")]
-    async fn start_encoder(&mut self) -> Result<()> {
-        Ok(())
+    async fn start_encoder(&mut self) -> Result<(u32, u32)> {
+        Ok(self.active_mode())
     }
 
     #[cfg(not(feature = "inproc-encoder"))]
-    async fn start_encoder(&mut self) -> Result<()> {
+    async fn start_encoder(&mut self) -> Result<(u32, u32)> {
         // Accept the old gstreamer-style name as an alias
         let encoder = if self.config.encoder == "vaapih264enc" {
             "h264_vaapi".to_string()
         } else {
             self.config.encoder.clone()
         };
+        // The default depth of 2 delays each frame until the next arrives.
+        // Probe once before reading the mode: the helper may report a new
+        // size while FFmpeg is answering.
+        static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> =
+            tokio::sync::OnceCell::const_new();
+        let vaapi_async_depth = encoder == "h264_vaapi"
+            && *ASYNC_DEPTH_SUPPORTED
+                .get_or_init(|| crate::encoders::has_option("h264_vaapi", "async_depth"))
+                .await;
+
         // Always the size the helper really emits, never the one we asked for:
         // a mismatch here shows up as a permanently skewed picture.
         let (w, h) = self.active_mode();
@@ -1054,16 +1064,7 @@ impl CaptureManager {
                 "-idr_interval".into(),
                 "1".into(),
             ]);
-            // The default of 2 keeps each frame inside the encoder until the
-            // next one arrives. Older ffmpeg has no such queue and no option.
-            // Probe this installation once so a reconnect only starts the
-            // encoder itself.
-            static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> =
-                tokio::sync::OnceCell::const_new();
-            if *ASYNC_DEPTH_SUPPORTED
-                .get_or_init(|| crate::encoders::has_option("h264_vaapi", "async_depth"))
-                .await
-            {
+            if vaapi_async_depth {
                 encoder_args.extend_from_slice(&["-async_depth".into(), "1".into()]);
             }
         } else if encoder == "libx264" {
@@ -1110,7 +1111,7 @@ impl CaptureManager {
         let child = cmd.spawn().context("Failed to spawn ffmpeg encoder")?;
         info!("Encoder started (PID: {})", child.id().unwrap_or(0));
         self.encoder_child = Some(child);
-        Ok(())
+        Ok((w, h))
     }
 
     async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) {
@@ -1301,16 +1302,18 @@ impl CaptureManager {
                     recovering_encoder = true;
                     continue 'pipeline;
                 }
-                if let Err(e) = self.start_encoder().await {
-                    error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
-                    if let Some(mut h) = self.helper_child.take() {
-                        let _ = h.start_kill();
+                encoder_mode = match self.start_encoder().await {
+                    Ok(size) => Some(size),
+                    Err(e) => {
+                        error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
+                        if let Some(mut h) = self.helper_child.take() {
+                            let _ = h.start_kill();
+                        }
+                        Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
+                        backoff_ms = (backoff_ms * 2).min(30_000);
+                        continue;
                     }
-                    Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
-                    backoff_ms = (backoff_ms * 2).min(30_000);
-                    continue;
-                }
-                encoder_mode = Some(self.active_mode());
+                };
             }
 
             // The blocking encode loop cannot be aborted, so it is asked to
@@ -1347,7 +1350,7 @@ impl CaptureManager {
                 }
                 #[cfg(feature = "inproc-encoder")]
                 {
-                    let (w, h) = self.active_mode();
+                    let (w, h) = encoder_mode.expect("encoder dimensions selected before encoding");
                     let (name, fps, bitrate, quality) = (
                         self.config.encoder.clone(),
                         self.config.fps,
