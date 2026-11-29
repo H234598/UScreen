@@ -198,7 +198,7 @@ static int g_off_r = 2, g_off_g = 1, g_off_b = 0;
 #define FOURCC(a, b, c, d) ((unsigned)(a) | ((unsigned)(b) << 8) | \
                             ((unsigned)(c) << 16) | ((unsigned)(d) << 24))
 
-static void set_pixel_order(unsigned int fmt) {
+static int set_pixel_order(unsigned int fmt) {
     int r = 2, g = 1, b = 0, known = 1;
     switch (fmt) {
     case FOURCC('A','R','2','4'): case FOURCC('X','R','2','4'):  /* B,G,R,x */
@@ -213,12 +213,14 @@ static void set_pixel_order(unsigned int fmt) {
         known = 0;      /* 0 = not reported by an old libevdi: keep BGRA */
         break;
     }
-    if (g_off_r != r || g_off_b != b)
+    int changed = g_off_r != r || g_off_g != g || g_off_b != b;
+    if (changed)
         fprintf(stderr, "[evdi-helper] Pixel format 0x%x: red at byte %d, blue at byte %d\n",
                 fmt, r, b);
     if (!known && fmt != 0)
         fprintf(stderr, "[evdi-helper] Unknown pixel format 0x%x — assuming BGRA\n", fmt);
     g_off_r = r; g_off_g = g; g_off_b = b;
+    return changed;
 }
 
 typedef struct {
@@ -613,9 +615,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     /* Before the "unchanged" early return below: a compositor can switch
        format without changing the size. Conversions are not running during a
        mode event, so the next frame simply uses the new order. */
-    set_pixel_order(mode.pixel_format);
-    g_reference_valid = 0;
-    mark_all_dirty();
+    int pixel_order_changed = set_pixel_order(mode.pixel_format);
 
     int new_w = mode.width;
     int new_h = mode.height;
@@ -626,11 +626,18 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
        Re-registering on every event is what crashed libevdi before. */
     if (g_buffer_registered && new_w == g_mode_w && new_h == g_mode_h
             && new_bpp == g_mode_bpp) {
+        if (pixel_order_changed) {
+            g_reference_valid = 0;
+            pthread_mutex_lock(&g_swap_mutex);
+            mark_all_dirty();
+            pthread_mutex_unlock(&g_swap_mutex);
+        }
         fprintf(stderr, "[evdi-helper] Mode unchanged, keeping buffer\n");
         g_update_pending = 0;
         return;
     }
 
+    g_reference_valid = 0;
     g_mode_w = new_w;
     g_mode_h = new_h;
     g_mode_bpp = new_bpp;

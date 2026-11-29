@@ -48,7 +48,7 @@ static void black_frame(void) {
 }
 
 static void static_damage(void) {
-    mode(4, 4, FOURCC('X','R','2','4'));
+    mode(4, 6, FOURCC('X','R','2','4'));
     black_frame();
     int before = grabs;
     for (int i = 0; i < 120; i++) {
@@ -137,6 +137,17 @@ static void buffer_rotation_and_mode(void) {
         grab_now();
         assert(!g_latest_valid);
     }
+    mode(4, 4, FOURCC('X','R','2','4'));
+    grab_now();
+    assert(!g_latest_valid && "the same mode must preserve the valid RGB reference");
+
+    on_mode_changed((struct evdi_mode){
+        .width = 4, .height = 4, .refresh_rate = 30,
+        .bits_per_pixel = 32, .pixel_format = FOURCC('X','R','2','4'),
+    }, NULL);
+    grab_now();
+    assert(!g_latest_valid && "refresh changes do not invalidate converted pixels");
+
     mode(4, 4, FOURCC('X','B','2','4')); /* same bytes, different RGB meaning */
     grab_now();
     consume();
