@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <stdint.h>
+#include <limits.h>
 /* Only the public client API. The headers are upstream libevdi 1.15's, kept
    in sync with the library: the previous copies predated the
    ddcci_data_handler member of evdi_event_context, so a struct one pointer
@@ -826,22 +827,39 @@ static void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data)
 
 /* (Re)open the capture FIFO without blocking forever: O_NONBLOCK open fails
    with ENXIO while no reader (ffmpeg) has the other end open. */
-static int try_open_fifo(const struct stat *stalled) {
+static int try_open_fifo(int width, int height, const struct stat *stalled) {
+    char sized_path[PATH_MAX];
+    const char *path = g_fifo_path;
+    if (width) {
+        int len = snprintf(sized_path, sizeof(sized_path), "%s.%dx%d", path, width, height);
+        if (len < 0 || (size_t)len >= sizeof(sized_path))
+            return -1;
+        path = sized_path;
+    }
     struct stat info;
     /* The old encoder may still have the partial frame open for reading.
        Wait for the capture manager to replace that inode. */
-    if (stalled && lstat(g_fifo_path, &info) == 0 &&
+    if (stalled && lstat(path, &info) == 0 &&
         info.st_dev == stalled->st_dev && info.st_ino == stalled->st_ino)
         return -1;
     /* O_NOFOLLOW: the path is in a private directory now, but a symlink
        planted there must still never redirect the screen into a file. */
-    int fd = open(g_fifo_path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
+    int fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
     if (fd < 0)
         return -1;
     if (fstat(fd, &info) < 0 || !S_ISFIFO(info.st_mode) ||
         (stalled && info.st_dev == stalled->st_dev && info.st_ino == stalled->st_ino)) {
         close(fd);
         return -1;
+    }
+    if (width) {
+        struct stat current;
+        /* A link left by an interrupted host must not reach an obsolete pipe. */
+        if (lstat(g_fifo_path, &current) < 0 ||
+                info.st_dev != current.st_dev || info.st_ino != current.st_ino) {
+            close(fd);
+            return -1;
+        }
     }
     /* A large request can be refused while a smaller increase is allowed.
        Avoid hundreds of small round-trips with the encoder in that case. */
@@ -869,22 +887,11 @@ static void *writer_thread(void *arg) {
     int frame_generation = -1;
     struct stat stalled_fifo;
     int awaiting_replacement = 0;
+    const int size_bound = getenv("USCREEN_SIZE_BOUND_FIFO") != NULL;
+    int fifo_w = 0, fifo_h = 0;
 
     while (g_running) {
         int opened_fifo = 0;
-        if (g_capture_fifo_fd < 0) {
-            g_capture_fifo_fd = try_open_fifo(awaiting_replacement ? &stalled_fifo : NULL);
-            if (g_capture_fifo_fd < 0) {
-                /* No reader yet — poll slowly instead of spinning. */
-                struct timespec idle = { .tv_sec = 0, .tv_nsec = 50000000L };
-                nanosleep(&idle, NULL);
-                continue;
-            }
-            awaiting_replacement = 0;
-            opened_fifo = 1;
-            next_progress_ms = 0;
-        }
-
         pthread_mutex_lock(&g_swap_mutex);
         while (g_running) {
             if (frame_generation != g_mode_generation) {
@@ -893,6 +900,29 @@ static void *writer_thread(void *arg) {
             }
             if (!g_buffers_ready || (!g_latest_valid && !have_frame)) {
                 pthread_cond_wait(&g_frame_ready, &g_swap_mutex);
+                continue;
+            }
+            const int width = size_bound ? g_out_w : 0;
+            const int height = size_bound ? g_out_h : 0;
+            if (g_capture_fifo_fd < 0 || width != fifo_w || height != fifo_h) {
+                pthread_mutex_unlock(&g_swap_mutex);
+                int fd = try_open_fifo(width, height, awaiting_replacement ? &stalled_fifo : NULL);
+                if (fd < 0) {
+                    /* The matching reader may not have started yet. */
+                    struct timespec idle = { .tv_sec = 0, .tv_nsec = 50000000L };
+                    nanosleep(&idle, NULL);
+                } else {
+                    /* Keep a previous reader open until the replacement is
+                       ready. A switch back may have coalesced at the host. */
+                    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+                    g_capture_fifo_fd = fd;
+                    fifo_w = width;
+                    fifo_h = height;
+                    awaiting_replacement = 0;
+                    opened_fifo = 1;
+                    next_progress_ms = 0;
+                }
+                pthread_mutex_lock(&g_swap_mutex);
                 continue;
             }
             long long deadline = next_allowed_ns;

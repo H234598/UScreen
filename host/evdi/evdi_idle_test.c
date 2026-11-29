@@ -452,6 +452,73 @@ static unsigned char read_test_frame(int fd) {
     return nv12[0];
 }
 
+static void fifo_never_sends_a_new_geometry_to_the_old_reader(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], path[PATH_MAX], old_size[PATH_MAX], new_size[PATH_MAX], next[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-geometry.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(path, sizeof(path), "%s/capture.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(path) && mkfifo(path, 0600) == 0);
+    len = snprintf(old_size, sizeof(old_size), "%s.4x4", path);
+    assert(len > 0 && (size_t)len < sizeof(old_size) && link(path, old_size) == 0);
+    len = snprintf(new_size, sizeof(new_size), "%s.8x2", path);
+    assert(len > 0 && (size_t)len < sizeof(new_size));
+    len = snprintf(next, sizeof(next), "%s.next", path);
+    assert(len > 0 && (size_t)len < sizeof(next));
+    int old_reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(old_reader >= 0);
+    assert(mkfifo(new_size, 0600) == 0);
+    int stale_reader = open(new_size, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(stale_reader >= 0);
+
+    assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
+    mode(2, 2, FOURCC('X','R','2','4'));
+    mode(4, 4, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    g_fifo_path = path;
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    assert(read_test_frame(old_reader) == 235);
+
+    /* 8x2 has the same byte count as 4x4, but a different row layout. Hold
+       the previous encoder open while the host has yet to bind a new FIFO. */
+    mode(8, 2, FOURCC('X','R','2','4'));
+    struct pollfd old = { .fd = old_reader, .events = POLLIN };
+    assert(poll(&old, 1, 120) == 0 && "old reader received a frame in the new geometry");
+    unsigned char unexpected[24];
+    ssize_t stale_bytes = read(stale_reader, unexpected, sizeof(unexpected));
+    assert((stale_bytes == 0 || (stale_bytes < 0 && errno == EAGAIN)) &&
+           "size link from an earlier host must not receive frames");
+    assert(unlink(new_size) == 0);
+    close(stale_reader);
+
+    /* A rapid round trip can coalesce at the host. The original encoder
+       can still receive correctly sized frames without seeing an EOF. */
+    mode(4, 4, FOURCC('X','R','2','4'));
+    assert(read_test_frame(old_reader) == 37);
+    mode(8, 2, FOURCC('X','R','2','4'));
+    assert(mkfifo(next, 0600) == 0 && rename(next, path) == 0);
+    assert(link(path, new_size) == 0);
+    int new_reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(new_reader >= 0 && read_test_frame(new_reader) == 37);
+    assert(read(old_reader, unexpected, sizeof(unexpected)) == 0);
+
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    pthread_cond_broadcast(&g_frame_ready);
+    pthread_mutex_unlock(&g_swap_mutex);
+    pthread_join(writer, NULL);
+    close(g_capture_fifo_fd);
+    close(old_reader);
+    close(new_reader);
+    g_capture_fifo_fd = -1;
+    g_fifo_path = NULL;
+    assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
+    assert(unlink(new_size) == 0 && unlink(old_size) == 0 && unlink(path) == 0 && rmdir(dir) == 0);
+}
+
 static void fifo_uses_latest_frame_at_pacing_deadline(void) {
     int pipe_fds[2];
     assert(pipe2(pipe_fds, O_NONBLOCK | O_CLOEXEC) == 0);
@@ -518,6 +585,7 @@ int main(int argc, char **argv) {
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
     fifo_uses_latest_frame_at_pacing_deadline();
+    fifo_never_sends_a_new_geometry_to_the_old_reader();
     no_reference_memory();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;

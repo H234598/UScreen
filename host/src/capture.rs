@@ -274,6 +274,7 @@ pub struct CaptureManager {
     config: CaptureConfig,
     helper_child: Option<Child>,
     encoder_child: Option<Child>,
+    fifo_size_link: Option<String>,
     video_sessions: Arc<crate::stream::VideoSessions>,
     /// `None` until the running helper reports a mode.
     ///
@@ -317,6 +318,7 @@ impl CaptureManager {
             config,
             helper_child: None,
             encoder_child: None,
+            fifo_size_link: None,
             video_sessions: Arc::default(),
             mode_tx,
             mode_rx,
@@ -391,6 +393,28 @@ impl CaptureManager {
     fn fifo_identity(path: &str) -> Option<(u64, u64)> {
         let metadata = std::fs::symlink_metadata(path).ok()?;
         metadata.file_type().is_fifo().then(|| (metadata.dev(), metadata.ino()))
+    }
+
+    fn remove_fifo_size_link(&mut self) {
+        if let Some(link) = self.fifo_size_link.take() {
+            let _ = std::fs::remove_file(link);
+        }
+    }
+
+    fn bind_fifo_size(&mut self, (width, height): (u32, u32)) -> Result<()> {
+        self.remove_fifo_size_link();
+        let fifo = fifo_path_for(self.config.instance);
+        let link = format!("{fifo}.{width}x{height}");
+        // The helper opens the size-specific name, so an old reader and a
+        // new geometry cannot meet even while the old FIFO is still open.
+        if let Err(error) = std::fs::remove_file(&link) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error).context("remove stale capture FIFO size link");
+            }
+        }
+        std::fs::hard_link(&fifo, &link).context("bind capture FIFO to frame dimensions")?;
+        self.fifo_size_link = Some(link);
+        Ok(())
     }
 
     fn rotate_fifo(path: &str) -> Result<()> {
@@ -671,6 +695,7 @@ impl CaptureManager {
         mut settings: watch::Receiver<EncoderSettings>,
     ) -> Result<()> {
         let fifo = fifo_path_for(self.config.instance);
+        self.remove_fifo_size_link();
         Self::ensure_fifo(&fifo)?;
 
         // Kill any stray helper from a previous run before spawning a new one.
@@ -738,6 +763,7 @@ impl CaptureManager {
         }
 
         cmd.args(["--capture-fifo", &fifo]);
+        cmd.env("USCREEN_SIZE_BOUND_FIFO", "1");
         if let Some(card) = self.config.card {
             cmd.args(["--card", &card.to_string()]);
         }
@@ -871,7 +897,9 @@ impl CaptureManager {
     /// is started per session with the selected dimensions instead.
     #[cfg(feature = "inproc-encoder")]
     async fn start_encoder(&mut self) -> Result<(u32, u32)> {
-        Ok(self.active_mode())
+        let size = self.active_mode();
+        self.bind_fifo_size(size)?;
+        Ok(size)
     }
 
     #[cfg(not(feature = "inproc-encoder"))]
@@ -895,6 +923,7 @@ impl CaptureManager {
         // Always the size the helper really emits, never the one we asked for:
         // a mismatch here shows up as a permanently skewed picture.
         let (w, h) = self.active_mode();
+        self.bind_fifo_size((w, h))?;
         let n = self.config.stream_scale.max(1);
         let expected = (
             ((self.config.width / n) & !1).max(2),
@@ -1768,6 +1797,7 @@ impl CaptureManager {
         if let Some(mut child) = self.helper_child.take() {
             Self::terminate(&mut child, "evdi_helper").await;
         }
+        self.remove_fifo_size_link();
         let _ = std::fs::remove_file(fifo_path_for(self.config.instance));
     }
 
@@ -1794,6 +1824,7 @@ impl CaptureManager {
 impl Drop for CaptureManager {
     fn drop(&mut self) {
         self.stop();
+        self.remove_fifo_size_link();
         let _ = std::fs::remove_file(fifo_path_for(self.config.instance));
     }
 }
