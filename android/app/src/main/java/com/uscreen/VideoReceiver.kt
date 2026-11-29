@@ -27,6 +27,8 @@ class VideoReceiver {
         const val TAG = "UScreenVideo"
         const val MAX_FRAME_SIZE = 8 * 1024 * 1024
         private const val STREAM_TIMEOUT_MS = 10_000
+        private const val RETRY_DELAY_MS = 500L
+        private const val STABLE_OUTPUT_FRAMES = 30
         private const val DECODER_STALL_NANOS = 1_500_000_000L
         const val PACKET_TYPE_CONFIG = 0
         const val PACKET_TYPE_FRAME = 1
@@ -112,6 +114,7 @@ class VideoReceiver {
     private var softwareStartupWatchNanos: Long? = null
     private var outputStalls = 0
     private var outputsSinceStall = 0
+    private var retryImmediately = false
     /**
      * How far down the ladder this decoder has been pushed by stalls:
      * 0 = the device's hardware decoder with low-latency hints, 1 = the same
@@ -256,6 +259,7 @@ class VideoReceiver {
         surfaceReady.set(false)
         pendingSurface.set(null)
         codecAlive = false
+        retryImmediately = false
         socket?.close()
     }
 
@@ -298,6 +302,7 @@ class VideoReceiver {
             }
             queuedSinceOutput.set(0)
             firstQueuedNanos = 0L
+            outputsSinceStall = 0
 
             val codec = try {
                 if (decoderTier >= 2) MediaCodec.createByCodecName(softwareDecoderName())
@@ -415,7 +420,7 @@ class VideoReceiver {
         codec.releaseOutputBuffer(index, true)
         softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
-        if (++outputsSinceStall >= 30) outputStalls = 0
+        if (++outputsSinceStall >= STABLE_OUTPUT_FRAMES) outputStalls = 0
         return true
     }
 
@@ -425,6 +430,9 @@ class VideoReceiver {
         if (!isRunning || !surfaceReady.get() || !codecAlive || mediaCodec !== codec) return
         codecAlive = false
         lastFailureNanos = System.nanoTime()
+        // A decoder that was already producing video can retry without
+        // the startup backoff. Each replacement has to earn this again.
+        retryImmediately = outputsSinceStall >= STABLE_OUTPUT_FRAMES
         outputsSinceStall = 0
         if (fatal != null || ++outputStalls >= 2) {
             decoderTier = (decoderTier + 1).coerceAtMost(2)
@@ -463,6 +471,7 @@ class VideoReceiver {
         while (owner.isActive && isRunning) {
             while (owner.isActive && isRunning && !surfaceReady.get()) delay(200)
             val connection = Socket()
+            val retryWithoutDelay: Boolean
             try {
                 val codec = synchronized(this) {
                     if (!isRunning || !owner.isActive) return
@@ -471,7 +480,7 @@ class VideoReceiver {
                     if (surface != null && surface.isValid && setupCodec(surface)) mediaCodec else null
                 }
                 if (codec == null) {
-                    delay(500)
+                    delay(RETRY_DELAY_MS)
                     continue
                 }
 
@@ -569,18 +578,24 @@ class VideoReceiver {
             } catch (e: Exception) {
                 if (owner.isActive && isRunning) Log.i(TAG, "Video connection ended: ${e.message}")
             } finally {
-                synchronized(this) {
-                    codecAlive = false
-                    socket = null
-                }
+                retryWithoutDelay = finishAttempt()
                 connection.close()
                 releaseCodec()
             }
             if (owner.isActive && isRunning) {
                 onDisconnected?.invoke()
-                delay(500)
+                if (!retryWithoutDelay) delay(RETRY_DELAY_MS)
             }
         }
+    }
+
+    @Synchronized
+    private fun finishAttempt(): Boolean {
+        codecAlive = false
+        socket = null
+        val immediate = retryImmediately
+        retryImmediately = false
+        return immediate
     }
 
     /**
@@ -686,6 +701,7 @@ class VideoReceiver {
     fun stop() {
         isRunning = false
         codecAlive = false
+        retryImmediately = false
         // Close socket first to unblock any pending reads
         try {
             socket?.close()

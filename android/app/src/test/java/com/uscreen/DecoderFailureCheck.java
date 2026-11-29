@@ -123,12 +123,46 @@ public final class DecoderFailureCheck {
         }
     }
 
+    private static void retryAfterHealthyOutput() throws Exception {
+        VideoReceiver r = new VideoReceiver();
+        Method finish = method("finishAttempt");
+        Method fail = method("failCodec", MediaCodec.class, String.class, Exception.class);
+        MediaCodec codec = MediaCodec.createByCodecName("c2.android.avc.decoder");
+        try {
+            for (int frames : new int[]{0, 29, 30}) {
+                try (CountingSocket socket = bind(r, codec)) {
+                    field("outputsSinceStall").setInt(r, frames);
+                    fail.invoke(r, codec, "test stall", null);
+                    check(socket.closes == 1, "decoder failure must close its socket");
+                    check((Boolean) finish.invoke(r) == (frames == 30),
+                            "immediate retry requires 30 outputs from the failing decoder");
+                    check(!(Boolean) finish.invoke(r), "retry must be consumed once");
+                }
+            }
+
+            try (CountingSocket socket = bind(r, codec)) {
+                field("outputsSinceStall").setInt(r, 30);
+                check(!(Boolean) finish.invoke(r), "a transport failure retains the usual delay");
+            }
+
+            try (CountingSocket socket = bind(r, codec)) {
+                field("outputsSinceStall").setInt(r, 30);
+                fail.invoke(r, codec, "test stall", null);
+                r.onSurfaceDestroyed();
+                check(!(Boolean) finish.invoke(r), "a destroyed Surface cancels immediate retry");
+            }
+        } finally {
+            codec.release();
+        }
+    }
+
     public static void main(String[] args) {
         try {
             fatal(false, false);
             fatal(true, false);
             fatal(false, true);
             stalls();
+            retryAfterHealthyOutput();
             System.out.println("PASS: input/output stalls, concurrent, fatal, stale, stop and surface teardown");
         } catch (Throwable failure) {
             failure.printStackTrace();
