@@ -1254,7 +1254,7 @@ pub struct InputServer {
     /// Woken when a client fails to authenticate, so the daemon can push the
     /// token to the app again over adb (a manually launched app never got
     /// one).
-    relaunch: Arc<tokio::sync::Notify>,
+    relaunch: watch::Sender<()>,
     /// The EVDI card this tablet's helper opened, once known. The devices are
     /// mapped onto that card's connector, not onto "the first EVDI output" -
     /// with two tablets that would put both pens on one screen.
@@ -1267,7 +1267,7 @@ impl InputServer {
         settings_tx: Option<watch::Sender<EncoderSettings>>,
         mode_tx: watch::Sender<bool>,
         latency: crate::latency::LatencyTracker,
-        relaunch: Arc<tokio::sync::Notify>,
+        relaunch: watch::Sender<()>,
         card_rx: watch::Receiver<Option<u32>>,
     ) -> Self {
         Self {
@@ -1507,7 +1507,7 @@ async fn handle_connection(
     mode_tx: watch::Sender<bool>,
     latency: crate::latency::LatencyTracker,
     uinput: Arc<std::sync::Mutex<InjectDevices>>,
-    relaunch: Arc<tokio::sync::Notify>,
+    relaunch: watch::Sender<()>,
 ) -> Result<()> {
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
     let mut mode_rx = mode_tx.subscribe();
@@ -1543,7 +1543,7 @@ async fn handle_connection(
             }
             // Most likely the app was started by hand and never received a
             // token. Launching it again over adb delivers one.
-            relaunch.notify_one();
+            relaunch.send_replace(());
             let _ = ws_sender.send(Message::Close(None)).await;
             return Ok(());
         }

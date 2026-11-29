@@ -31,6 +31,7 @@ use clap::{Parser, Subcommand};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::signal;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
@@ -294,7 +295,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             None
         }
     });
-    let relaunch = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (relaunch, relaunch_rx) = watch::channel(());
 
     let stream_config = stream::StreamConfig { video_port, token: token.clone() };
 
@@ -341,7 +342,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         Some(settings_tx.clone()),
         mode_tx.clone(),
         latency,
-        relaunch.clone(),
+        relaunch,
         card_rx,
     );
 
@@ -561,7 +562,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let adb_transport = file_cfg.adb_transport.clone();
     let settings_tx_adb = settings_tx.clone();
     let adb_handle = tokio::spawn(async move {
-        adb_monitor(video_port, input_port, auto_launch, tablet_tx, adb_token, relaunch, extra, wifi_address, adb_transport, settings_tx_adb, serial_tx).await;
+        adb_monitor(video_port, input_port, auto_launch, tablet_tx, adb_token, relaunch_rx, extra, wifi_address, adb_transport, settings_tx_adb, serial_tx).await;
     });
 
     println!();
@@ -784,7 +785,8 @@ struct ExtraSession {
     /// it and whatever it reports can be written back under its serial.
     settings_tx: watch::Sender<capture::EncoderSettings>,
     tablet_tx: watch::Sender<bool>,
-    relaunch: std::sync::Arc<tokio::sync::Notify>,
+    relaunch_rx: watch::Receiver<()>,
+    relaunch_backoff: RelaunchBackoff,
     stop_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     video_port: u16,
@@ -833,7 +835,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
     let mut cap = capture::CaptureManager::new(cfg.clone());
     let card_rx = cap.card_rx();
     let latency = cap.latency_tracker();
-    let relaunch = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (relaunch, relaunch_rx) = watch::channel(());
     let stream_srv = stream::StreamServer::new(
         stream::StreamConfig { video_port, token: t.token.clone() },
         cap.video_sessions(),
@@ -853,7 +855,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
         Some(settings_tx),
         t.mode_tx.clone(),
         latency,
-        relaunch.clone(),
+        relaunch,
         card_rx,
     );
 
@@ -915,13 +917,52 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
     Some(ExtraSession {
         instance,
         tablet_tx,
-        relaunch,
+        relaunch_rx,
+        relaunch_backoff: RelaunchBackoff::default(),
         stop_tx,
         tasks,
         video_port,
         input_port,
         settings_tx: settings_tx_keep,
     })
+}
+
+const RELAUNCH_WAIT: Duration = Duration::from_secs(5);
+const RELAUNCH_WAIT_MAX: Duration = Duration::from_secs(600);
+
+struct RelaunchBackoff {
+    last: Option<Instant>,
+    delay: Duration,
+}
+
+impl Default for RelaunchBackoff {
+    fn default() -> Self {
+        Self { last: None, delay: RELAUNCH_WAIT }
+    }
+}
+
+impl RelaunchBackoff {
+    fn ready_at(&self, now: Instant) -> bool {
+        self.last.is_none_or(|last| now.duration_since(last) >= self.delay)
+    }
+
+    fn record_attempt(&mut self, now: Instant) -> Duration {
+        self.last = Some(now);
+        self.delay = (self.delay * 2).min(RELAUNCH_WAIT_MAX);
+        self.delay
+    }
+
+    // A watch channel coalesces requests for this slot and keeps their
+    // version when another slot wins the select. Consume requests during
+    // the cooldown here so they do not trigger a device scan.
+    async fn wait_for_request(&self, requests: &mut watch::Receiver<()>) {
+        while requests.changed().await.is_ok() {
+            if self.ready_at(Instant::now()) {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
 }
 
 /// Keeps watching for tablets. The first serial seen gets the pipeline wired
@@ -937,7 +978,7 @@ async fn adb_monitor(
     auto_launch: bool,
     tablet_tx: watch::Sender<bool>,
     token: Option<String>,
-    relaunch: std::sync::Arc<tokio::sync::Notify>,
+    mut relaunch_rx: watch::Receiver<()>,
     extra: ExtraSessionTemplate,
     // `ip:port` remembered by `uscreen wifi`, or empty.
     wifi_address: String,
@@ -947,18 +988,9 @@ async fn adb_monitor(
     serial_tx: watch::Sender<Option<String>>,
 ) {
     let mut current: Option<String> = None;
-    let mut last_relaunch = std::time::Instant::now() - std::time::Duration::from_secs(60);
-    // How many times the token has been re-delivered to this tablet. An app
-    // too old to send one fails auth on every reconnect, and without a cap
-    // that is an `am start` every five seconds for as long as it stays
-    // plugged in. Reset whenever a tablet (re)connects.
-    // Exponential backoff rather than a hard cap: after the app is updated
-    // the next delivery must still happen without re-plugging the tablet,
-    // but an app that can never authenticate must not cost an `am start`
-    // every five seconds forever. 5s, 10s, 20s ... up to ten minutes.
+    // Count token redeliveries for the old-app warning on the primary slot.
     let mut relaunches: u32 = 0;
-    let mut relaunch_wait = std::time::Duration::from_secs(5);
-    const RELAUNCH_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+    let mut relaunch_backoff = RelaunchBackoff::default();
     // Polls since the app process was last checked. A tablet that is plugged
     // in but whose app has gone (swiped out of recents, killed by Android to
     // free memory, crashed) used to stay a blank screen until the cable was
@@ -1072,7 +1104,7 @@ async fn adb_monitor(
                 let _ = tablet_tx.send(true);
                 current = found.clone();
                 relaunches = 0;
-                relaunch_wait = std::time::Duration::from_secs(5);
+                relaunch_backoff.delay = RELAUNCH_WAIT;
             }
             (Some(old), Some(serial)) if old != serial => {
                 // Usually not a different tablet at all: pulling the cable on a
@@ -1095,7 +1127,7 @@ async fn adb_monitor(
                 let _ = tablet_tx.send(true);
                 current = found.clone();
                 relaunches = 0;
-                relaunch_wait = std::time::Duration::from_secs(5);
+                relaunch_backoff.delay = RELAUNCH_WAIT;
             }
             (Some(old), None) => {
                 info!("Tablet disconnected ({})", old);
@@ -1177,12 +1209,14 @@ async fn adb_monitor(
         // again over adb is how it gets one. Rate-limited so a misbehaving
         // client cannot make us hammer adb.
         let extra_relaunch = async {
-            let notifies: Vec<_> = extras.values().map(|s| s.relaunch.clone()).collect();
-            if notifies.is_empty() {
-                std::future::pending::<()>().await;
+            if extras.is_empty() {
+                return std::future::pending::<String>().await;
             }
-            let futs = notifies.iter().map(|n| Box::pin(n.notified()));
-            futures_util::future::select_all(futs).await;
+            let requests = extras.iter_mut().map(|(serial, session)| Box::pin(async move {
+                session.relaunch_backoff.wait_for_request(&mut session.relaunch_rx).await;
+                serial.clone()
+            }));
+            futures_util::future::select_all(requests).await.0
         };
         tokio::select! {
             _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
@@ -1240,27 +1274,26 @@ async fn adb_monitor(
                     Some(true) => {
                         // Seen alive: the next disappearance starts the
                         // backoff from the beginning again.
-                        relaunch_wait = std::time::Duration::from_secs(5);
+                        relaunch_backoff.delay = RELAUNCH_WAIT;
                     }
-                    Some(false) if last_relaunch.elapsed() >= relaunch_wait => {
-                        last_relaunch = std::time::Instant::now();
+                    Some(false) if relaunch_backoff.ready_at(Instant::now()) => {
+                        let delay = relaunch_backoff.record_attempt(Instant::now());
                         info!(
                             "The app is not running on the tablet — launching it again (next try in {:?} if it does not stay up)",
-                            (relaunch_wait * 2).min(RELAUNCH_WAIT_MAX)
+                            delay
                         );
                         deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), app_package, true).await;
-                        relaunch_wait = (relaunch_wait * 2).min(RELAUNCH_WAIT_MAX);
                     }
                     _ => {}
                 }
             }
-            _ = relaunch.notified() => {
+            _ = relaunch_backoff.wait_for_request(&mut relaunch_rx) => {
                 if let Some(serial) = current.as_deref() {
                     if devices.iter().any(|device| device == serial)
-                        && last_relaunch.elapsed() >= relaunch_wait
+                        && !is_fake_serial(serial)
                         && (auto_launch || app_visible(serial, app_package).await == Some(true))
                     {
-                        last_relaunch = std::time::Instant::now();
+                        let delay = relaunch_backoff.record_attempt(Instant::now());
                         relaunches += 1;
                         if relaunches == 3 {
                             warn!(
@@ -1269,19 +1302,19 @@ async fn adb_monitor(
                                  delivered again, less and less often, until it works."
                             );
                         }
-                        info!("Delivering the session token to the app (attempt {}, next in {:?})", relaunches, relaunch_wait.min(RELAUNCH_WAIT_MAX));
+                        info!("Delivering the session token to the app (attempt {}, next in {:?})", relaunches, delay);
                         deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), app_package, true).await;
-                        relaunch_wait = (relaunch_wait * 2).min(RELAUNCH_WAIT_MAX);
                     }
                 }
             }
-            _ = extra_relaunch => {
-                // Deliver the token to every extra tablet; cheap and rare.
-                for (serial, _) in extras.iter() {
-                    if devices.contains(serial) && !is_fake_serial(serial)
-                        && (auto_launch || app_visible(serial, app_package).await == Some(true))
-                    {
-                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), app_package, true).await;
+            serial = extra_relaunch => {
+                if devices.contains(&serial) && !is_fake_serial(&serial)
+                    && (auto_launch || app_visible(&serial, app_package).await == Some(true))
+                {
+                    if let Some(session) = extras.get_mut(&serial) {
+                        let delay = session.relaunch_backoff.record_attempt(Instant::now());
+                        info!(%serial, ?delay, "Redelivering the session token to a tablet");
+                        deliver_app_session(&serial, token.as_deref(), extra.media_token.as_deref(), app_package, true).await;
                     }
                 }
             }
@@ -2003,6 +2036,30 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relaunch_cooldown_consumes_requests_without_waking_the_monitor() {
+        use futures_util::FutureExt;
+
+        let (sender, mut requests) = watch::channel(());
+        let mut backoff = RelaunchBackoff::default();
+        sender.send_replace(());
+        assert_eq!(backoff.wait_for_request(&mut requests).now_or_never(), Some(()));
+
+        let now = Instant::now();
+        let delay = backoff.record_attempt(now);
+        assert_eq!(delay, Duration::from_secs(10));
+        sender.send_replace(());
+        sender.send_replace(());
+        assert!(backoff.wait_for_request(&mut requests).now_or_never().is_none());
+        assert!(!requests.has_changed().unwrap());
+        assert!(backoff.ready_at(now + delay));
+
+        for _ in 0..12 {
+            backoff.record_attempt(now);
+        }
+        assert_eq!(backoff.delay, RELAUNCH_WAIT_MAX);
+    }
 
     #[test]
     fn automatic_tablet_limit_is_default_and_numbers_round_trip() {
