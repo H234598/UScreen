@@ -256,7 +256,9 @@ pub async fn enable_output(names: &[String], position: crate::config::Position) 
                 return;
             }
             let coordinates = format!("{x}x{y}");
-            let mut args = vec!["--output", mine.name.as_str()];
+            // The snapshot already identified this connector. Keep xrandr
+            // from probing every physical output again before applying it.
+            let mut args = vec!["--current", "--output", mine.name.as_str()];
             if mine.geometry.is_none() {
                 args.push("--auto");
             }
@@ -311,7 +313,7 @@ async fn enable_at_edge(all: &[Output], mine: &Output, targets: &[Target], posit
         Above => ("--above", active.min_by_key(|(_, (_, _, _, y))| *y)),
         Below => ("--below", active.max_by_key(|(_, (_, h, _, y))| y + h)),
     };
-    let mut args = vec!["--output", mine.name.as_str(), "--auto"];
+    let mut args = vec!["--current", "--output", mine.name.as_str(), "--auto"];
     if let Some((name, _)) = reference {
         args.extend([flag, name]);
     }
@@ -334,7 +336,7 @@ pub async fn disable_output(names: &[String]) {
     }).await else { return };
     for o in all.iter().filter(|o| is_ours(o, &targets) && o.geometry.is_some()) {
         info!("Disabling X11 output {}", o.name);
-        let _ = run("xrandr", &["--output", &o.name, "--off"]).await;
+        let _ = run("xrandr", &["--current", "--output", &o.name, "--off"]).await;
     }
 }
 
