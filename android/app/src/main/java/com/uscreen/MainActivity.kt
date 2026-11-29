@@ -366,12 +366,14 @@ class MainActivity : ComponentActivity() {
             mediaStatus.remove(kind)
             return
         }
-        if (checkSelfPermission(kind.permission) == PackageManager.PERMISSION_GRANTED) {
+        val permission = kind.permission
+        if (permission == null || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
             onMediaPermission(kind, true)
         } else {
             when (kind) {
-                TabletMediaKind.MICROPHONE -> microphonePermission.launch(kind.permission)
-                TabletMediaKind.CAMERA -> cameraPermission.launch(kind.permission)
+                TabletMediaKind.MICROPHONE -> microphonePermission.launch(permission)
+                TabletMediaKind.CAMERA -> cameraPermission.launch(permission)
+                TabletMediaKind.SPEAKER -> Unit
             }
         }
     }
@@ -390,7 +392,12 @@ class MainActivity : ComponentActivity() {
         }
         for (kind in TabletMediaKind.values()) {
             if (!prefs.mediaAllowed(kind) || mediaUploads.containsKey(kind)) continue
-            if (checkSelfPermission(kind.permission) != PackageManager.PERMISSION_GRANTED) {
+            if (kind == TabletMediaKind.SPEAKER && touchCapture?.mediaSpeakerAvailable != true) {
+                mediaStatus[kind] = MediaShareStatus(true, "Update the UScreen host to share the speaker")
+                continue
+            }
+            val permission = kind.permission
+            if (permission != null && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
                 prefs.setMediaAllowed(kind, false)
                 mediaStatus[kind] = MediaShareStatus(message = "Android permission is required")
             } else {

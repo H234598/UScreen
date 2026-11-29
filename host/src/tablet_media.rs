@@ -1,11 +1,11 @@
-//! Media captured on a tablet and exported as local Linux input devices.
+//! Authenticated media sharing between a tablet and local Linux devices.
 use anyhow::{bail, Context, Result};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize};
 use sha2::Sha256;
 use std::{path::PathBuf, process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, net::TcpStream, process::Command, sync::Mutex};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, process::Command, sync::Mutex};
 use tokio::time::Instant;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 
@@ -13,6 +13,7 @@ use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
 pub enum MediaKind {
     Microphone,
     Camera,
+    Speaker,
 }
 
 impl MediaKind {
@@ -20,6 +21,7 @@ impl MediaKind {
         match self {
             Self::Microphone => "microphone",
             Self::Camera => "camera",
+            Self::Speaker => "speaker",
         }
     }
 
@@ -27,6 +29,7 @@ impl MediaKind {
         match path {
             "/media/microphone" => Some(Self::Microphone),
             "/media/camera" => Some(Self::Camera),
+            "/media/speaker" => Some(Self::Speaker),
             _ => None,
         }
     }
@@ -35,6 +38,7 @@ impl MediaKind {
         let device = match self {
             Self::Microphone => "Microphone",
             Self::Camera => "Camera",
+            Self::Speaker => "Speaker",
         };
         match instance {
             0 => format!("UScreen {device}"),
@@ -46,6 +50,7 @@ impl MediaKind {
         !bytes.is_empty() && match self {
             Self::Microphone => bytes.len() <= 4096 && bytes.chunks_exact(2).remainder().is_empty(),
             Self::Camera => bytes.len() <= 32 * 1024,
+            Self::Speaker => false,
         }
     }
 }
@@ -70,6 +75,7 @@ enum Proof {
 pub struct MediaSessions {
     microphone: Mutex<()>,
     camera: Mutex<()>,
+    speaker: Mutex<()>,
 }
 
 impl MediaSessions {
@@ -88,6 +94,7 @@ impl MediaSessions {
         let mutex = match kind {
             MediaKind::Microphone => &self.microphone,
             MediaKind::Camera => &self.camera,
+            MediaKind::Speaker => &self.speaker,
         };
         let Ok(_lease) = mutex.try_lock() else {
             send_error(&mut ws, "This tablet slot is already sharing this device").await;
@@ -152,15 +159,13 @@ async fn publish(
     instance: u32,
     rotation: u16,
 ) -> Result<()> {
-    let mut command = match kind {
-        MediaKind::Microphone => microphone_command(instance),
-        MediaKind::Camera => camera_command(instance, rotation)?,
+    let (mut command, start_error) = match kind {
+        MediaKind::Microphone => (microphone_command(instance), "Could not start pw-cat (install PipeWire tools on the host)"),
+        MediaKind::Camera => (camera_command(instance, rotation)?, "Could not start FFmpeg on the host"),
+        MediaKind::Speaker => return play_on_tablet(ws, instance).await,
     };
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true)
-        .spawn().with_context(|| match kind {
-            MediaKind::Microphone => "Could not start pw-cat (install PipeWire tools on the host)",
-            MediaKind::Camera => "Could not start FFmpeg on the host",
-        })?;
+        .spawn().context(start_error)?;
     let mut stdin = child.stdin.take().context("Could not open the media publisher's input")?;
     // PipeWire errors, including a missing session daemon, often surface
     // before it accepts any PCM. Give the publisher a chance to report them.
@@ -170,8 +175,7 @@ async fn publish(
             bail!("Could not create the PipeWire microphone source");
         }
     }
-    let response = serde_json::json!({"status": "ready", "device": kind.label(instance)});
-    tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await??;
+    send_ready(ws, kind, instance).await?;
     let mut deadline = Instant::now() + Duration::from_secs(8);
     loop {
         tokio::select! {
@@ -203,6 +207,64 @@ async fn publish(
         }
     }
     Ok(())
+}
+
+async fn send_ready(ws: &mut WebSocketStream<TcpStream>, kind: MediaKind, instance: u32) -> Result<()> {
+    let response = serde_json::json!({"status": "ready", "device": kind.label(instance)});
+    tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await??;
+    Ok(())
+}
+
+async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32) -> Result<()> {
+    let mut child = speaker_command(instance)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Could not start pw-cat (install PipeWire tools on the host)")?;
+    let mut stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
+    send_ready(ws, MediaKind::Speaker, instance).await?;
+
+    // 20 ms of 48 kHz stereo signed 16-bit PCM. A partial pipe read stays
+    // buffered here while the socket remains responsive during silence.
+    let mut pcm = [0; 3840];
+    let mut filled = 0;
+    loop {
+        tokio::select! {
+            status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
+            read = stdout.read(&mut pcm[filled..]) => {
+                let size = read.context("Could not read the Linux speaker sink")?;
+                if size == 0 {
+                    bail!("Linux speaker sink closed its output");
+                }
+                filled += size;
+                if filled == pcm.len() {
+                    tokio::time::timeout(Duration::from_millis(250), ws.send(Message::Binary(pcm.to_vec())))
+                        .await.context("Tablet speaker connection stopped accepting audio")??;
+                    filled = 0;
+                }
+            }
+            data = ws.next() => match data {
+                Some(Ok(Message::Ping(_))) => {
+                    tokio::time::timeout(Duration::from_secs(1), ws.flush()).await??;
+                }
+                Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
+                _ => bail!("Invalid tablet speaker message"),
+            }
+        }
+    }
+}
+
+fn speaker_command(instance: u32) -> Command {
+    let props = format!(
+        "{{ node.name = uscreen-speaker-{} node.description = \"{}\" media.class = Audio/Sink priority.session = 1 }}",
+        instance + 1, MediaKind::Speaker.label(instance),
+    );
+    let mut command = Command::new("pw-cat");
+    command.args(["--record", "--raw", "--target", "0", "--rate", "48000", "--channels", "2",
+                  "--format", "s16", "--latency", "20ms", "--properties", &props, "-"]);
+    command
 }
 
 fn microphone_command(instance: u32) -> Command {
@@ -273,6 +335,9 @@ mod tests {
         assert!(!mic.validate_chunk(&[0; 4098]));
         assert!(MediaKind::Camera.validate_chunk(&[0; 32768]));
         assert!(!MediaKind::Camera.validate_chunk(&[0; 32769]));
+        let speaker = MediaKind::from_path("/media/speaker").unwrap();
+        assert_eq!(speaker.label(2), "UScreen Speaker 3");
+        assert!(!speaker.validate_chunk(&[0; 3840]));
     }
 
     #[test]

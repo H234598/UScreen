@@ -257,6 +257,7 @@ pub struct InputResponse {
     pub pen_only: bool,
     /// This daemon offers mutually authenticated tablet media.
     pub media: bool,
+    pub media_speaker: bool,
     /// The computer's current stream settings. The tablet shows these and
     /// sends settings back only when the user presses Apply; until it knew
     /// them it re-sent its own remembered copy on every connect, which
@@ -1690,6 +1691,7 @@ async fn handle_connection(
         codec: config.codec.clone(),
         pen_only: *mode_rx.borrow_and_update(),
         media: config.media_token.is_some(),
+        media_speaker: config.media_token.is_some(),
         fps: last_sent.map(|(f, _)| f),
         bitrate_kbps: last_sent.map(|(_, b)| b),
     };
@@ -1752,6 +1754,7 @@ async fn handle_connection(
                     codec: config.codec.clone(),
                     pen_only,
                     media: config.media_token.is_some(),
+                    media_speaker: config.media_token.is_some(),
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1791,6 +1794,7 @@ async fn handle_connection(
                     codec: config.codec.clone(),
                     pen_only: *mode_rx.borrow(),
                     media: config.media_token.is_some(),
+                    media_speaker: config.media_token.is_some(),
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -2256,12 +2260,14 @@ mod tests {
             codec: "h264".into(),
             pen_only: false,
             media: true,
+            media_speaker: true,
             fps: Some(90),
             bitrate_kbps: Some(30000),
         };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
         assert_eq!(v["fps"], 90);
         assert_eq!(v["bitrate_kbps"], 30000);
+        assert_eq!(v["media_speaker"], true);
         // An older tablet app, or a session without settings, sees no new keys.
         let without = InputResponse { fps: None, bitrate_kbps: None, ..with };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&without).unwrap()).unwrap();

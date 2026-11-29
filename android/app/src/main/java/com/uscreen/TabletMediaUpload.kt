@@ -8,8 +8,12 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -27,7 +31,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -37,6 +45,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -47,9 +56,10 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resumeWithException
 
-enum class TabletMediaKind(val path: String, val title: String, val permission: String) {
+enum class TabletMediaKind(val path: String, val title: String, val permission: String?) {
     MICROPHONE("microphone", "Microphone", Manifest.permission.RECORD_AUDIO),
     CAMERA("camera", "Webcam", Manifest.permission.CAMERA),
+    SPEAKER("speaker", "Speaker", null),
 }
 
 data class MediaShareStatus(
@@ -58,7 +68,7 @@ data class MediaShareStatus(
     val active: Boolean = false,
 )
 
-/** Owns one explicitly enabled capture and its separate, authenticated socket. */
+/** Owns one explicitly enabled media device and its separate, authenticated socket. */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class TabletMediaUpload(
     private val context: Context,
@@ -76,11 +86,17 @@ internal class TabletMediaUpload(
                 currentCoroutineContext().ensureActive()
                 val ready = CompletableDeferred<String>()
                 val disconnected = CompletableDeferred<Throwable>()
+                val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
+                    Channel<ByteString>(capacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+                } else {
+                    null
+                }
                 val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
                 val socket = client.newWebSocket(
                     Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
                     object : WebSocketListener() {
                         private var hostVerified = false
+                        private var speakerReady = false
 
                         override fun onOpen(webSocket: WebSocket, response: Response) {
                             val hello = JSONObject().put("type", "hello").put("nonce", nonce)
@@ -113,17 +129,32 @@ internal class TabletMediaUpload(
                                     }
                                 }
                                 "ready" -> {
-                                    if (hostVerified) ready.complete(reply.optString("device", kind.title))
-                                    else fail(IllegalStateException("UScreen host was not authenticated"))
+                                    if (hostVerified) {
+                                        if (ready.complete(reply.optString("device", kind.title))) {
+                                            speakerReady = speakerFrames != null
+                                        }
+                                    } else {
+                                        fail(IllegalStateException("UScreen host was not authenticated"))
+                                    }
                                 }
                                 "error" -> fail(IllegalStateException(reply.optString("message", "Host rejected sharing")))
                                 else -> fail(IllegalStateException("Update the UScreen host to enable media sharing"))
                             }
                         }
 
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            if (!speakerReady || bytes.size != SPEAKER_PACKET_BYTES) {
+                                fail(IllegalStateException("Invalid UScreen speaker data"))
+                                webSocket.cancel()
+                                return
+                            }
+                            speakerFrames?.trySend(bytes)
+                        }
+
                         private fun fail(error: Throwable) {
                             ready.completeExceptionally(error)
                             disconnected.complete(error)
+                            speakerFrames?.close(error)
                         }
 
                         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -140,6 +171,10 @@ internal class TabletMediaUpload(
                 try {
                     currentCoroutineContext().ensureActive()
                     val device = withTimeout(6000) { ready.await() }
+                    if (speakerFrames != null) {
+                        streamSpeaker(speakerFrames) { onActive(device) }
+                        return@launch
+                    }
                     val send: (ByteArray, Int) -> Unit = { bytes, length ->
                         if (disconnected.isCompleted) throw disconnected.getCompleted()
                         val queueLimit = if (camera == null) 24 * 1024 else 256 * 1024
@@ -154,6 +189,7 @@ internal class TabletMediaUpload(
                         streamCamera(camera, send) { onActive(device) }
                     }
                 } finally {
+                    speakerFrames?.cancel()
                     socket.cancel()
                     connection = null
                 }
@@ -169,10 +205,47 @@ internal class TabletMediaUpload(
 
     fun stop() {
         upload?.cancel()
-        // Close the upstream immediately, even if releasing a native
-        // microphone or Camera2 session takes a little longer.
+        // Close the connection immediately while the native device is released.
         connection?.cancel()
         upload = null
+    }
+
+    private suspend fun streamSpeaker(frames: ReceiveChannel<ByteString>, onActive: () -> Unit) {
+        val format = AudioFormat.Builder()
+            .setSampleRate(SPEAKER_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+        val minimum = AudioTrack.getMinBufferSize(SPEAKER_RATE, AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT)
+        check(minimum > 0) { "Could not initialize tablet speaker" }
+        val playback = AudioTrack.Builder()
+            .setAudioFormat(format)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(maxOf(minimum, 2 * SPEAKER_PACKET_BYTES))
+            .build()
+        try {
+            check(playback.state == AudioTrack.STATE_INITIALIZED) { "Could not initialize tablet speaker" }
+            val audio = context.getSystemService(AudioManager::class.java)
+            audio?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                ?.let { playback.setPreferredDevice(it) }
+            playback.play()
+            onActive()
+            for (packet in frames) {
+                currentCoroutineContext().ensureActive()
+                val pcm = packet.toByteArray()
+                var written = 0
+                while (written < pcm.size) {
+                    val size = playback.write(pcm, written, pcm.size - written, AudioTrack.WRITE_NON_BLOCKING)
+                    check(size >= 0) { "Tablet speaker stopped accepting PCM ($size)" }
+                    if (size == 0) delay(5) else written += size
+                }
+            }
+        } finally {
+            playback.release()
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -351,6 +424,8 @@ internal class TabletMediaUpload(
         }
 
     companion object {
+        private const val SPEAKER_RATE = 48_000
+        private const val SPEAKER_PACKET_BYTES = SPEAKER_RATE / 50 * 2 * 2
         private val secureRandom = SecureRandom()
 
         private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }

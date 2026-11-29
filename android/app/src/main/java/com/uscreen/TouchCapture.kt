@@ -31,6 +31,8 @@ class TouchCapture {
     @Volatile private var isConnected = false
     @Volatile var mediaAvailable = false
         private set
+    @Volatile var mediaSpeakerAvailable = false
+        private set
     var onMediaConnectionChanged: (() -> Unit)? = null
     private var reconnectJob: Job? = null
     private var surfaceView: SurfaceView? = null
@@ -146,7 +148,7 @@ class TouchCapture {
                             isConnected = true
                             Log.i(TAG, "Connected")
                         }
-                        setMediaAvailable(o.optBoolean("media"))
+                        setMediaAvailable(o.optBoolean("media"), o.optBoolean("media_speaker"))
                     } else if (!isConnected) {
                         return
                     }
@@ -268,9 +270,10 @@ class TouchCapture {
         return webSocket === socket
     }
 
-    private fun setMediaAvailable(available: Boolean) {
-        if (mediaAvailable == available) return
+    private fun setMediaAvailable(available: Boolean, speakerAvailable: Boolean = false) {
+        if (mediaAvailable == available && mediaSpeakerAvailable == speakerAvailable) return
         mediaAvailable = available
+        mediaSpeakerAvailable = speakerAvailable
         onMediaConnectionChanged?.invoke()
     }
 
