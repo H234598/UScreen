@@ -11,6 +11,7 @@ use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
+use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
@@ -467,7 +468,11 @@ impl CaptureManager {
     ///
     /// The position is derived at runtime from the existing display geometry so
     /// it works regardless of the laptop's screen resolution or scaling factor.
-    async fn enable_evdi_display(card: Option<u32>, position: crate::config::Position) {
+    async fn enable_evdi_display(
+        card: Option<u32>,
+        position: crate::config::Position,
+        x11_layout: &mut JoinSet<()>,
+    ) {
         let evdi_names: Vec<String> = crate::vdisplay::evdi_connectors()
             .into_iter()
             .filter(|c| card.is_none_or(|want| c.card == want))
@@ -490,7 +495,14 @@ impl CaptureManager {
             return;
         }
         if crate::x11::active() {
-            crate::x11::enable_output(&evdi_names, position).await;
+            let _ = x11_layout.try_join_next();
+            if x11_layout.is_empty() {
+                // The compositor may already be sending frames while RandR
+                // restores the saved position. Let the encoder start meanwhile.
+                x11_layout.spawn(async move {
+                    crate::x11::enable_output(&evdi_names, position).await;
+                });
+            }
             return;
         }
 
@@ -1188,6 +1200,7 @@ impl CaptureManager {
         let mut pipeline_started_at = Instant::now();
         let mut mode_rx = self.mode_rx.clone();
         let mut stream_rx = self.stream_rx.clone();
+        let mut x11_layout = JoinSet::new();
         // Frame size the running encoder was configured for, so a later mode
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
@@ -1197,6 +1210,7 @@ impl CaptureManager {
 
         'pipeline: loop {
             if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+                x11_layout.shutdown().await;
                 if self.helper_child.is_some() {
                     Self::disable_evdi_display(self.helper_card).await;
                 }
@@ -1224,6 +1238,7 @@ impl CaptureManager {
                         self.config.width_mm, self.config.height_mm,
                         s.width, s.height, s.fps, s.width_mm, s.height_mm
                     );
+                    x11_layout.shutdown().await;
                     if let Some(mut h) = self.helper_child.take() {
                         let _ = h.start_kill();
                     }
@@ -1254,6 +1269,7 @@ impl CaptureManager {
             // while a tablet is attached makes the virtual monitor appear and
             // disappear exactly like a cable being plugged in and out.
             if !*display_rx.borrow() {
+                x11_layout.shutdown().await;
                 if let Some(mut h) = self.helper_child.take() {
                     info!("No tablet is a screen — disconnecting the virtual display");
                     let _ = h.start_kill();
@@ -1322,7 +1338,7 @@ impl CaptureManager {
             // nobody can see, and KDE happily moves windows onto it. The
             // display_rx branch below enables it the moment that changes.
             if !recovering && *display_rx.borrow() {
-                Self::enable_evdi_display(self.helper_card, self.config.position).await;
+                Self::enable_evdi_display(self.helper_card, self.config.position, &mut x11_layout).await;
             }
 
             // Wait (briefly) for the helper to report the mode the compositor
@@ -1336,13 +1352,19 @@ impl CaptureManager {
             if *display_rx.borrow() && self.stream_rx.borrow().is_none() {
                 let mut wait_rx = self.stream_rx.clone();
                 let mut mode_settings = settings_rx.clone();
-                let wait = tokio::select! {
+                let mode_ready = tokio::select! {
                     _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
                     _ = display_rx.wait_for(|active| !*active) => continue 'pipeline,
                     Ok(_) = mode_settings.wait_for(|s| s.changes_capture_mode(&self.config)) => continue 'pipeline,
-                    result = tokio::time::timeout(Duration::from_secs(3), wait_rx.wait_for(Option::is_some)) => result,
+                    ready = wait_rx.wait_for(Option::is_some) => ready.is_ok(),
+                    _ = async {
+                        // If the output was off, give RandR time to enable it
+                        // before starting the existing mode fallback timeout.
+                        let _ = x11_layout.join_next().await;
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    } => false,
                 };
-                if wait.is_err() {
+                if !mode_ready {
                     warn!(
                         "Compositor reported no mode within 3s — encoding at the requested {}x{}",
                         self.config.width, self.config.height
@@ -1367,6 +1389,7 @@ impl CaptureManager {
                     Ok(size) => Some(size),
                     Err(e) => {
                         error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
+                        x11_layout.shutdown().await;
                         if let Some(mut h) = self.helper_child.take() {
                             let _ = h.start_kill();
                         }
@@ -1568,7 +1591,7 @@ impl CaptureManager {
                     let wanted = *display_rx.borrow();
                     if wanted {
                         info!("Tablet is a screen — enabling the virtual display");
-                        Self::enable_evdi_display(card, self.config.position).await;
+                        Self::enable_evdi_display(card, self.config.position, &mut x11_layout).await;
                         resume_same_encoder = true;
                     } else {
                         // Disable first so KWin moves the windows off it, then
@@ -1576,6 +1599,7 @@ impl CaptureManager {
                         // with the session, and the top of the outer loop
                         // waits for a tablet before bringing anything back.
                         info!("Tablet is not a screen — disabling the virtual display");
+                        x11_layout.shutdown().await;
                         Self::disable_evdi_display(card).await;
                         display_dropped = true;
                     }
@@ -1591,6 +1615,7 @@ impl CaptureManager {
                     stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
                     sessions.close_generation();
                     encode_task.abort();
+                    x11_layout.shutdown().await;
                     Self::disable_evdi_display(card).await;
                     self.shutdown().await;
                     let _ = encode_task.await;
@@ -1654,6 +1679,7 @@ impl CaptureManager {
 
             // Planned reconfiguration takes the encoder-only path above.
             // A failed transition or a detached display tears down the pipeline.
+            x11_layout.shutdown().await;
             if let Some(mut h) = self.helper_child.take() {
                 let _ = h.start_kill();
             }
