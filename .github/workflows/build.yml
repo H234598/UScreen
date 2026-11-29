@@ -22,7 +22,7 @@ jobs:
           sudo apt-get install -y \
             libxkbcommon-dev libwayland-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev \
-            libdrm-dev
+            libdrm-dev libpipewire-0.3-dev
           # libevdi headers are needed only for the C helper; not in all repos
           sudo apt-get install -y libevdi0-dev || echo "libevdi-dev unavailable, helper build will be skipped"
 
@@ -44,6 +44,9 @@ jobs:
       - name: Build EVDI helper
         run: make build-helper || echo "Skipped (libevdi headers not available)"
 
+      - name: Build speaker capture helper
+        run: make build-speaker-helper
+
       - name: Upload host binaries
         uses: actions/upload-artifact@v4
         with:
@@ -51,6 +54,7 @@ jobs:
           path: |
             target/release/uscreen
             target/release/uscreen-gui
+            target/release/uscreen-speaker-capture
 
   build-android:
     name: Build Android APK

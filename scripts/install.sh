@@ -138,6 +138,8 @@ build_if_needed() {
     if [ ! -f "$PROJECT_DIR/target/release/uscreen" ]; then
         info "Building from source (needs rust + gcc)..."
         make -C "$PROJECT_DIR" build
+    elif [ ! -f "$PROJECT_DIR/target/release/uscreen-speaker-capture" ]; then
+        make -C "$PROJECT_DIR" build-speaker-helper
     fi
 }
 
@@ -153,6 +155,10 @@ install_files() {
     rm -f "$BIN_DIR/uscreen" "$BIN_DIR/uscreen-gui" "$BIN_DIR/evdi_helper"
     cp "$src_bin/uscreen" "$BIN_DIR/uscreen"
     cp "$src_bin/uscreen-gui" "$BIN_DIR/uscreen-gui" 2>/dev/null || warn "uscreen-gui not found, skipping"
+    if [ -f "$src_bin/uscreen-speaker-capture" ]; then
+        rm -f "$BIN_DIR/uscreen-speaker-capture"
+        install -m755 "$src_bin/uscreen-speaker-capture" "$BIN_DIR/uscreen-speaker-capture"
+    fi
     if [ -f "$src_bin/evdi_helper" ]; then
         cp "$src_bin/evdi_helper" "$BIN_DIR/evdi_helper"
         # The release helper finds libevdi next to itself ($ORIGIN rpath).

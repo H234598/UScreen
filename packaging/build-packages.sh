@@ -17,6 +17,7 @@ distrobox enter "${USCREEN_BUILD_CONTAINER:-uscreen-build}" -- bash -lc '
   R=dist/deb-root; rm -rf "$R"
   install -Dm755 $D/bin/uscreen        $R/usr/bin/uscreen
   install -Dm755 $D/bin/uscreen-gui    $R/usr/bin/uscreen-gui
+  install -Dm755 $D/bin/uscreen-speaker-capture $R/usr/bin/uscreen-speaker-capture
   install -Dm755 $D/bin/evdi_helper    $R/usr/lib/uscreen/evdi_helper
   install -Dm755 $D/bin/libevdi.so.1.15.0 $R/usr/lib/uscreen/libevdi.so.1.15.0
   ln -sf libevdi.so.1.15.0 $R/usr/lib/uscreen/libevdi.so.1

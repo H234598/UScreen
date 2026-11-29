@@ -244,7 +244,7 @@ async fn send_ready(ws: &mut WebSocketStream<TcpStream>, kind: MediaKind, instan
 
 async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, speaker_chunks: bool) -> Result<()> {
     let mut child = start_speaker_capture(instance)
-        .context("Could not start pw-cat (install PipeWire tools on the host)")?;
+        .context("Could not start the PipeWire speaker capture")?;
     let stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
     let _combined_output = AllTabletSpeakers::acquire();
     send_ready(ws, MediaKind::Speaker, instance).await?;
@@ -397,9 +397,25 @@ impl AllTabletSpeakers {
 }
 
 fn start_speaker_capture(instance: u32) -> io::Result<Child> {
+    let node = format!("uscreen-speaker-{}", instance + 1);
+    let label = MediaKind::Speaker.label(instance);
+    if let Ok(executable) = std::env::current_exe() {
+        let helper = executable.with_file_name("uscreen-speaker-capture");
+        match Command::new(helper)
+            .args([&node, &label])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => return Ok(child),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Allow cargo-only builds to use the existing PipeWire capture command.
     let props = format!(
-        "{{ node.name = uscreen-speaker-{} node.description = \"{}\" media.class = Audio/Sink priority.session = 1 }}",
-        instance + 1, MediaKind::Speaker.label(instance),
+        "{{ node.name = {node} node.description = \"{label}\" media.class = Audio/Sink priority.session = 1 }}",
     );
     let spawn = |command: &mut Command| {
         command.args(["--record", "--raw", "--target", "0", "--rate", "48000", "--channels", "2",

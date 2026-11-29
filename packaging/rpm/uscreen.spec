@@ -25,6 +25,7 @@ plain graphics tablet for the host's own screen.
 %install
 install -Dm755 bin/uscreen          %{buildroot}%{_bindir}/uscreen
 install -Dm755 bin/uscreen-gui      %{buildroot}%{_bindir}/uscreen-gui
+install -Dm755 bin/uscreen-speaker-capture %{buildroot}%{_bindir}/uscreen-speaker-capture
 install -Dm755 bin/evdi_helper      %{buildroot}%{_libdir}/uscreen/evdi_helper
 install -Dm755 bin/libevdi.so.1.15.0 %{buildroot}%{_libdir}/uscreen/libevdi.so.1.15.0
 ln -sf libevdi.so.1.15.0            %{buildroot}%{_libdir}/uscreen/libevdi.so.1
@@ -56,6 +57,7 @@ udevadm trigger --name-match=uinput 2>/dev/null || true
 %files
 %{_bindir}/uscreen
 %{_bindir}/uscreen-gui
+%{_bindir}/uscreen-speaker-capture
 %{_libdir}/uscreen/evdi_helper
 %{_libdir}/uscreen/libevdi.so.1
 %{_libdir}/uscreen/libevdi.so.1.15.0
