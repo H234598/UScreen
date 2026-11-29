@@ -848,6 +848,7 @@ static void *writer_thread(void *arg) {
     int frame_generation = -1;
 
     while (g_running) {
+        int opened_fifo = 0;
         if (g_capture_fifo_fd < 0) {
             g_capture_fifo_fd = try_open_fifo();
             if (g_capture_fifo_fd < 0) {
@@ -856,6 +857,7 @@ static void *writer_thread(void *arg) {
                 nanosleep(&idle, NULL);
                 continue;
             }
+            opened_fifo = 1;
         }
 
         int size;
@@ -865,6 +867,9 @@ static void *writer_thread(void *arg) {
         while (g_running && (!g_buffers_ready || !g_latest_valid)) {
             long wait_ns = period_ns;
             if (have_frame && g_buffers_ready && frame_generation == g_mode_generation) {
+                /* Seed a replacement encoder with the current frame even on
+                   an idle screen. The usual keepalive interval resumes next. */
+                if (opened_fifo) break;
                 long long remaining_ms = IDLE_KEEPALIVE_MS - (now_ms() - g_last_write_ms);
                 if (remaining_ms <= 0) break;
                 wait_ns = (long)(remaining_ms * 1000000LL);
@@ -920,7 +925,7 @@ static void *writer_thread(void *arg) {
            transmit no new information. The occasional keepalive keeps the
            encoder and the client's read timeout alive. */
         long long now_ms_write = now_ms();
-        if (!fresh && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS) {
+        if (!fresh && !opened_fifo && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS) {
             g_writer_busy = 0;
             continue;
         }
