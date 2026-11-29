@@ -172,12 +172,19 @@ pub async fn has_option(encoder: &str, option: &str) -> bool {
     let help = tokio::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-h", &format!("encoder={}", encoder)])
         .stderr(std::process::Stdio::null())
-        .output()
-        .await;
-    match help {
-        Ok(out) => help_lists_option(&String::from_utf8_lossy(&out.stdout), option),
-        Err(e) => {
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(3), help).await {
+        Ok(Ok(out)) if out.status.success() => {
+            help_lists_option(&String::from_utf8_lossy(&out.stdout), option)
+        }
+        Ok(Ok(_)) => false,
+        Ok(Err(e)) => {
             warn!("Could not ask ffmpeg about {}: {}", encoder, e);
+            false
+        }
+        Err(_) => {
+            warn!("Timed out asking ffmpeg about {}", encoder);
             false
         }
     }

@@ -20,6 +20,17 @@ const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const ENCODER_START_STALL: Duration = Duration::from_secs(3);
 const RAW_PROGRESS_MAX_GAP: Duration = Duration::from_secs(2);
 const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
+
+#[cfg(not(feature = "inproc-encoder"))]
+static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+
+#[cfg(not(feature = "inproc-encoder"))]
+async fn vaapi_async_depth_supported() -> bool {
+    *ASYNC_DEPTH_SUPPORTED
+        .get_or_init(|| crate::encoders::has_option("h264_vaapi", "async_depth"))
+        .await
+}
+
 /// Capture FIFO, in the per-user runtime directory. It used to be
 /// /tmp/uscreen_capture.fifo with mode 0666, which let any local account read
 /// the raw frames off it.
@@ -911,14 +922,8 @@ impl CaptureManager {
             self.config.encoder.clone()
         };
         // The default depth of 2 delays each frame until the next arrives.
-        // Probe once before reading the mode: the helper may report a new
-        // size while FFmpeg is answering.
-        static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> =
-            tokio::sync::OnceCell::const_new();
-        let vaapi_async_depth = encoder == "h264_vaapi"
-            && *ASYNC_DEPTH_SUPPORTED
-                .get_or_init(|| crate::encoders::has_option("h264_vaapi", "async_depth"))
-                .await;
+        // The helper may report a new size while FFmpeg is answering.
+        let vaapi_async_depth = encoder == "h264_vaapi" && vaapi_async_depth_supported().await;
 
         // Always the size the helper really emits, never the one we asked for:
         // a mismatch here shows up as a permanently skewed picture.
@@ -1251,6 +1256,14 @@ impl CaptureManager {
 
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
+                #[cfg(not(feature = "inproc-encoder"))]
+                if matches!(self.config.encoder.as_str(), "h264_vaapi" | "vaapih264enc")
+                    && ASYNC_DEPTH_SUPPORTED.get().is_none()
+                {
+                    // Overlap the shared FFmpeg help probe with display setup.
+                    tokio::spawn(vaapi_async_depth_supported());
+                }
+
                 // A simultaneous settings change can replace the helper even
                 // during recovery. The new display still needs to be enabled.
                 recovering = false;
