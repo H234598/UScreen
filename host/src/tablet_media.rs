@@ -4,7 +4,12 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize};
 use sha2::Sha256;
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::PathBuf,
+    process::Stdio,
+    sync::{Arc, Mutex as StdMutex, Weak},
+    time::Duration,
+};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, process::Command, sync::Mutex};
 use tokio::time::Instant;
 use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
@@ -223,6 +228,7 @@ async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32) -> R
         .spawn()
         .context("Could not start pw-cat (install PipeWire tools on the host)")?;
     let mut stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
+    let _combined_output = AllTabletSpeakers::acquire();
     send_ready(ws, MediaKind::Speaker, instance).await?;
 
     // 20 ms of 48 kHz stereo signed 16-bit PCM. A partial pipe read stays
@@ -251,6 +257,52 @@ async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32) -> R
                 Some(Ok(Message::Pong(_))) => {}
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
                 _ => bail!("Invalid tablet speaker message"),
+            }
+        }
+    }
+}
+
+/// PipeWire tracks the matching sinks as tablets join or leave. The child
+/// owns the combined sink for the lifetime of the authenticated speakers.
+struct AllTabletSpeakers {
+    _process: tokio::process::Child,
+}
+
+impl AllTabletSpeakers {
+    fn acquire() -> Option<Arc<Self>> {
+        static OUTPUT: StdMutex<Weak<AllTabletSpeakers>> = StdMutex::new(Weak::new());
+        let mut output = OUTPUT.lock().ok()?;
+        if let Some(active) = output.upgrade() {
+            return Some(active);
+        }
+        let arguments = r#"{
+            combine.mode = sink
+            node.name = uscreen-speaker-all
+            node.description = "Play on all Tablets"
+            combine.props = { audio.position = [ FL FR ] priority.session = 1 }
+            stream.props = { node.dont-reconnect = true }
+            stream.rules = [
+                { matches = [ {
+                    media.class = "Audio/Sink"
+                    node.name = "~^uscreen-speaker-[0-9][0-9]*$"
+                } ] actions = { create-stream = {} } }
+            ]
+        }"#;
+        let process = Command::new("pw-cli")
+            .args(["-m", "load-module", "libpipewire-module-combine-stream", arguments])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        match process {
+            Ok(process) => {
+                let sink = Arc::new(Self { _process: process });
+                *output = Arc::downgrade(&sink);
+                Some(sink)
+            }
+            Err(error) => {
+                tracing::warn!("Could not start Play on all Tablets: {error}");
+                None
             }
         }
     }

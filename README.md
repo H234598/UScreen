@@ -72,7 +72,16 @@ choose the front or rear camera before sharing. Linux applications can select
 **UScreen Microphone** and **UScreen Camera** while they are active. The second
 tablet's devices have a `2` suffix, and so on.
 
-- For the microphone, install PipeWire's `pw-cat` tool on the host.
+Enable **Speaker** to select **UScreen Speaker** in the Linux sound settings.
+**Play on all Tablets** sends audio to all tablets with active speaker sharing.
+
+Enable **Share keyboard and mouse** to forward a Bluetooth or USB keyboard
+and mouse while the UScreen display has focus. Click the display to capture
+the mouse. Tap Settings on the tablet or press **Ctrl+Alt+Esc** to release it.
+**Show sharing indicator** controls the banner for active shares.
+
+- For microphone and speaker sharing, install PipeWire's `pw-cat` tool.
+  **Play on all Tablets** also uses `pw-cli` and PipeWire's combine-stream module.
 - For the webcam, install [v4l2loopback](https://github.com/v4l2loopback/v4l2loopback)
   and provide a writable virtual video device with the camera's name. For an
   initial setup with one camera, load the module with
