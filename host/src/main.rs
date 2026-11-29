@@ -2,6 +2,8 @@
 mod avi;
 mod capture;
 mod config;
+#[path = "../../shared/config_store.rs"]
+mod config_store;
 mod cosmic;
 mod doctor;
 mod edid;
@@ -196,22 +198,15 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     std::fs::write(&pid_path, pid.to_string())?;
 
     // Settings precedence: CLI flag > config file > built-in default
-    let file_cfg = config::FileConfig::load();
-
     // `load()` clamps unusable values, but leaving the bad number on disk means
     // the GUI keeps showing it and writes it straight back. Heal the file once,
     // here, so every tool agrees on what the settings actually are.
-    {
-        let raw: Option<config::FileConfig> = std::fs::read_to_string(config::config_path())
-            .ok()
-            .and_then(|t| toml::from_str(&t).ok());
-        if raw.is_some_and(|r| r != file_cfg) {
-            match file_cfg.save() {
-                Ok(_) => info!("Rewrote out-of-range settings in {:?}", config::config_path()),
-                Err(e) => warn!("Could not rewrite the config file: {}", e),
-            }
-        }
+    match config::FileConfig::update(|_| {}) {
+        Ok(true) => info!("Rewrote out-of-range settings in {:?}", config::config_path()),
+        Ok(false) => {}
+        Err(e) => warn!("Could not rewrite the config file: {e:#}"),
     }
+    let file_cfg = config::FileConfig::load();
     // Trust the configured encoder only once it has encoded a frame. A fresh
     // config says h264_nvenc, and on a machine without NVIDIA that used to
     // mean ffmpeg dying on every start while the tablet showed a spinner
@@ -221,11 +216,14 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         None => match encoders::resolve(&file_cfg.encoder).await {
             Some(e) => {
                 if e != file_cfg.encoder {
-                    let mut fixed = file_cfg.clone();
-                    fixed.encoder = e.clone();
-                    match fixed.save() {
-                        Ok(_) => info!("Saved encoder = {} to the config", e),
-                        Err(err) => warn!("Could not save the encoder choice: {}", err),
+                    match config::FileConfig::update(|config| {
+                        if config.encoder == file_cfg.encoder && config.vaapi_device == file_cfg.vaapi_device {
+                            config.encoder = e.clone();
+                        }
+                    }) {
+                        Ok(true) => info!("Saved encoder = {} to the config", e),
+                        Ok(false) => {}
+                        Err(err) => warn!("Could not save the encoder choice: {err:#}"),
                     }
                 }
                 e
@@ -459,34 +457,47 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // Persist settings changes pushed at runtime back to the config file
     let serial_rx_save = serial_rx.clone();
     let mut settings_rx_save = settings_rx.clone();
+    let mut previous = settings_rx_save.borrow_and_update().clone();
     let save_handle = tokio::spawn(async move {
         while settings_rx_save.changed().await.is_ok() {
-            let s = settings_rx_save.borrow().clone();
-            let mut cfg = config::FileConfig::load();
-            if !cli_overrides.0 { cfg.encoder = s.encoder; }
-            if !cli_overrides.1 { cfg.fps = s.fps; }
-            if !cli_overrides.2 { cfg.bitrate = s.bitrate; }
-            if !cli_overrides.3 { cfg.width = s.width; }
-            if !cli_overrides.4 { cfg.height = s.height; }
-            if !cli_overrides.5 { cfg.quality = s.quality; }
-            if !cli_overrides.6 { cfg.stream_scale = s.stream_scale; }
-            // And against this tablet's serial, so the next session with it
-            // builds the right display immediately instead of rebuilding.
-            if let Some(serial) = serial_rx_save.borrow().clone() {
-                let p = cfg.tablets.entry(serial).or_default();
-                if s.width > 0 && s.height > 0 {
-                    p.width = s.width;
-                    p.height = s.height;
+            let s = settings_rx_save.borrow_and_update().clone();
+            let serial = serial_rx_save.borrow().clone();
+            let next = s.clone();
+            let before = previous.clone();
+            let result = config::FileConfig::update_async(move |cfg| {
+                let (s, previous) = (next, before);
+                if !cli_overrides.0 && s.encoder != previous.encoder { cfg.encoder = s.encoder.clone(); }
+                if !cli_overrides.1 && s.fps != previous.fps { cfg.fps = s.fps; }
+                if !cli_overrides.2 && s.bitrate != previous.bitrate { cfg.bitrate = s.bitrate; }
+                if !cli_overrides.3 && s.width != previous.width { cfg.width = s.width; }
+                if !cli_overrides.4 && s.height != previous.height { cfg.height = s.height; }
+                if !cli_overrides.5 && s.quality != previous.quality { cfg.quality = s.quality; }
+                if !cli_overrides.6 && s.stream_scale != previous.stream_scale { cfg.stream_scale = s.stream_scale; }
+                // Keep this tablet's own dimensions for its next session.
+                if let Some(serial) = serial {
+                    let p = cfg.tablets.entry(serial).or_default();
+                    if s.width > 0 && s.height > 0 && (p.width == 0 || p.height == 0
+                        || (s.width, s.height) != (previous.width, previous.height))
+                    {
+                        p.width = s.width;
+                        p.height = s.height;
+                    }
+                    if s.width_mm > 0 && s.height_mm > 0 && (p.width_mm == 0 || p.height_mm == 0
+                        || (s.width_mm, s.height_mm) != (previous.width_mm, previous.height_mm))
+                    {
+                        p.width_mm = s.width_mm;
+                        p.height_mm = s.height_mm;
+                    }
                 }
-                if s.width_mm > 0 && s.height_mm > 0 {
-                    p.width_mm = s.width_mm;
-                    p.height_mm = s.height_mm;
+            }).await;
+            match result {
+                Ok(written) => {
+                    previous = s;
+                    if written {
+                        info!("Settings saved to {:?}", config::config_path());
+                    }
                 }
-            }
-            if let Err(e) = cfg.save() {
-                warn!("Failed to persist settings: {}", e);
-            } else {
-                info!("Settings saved to {:?}", config::config_path());
+                Err(e) => warn!("Failed to persist settings: {e:#}"),
             }
         }
     });
@@ -498,10 +509,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let mode_save_handle = tokio::spawn(async move {
         while mode_rx_save.changed().await.is_ok() {
             let pen_only = *mode_rx_save.borrow();
-            let mut cfg = config::FileConfig::load();
-            cfg.pen_only = pen_only;
-            if let Err(e) = cfg.save() {
-                warn!("Failed to persist mode: {}", e);
+            if let Err(e) = config::FileConfig::update_async(move |cfg| cfg.pen_only = pen_only).await {
+                warn!("Failed to persist mode: {e:#}");
             }
         }
     });
@@ -1131,17 +1140,17 @@ async fn adb_monitor(
                             if s.width == 0 || s.height == 0 {
                                 continue;
                             }
-                            let mut cfg = config::FileConfig::load();
-                            let p = cfg.tablets.entry(serial_for_save.clone()).or_default();
-                            let before = p.clone();
-                            p.width = s.width;
-                            p.height = s.height;
-                            if s.width_mm > 0 && s.height_mm > 0 {
-                                p.width_mm = s.width_mm;
-                                p.height_mm = s.height_mm;
-                            }
-                            if *p != before {
-                                let _ = cfg.save();
+                            let serial = serial_for_save.clone();
+                            if let Err(error) = config::FileConfig::update_async(move |cfg| {
+                                let p = cfg.tablets.entry(serial).or_default();
+                                p.width = s.width;
+                                p.height = s.height;
+                                if s.width_mm > 0 && s.height_mm > 0 {
+                                    p.width_mm = s.width_mm;
+                                    p.height_mm = s.height_mm;
+                                }
+                            }).await {
+                                warn!("Failed to persist tablet dimensions: {error:#}");
                             }
                         }
                     });
@@ -1286,17 +1295,19 @@ async fn adb_monitor(
 /// adb builds, so nothing new is exposed to the network and the tablet still
 /// has to be a device this computer is authorised to talk to.
 async fn setup_wifi(off: bool) -> Result<()> {
-    let mut cfg = config::FileConfig::load();
-
     if off {
-        if !cfg.wifi_address.is_empty() {
+        let address = config::FileConfig::load().wifi_address;
+        if !address.is_empty() {
             let _ = tokio::process::Command::new("adb")
-                .args(["disconnect", &cfg.wifi_address])
+                .args(["disconnect", &address])
                 .output()
                 .await;
         }
-        cfg.wifi_address = String::new();
-        cfg.save()?;
+        config::FileConfig::update(|cfg| {
+            if cfg.wifi_address == address {
+                cfg.wifi_address.clear();
+            }
+        })?;
         println!("Wi-Fi off. Plug the cable in to use the tablet again.");
         return Ok(());
     }
@@ -1336,8 +1347,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
         anyhow::bail!("adb connect {} did not take: {}", address, said);
     }
 
-    cfg.wifi_address = address.clone();
-    cfg.save()?;
+    config::FileConfig::update(|cfg| cfg.wifi_address = address.clone())?;
     println!("Connected to {}. The cable can come out.", address);
     println!(
         "The daemon reconnects to this address by itself whenever the cable is not in, \
@@ -1390,7 +1400,7 @@ async fn tablet_ip(serial: &str) -> Option<String> {
 /// torn down and rebuilt — twice, since the physical size arrives with it.
 /// On a slow machine that was half a minute of black screen at every start.
 async fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture::EncoderSettings>) {
-    let mut cfg = config::FileConfig::load();
+    let cfg = config::FileConfig::load();
     let Some(p) = cfg.tablets.get(serial).cloned() else {
         // First time this tablet is seen: note it, so the file shows what is
         // known even before it has reported anything.
@@ -1402,8 +1412,15 @@ async fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture:
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .unwrap_or_default();
-            cfg.tablets.entry(serial.to_string()).or_default().label = label;
-            let _ = cfg.save();
+            let serial = serial.to_string();
+            if let Err(error) = config::FileConfig::update_async(move |cfg| {
+                let profile = cfg.tablets.entry(serial).or_default();
+                if profile.label.is_empty() {
+                    profile.label = label;
+                }
+            }).await {
+                warn!("Failed to persist tablet label: {error:#}");
+            }
         }
         return;
     };

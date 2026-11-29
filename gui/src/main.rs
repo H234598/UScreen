@@ -9,6 +9,8 @@ use std::time::Duration;
 
 #[path = "../../shared/tablet_limit.rs"]
 mod tablet_limit;
+#[path = "../../shared/config_store.rs"]
+mod config_store;
 use tablet_limit::TabletLimit;
 
 /// Mirror of the daemon's config file (~/.config/uscreen/config.toml).
@@ -102,23 +104,51 @@ impl FileConfig {
             .ok()
             .and_then(|t| toml::from_str(&t).ok())
             .unwrap_or_default();
-        // Older installs persisted 200 Mbps / 90 fps pushed from the tablet.
-        // Without this the GUI would display that value and write it straight
-        // back on the next save.
-        cfg.bitrate = cfg.bitrate.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
-        cfg.fps = cfg.fps.clamp(MIN_FPS, MAX_FPS);
-        cfg.quality = cfg.quality.clamp(MIN_QUALITY, MAX_QUALITY);
-        cfg.stream_scale = cfg.stream_scale.clamp(1, 4);
-        cfg.max_tablets.sanitize();
+        cfg.sanitize();
         cfg
     }
 
-    fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    fn sanitize(&mut self) {
+        // Older installs persisted 200 Mbps / 90 fps pushed from the tablet.
+        // Without this the GUI would display that value and write it straight
+        // back on the next save.
+        self.bitrate = self.bitrate.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+        self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
+        self.quality = self.quality.clamp(MIN_QUALITY, MAX_QUALITY);
+        self.stream_scale = self.stream_scale.clamp(1, 4);
+        self.max_tablets.sanitize();
+    }
+
+    fn merge_edits(
+        &self,
+        draft: &Self,
+        current: Option<&[u8]>,
+    ) -> Result<(Self, String), Box<dyn std::error::Error>> {
+        let baseline = toml::Table::try_from(self)?;
+        let edits = toml::Table::try_from(draft)?;
+        let mut disk: toml::Table = match current {
+            Some(bytes) => toml::from_str(std::str::from_utf8(bytes)?)?,
+            None => baseline.clone(),
+        };
+        // The encoder check validates an encoder/device pair selected in the GUI.
+        let encoder_edited = self.encoder != draft.encoder || self.vaapi_device != draft.vaapi_device;
+        for (key, value) in edits {
+            if baseline.get(&key) != Some(&value)
+                || (encoder_edited && matches!(key.as_str(), "encoder" | "vaapi_device"))
+            {
+                disk.insert(key, value);
+            }
         }
-        std::fs::write(path, toml::to_string_pretty(self).unwrap_or_default())
+        let mut applied: Self = toml::Value::Table(disk.clone()).try_into()?;
+        applied.sanitize();
+        Ok((applied, toml::to_string_pretty(&disk)?))
+    }
+
+    #[cfg(test)]
+    fn save(&self) -> std::io::Result<()> {
+        let store = config_store::ConfigStore::lock(config_path())?;
+        let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
+        store.publish(text.as_bytes())
     }
 }
 
@@ -310,6 +340,8 @@ fn check_encoder(encoder: &str, vaapi_device: &str) -> Result<(), String> {
 
 struct EncoderCheck {
     cfg: FileConfig,
+    applied: FileConfig,
+    contents_to_save: String,
     file_contents: Result<Vec<u8>, std::io::ErrorKind>,
     restart: bool,
     stale: bool,
@@ -414,14 +446,25 @@ impl App {
                 return;
             }
         }
-        let encoder = self.cfg.encoder.clone();
-        let vaapi_device = self.cfg.vaapi_device.clone();
+        let (applied, contents_to_save) = match self.saved_cfg.merge_edits(
+            &self.cfg, file_contents.as_deref().ok(),
+        ) {
+            Ok(merged) => merged,
+            Err(error) => {
+                self.message = format!("Cannot prepare settings: {error}");
+                return;
+            }
+        };
+        let encoder = applied.encoder.clone();
+        let vaapi_device = applied.vaapi_device.clone();
         let (tx, result) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(check_encoder(&encoder, &vaapi_device));
         });
         self.encoder_check = Some(EncoderCheck {
             cfg: self.cfg.clone(),
+            applied,
+            contents_to_save,
             file_contents,
             restart,
             stale: false,
@@ -441,21 +484,34 @@ impl App {
             Err(mpsc::TryRecvError::Disconnected) => Err("Encoder check stopped without a result".into()),
         };
         let check = self.encoder_check.take().unwrap();
-        let file_contents = std::fs::read(config_path()).map_err(|e| e.kind());
-        if check.stale || file_contents != check.file_contents {
+        if check.stale {
+            self.message = "Settings changed during the encoder check. Apply again.".into();
+            return;
+        }
+        let store = match config_store::ConfigStore::lock(config_path()) {
+            Ok(store) => store,
+            Err(error) => {
+                self.message = format!("Cannot lock settings: {error}");
+                return;
+            }
+        };
+        if store.read().map_err(|error| error.kind()) != check.file_contents {
             self.message = "Settings changed during the encoder check. Apply again.".into();
             return;
         }
         if let Err(reason) = result {
             self.encoder_error = Some(format!(
                 "Cannot use {}: {}\n\nSettings were not saved. The running daemon was left unchanged.",
-                check.cfg.encoder, reason
+                check.applied.encoder, reason
             ));
             self.message = "Encoder check failed — settings were not saved".into();
             return;
         }
-        match self.cfg.save() {
+        let saved = store.publish(check.contents_to_save.as_bytes());
+        drop(store);
+        match saved {
             Ok(_) => {
+                self.cfg = check.applied;
                 self.saved_cfg = self.cfg.clone();
                 self.message = "Settings saved".into();
                 if check.restart {
@@ -1226,6 +1282,37 @@ mod tests {
     }
 
     #[test]
+    fn edits_keep_tablet_profiles_saved_before_apply() {
+        if !isolated("edits_keep_tablet_profiles_saved_before_apply",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/probe-args\"\nexit 0\n")
+        {
+            return;
+        }
+        let mut app = app_with_encoder("libx264");
+        app.cfg.fps = 45;
+        let path = config_path();
+        let mut disk: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        disk.insert("encoder".into(), toml::Value::String("h264_vaapi".into()));
+        disk.insert("tablet_profiles_revision".into(), toml::Value::Integer(2));
+        disk.insert("tablets".into(), toml::from_str(r#"[Pad200]
+width = 1920
+height = 1200
+"#).unwrap());
+        std::fs::write(&path, toml::to_string(&disk).unwrap()).unwrap();
+        app.apply(false);
+        wait_for_check(&mut app);
+
+        let disk: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(disk["fps"].as_integer(), Some(45));
+        assert!(disk["tablets"].get("Pad200").is_some(), "GUI erased a newer tablet profile");
+        assert_eq!(disk["tablet_profiles_revision"].as_integer(), Some(2));
+        assert_eq!(disk["encoder"].as_str(), Some("h264_vaapi"));
+        assert_eq!(app.saved_cfg.encoder, "h264_vaapi");
+        let probed = std::fs::read_to_string(PathBuf::from(home()).join("probe-args")).unwrap();
+        assert_eq!(probed.lines().last(), Some("h264_vaapi"));
+    }
+
+    #[test]
     fn review_autostart_is_disabled_during_a_probe() {
         if !isolated("review_autostart_is_disabled_during_a_probe", "") { return; }
         let mut app = app_with_encoder("libx264");
@@ -1233,6 +1320,8 @@ mod tests {
         let (_tx, result) = mpsc::channel();
         app.encoder_check = Some(EncoderCheck {
             cfg: app.cfg.clone(),
+            applied: app.cfg.clone(),
+            contents_to_save: String::new(),
             file_contents: std::fs::read(config_path()).map_err(|e| e.kind()),
             restart: true, stale: false, result,
         });

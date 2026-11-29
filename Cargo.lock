@@ -3733,6 +3733,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
@@ -3749,6 +3750,7 @@ version = "1.2.15"
 dependencies = [
  "eframe",
  "serde",
+ "tempfile",
  "toml",
 ]
 

@@ -58,6 +58,8 @@ pub struct TabletProfile {
     pub quality: Option<u32>,
     pub stream_scale: Option<u32>,
     pub position: Option<String>,
+    #[serde(flatten)]
+    pub extra: toml::Table,
 }
 
 impl TabletProfile {
@@ -167,6 +169,8 @@ pub struct FileConfig {
     pub input_port: u16,
     /// Launch the UScreen app on the tablet automatically when it's plugged in
     pub auto_launch_app: bool,
+    #[serde(flatten)]
+    pub extra: toml::Table,
 }
 
 impl Default for FileConfig {
@@ -194,6 +198,7 @@ impl Default for FileConfig {
             video_port: 8890,
             input_port: 8891,
             auto_launch_app: true,
+            extra: toml::Table::new(),
         }
     }
 }
@@ -287,33 +292,97 @@ impl FileConfig {
         }
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    pub fn update(edit: impl FnOnce(&mut Self)) -> Result<bool> {
+        Self::update_at(config_path(), edit)
+    }
+
+    pub async fn update_async(edit: impl FnOnce(&mut Self) + Send + 'static) -> Result<bool> {
+        tokio::task::spawn_blocking(move || Self::update(edit))
+            .await
+            .context("config writer task")?
+    }
+
+    fn update_at(path: PathBuf, edit: impl FnOnce(&mut Self)) -> Result<bool> {
+        let store = crate::config_store::ConfigStore::lock(path).context("lock config file")?;
+        let mut config: Self = match store.read() {
+            Ok(bytes) => toml::from_str(std::str::from_utf8(&bytes)?).context("parse config file")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error).context("read config file"),
+        };
+        let before = config.clone();
+        config.sanitize();
+        edit(&mut config);
+        if config == before {
+            return Ok(false);
         }
-        let text = toml::to_string_pretty(self).context("serialize config")?;
-        // Say exactly which lines change. Settings that drift with nobody
-        // touching them are impossible to chase down otherwise.
-        if let Ok(old) = std::fs::read_to_string(&path) {
-            let before: std::collections::BTreeMap<&str, &str> = old
-                .lines()
-                .filter_map(|l| l.split_once(" = "))
-                .collect();
-            let changed: Vec<String> = text
-                .lines()
-                .filter_map(|l| l.split_once(" = "))
-                .filter(|(k, v)| before.get(k) != Some(v))
-                .map(|(k, v)| format!("{} = {} (was {})", k, v, before.get(k).unwrap_or(&"<unset>")))
-                .collect();
-            if !changed.is_empty() {
-                tracing::info!("Config written: {}", changed.join(", "));
-            }
-        }
-        // Write-then-rename: a reader must never see a half-written file.
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).context("write config file")?;
-        std::fs::rename(&tmp, &path).context("replace config file")?;
-        Ok(())
+        let text = toml::to_string_pretty(&config).context("serialize config")?;
+        store.publish(text.as_bytes()).context("replace config file")?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn concurrent_config_updates_keep_both_changes_and_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, r#"
+future_option = "keep"
+[tablets.Pad200]
+height = 1200
+future_profile_option = 7
+"#).unwrap();
+
+        std::thread::scope(|scope| {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let first_path = path.clone();
+            let first = scope.spawn(move || {
+                FileConfig::update_at(first_path, |config| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    config.pen_only = true;
+                })
+                .unwrap()
+            });
+            entered_rx.recv().unwrap();
+            let contender = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_extension("toml.lock"))
+                .unwrap();
+            assert!(matches!(contender.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+            let second = scope.spawn(|| {
+                FileConfig::update_at(path.clone(), |config| {
+                    config.tablets.get_mut("Pad200").unwrap().width = 1920;
+                })
+                .unwrap()
+            });
+            release_tx.send(()).unwrap();
+            assert!(first.join().unwrap());
+            assert!(second.join().unwrap());
+        });
+
+        let disk: toml::Table = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(disk["pen_only"].as_bool(), Some(true));
+        assert_eq!(disk["future_option"].as_str(), Some("keep"));
+        let tablet = &disk["tablets"]["Pad200"];
+        assert_eq!(tablet["width"].as_integer(), Some(1920));
+        assert_eq!(tablet["height"].as_integer(), Some(1200));
+        assert_eq!(tablet["future_profile_option"].as_integer(), Some(7));
+    }
+
+    #[test]
+    fn malformed_config_is_kept_when_persistence_cannot_parse_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let broken = b"fps = \"";
+        std::fs::write(&path, broken).unwrap();
+        assert!(FileConfig::update_at(path.clone(), |cfg| cfg.pen_only = true).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), broken);
     }
 }
