@@ -13,6 +13,8 @@ Requires:       ffmpeg android-tools
 # Requires: the package must still install on Fedora, where evdi is built from
 # source.
 Recommends:     evdi
+Recommends:     /usr/bin/pw-cat, /usr/bin/pw-cli
+Recommends:     %{_libdir}/pipewire-0.3/libpipewire-module-combine-stream.so
 
 %description
 Turns an Android tablet into a low-latency second monitor for a KDE Wayland

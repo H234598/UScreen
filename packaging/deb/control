@@ -4,7 +4,7 @@ Section: video
 Priority: optional
 Architecture: amd64
 Depends: ffmpeg, adb | android-tools-adb, libdrm2, libpipewire-0.3-0 | libpipewire-0.3-0t64
-Recommends: evdi-dkms
+Recommends: evdi-dkms, pipewire
 Maintainer: majmichu1 <157926347+majmichu1@users.noreply.github.com>
 Homepage: https://github.com/majmichu1/UScreen
 Description: Android tablet as a USB second display and graphics tablet

@@ -337,31 +337,27 @@ impl AllTabletSpeakers {
         if let Some(active) = output.upgrade().filter(|owner| !owner.task.is_finished()) {
             return Some(active);
         }
-        let process = Self::start()?;
-        let task = tokio::spawn(Self::maintain(process));
+        let task = tokio::spawn(Self::maintain());
         let sink = Arc::new(Self { task });
         *output = Arc::downgrade(&sink);
         Some(sink)
     }
 
-    async fn maintain(mut process: Child) {
+    async fn maintain() {
         let mut delay = Duration::from_secs(1);
         let max_delay = Duration::from_secs(30);
         loop {
             let started = Instant::now();
-            match process.wait().await {
-                Ok(status) => tracing::warn!("Play on all Tablets stopped ({status}); reopening the PipeWire sink"),
-                Err(error) => {
-                    tracing::warn!("Could not monitor Play on all Tablets: {error}");
-                    return;
+            if let Some(mut process) = Self::start() {
+                match process.wait().await {
+                    Ok(status) => tracing::warn!("Play on all Tablets stopped ({status}); reopening the PipeWire sink"),
+                    Err(error) => tracing::warn!("Could not monitor Play on all Tablets: {error}"),
                 }
             }
             if started.elapsed() >= max_delay {
                 delay = Duration::from_secs(1);
             }
             tokio::time::sleep(delay).await;
-            let Some(next) = Self::start() else { return };
-            process = next;
             delay = (delay * 2).min(max_delay);
         }
     }
