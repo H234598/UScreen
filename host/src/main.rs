@@ -299,7 +299,15 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     });
     let (relaunch, relaunch_rx) = watch::channel(());
 
-    let stream_config = stream::StreamConfig { video_port, token: token.clone() };
+    let mirror_sources: std::collections::HashMap<_, _> = file_cfg.tablets.iter()
+        .filter_map(|(tablet, profile)| Some((tablet.clone(), profile.mirror_source.clone()?)))
+        .collect();
+    let mirror_token = if token.is_some() && !mirror_sources.is_empty() {
+        Some(runtime::random_hex().context("create read-only mirror token")?)
+    } else {
+        None
+    };
+    let stream_config = stream::StreamConfig { video_port, token: token.clone(), mirror_token: mirror_token.clone() };
 
     let input_config = input::InputConfig {
         port: input_port,
@@ -316,9 +324,6 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // the tablet's own settings, so it lives in a channel the input server,
     // the capture manager and the config writer all follow.
     let (mode_tx, _) = watch::channel(pen_only);
-    let mirror_sources: std::collections::HashMap<_, _> = file_cfg.tablets.iter()
-        .filter_map(|(tablet, profile)| Some((tablet.clone(), profile.mirror_source.clone()?)))
-        .collect();
 
     // Live-tunable settings (from the tablet app or by editing the config
     // file). A change restarts the encoder on the fly.
@@ -336,7 +341,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         requested_bitrate: Default::default(),
     });
 
-    let mut capture_mgr = capture::CaptureManager::new(cap_config, token.is_some() && !mirror_sources.is_empty());
+    let mut capture_mgr = capture::CaptureManager::new(cap_config, mirror_token.is_some());
     let card_rx = capture_mgr.card_rx();
     let latency = capture_mgr.latency_tracker();
     let stream_srv = stream::StreamServer::new(
@@ -541,7 +546,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let adb_token = token.clone();
     let mirror_input_port = if mirror_sources.is_empty() {
         None
-    } else if let Some(mirror_token) = token.clone() {
+    } else if let Some(mirror_token) = mirror_token.clone() {
         let listener = loop {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
             let port = listener.local_addr()?.port();
@@ -572,6 +577,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         pointer_handoff: file_cfg.pointer_handoff,
         mirror_sources,
         mirror_input_port,
+        mirror_token,
         cli_rates: CliRates {
             fps: cli.fps,
             bitrate: cli.bitrate,
@@ -817,6 +823,7 @@ struct ExtraSessionTemplate {
     pointer_handoff: bool,
     mirror_sources: std::collections::HashMap<String, String>,
     mirror_input_port: Option<u16>,
+    mirror_token: Option<String>,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
     video_port: u16,
@@ -890,7 +897,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
     let stream_srv = stream::StreamServer::new(
-        stream::StreamConfig { video_port, token: t.token.clone() },
+        stream::StreamConfig { video_port, token: t.token.clone(), mirror_token: t.mirror_token.clone() },
         cap.video_sessions(),
         cap.idr_request_flag(),
     );
@@ -1778,7 +1785,7 @@ async fn reconcile_mirror(
         info!(%serial, %source, video_port, "Tablet mirror routed to active display");
     }
     if switched || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
-        deliver_app_session(serial, config.token.as_deref(), None, package, true).await;
+        deliver_app_session(serial, config.mirror_token.as_deref(), None, package, true).await;
     }
 }
 

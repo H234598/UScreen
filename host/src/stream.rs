@@ -26,15 +26,17 @@ pub(crate) const VIDEO_QUEUE_CAPACITY: usize = 8;
 /// hide a genuinely slow link.
 const SEND_BUFFER_BYTES: libc::c_int = 128 * 1024;
 
+#[derive(Clone)]
 pub struct StreamConfig {
     pub video_port: u16,
     /// This run's session token; `None` disables the check.
     pub token: Option<String>,
+    pub mirror_token: Option<String>,
 }
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { video_port: 8890, token: None }
+        Self { video_port: 8890, token: None, mirror_token: None }
     }
 }
 
@@ -112,16 +114,23 @@ struct VideoReader {
     replay: VecDeque<VideoPacket>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Viewer {
+    Legacy,
+    Tablet,
+    Mirror,
+}
+
 struct VideoSession<'a> {
     sessions: &'a VideoSessions,
     id: u64,
     joined: Instant,
-    authenticated: bool,
+    can_restart: bool,
 }
 
 impl VideoSession<'_> {
     fn request_resync(&self, generation: u64) -> bool {
-        if !self.authenticated {
+        if !self.can_restart {
             return false;
         }
         let mut state = self.sessions.state.lock().unwrap();
@@ -153,19 +162,20 @@ impl VideoSessions {
     fn join(
         &self,
         video_rx: &broadcast::Receiver<VideoPacket>,
-        authenticated: bool,
+        viewer: Viewer,
     ) -> (VideoSession<'_>, VideoReader) {
         let joined = Instant::now();
         let mut state = self.state.lock().unwrap();
         let live = video_rx.resubscribe();
-        let replay = if authenticated && !state.peers.is_empty() {
+        let replay = if viewer == Viewer::Mirror || (viewer == Viewer::Tablet && !state.peers.is_empty()) {
             state.gop.packets.clone()
         } else {
             VecDeque::new()
         };
         let id = state.next_peer;
         state.next_peer += 1;
-        let restart_generation = (authenticated && state.vaapi_ready).then_some(state.generation);
+        let can_restart = viewer == Viewer::Tablet;
+        let restart_generation = (can_restart && state.vaapi_ready).then_some(state.generation);
         state.peers.insert(id, restart_generation);
         #[cfg(not(feature = "inproc-encoder"))]
         self.viewer_joined.notify_one();
@@ -175,7 +185,7 @@ impl VideoSessions {
                 sessions: self,
                 id,
                 joined,
-                authenticated,
+                can_restart,
             },
             VideoReader { live, replay },
         )
@@ -333,13 +343,13 @@ impl StreamServer {
             info!("Client connected: {}", peer);
             let rx = video_rx.resubscribe();
             let sessions = self.sessions.clone();
-            let token = self.config.token.clone();
+            let config = self.config.clone();
             let idr_wanted = self.idr_wanted.clone();
             let span = info_span!("video_session", port = self.config.video_port, %peer);
             clients.spawn(
                 async move {
                     if let Err(e) =
-                        Self::handle_client(socket, rx, sessions, token, idr_wanted).await
+                        Self::handle_client(socket, rx, sessions, config, idr_wanted).await
                     {
                         warn!("Client {} disconnected: {}", peer, e);
                     }
@@ -358,7 +368,7 @@ impl StreamServer {
         mut socket: TcpStream,
         rx: broadcast::Receiver<VideoPacket>,
         sessions: Arc<VideoSessions>,
-        token: Option<String>,
+        config: StreamConfig,
         idr_wanted: Arc<AtomicBool>,
     ) -> Result<()> {
         // Disable Nagle's algorithm for lower latency
@@ -367,23 +377,30 @@ impl StreamServer {
         // Nothing leaves this socket until the client has proved it is the
         // tablet we launched. The first 64 bytes are the session token in
         // hex; anything else, or silence, and the connection is dropped.
-        if let Some(expected) = token.as_deref() {
+        let viewer = if let Some(expected) = config.token.as_deref() {
             let mut buf = [0u8; 64];
             let read = tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut buf)).await;
-            let ok = matches!(read, Ok(Ok(_)))
-                && std::str::from_utf8(&buf)
-                    .map(|t| crate::runtime::token_matches(expected, t))
-                    .unwrap_or(false);
-            if !ok {
+            let presented = matches!(read, Ok(Ok(_))).then(|| std::str::from_utf8(&buf).ok()).flatten();
+            if presented.is_some_and(|token| crate::runtime::token_matches(expected, token)) {
+                Viewer::Tablet
+            } else if config.mirror_token.as_deref().zip(presented)
+                .is_some_and(|(expected, token)| crate::runtime::token_matches(expected, token))
+            {
+                Viewer::Mirror
+            } else {
                 warn!("Video client did not present a valid session token — dropped. \
                        An app older than 1.1.0 cannot authenticate: update it.");
                 return Ok(());
             }
-        }
+        } else {
+            Viewer::Legacy
+        };
 
-        let (session, rx) = sessions.join(&rx, token.is_some());
+        let (session, rx) = sessions.join(&rx, viewer);
         // The in-process encoder handles its own keyframe requests.
-        idr_wanted.store(true, Ordering::SeqCst);
+        if viewer != Viewer::Mirror {
+            idr_wanted.store(true, Ordering::SeqCst);
+        }
 
         // Cap the kernel send buffer. Linux auto-tunes this into the megabytes,
         // which on a link slower than the encoder means frames sit invisibly in
@@ -663,15 +680,15 @@ mod tests {
     fn vaapi_rechecks_live_readers_and_invalidates_stale_packets_once() {
         let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(8);
-        let (first, mut first_rx) = sessions.join(&rx, true);
+        let (first, mut first_rx) = sessions.join(&rx, Viewer::Tablet);
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
         assert_eq!(first_rx.live.try_recv().unwrap().generation, 0);
         drop(first);
 
-        let (joiner, _) = sessions.join(&rx, true);
+        let (joiner, _) = sessions.join(&rx, Viewer::Tablet);
         assert_eq!(sessions.allowed_generation(joiner.id), None);
-        let (other, _) = sessions.join(&rx, true);
+        let (other, _) = sessions.join(&rx, Viewer::Tablet);
         assert_eq!(sessions.allowed_generation(other.id), Some(0));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
         assert_eq!(sessions.allowed_generation(joiner.id), Some(0));
@@ -688,7 +705,7 @@ mod tests {
     async fn joining_viewer_gets_one_complete_gop_then_live_frames() {
         let sessions = VideoSessions::new(true);
         let (tx, rx) = broadcast::channel(8);
-        let (_source, _) = sessions.join(&rx, true);
+        let (_source, _) = sessions.join(&rx, Viewer::Tablet);
         let first = first_packet(0);
         sessions.publish_first_vaapi_idr(&tx, first.clone());
         let delta = |seq| VideoPacket {
@@ -699,7 +716,7 @@ mod tests {
             seq,
         };
         sessions.publish_vaapi_packet(&tx, delta(1));
-        let (observer, reader) = sessions.join(&rx, true);
+        let (observer, reader) = sessions.join(&rx, Viewer::Tablet);
         sessions.publish_vaapi_packet(&tx, delta(2));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
 
@@ -711,7 +728,7 @@ mod tests {
             b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr\0\0\0\x06\x01\0\0\0\x01p\0\0\0\x06\x01\0\0\0\x02p"
         ));
         sessions.close_generation();
-        let (_new_generation, cleared) = sessions.join(&rx, true);
+        let (_new_generation, cleared) = sessions.join(&rx, Viewer::Tablet);
         assert!(cleared.replay.is_empty());
 
         let oversized = VideoPacket {
@@ -742,7 +759,7 @@ mod tests {
             server,
             rx,
             sessions.clone(),
-            Some(token),
+            StreamConfig { token: Some(token), ..Default::default() },
             idr.clone(),
         ));
 
@@ -758,7 +775,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (waiter, _) = sessions.join(&tx.subscribe(), true);
+        let (waiter, _) = sessions.join(&tx.subscribe(), Viewer::Tablet);
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
         assert_eq!(sessions.allowed_generation(waiter.id), Some(0));
 
@@ -792,7 +809,7 @@ mod tests {
             server,
             rx,
             sessions.clone(),
-            Some(token),
+            StreamConfig { token: Some(token), ..Default::default() },
             idr.clone(),
         ));
         timeout(Duration::from_secs(3), async {
@@ -832,7 +849,7 @@ mod tests {
             server,
             rx,
             sessions.clone(),
-            Some(token),
+            StreamConfig { token: Some(token), ..Default::default() },
             idr.clone(),
         ));
         timeout(Duration::from_secs(2), async {
@@ -911,7 +928,11 @@ mod tests {
         let (mut client, server) = socket_pair().await;
         client.write_all(&[b'a'; 64]).await.unwrap();
         let idr = Arc::new(AtomicBool::new(false));
-        StreamServer::handle_client(server, rx, sessions.clone(), Some("b".repeat(64)), idr.clone())
+        StreamServer::handle_client(
+            server, rx, sessions.clone(),
+            StreamConfig { token: Some("b".repeat(64)), ..Default::default() },
+            idr.clone(),
+        )
             .await
             .unwrap();
         assert!(!idr.load(Ordering::SeqCst));
@@ -920,12 +941,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sole_mirror_starts_from_cached_video_without_restarting_the_source() {
+        let sessions = Arc::new(VideoSessions::new(true));
+        let (tx, rx) = broadcast::channel(8);
+        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+        let (mut client, server) = socket_pair().await;
+        let token = "b".repeat(64);
+        let request_idr = Arc::new(AtomicBool::new(false));
+        client.write_all(token.as_bytes()).await.unwrap();
+        let task = tokio::spawn(StreamServer::handle_client(
+            server, rx, sessions.clone(),
+            StreamConfig {
+                token: Some("a".repeat(64)),
+                mirror_token: Some(token),
+                ..Default::default()
+            },
+            request_idr.clone(),
+        ));
+        let mut frame = [0; 23];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut frame)).await.unwrap().unwrap();
+        assert_eq!(&frame, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr");
+        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+        assert!(!request_idr.load(Ordering::SeqCst));
+        drop(tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn blocked_client_rechecks_backlog_after_each_complete_packet() {
         use tokio::time::{timeout, Duration};
 
         let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(8);
-        let (session, rx) = sessions.join(&rx, true);
+        let (session, rx) = sessions.join(&rx, Viewer::Tablet);
         let (mut wire, mut writer) = tokio::io::duplex(1);
         let publish = |tx: &broadcast::Sender<VideoPacket>, seq, is_idr| {
             let mut packet = first_packet(0);
@@ -975,7 +1023,7 @@ mod tests {
 
         let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
-        let (session, rx) = sessions.join(&rx, true);
+        let (session, rx) = sessions.join(&rx, Viewer::Tablet);
         let (mut wire, mut writer) = tokio::io::duplex(1);
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
 
@@ -997,7 +1045,7 @@ mod tests {
                 .expect("receiver waited for the regular GOP after dropping pictures");
             // A viewer that joined in the meantime still gets to keep
             // the current generation until they disconnect.
-            let (other, _) = sessions.join(&tx.subscribe(), true);
+            let (other, _) = sessions.join(&tx.subscribe(), Viewer::Tablet);
             assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
             drop(other);
             assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
@@ -1042,7 +1090,7 @@ mod tests {
 
         let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
-        let (session, rx) = sessions.join(&rx, true);
+        let (session, rx) = sessions.join(&rx, Viewer::Tablet);
         let (mut wire, mut writer) = tokio::io::duplex(1);
         let packet = |generation, seq, is_idr| {
             let mut packet = first_packet(generation);
@@ -1150,7 +1198,7 @@ mod tests {
 
         let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(8);
-        let (session, rx) = sessions.join(&rx, true);
+        let (session, rx) = sessions.join(&rx, Viewer::Tablet);
         let idr = first_packet(0);
         let mut next = idr.clone();
         next.seq = 1;
@@ -1173,7 +1221,7 @@ mod tests {
     async fn generation_change_during_config_write_keeps_the_keyframe_pair() {
         let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(8);
-        let (session, rx) = sessions.join(&rx, true);
+        let (session, rx) = sessions.join(&rx, Viewer::Tablet);
         let (mut wire, mut writer) = tokio::io::duplex(1);
         let latency = crate::latency::LatencyTracker::new(0);
 
