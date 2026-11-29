@@ -1,7 +1,9 @@
 package com.uscreen
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo.CodecCapabilities
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
@@ -281,10 +283,25 @@ class VideoReceiver {
                 format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             } catch (_: Exception) {}
 
-            // Low latency flags (safe to set, ignored if unsupported) — unless
-            // this decoder has already stalled on them, see lowLatencyHints.
+            queuedSinceOutput.set(0)
+            firstQueuedNanos = 0L
+            outputsSinceStall = 0
+
+            val codec = try {
+                if (decoderTier >= 2) MediaCodec.createByCodecName(softwareDecoderName())
+                else MediaCodec.createDecoderByType(mimeType)
+            } catch (e: Exception) {
+                Log.w(TAG, "Software decoder unavailable, using the device default", e)
+                MediaCodec.createDecoderByType(mimeType)
+            }
+            created = codec
+
             if (decoderTier == 0) {
-                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                // Some decoders reject configure() when asked for an unsupported mode.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    codec.codecInfo.getCapabilitiesForType(mimeType)
+                        .isFeatureSupported(CodecCapabilities.FEATURE_LowLatency)
+                ) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
                 try {
@@ -299,18 +316,6 @@ class VideoReceiver {
             } else {
                 Log.w(TAG, "Configuring decoder without low-latency hints")
             }
-            queuedSinceOutput.set(0)
-            firstQueuedNanos = 0L
-            outputsSinceStall = 0
-
-            val codec = try {
-                if (decoderTier >= 2) MediaCodec.createByCodecName(softwareDecoderName())
-                else MediaCodec.createDecoderByType(mimeType)
-            } catch (e: Exception) {
-                Log.w(TAG, "Software decoder unavailable, using the device default", e)
-                MediaCodec.createDecoderByType(mimeType)
-            }
-            created = codec
             softwareAvc = codec.name == "c2.android.avc.decoder"
             softwareStartupWatchNanos = if (softwareAvc) 0L else null
             Log.i(TAG, "Decoder ${codec.name} for $mimeType, tier $decoderTier")
