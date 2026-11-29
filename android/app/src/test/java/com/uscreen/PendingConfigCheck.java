@@ -70,6 +70,7 @@ public final class PendingConfigCheck {
     }
 
     private static void open(TouchCapture capture, Socket socket) throws Exception {
+        field("wantConnection").setBoolean(capture, true);
         field("webSocket").set(capture, socket);
         capture.setToken("test-token");
         listener(capture).onOpen(socket, RESPONSE);
