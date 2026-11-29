@@ -47,11 +47,18 @@ const VIDEO_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Require sustained delivery before granting another midstream restart.
 const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
 
+// On an idle display the encoder emits only keepalives, so waiting for the
+// next periodic IDR can take tens of seconds. A small complete GOP lets a
+// second reader join without restarting the encoder for its existing viewer.
+const JOIN_REPLAY_BYTES: usize = 1024 * 1024;
+const JOIN_REPLAY_FRAMES: usize = 256;
+
 /// Authentication, restart decisions and first-IDR publication are serialized
 /// per display. A session registered during startup can use the initial IDR.
 #[derive(Default)]
 pub struct VideoSessions {
     state: Mutex<VideoSessionState>,
+    cache_for_joiners: bool,
     restart: Notify,
     #[cfg(not(feature = "inproc-encoder"))]
     viewer_joined: Notify,
@@ -66,6 +73,43 @@ struct VideoSessionState {
     requested: Option<u64>,
     generation: u64,
     vaapi_ready: bool,
+    gop: JoinReplay,
+}
+
+#[derive(Default)]
+struct JoinReplay {
+    packets: VecDeque<VideoPacket>,
+    bytes: usize,
+}
+
+impl JoinReplay {
+    fn clear(&mut self) {
+        self.packets.clear();
+        self.bytes = 0;
+    }
+
+    fn push(&mut self, packet: &VideoPacket) {
+        if packet.is_idr {
+            self.clear();
+            if packet.codec_config.is_none() {
+                return;
+            }
+        } else if self.packets.is_empty() {
+            return;
+        }
+        let bytes = packet.data.len() + packet.codec_config.as_ref().map_or(0, Bytes::len);
+        if self.bytes + bytes > JOIN_REPLAY_BYTES || self.packets.len() >= JOIN_REPLAY_FRAMES {
+            self.clear();
+            return;
+        }
+        self.bytes += bytes;
+        self.packets.push_back(packet.clone());
+    }
+}
+
+struct VideoReader {
+    live: broadcast::Receiver<VideoPacket>,
+    replay: VecDeque<VideoPacket>,
 }
 
 struct VideoSession<'a> {
@@ -102,14 +146,23 @@ impl Drop for VideoSession<'_> {
 }
 
 impl VideoSessions {
+    pub fn new(cache_for_joiners: bool) -> Self {
+        Self { cache_for_joiners, ..Self::default() }
+    }
+
     fn join(
         &self,
         video_rx: &broadcast::Receiver<VideoPacket>,
         authenticated: bool,
-    ) -> (VideoSession<'_>, broadcast::Receiver<VideoPacket>) {
+    ) -> (VideoSession<'_>, VideoReader) {
         let joined = Instant::now();
         let mut state = self.state.lock().unwrap();
-        let rx = video_rx.resubscribe();
+        let live = video_rx.resubscribe();
+        let replay = if authenticated && !state.peers.is_empty() {
+            state.gop.packets.clone()
+        } else {
+            VecDeque::new()
+        };
         let id = state.next_peer;
         state.next_peer += 1;
         let restart_generation = (authenticated && state.vaapi_ready).then_some(state.generation);
@@ -124,7 +177,7 @@ impl VideoSessions {
                 joined,
                 authenticated,
             },
-            rx,
+            VideoReader { live, replay },
         )
     }
 
@@ -166,6 +219,7 @@ impl VideoSessions {
         rotate_fifo()?;
         state.generation += 1;
         state.vaapi_ready = false;
+        state.gop.clear();
         Ok(true)
     }
 
@@ -174,6 +228,7 @@ impl VideoSessions {
         state.generation += 1;
         state.vaapi_ready = false;
         state.requested = None;
+        state.gop.clear();
     }
 
     pub fn generation(&self) -> u64 {
@@ -188,6 +243,23 @@ impl VideoSessions {
         let mut state = self.state.lock().unwrap();
         if packet.generation == state.generation {
             state.vaapi_ready = true;
+            if self.cache_for_joiners {
+                state.gop.push(&packet);
+            }
+            let _ = tx.send(packet);
+        }
+    }
+
+    pub fn publish_vaapi_packet(&self, tx: &broadcast::Sender<VideoPacket>, packet: VideoPacket) {
+        if self.cache_for_joiners {
+            // Publish and subscribe under the same lock so the replay ends
+            // exactly where the new reader's live subscription begins.
+            let mut state = self.state.lock().unwrap();
+            if packet.generation == state.generation {
+                state.gop.push(&packet);
+                let _ = tx.send(packet);
+            }
+        } else {
             let _ = tx.send(packet);
         }
     }
@@ -348,9 +420,13 @@ impl StreamServer {
 
     async fn send_video(
         socket: &mut (impl AsyncWrite + Unpin),
-        mut rx: broadcast::Receiver<VideoPacket>,
+        reader: VideoReader,
         session: &VideoSession<'_>,
     ) -> Result<()> {
+        let VideoReader { live: mut rx, mut replay } = reader;
+        if !replay.is_empty() {
+            info!(frames = replay.len(), "New viewer starting from cached keyframe");
+        }
         let mut last_generation = None;
         let mut last_sent_config: Option<Bytes> = None;
         let mut first_idr_sent = false;
@@ -363,54 +439,58 @@ impl StreamServer {
 
         let mut pending = VecDeque::new();
         loop {
-            if pending.is_empty() {
-                match rx.recv().await {
-                    Ok(packet) => pending.push_back(packet),
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("Client lagged {} frames, resuming at next IDR", n);
-                        wait_for_idr = true;
-                        dropped += n;
-                        continue;
+            if let Some(packet) = replay.pop_front() {
+                pending.push_back(packet);
+            } else {
+                if pending.is_empty() {
+                    match rx.recv().await {
+                        Ok(packet) => pending.push_back(packet),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("Client lagged {} frames, resuming at next IDR", n);
+                            wait_for_idr = true;
+                            dropped += n;
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
-            }
 
-            // Backpressure can keep a single write pending long enough for a
-            // newer IDR to arrive. Check again before committing another frame.
-            for _ in 0..VIDEO_QUEUE_CAPACITY {
-                match rx.try_recv() {
-                    Ok(packet) => pending.push_back(packet),
-                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                        warn!("Client lagged {} frames, resuming at next IDR", n);
-                        wait_for_idr = true;
-                        dropped += n + pending.len() as u64;
-                        pending.clear();
+                // Backpressure can keep a single write pending long enough for a
+                // newer IDR to arrive. Check again before committing another frame.
+                for _ in 0..VIDEO_QUEUE_CAPACITY {
+                    match rx.try_recv() {
+                        Ok(packet) => pending.push_back(packet),
+                        Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                            warn!("Client lagged {} frames, resuming at next IDR", n);
+                            wait_for_idr = true;
+                            dropped += n + pending.len() as u64;
+                            pending.clear();
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
 
-            let generation = session.sessions.allowed_generation(session.id);
-            pending.retain(|packet| Some(packet.generation) == generation);
-            if pending.len() > MAX_BACKLOG {
-                if let Some(pos) = pending
-                    .iter()
-                    .rposition(|packet| packet.is_idr)
-                    .filter(|&pos| pos > 0)
-                {
-                    dropped += pos as u64;
-                    pending.drain(..pos);
-                    healthy_delivery = None;
+                let generation = session.sessions.allowed_generation(session.id);
+                pending.retain(|packet| Some(packet.generation) == generation);
+                if pending.len() > MAX_BACKLOG {
+                    if let Some(pos) = pending
+                        .iter()
+                        .rposition(|packet| packet.is_idr)
+                        .filter(|&pos| pos > 0)
+                    {
+                        dropped += pos as u64;
+                        pending.drain(..pos);
+                        healthy_delivery = None;
+                    }
                 }
-            }
-            // Keep the private queue as shallow as the broadcast ring. If
-            // pictures must be discarded, wait for an independent entry point.
-            if pending.len() > VIDEO_QUEUE_CAPACITY {
-                let excess = pending.len() - VIDEO_QUEUE_CAPACITY;
-                pending.drain(..excess);
-                dropped += excess as u64;
-                wait_for_idr = true;
+                // Keep the private queue as shallow as the broadcast ring. If
+                // pictures must be discarded, wait for an independent entry point.
+                if pending.len() > VIDEO_QUEUE_CAPACITY {
+                    let excess = pending.len() - VIDEO_QUEUE_CAPACITY;
+                    pending.drain(..excess);
+                    dropped += excess as u64;
+                    wait_for_idr = true;
+                }
             }
 
             let Some(packet) = pending.pop_front() else {
@@ -586,7 +666,7 @@ mod tests {
         let (first, mut first_rx) = sessions.join(&rx, true);
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
-        assert_eq!(first_rx.try_recv().unwrap().generation, 0);
+        assert_eq!(first_rx.live.try_recv().unwrap().generation, 0);
         drop(first);
 
         let (joiner, _) = sessions.join(&rx, true);
@@ -602,6 +682,49 @@ mod tests {
         assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
         assert_eq!(sessions.allowed_generation(other.id), Some(1));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn joining_viewer_gets_one_complete_gop_then_live_frames() {
+        let sessions = VideoSessions::new(true);
+        let (tx, rx) = broadcast::channel(8);
+        let (_source, _) = sessions.join(&rx, true);
+        let first = first_packet(0);
+        sessions.publish_first_vaapi_idr(&tx, first.clone());
+        let delta = |seq| VideoPacket {
+            data: Bytes::from_static(b"p"),
+            is_idr: false,
+            generation: 0,
+            codec_config: None,
+            seq,
+        };
+        sessions.publish_vaapi_packet(&tx, delta(1));
+        let (observer, reader) = sessions.join(&rx, true);
+        sessions.publish_vaapi_packet(&tx, delta(2));
+        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+
+        drop(tx);
+
+        let mut wire = Vec::new();
+        StreamServer::send_video(&mut wire, reader, &observer).await.unwrap();
+        assert!(wire.starts_with(
+            b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr\0\0\0\x06\x01\0\0\0\x01p\0\0\0\x06\x01\0\0\0\x02p"
+        ));
+        sessions.close_generation();
+        let (_new_generation, cleared) = sessions.join(&rx, true);
+        assert!(cleared.replay.is_empty());
+
+        let oversized = VideoPacket {
+            data: Bytes::from(vec![0; JOIN_REPLAY_BYTES]),
+            ..delta(3)
+        };
+        let mut cache = JoinReplay::default();
+        cache.push(&first);
+        cache.push(&oversized);
+        cache.push(&delta(4));
+        assert!(cache.packets.is_empty());
+        cache.push(&first);
+        assert_eq!(cache.packets.len(), 1);
     }
 
     #[tokio::test]

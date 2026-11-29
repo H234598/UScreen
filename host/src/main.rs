@@ -336,7 +336,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         requested_bitrate: Default::default(),
     });
 
-    let mut capture_mgr = capture::CaptureManager::new(cap_config);
+    let mut capture_mgr = capture::CaptureManager::new(cap_config, token.is_some() && !mirror_sources.is_empty());
     let card_rx = capture_mgr.card_rx();
     let latency = capture_mgr.latency_tracker();
     let stream_srv = stream::StreamServer::new(
@@ -885,7 +885,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32) -> Option<ExtraS
         requested_bitrate: Default::default(),
     });
     let settings_tx_keep = settings_tx.clone();
-    let mut cap = capture::CaptureManager::new(cfg.clone());
+    let mut cap = capture::CaptureManager::new(cfg.clone(), t.mirror_input_port.is_some());
     let card_rx = cap.card_rx();
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());

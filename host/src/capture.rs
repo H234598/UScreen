@@ -337,7 +337,7 @@ pub struct CaptureManager {
 }
 
 impl CaptureManager {
-    pub fn new(config: CaptureConfig) -> Self {
+    pub fn new(config: CaptureConfig, cache_for_joiners: bool) -> Self {
         let (mode_tx, mode_rx) = watch::channel(None);
         let (stream_tx, stream_rx) = watch::channel(None);
         let latency = crate::latency::LatencyTracker::new(config.instance);
@@ -346,7 +346,7 @@ impl CaptureManager {
             helper_child: None,
             encoder_child: None,
             fifo_size_link: None,
-            video_sessions: Arc::default(),
+            video_sessions: Arc::new(crate::stream::VideoSessions::new(cache_for_joiners)),
             mode_tx,
             mode_rx,
             stream_tx,
@@ -1838,7 +1838,11 @@ impl CaptureManager {
                 frames += 1;
                 if tx.receiver_count() > 0 {
                     data.seq = latency.on_encoded();
-                    let _ = tx.send(data);
+                    if vaapi {
+                        sessions.publish_vaapi_packet(&tx, data);
+                    } else {
+                        let _ = tx.send(data);
+                    }
                 }
             }
             latency.maybe_report();
