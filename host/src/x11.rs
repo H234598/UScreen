@@ -277,22 +277,26 @@ pub async fn disable_output(names: &[String]) {
 }
 
 /// The first of `names` that is showing something, waiting up to `timeout`.
-pub async fn wait_active(names: &[String], timeout: std::time::Duration) -> Option<String> {
+pub(crate) async fn wait_active(
+    names: &[String],
+    timeout: std::time::Duration,
+    updates: &crate::input::MappingUpdates,
+) -> Option<String> {
     let targets = targets_for(names);
     let matches = |o: &Output| o.geometry.is_some() && is_ours(o, &targets);
     let deadline = tokio::time::Instant::now() + timeout;
-    loop {
+    while !updates.pending() {
         if let Some(o) = outputs(&targets, |all| all.iter().any(matches))
             .await
             .and_then(|all| all.into_iter().find(matches))
         {
             return Some(o.name);
         }
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline || !updates.retry().await {
             return None;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+    None
 }
 
 /// The screen the user is looking at, for graphics-tablet mode: the primary

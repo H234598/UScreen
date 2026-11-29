@@ -155,18 +155,19 @@ pub async fn map_cinnamon_devices(vendor: u16, touch_product: u16, pen_product: 
 /// or — in graphics-tablet mode, where the pen drives the existing screens —
 /// clear the mapping so a stale one cannot point at an output that is gone.
 /// Returns the connector it mapped to.
-pub async fn map_devices(
+pub(crate) async fn map_devices(
     vendor: u16,
     touch_product: u16,
     pen_product: u16,
     connectors: &[String],
     pen_only: bool,
+    updates: &crate::input::MappingUpdates,
 ) -> Option<String> {
     let mut target: Option<[String; 4]> = None;
     if !pen_only {
         for attempt in 0..40 {
-            if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if (attempt > 0 && !updates.retry().await) || updates.pending() {
+                return None;
             }
             let Some(list) = monitors().await else { continue };
             target = list.into_iter().find(|m| connectors.contains(&m[0]));
@@ -178,6 +179,9 @@ pub async fn map_devices(
             warn!("mutter does not list the EVDI output — touch and pen stay unmapped");
             return None;
         }
+    }
+    if updates.pending() {
+        return None;
     }
     let text = match &target {
         Some(m) => triple_text(Some([m[1].as_str(), m[2].as_str(), m[3].as_str()])),

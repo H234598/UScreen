@@ -217,20 +217,24 @@ pub async fn disable_output(names: &[String]) {
 }
 
 /// The first of `names` that is switched on, waiting up to `timeout`.
-pub async fn wait_on(names: &[String], timeout: std::time::Duration) -> Option<String> {
+pub(crate) async fn wait_on(
+    names: &[String],
+    timeout: std::time::Duration,
+    updates: &crate::input::MappingUpdates,
+) -> Option<String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    loop {
+    while !updates.pending() {
         if let Some(m) = monitors()
             .await
             .and_then(|all| all.into_iter().find(|m| names.contains(&m.name) && m.is_on()))
         {
             return Some(m.name);
         }
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline || !updates.retry().await {
             return None;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+    None
 }
 
 /// The screen the user is looking at, for graphics-tablet mode: the focused

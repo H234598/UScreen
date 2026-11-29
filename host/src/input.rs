@@ -941,6 +941,30 @@ async fn kwin_device_property(sysname: &str, property: &str) -> Option<String> {
     .await
 }
 
+/// The last mode and card read for a mapping attempt.
+pub(crate) struct MappingUpdates {
+    mode: watch::Receiver<bool>,
+    card: watch::Receiver<Option<u32>>,
+}
+
+impl MappingUpdates {
+    pub(crate) fn pending(&self) -> bool {
+        self.mode.has_changed().unwrap_or(true) || self.card.has_changed().unwrap_or(true)
+    }
+
+    pub(crate) async fn retry(&self) -> bool {
+        // Leave the original receivers unread so the mapper picks up the update.
+        let mut mode = self.mode.clone();
+        let mut card = self.card.clone();
+        tokio::select! {
+            biased;
+            _ = mode.changed() => false,
+            _ = card.changed() => false,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => true,
+        }
+    }
+}
+
 /// Pin the virtual input devices to the virtual display.
 ///
 /// An absolute-positioning device is meaningless without knowing which screen
@@ -955,18 +979,26 @@ async fn kwin_device_property(sysname: &str, property: &str) -> Option<String> {
 /// and finding it empty, both when written before and after device creation.
 /// Setting the property directly takes effect immediately, and KWin persists it
 /// itself.
-async fn map_devices_to_output(pen_only: bool, ident: &DeviceIdentity, card: Option<u32>) -> Option<String> {
+async fn map_devices_to_output(
+    pen_only: bool,
+    ident: &DeviceIdentity,
+    card: Option<u32>,
+    updates: &MappingUpdates,
+) -> Option<String> {
     if crate::hyprland::active() {
-        return map_devices_on_hyprland(pen_only, ident, card).await;
+        return map_devices_on_hyprland(pen_only, ident, card, updates).await;
     }
     if crate::gnome::active() {
-        return map_devices_on_gnome(pen_only, ident, card).await;
+        return map_devices_on_gnome(pen_only, ident, card, updates).await;
     }
     if crate::x11::active() {
-        return map_devices_on_x11(pen_only, ident, card).await;
+        return map_devices_on_x11(pen_only, ident, card, updates).await;
     }
-    let Some(output) = target_output(pen_only, card, std::time::Duration::from_secs(10)).await
-    else {
+    let output = target_output(pen_only, card, std::time::Duration::from_secs(10), updates).await;
+    if updates.pending() {
+        return None;
+    }
+    let Some(output) = output else {
         if pen_only {
             warn!("No physical output found — pen will address the whole desktop");
         } else {
@@ -979,8 +1011,8 @@ async fn map_devices_to_output(pen_only: bool, ident: &DeviceIdentity, card: Opt
     // rather than racing it. The same loop also covers a mapping that KWin
     // accepted but did not keep, which is what the read-back below catches.
     for attempt in 0..20 {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if attempt > 0 && !updates.retry().await {
+            return None;
         }
 
         let Some(devices) = crate::kwin::list_strings(
@@ -1002,6 +1034,9 @@ async fn map_devices_to_output(pen_only: bool, ident: &DeviceIdentity, card: Opt
             if !ident.owns(&name)
             {
                 continue;
+            }
+            if updates.pending() {
+                return None;
             }
             let ok = crate::kwin::set_property(
                 &format!("/org/kde/KWin/InputDevice/{}", sysname),
@@ -1049,6 +1084,7 @@ async fn map_devices_on_hyprland(
     pen_only: bool,
     ident: &DeviceIdentity,
     card: Option<u32>,
+    updates: &MappingUpdates,
 ) -> Option<String> {
     let connectors = crate::vdisplay::evdi_connectors();
     let output = if pen_only {
@@ -1060,16 +1096,19 @@ async fn map_devices_on_hyprland(
             .filter(|c| card.is_none_or(|want| c.card == want))
             .map(|c| c.name)
             .collect();
-        crate::hyprland::wait_on(&mine, std::time::Duration::from_secs(10)).await
+        crate::hyprland::wait_on(&mine, std::time::Duration::from_secs(10), updates).await
     };
+    if updates.pending() {
+        return None;
+    }
     let Some(output) = output else {
         warn!("Hyprland has no output to map onto — touch and pen will address the whole desktop");
         return None;
     };
     let names = [ident.touch.as_str(), ident.pen.as_str()];
     for attempt in 0..20 {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if attempt > 0 && !updates.retry().await {
+            return None;
         }
         if crate::hyprland::map_devices(&names, &output).await >= names.len() {
             return Some(output);
@@ -1086,6 +1125,7 @@ async fn map_devices_on_gnome(
     pen_only: bool,
     ident: &DeviceIdentity,
     card: Option<u32>,
+    updates: &MappingUpdates,
 ) -> Option<String> {
     let mine: Vec<String> = crate::vdisplay::evdi_connectors()
         .into_iter()
@@ -1098,6 +1138,7 @@ async fn map_devices_on_gnome(
         ident.product_pen,
         &mine,
         pen_only,
+        updates,
     )
     .await
 }
@@ -1107,6 +1148,7 @@ async fn map_devices_on_x11(
     pen_only: bool,
     ident: &DeviceIdentity,
     card: Option<u32>,
+    updates: &MappingUpdates,
 ) -> Option<String> {
     let connectors = crate::vdisplay::evdi_connectors();
     let output = if pen_only {
@@ -1118,8 +1160,11 @@ async fn map_devices_on_x11(
             .filter(|c| card.is_none_or(|want| c.card == want))
             .map(|c| c.name)
             .collect();
-        crate::x11::wait_active(&mine, std::time::Duration::from_secs(10)).await
+        crate::x11::wait_active(&mine, std::time::Duration::from_secs(10), updates).await
     };
+    if updates.pending() {
+        return None;
+    }
     let Some(output) = output else {
         warn!("X11 has no output to map onto — touch and pen will address the whole desktop");
         return None;
@@ -1134,8 +1179,8 @@ async fn map_devices_on_x11(
         names.push(ident.pointer.as_str());
     }
     for attempt in 0..20 {
-        if attempt > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if (attempt > 0 && !updates.retry().await) || updates.pending() {
+            return None;
         }
         if crate::x11::map_devices(&names, &output).await >= names.len() {
             return Some(output);
@@ -1151,8 +1196,12 @@ async fn map_and_note_area(
     ident: &DeviceIdentity,
     card: Option<u32>,
     devices: &Arc<std::sync::Mutex<InjectDevices>>,
+    updates: &MappingUpdates,
 ) {
-    let output = map_devices_to_output(pen_only, ident, card).await;
+    let output = map_devices_to_output(pen_only, ident, card, updates).await;
+    if updates.pending() {
+        return;
+    }
     let area = match output.as_deref() {
         Some(o) if crate::hyprland::active() => crate::hyprland::output_area(o).await,
         // Mapped to the output itself (xinput) or left to the desktop
@@ -1161,6 +1210,9 @@ async fn map_and_note_area(
         Some(o) => output_area_on_desktop(o).await,
         None => None,
     };
+    if updates.pending() {
+        return;
+    }
     if let Ok(mut guard) = devices.lock() {
         guard.pointer_area = area;
     }
@@ -1232,9 +1284,10 @@ async fn target_output(
     pen_only: bool,
     card: Option<u32>,
     timeout: std::time::Duration,
+    updates: &MappingUpdates,
 ) -> Option<String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    loop {
+    while !updates.pending() {
         if pen_only {
             if let Some(name) = primary_non_evdi_output().await {
                 return Some(name);
@@ -1280,8 +1333,11 @@ async fn target_output(
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if !updates.retry().await {
+            return None;
+        }
     }
+    None
 }
 
 pub struct InputServer {
@@ -1421,44 +1477,44 @@ impl InputServer {
         // held at the moment of the switch — a finger or pen tip that was down
         // would otherwise stay down on a screen that is no longer listening.
         {
-            let mut mode_rx = self.mode_tx.subscribe();
-            let mut card_rx = self.card_rx.clone();
+            let mut updates = MappingUpdates {
+                mode: self.mode_tx.subscribe(),
+                card: self.card_rx.clone(),
+            };
             let devices = uinput.clone();
             let ident_map = ident.clone();
-            let initial = *mode_rx.borrow_and_update();
-            let card0 = *card_rx.borrow_and_update();
             let mut output_changes = crate::x11::output_changes();
-            // The first mapping waits for the virtual display to be enabled
-            // like every later one, so it runs in the background rather than
-            // holding up the accept loop below.
             tasks.spawn(async move {
-                map_and_note_area(initial, &ident_map, card0, &devices).await;
+                let mut first = true;
                 loop {
-                    tokio::select! {
-                        r = mode_rx.changed() => { if r.is_err() { break; } }
-                        r = card_rx.changed() => { if r.is_err() { break; } }
-                        r = async {
-                            match output_changes.as_mut() {
-                                Some(rx) => rx.changed().await,
-                                None => std::future::pending().await,
-                            }
-                        } => { if r.is_err() { output_changes = None; continue; } }
+                    let pen_only = *updates.mode.borrow_and_update();
+                    let card = *updates.card.borrow_and_update();
+                    if !first {
+                        if let Ok(mut guard) = devices.lock() {
+                            guard.release_all();
+                        }
+                        info!(
+                            "Mode is now {} — remapping input devices{}",
+                            if pen_only { "pen-only" } else { "second screen" },
+                            card.map(|c| format!(" (card{})", c)).unwrap_or_default()
+                        );
                     }
-                    let pen_only = *mode_rx.borrow();
-                    let card = *card_rx.borrow();
-                    if let Ok(mut guard) = devices.lock() {
-                        guard.release_all();
+                    first = false;
+                    map_and_note_area(pen_only, &ident_map, card, &devices, &updates).await;
+
+                    loop {
+                        tokio::select! {
+                            r = updates.mode.changed() => { if r.is_err() { return; } }
+                            r = updates.card.changed() => { if r.is_err() { return; } }
+                            r = async {
+                                match output_changes.as_mut() {
+                                    Some(rx) => rx.changed().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => { if r.is_err() { output_changes = None; continue; } }
+                        }
+                        break;
                     }
-                    // Leaving display mode tears the virtual output down and
-                    // entering it brings the output back. map_devices_to_output
-                    // waits for the output it needs to actually be enabled, so
-                    // a mode change during the wait simply restarts it.
-                    info!(
-                        "Mode is now {} — remapping input devices{}",
-                        if pen_only { "pen-only" } else { "second screen" },
-                        card.map(|c| format!(" (card{})", c)).unwrap_or_default()
-                    );
-                    map_and_note_area(pen_only, &ident_map, card, &devices).await;
                 }
             });
         }
