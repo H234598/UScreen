@@ -971,8 +971,8 @@ async fn adb_monitor(
     // Further tablets, by serial.
     let mut extras: std::collections::HashMap<String, ExtraSession> = std::collections::HashMap::new();
 
-    if tokio::process::Command::new("adb").arg("version").output().await.is_err() {
-        error!("adb is not installed — the tablet can never be found. Install android-tools (or adb) and restart.");
+    if adb_query_output(tokio::process::Command::new("adb").arg("version")).await.is_none() {
+        warn!("Could not query the adb version. Check that adb is installed and responding.");
     }
 
     // Hardware serial of each network device, asked once per address.
@@ -1065,7 +1065,7 @@ async fn adb_monitor(
                 );
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
-                apply_tablet_profile(serial, &settings_tx).await;
+                apply_tablet_profile(serial, &settings_tx);
                 if !is_fake_serial(serial) {
                     on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
                 }
@@ -1090,7 +1090,7 @@ async fn adb_monitor(
                 }
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
-                apply_tablet_profile(serial, &settings_tx).await;
+                apply_tablet_profile(serial, &settings_tx);
                 on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
                 let _ = tablet_tx.send(true);
                 current = found.clone();
@@ -1121,7 +1121,7 @@ async fn adb_monitor(
                 let Some(sess) = spawn_extra_session(&extra, instance) else {
                     continue;
                 };
-                apply_tablet_profile(&serial, &sess.settings_tx).await;
+                apply_tablet_profile(&serial, &sess.settings_tx);
                 // Remember what this one reports, under its own serial. The
                 // main saver only watches the first tablet's settings.
                 {
@@ -1392,28 +1392,30 @@ async fn tablet_ip(serial: &str) -> Option<String> {
 /// the app reports the real panel a second later, and the whole pipeline is
 /// torn down and rebuilt — twice, since the physical size arrives with it.
 /// On a slow machine that was half a minute of black screen at every start.
-async fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture::EncoderSettings>) {
+fn apply_tablet_profile(serial: &str, settings_tx: &watch::Sender<capture::EncoderSettings>) {
     let cfg = config::FileConfig::load();
     let Some(p) = cfg.tablets.get(serial).cloned() else {
-        // First time this tablet is seen: note it, so the file shows what is
-        // known even before it has reported anything.
+        // The model name is metadata. Port forwarding can proceed while
+        // the device answers this first-time query.
         if !is_fake_serial(serial) {
-            let label = tokio::process::Command::new("adb")
-                .args(["-s", serial, "shell", "getprop", "ro.product.model"])
-                .output()
-                .await
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
             let serial = serial.to_string();
-            if let Err(error) = config::FileConfig::update_async(move |cfg| {
-                let profile = cfg.tablets.entry(serial).or_default();
-                if profile.label.is_empty() {
-                    profile.label = label;
+            tokio::spawn(async move {
+                let Some((0, model)) = adb_shell_query(&serial, &["getprop", "ro.product.model"]).await else {
+                    return;
+                };
+                let label = model.trim().to_owned();
+                if label.is_empty() {
+                    return;
                 }
-            }).await {
-                warn!("Failed to persist tablet label: {error:#}");
-            }
+                if let Err(error) = config::FileConfig::update_async(move |cfg| {
+                    let profile = cfg.tablets.entry(serial).or_default();
+                    if profile.label.is_empty() {
+                        profile.label = label;
+                    }
+                }).await {
+                    warn!("Failed to persist tablet label: {error:#}");
+                }
+            });
         }
         return;
     };
@@ -1457,7 +1459,7 @@ fn valid_android_package(package: &str) -> bool {
 }
 
 async fn app_running(serial: &str, package: &str) -> Option<bool> {
-    let (code, text) = app_query(serial, &["pidof", package]).await?;
+    let (code, text) = adb_shell_query(serial, &["pidof", package]).await?;
     match code {
         0 => Some(text.split_whitespace().any(|pid| pid.parse::<u32>().is_ok())),
         1 if text.trim().is_empty() => Some(false),
@@ -1471,7 +1473,7 @@ async fn app_available(serial: &str, package: &str, auto_launch: bool) -> Option
     if !auto_launch {
         return app_visible(serial, package).await;
     }
-    let (code, text) = app_query(serial, &["pm", "path", package]).await?;
+    let (code, text) = adb_shell_query(serial, &["pm", "path", package]).await?;
     match code {
         0 => Some(text.lines().any(|line| line.starts_with("package:"))),
         1 if text.trim().is_empty() => Some(false),
@@ -1480,7 +1482,7 @@ async fn app_available(serial: &str, package: &str, auto_launch: bool) -> Option
 }
 
 async fn app_visible(serial: &str, package: &str) -> Option<bool> {
-    let (code, text) = app_query(serial, &["dumpsys", "activity", "-p", package, "activities"]).await?;
+    let (code, text) = adb_shell_query(serial, &["dumpsys", "activity", "-p", package, "activities"]).await?;
     if code != 0 {
         return None;
     }
@@ -1517,11 +1519,14 @@ fn parse_app_visibility(text: &str, package: &str) -> Option<bool> {
     if observed || !has_activity { Some(false) } else { None }
 }
 
-async fn app_query(serial: &str, args: &[&str]) -> Option<(i32, String)> {
-    let mut command = tokio::process::Command::new("adb");
-    command.args(["-s", serial, "shell"]).args(args).kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
-        .await.ok()?.ok()?;
+async fn adb_query_output(command: &mut tokio::process::Command) -> Option<std::process::Output> {
+    command.kill_on_drop(true);
+    tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await.ok()?.ok()
+}
+
+async fn adb_shell_query(serial: &str, args: &[&str]) -> Option<(i32, String)> {
+    let out = adb_query_output(tokio::process::Command::new("adb")
+        .args(["-s", serial, "shell"]).args(args)).await?;
     if !out.stderr.is_empty() {
         return None;
     }
@@ -1710,20 +1715,15 @@ async fn select_devices(
     hardware_ids: &mut std::collections::HashMap<String, String>,
 ) -> Vec<String> {
     let devices = filter_by_transport(devices, transport);
-    for d in &devices {
-        if is_network_serial(d) && !is_fake_serial(d) && !hardware_ids.contains_key(d) {
-            let out = tokio::process::Command::new("adb")
-                .args(["-s", d, "shell", "getprop", "ro.serialno"])
-                .output()
-                .await;
-            if let Ok(o) = out {
-                let id = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if !id.is_empty() {
-                    hardware_ids.insert(d.clone(), id);
-                }
-            }
-        }
-    }
+    let probes = devices.iter()
+        .filter(|d| is_network_serial(d) && !is_fake_serial(d) && !hardware_ids.contains_key(*d))
+        .map(|serial| async move {
+            let (code, output) = adb_shell_query(serial, &["getprop", "ro.serialno"]).await?;
+            let id = output.trim();
+            (code == 0 && !id.is_empty()).then(|| (serial.clone(), id.to_owned()))
+        });
+    let probed_ids = futures_util::future::join_all(probes).await;
+    hardware_ids.extend(probed_ids.into_iter().flatten());
     hardware_ids.retain(|k, _| devices.contains(k));
     dedupe_by_hardware(devices, hardware_ids)
 }
@@ -1758,7 +1758,7 @@ fn dedupe_by_hardware(
 
 /// Every device in state "device", USB entries first.
 async fn adb_devices() -> Option<Vec<String>> {
-    let out = tokio::process::Command::new("adb").arg("devices").output().await.ok()?;
+    let out = adb_query_output(tokio::process::Command::new("adb").arg("devices")).await?;
     if !out.status.success() {
         return None;
     }
@@ -1833,10 +1833,8 @@ fn reverse_maps(list: &str, device: u16, host: u16) -> bool {
 }
 
 async fn adb_reverse_list(serial: &str) -> Option<String> {
-    let mut command = tokio::process::Command::new("adb");
-    command.args(["-s", serial, "reverse", "--list"]).kill_on_drop(true);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
-        .await.ok()?.ok()?;
+    let out = adb_query_output(tokio::process::Command::new("adb")
+        .args(["-s", serial, "reverse", "--list"])).await?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
