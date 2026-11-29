@@ -613,9 +613,7 @@ class TouchCapture {
     }
 
     /**
-     * Tell the host that frame [seq] is on screen. The host started the clock
-     * when it emitted that frame, so the round trip it computes is the real
-     * end-to-end latency without either side needing a shared time base.
+     * Acknowledge frame [seq] after the decoder's render callback.
      */
     fun sendRendered(seq: Int, decodeUs: Int) {
         if (!isConnected) return
@@ -625,8 +623,7 @@ class TouchCapture {
             // signed, so it wraps negative after ~2^31 frames (~1 year at
             // 60 fps, but free to get right).
             put("seq", seq.toLong() and 0xFFFFFFFFL)
-            // How much of the round trip was spent here (arrival → on screen).
-            // The host subtracts it to see what the wire actually costs.
+            // Keep the wire field name for the arrival → callback duration.
             if (decodeUs >= 0) put("decode_us", decodeUs)
         }
         webSocket?.send(msg.toString())

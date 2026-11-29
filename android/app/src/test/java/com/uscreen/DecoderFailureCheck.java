@@ -65,7 +65,8 @@ public final class DecoderFailureCheck {
             if (stopping) r.stop();
             int before = socket.closes;
             // Dequeuing from a codec which was never started raises a real error.
-            method("startOutputThread", MediaCodec.class).invoke(r, old);
+            method("startOutputThread", MediaCodec.class, FrameTimings.class)
+                    .invoke(r, old, new FrameTimings());
             Thread thread = (Thread) field("outputThread").get(r);
             thread.join(3000);
             check(!thread.isAlive(), "render thread did not terminate");
@@ -126,7 +127,8 @@ public final class DecoderFailureCheck {
             }
             try (CountingSocket destroyed = bind(r, next)) {
                 r.onSurfaceDestroyed();
-                check(!(Boolean)method("renderOutput", MediaCodec.class, int.class).invoke(r, next, 0),
+                check(!(Boolean)method("renderOutput", MediaCodec.class, int.class, int.class, FrameTimings.class)
+                                .invoke(r, next, 0, 1, new FrameTimings()),
                         "late output touched the destroyed Surface");
                 fail.invoke(r, next, "surface teardown", new IllegalStateException());
                 check(destroyed.closes == 1 && field("decoderTier").getInt(r) == 1, "destroyed surface");

@@ -1,0 +1,109 @@
+package com.uscreen
+
+/** Timing history for one decoder. The receiver, output thread and callback share it. */
+internal class FrameTimings {
+    private val sequences = IntArray(64)
+    private val arrivals = LongArray(sequences.size)
+    private val releases = LongArray(sequences.size)
+    private val released = BooleanArray(sequences.size)
+    private var next = 0
+    private var count = 0
+
+    data class Sample(
+        val acknowledgementUs: Int,
+        val decodeUs: Long? = null,
+        val releaseToCallbackUs: Long? = null,
+        val releaseToSurfaceUs: Long? = null,
+        val callbackDeliveryUs: Long? = null,
+    )
+
+    @Synchronized
+    fun arrived(seq: Int, nowNanos: Long) {
+        sequences[next] = seq
+        arrivals[next] = nowNanos
+        released[next] = false
+        next = (next + 1) % sequences.size
+        count = minOf(count + 1, sequences.size)
+    }
+
+    private fun find(seq: Int): Int {
+        for (offset in 1..count) {
+            val i = (next - offset + sequences.size) % sequences.size
+            if (sequences[i] == seq) return i
+        }
+        return -1
+    }
+
+    @Synchronized
+    fun releasing(seq: Int, nowNanos: Long) {
+        val i = find(seq)
+        if (i >= 0) {
+            releases[i] = nowNanos
+            released[i] = true
+        }
+    }
+
+    @Synchronized
+    fun observed(seq: Int, ptsUs: Long, renderNanos: Long, callbackNanos: Long): Sample? {
+        val i = find(seq)
+        if (i < 0) return null
+        val arrival = arrivals[i]
+        if (callbackNanos < arrival) return null
+        val ackUs = ((callbackNanos - arrival) / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val release = releases[i]
+        if (!released[i] || release !in arrival..callbackNanos) {
+            return Sample(ackUs)
+        }
+        val decodeUs = (release - arrival) / 1000L
+        val afterReleaseUs = (callbackNanos - release) / 1000L
+        // Some codecs echo our synthetic media timestamp instead of monotonic time.
+        if (renderNanos !in release..callbackNanos || renderNanos == ptsUs || renderNanos == ptsUs * 1000L) {
+            return Sample(ackUs, decodeUs, afterReleaseUs)
+        }
+        return Sample(ackUs, decodeUs, afterReleaseUs,
+            (renderNanos - release) / 1000L, (callbackNanos - renderNanos) / 1000L)
+    }
+
+    // The following aggregate is only used by this decoder's callback thread.
+    private var decodeSumUs = 0L
+    private var afterReleaseSumUs = 0L
+    private var surfaceSumUs = 0L
+    private var callbackSumUs = 0L
+    private var outputCount = 0
+    private var renderCount = 0
+    private var lastReportNanos: Long? = null
+
+    fun report(sample: Sample, nowNanos: Long): String? {
+        val decode = sample.decodeUs ?: return null
+        val afterRelease = sample.releaseToCallbackUs ?: return null
+        decodeSumUs += decode
+        afterReleaseSumUs += afterRelease
+        outputCount++
+        val surface = sample.releaseToSurfaceUs
+        val callback = sample.callbackDeliveryUs
+        if (surface != null && callback != null) {
+            surfaceSumUs += surface
+            callbackSumUs += callback
+            renderCount++
+        }
+        val last = lastReportNanos
+        if (last != null && nowNanos - last < 5_000_000_000L) return null
+        lastReportNanos = nowNanos
+
+        val output = "on-device split: arrival→release ${decodeSumUs / outputCount / 1000.0}ms " +
+            "release→callback ${afterReleaseSumUs / outputCount / 1000.0}ms ($outputCount frames)"
+        val render = if (renderCount > 0) {
+            " release→surface ${surfaceSumUs / renderCount / 1000.0}ms " +
+                "callback delivery ${callbackSumUs / renderCount / 1000.0}ms ($renderCount timed frames)"
+        } else {
+            " (no valid surface timestamp)"
+        }
+        decodeSumUs = 0
+        afterReleaseSumUs = 0
+        surfaceSumUs = 0
+        callbackSumUs = 0
+        outputCount = 0
+        renderCount = 0
+        return output + render
+    }
+}

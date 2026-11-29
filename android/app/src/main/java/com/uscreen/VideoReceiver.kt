@@ -68,8 +68,6 @@ class VideoReceiver {
         /** Presentation timestamp step per frame, see ptsFor(). */
         const val PTS_STEP_US = 10_000L
 
-        /** Frames of arrival history kept for the decode-time split. */
-        const val ARRIVAL_RING = 64
     }
 
     private var socket: Socket? = null
@@ -143,81 +141,6 @@ class VideoReceiver {
     private fun softwareDecoderName(): String =
         if (mimeType == MIME_TYPE_HEVC) "c2.android.hevc.decoder" else "c2.android.avc.decoder"
 
-    /**
-     * seq → nanoTime the frame finished arriving, so the render callback can
-     * report how much of the end-to-end latency was spent on this device
-     * rather than on the wire. Bounded and cheap: a plain ring, since frames
-     * are rendered in the order they arrive.
-     */
-    private val arrivalSeq = IntArray(ARRIVAL_RING)
-    private val arrivalNanos = LongArray(ARRIVAL_RING)
-    @Volatile private var arrivalWrite = 0
-
-    /**
-     * Splits the on-device time into "decoder produced the frame" and "the
-     * compositor put it on screen". Without this the two are indistinguishable,
-     * and they call for completely different fixes — decoder settings versus
-     * refresh rate and composition path.
-     */
-    private val releaseNanos = LongArray(ARRIVAL_RING)
-    private var decodeSumUs = 0L
-    private var presentSumUs = 0L
-    private var splitCount = 0
-    private var lastSplitLogNanos = 0L
-
-    private fun noteReleased(seq: Int) {
-        for (n in 0 until ARRIVAL_RING) {
-            val i = (arrivalWrite - 1 - n + ARRIVAL_RING * 2) % ARRIVAL_RING
-            if (arrivalSeq[i] == seq) {
-                releaseNanos[i] = System.nanoTime()
-                return
-            }
-        }
-    }
-
-    private fun noteArrival(seq: Int) {
-        val i = arrivalWrite % ARRIVAL_RING
-        arrivalSeq[i] = seq
-        arrivalNanos[i] = System.nanoTime()
-        // Wrapped at a multiple of the ring so the lookups' modulo arithmetic
-        // stays valid; unbounded, it would go negative after 2^31 frames and
-        // index the arrays out of range.
-        arrivalWrite = (arrivalWrite + 1) % (ARRIVAL_RING * 1024)
-    }
-
-    /** Microseconds between the frame arriving and it being on screen, or -1. */
-    private fun decodeMicrosFor(seq: Int): Int {
-        for (n in 0 until ARRIVAL_RING) {
-            val i = (arrivalWrite - 1 - n + ARRIVAL_RING * 2) % ARRIVAL_RING
-            if (arrivalSeq[i] == seq && arrivalNanos[i] != 0L) {
-                val now = System.nanoTime()
-                val total = ((now - arrivalNanos[i]) / 1000L)
-                    .coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-
-                // Attribute the time: decode = arrival → buffer released,
-                // present = released → actually on screen (composition+vsync).
-                val rel = releaseNanos[i]
-                if (rel > arrivalNanos[i]) {
-                    decodeSumUs += (rel - arrivalNanos[i]) / 1000L
-                    presentSumUs += (now - rel) / 1000L
-                    splitCount++
-                    if (now - lastSplitLogNanos > 5_000_000_000L && splitCount > 0) {
-                        Log.i(
-                            TAG,
-                            "on-device split: decode ${decodeSumUs / splitCount / 1000.0}ms " +
-                                "present ${presentSumUs / splitCount / 1000.0}ms " +
-                                "($splitCount frames)"
-                        )
-                        lastSplitLogNanos = now
-                        decodeSumUs = 0; presentSumUs = 0; splitCount = 0
-                    }
-                }
-                return total
-            }
-        }
-        return -1
-    }
-
     /** Initial decoder format hint; the decoder adapts to the SPS anyway. */
     @Volatile var formatWidth = 1920
     @Volatile var formatHeight = 1080
@@ -264,7 +187,7 @@ class VideoReceiver {
         socket?.close()
     }
 
-    private fun setupCodec(surface: Surface): Boolean {
+    private fun setupCodec(surface: Surface, timings: FrameTimings): Boolean {
         var created: MediaCodec? = null
         try {
             val format = MediaFormat.createVideoFormat(mimeType, formatWidth, formatHeight)
@@ -322,14 +245,14 @@ class VideoReceiver {
             codec.configure(format, surface, null, 0)
             codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
 
-            // Fires when a frame has actually reached the output surface —
-            // the true "it is on screen" moment, rather than the earlier
-            // moment we handed the buffer back. The host's sequence number
-            // rides along as the presentation timestamp.
+            // Android can deliver this notification after the surface render.
+            // The host's sequence number rides along as the media timestamp.
             val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
             frameCallbackThread = cbThread
             var firstPresentation = true
             codec.setOnFrameRenderedListener({ _, presentationTimeUs, renderNanos ->
+                val callbackNanos = System.nanoTime()
+                val seq = seqFromPts(presentationTimeUs)
                 synchronized(this) {
                     if (!codecAlive || mediaCodec !== codec) return@setOnFrameRenderedListener
                     if (firstPresentation) {
@@ -338,21 +261,21 @@ class VideoReceiver {
                         lastFailureNanos = 0L
                         // Some codecs echo the synthetic PTS as renderNanos.
                         // Time the callback on the watchdog's monotonic clock.
-                        val callbackNanos = System.nanoTime()
                         val recovery = if (stall > 0) " stall_to_callback_ms=${(callbackNanos - stall) / 1_000_000}" else ""
-                        Log.i(TAG, "First presented seq=${seqFromPts(presentationTimeUs)} callback_ns=$callbackNanos codec_render_ns=$renderNanos$recovery")
+                        Log.i(TAG, "First presented seq=$seq callback_ns=$callbackNanos codec_render_ns=$renderNanos$recovery")
                     }
                 }
                 if (renderedCount.incrementAndGet() % ACK_EVERY == 0L) {
-                    val seq = seqFromPts(presentationTimeUs)
-                    onFrameRendered?.invoke(seq, decodeMicrosFor(seq))
+                    val sample = timings.observed(seq, presentationTimeUs, renderNanos, callbackNanos)
+                    if (sample != null) timings.report(sample, callbackNanos)?.let { Log.i(TAG, it) }
+                    onFrameRendered?.invoke(seq, sample?.acknowledgementUs ?: -1)
                 }
             }, Handler(cbThread.looper))
 
             codec.start()
             mediaCodec = codec
             codecAlive = true
-            startOutputThread(codec)
+            startOutputThread(codec, timings)
             Log.i(TAG, "Codec configured and started with surface")
             return true
         } catch (e: Exception) {
@@ -389,7 +312,7 @@ class VideoReceiver {
      * surface as soon as they're ready, independent of network reads. This is
      * what keeps the display latency at "one frame", not "one network stall".
      */
-    private fun startOutputThread(codec: MediaCodec) {
+    private fun startOutputThread(codec: MediaCodec, timings: FrameTimings) {
         outputThread = Thread({
             val info = MediaCodec.BufferInfo()
             var rendered = 0L
@@ -398,8 +321,7 @@ class VideoReceiver {
                     val index = codec.dequeueOutputBuffer(info, 10_000) // 10ms
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)
-                        if (!renderOutput(codec, index)) break
-                        noteReleased(seq)
+                        if (!renderOutput(codec, index, seq, timings)) break
                         frameCounter.incrementAndGet()
                         rendered++
                         if (rendered <= 2) Log.i(TAG, "Rendered output frame #$rendered")
@@ -418,9 +340,10 @@ class VideoReceiver {
     }
 
     @Synchronized
-    private fun renderOutput(codec: MediaCodec, index: Int): Boolean {
+    private fun renderOutput(codec: MediaCodec, index: Int, seq: Int, timings: FrameTimings): Boolean {
         // surfaceDestroyed() must have exclusive access before it returns.
         if (!codecAlive || mediaCodec !== codec || pendingSurface.value == null) return false
+        timings.releasing(seq, System.nanoTime())
         codec.releaseOutputBuffer(index, true)
         softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
@@ -478,11 +401,12 @@ class VideoReceiver {
             val tierBeforeSetup = decoderTier
             val retryWithoutDelay: Boolean
             try {
+                val timings = FrameTimings()
                 val codec = synchronized(this) {
                     if (!isRunning || !owner.isActive) return
                     val surface = pendingSurface.value
                     socket = connection
-                    if (surface != null && surface.isValid && setupCodec(surface)) mediaCodec else null
+                    if (surface != null && surface.isValid && setupCodec(surface, timings)) mediaCodec else null
                 }
                 if (codec == null) {
                     // A rejected configuration can advance the decoder tier.
@@ -535,6 +459,7 @@ class VideoReceiver {
                         packetBuf = ByteArray(frameSize + frameSize / 2)
                     }
                     readExact(connection, inputStream, packetBuf, frameSize, deadline)
+                    val arrivalNanos = System.nanoTime()
                     byteCounter.addAndGet(frameSize.toLong())
 
                     val packetType = packetBuf[0].toInt() and 0xFF
@@ -569,7 +494,7 @@ class VideoReceiver {
                                 val waitMs = (System.nanoTime() - connectedNanos) / 1_000_000
                                 Log.i(TAG, "First stream frame seq=$seq wait_ms=$waitMs bytes=${frameSize - FRAME_HEADER_SIZE}")
                             }
-                            noteArrival(seq)
+                            timings.arrived(seq, arrivalNanos)
                             val queued = feedDecoder(
                                 codec, packetBuf, FRAME_HEADER_SIZE,
                                 frameSize - FRAME_HEADER_SIZE, false,
