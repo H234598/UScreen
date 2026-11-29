@@ -2,10 +2,11 @@ use crate::capture::VideoPacket;
 use anyhow::Result;
 use bytes::{Buf, Bytes};
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, Notify};
@@ -37,7 +38,10 @@ impl Default for StreamConfig {
 }
 
 /// How long a client gets to present the token before the socket is closed.
-const AUTH_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(3);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Allow slow readers to finish a frame while the socket can still accept bytes.
+const VIDEO_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Authentication, restart decisions and first-IDR publication are serialized
 /// per display. A session registered during startup can use the initial IDR.
@@ -308,14 +312,28 @@ impl StreamServer {
         Self::set_send_buffer(&socket, SEND_BUFFER_BYTES);
         // A FIN only closes the peer's write half. A pending socket error
         // does retire it, including resets between two idle keepalive frames.
-        let (reader, mut writer) = socket.split();
-        let socket = reader.as_ref();
-        tokio::select! {
-            error = socket.async_io(Interest::ERROR, || {
-                socket.take_error()?.ok_or_else(|| std::io::ErrorKind::WouldBlock.into())
-            }) => Err(error?.into()),
-            result = Self::send_video(&mut writer, rx, &session) => result,
+        let result = {
+            let (reader, mut writer) = socket.split();
+            let socket = reader.as_ref();
+            tokio::select! {
+                error = socket.async_io(Interest::ERROR, || {
+                    socket.take_error()?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
+                }) => Err(error?.into()),
+                result = Self::send_video(&mut writer, rx, &session) => result,
+            }
+        };
+        if result.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        }) {
+            // A partial frame cannot be followed by a new packet. Discard
+            // the queued tail instead of attempting an orderly TCP finish.
+            if let Err(error) = socket.set_zero_linger() {
+                warn!("Could not reset the stalled video socket: {error}");
+            }
         }
+        result
     }
 
     async fn send_video(
@@ -491,7 +509,16 @@ impl StreamServer {
         let mut wire = Buf::chain(config_prefix, config.unwrap_or_default())
             .chain(frame_header.as_slice())
             .chain(payload);
-        socket.write_all_buf(&mut wire).await?;
+        while wire.has_remaining() {
+            let written = tokio::time::timeout(VIDEO_WRITE_STALL_TIMEOUT, socket.write_buf(&mut wire))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "video socket made no write progress")
+                })??;
+            if written == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+            }
+        }
         Ok(())
     }
 
@@ -640,6 +667,91 @@ mod tests {
             std::io::ErrorKind::ConnectionReset
         );
         assert!(sessions.state.lock().unwrap().peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn socket_that_stops_reading_is_released_after_a_partial_frame() {
+        use tokio::time::{timeout, Duration};
+
+        let sessions = Arc::new(VideoSessions::default());
+        let (tx, rx) = broadcast::channel(8);
+        let (mut client, server) = socket_pair().await;
+        let idr = Arc::new(AtomicBool::new(false));
+        let token = "a".repeat(64);
+        client.write_all(token.as_bytes()).await.unwrap();
+        let mut task = tokio::spawn(StreamServer::handle_client(
+            server,
+            rx,
+            sessions.clone(),
+            Some(token),
+            idr.clone(),
+        ));
+        timeout(Duration::from_secs(2), async {
+            while !idr.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut packet = first_packet(0);
+        packet.data = Bytes::from(vec![1; 4 * 1024 * 1024]);
+        let frame_size = packet.data.len() as u32 + 5;
+        assert!(tx.send(packet).is_ok());
+
+        timeout(Duration::from_secs(2), async {
+            let mut config = [0; 11];
+            client.read_exact(&mut config).await.unwrap();
+            assert_eq!(&config, b"\0\0\0\x07\0config");
+            assert_eq!(client.read_u32().await.unwrap(), frame_size);
+        })
+        .await
+        .unwrap();
+        assert_eq!(sessions.state.lock().unwrap().peers.len(), 1);
+
+        let outcome = timeout(Duration::from_secs(5), &mut task).await;
+        if outcome.is_err() {
+            task.abort();
+        }
+        let error = outcome
+            .expect("an unwritable video socket held its session open")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(sessions.state.lock().unwrap().peers.is_empty());
+        let mut partial = Vec::new();
+        let error = timeout(Duration::from_secs(2), client.read_to_end(&mut partial))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(partial.len() < frame_size as usize);
+    }
+
+    #[tokio::test]
+    async fn slow_frame_survives_as_long_as_writes_make_progress() {
+        use tokio::time::{sleep, timeout, Duration};
+
+        let (mut reader, mut writer) = tokio::io::duplex(8);
+        let drain = async {
+            let mut frame = [0; 23];
+            sleep(Duration::from_secs(2)).await;
+            reader.read_exact(&mut frame[..8]).await.unwrap();
+            sleep(Duration::from_secs(2)).await;
+            reader.read_exact(&mut frame[8..]).await.unwrap();
+            assert_eq!(&frame, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x0aidr");
+        };
+        let (result, ()) = timeout(Duration::from_secs(7), async {
+            tokio::join!(
+                StreamServer::write_frame(&mut writer, 10, b"idr", Some(b"config")),
+                drain
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
     }
 
     #[tokio::test]
