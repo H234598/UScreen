@@ -1388,6 +1388,21 @@ impl CaptureManager {
 
             // Start encoder if not running
             if self.encoder_child.is_none() {
+                #[cfg(not(feature = "inproc-encoder"))]
+                if matches!(self.config.encoder.as_str(), "h264_vaapi" | "vaapih264enc") {
+                    // FFmpeg cannot be asked for an IDR on demand. Start it
+                    // once an admitted reader can receive its initial IDR.
+                    let mut pending_settings = settings_rx.clone();
+                    tokio::select! {
+                        _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
+                        Ok(_) = display_rx.wait_for(|active| !*active) => continue 'pipeline,
+                        Ok(()) = pending_settings.changed() => {
+                            recovering_encoder = true;
+                            continue 'pipeline;
+                        }
+                        _ = self.video_sessions.wait_for_viewer() => {}
+                    }
+                }
                 // The app can report its settings while the helper starts.
                 // Apply them before spawning an encoder or replacing a mode.
                 if settings_rx.has_changed().unwrap_or(false) {

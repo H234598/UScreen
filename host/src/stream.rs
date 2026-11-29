@@ -53,6 +53,8 @@ const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
 pub struct VideoSessions {
     state: Mutex<VideoSessionState>,
     restart: Notify,
+    #[cfg(not(feature = "inproc-encoder"))]
+    viewer_joined: Notify,
 }
 
 #[derive(Default)]
@@ -112,6 +114,8 @@ impl VideoSessions {
         state.next_peer += 1;
         let restart_generation = (authenticated && state.vaapi_ready).then_some(state.generation);
         state.peers.insert(id, restart_generation);
+        #[cfg(not(feature = "inproc-encoder"))]
+        self.viewer_joined.notify_one();
         self.request_if_sole(&mut state);
         (
             VideoSession {
@@ -138,6 +142,13 @@ impl VideoSessions {
 
     pub async fn restart_requested(&self) {
         self.restart.notified().await;
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub(crate) async fn wait_for_viewer(&self) {
+        while self.state.lock().unwrap().peers.is_empty() {
+            self.viewer_joined.notified().await;
+        }
     }
 
     /// Recheck occupancy immediately before rotating the FIFO. Once rotation
