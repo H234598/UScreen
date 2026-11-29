@@ -9,6 +9,9 @@ import android.view.Surface
 import android.view.SurfaceView
 import kotlinx.coroutines.*
 import java.io.InputStream
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,8 +26,24 @@ class VideoReceiver {
         const val MIME_TYPE_HEVC = "video/hevc"
         const val TAG = "UScreenVideo"
         const val MAX_FRAME_SIZE = 8 * 1024 * 1024
+        private const val STREAM_TIMEOUT_MS = 10_000
         const val PACKET_TYPE_CONFIG = 0
         const val PACKET_TYPE_FRAME = 1
+        private const val AVC_PARAMETERS = (1 shl 7) or (1 shl 8)
+        private const val AVC_IDR = 1 shl 5
+
+        /** Leading SPS/PPS and first VCL in an Annex B access unit. */
+        private fun avcStartNals(data: ByteArray, start: Int, end: Int): Int {
+            var found = 0
+            for (i in start until end - 3) {
+                if (data[i] != 0.toByte() || data[i + 1] != 0.toByte() || data[i + 2] != 1.toByte()) continue
+                when (val type = data[i + 3].toInt() and 31) {
+                    7, 8 -> found = found or (1 shl type)
+                    in 1..5 -> return found or (1 shl type)
+                }
+            }
+            return found
+        }
 
         /** type byte + 4-byte big-endian sequence number */
         const val FRAME_HEADER_SIZE = 5
@@ -47,10 +66,10 @@ class VideoReceiver {
     }
 
     private var socket: Socket? = null
-    private var inputStream: InputStream? = null
-    private var mediaCodec: MediaCodec? = null
+    private val receiverOwner = Mutex()
+    @Volatile private var mediaCodec: MediaCodec? = null
     private var outputThread: Thread? = null
-    private val failedCodec = AtomicReference<MediaCodec?>(null)
+    @Volatile private var lastFailureNanos = 0L
     @Volatile private var isRunning = false
     @Volatile private var codecAlive = false
 
@@ -84,9 +103,9 @@ class VideoReceiver {
      * (issue #10). Frames queued since the last output, and when that was.
      */
     private val queuedSinceOutput = AtomicInteger(0)
-    @Volatile private var lastOutputNanos = 0L
     /** When the first frame since the decoder last showed one was queued. */
     @Volatile private var firstQueuedNanos = 0L
+    @Volatile private var softwareAvc = false
     private var outputStalls = 0
     private var outputsSinceStall = 0
     /**
@@ -216,6 +235,7 @@ class VideoReceiver {
     private var job: Job? = null
     private var scope: CoroutineScope? = null
 
+    @Synchronized
     fun setSurface(surfaceView: SurfaceView) {
         val surface = surfaceView.holder.surface
         if (surface == null || !surface.isValid) {
@@ -225,23 +245,14 @@ class VideoReceiver {
         pendingSurface.set(surface)
         surfaceReady.set(true)
         Log.i(TAG, "Surface stored, ready for codec setup")
-
-        synchronized(this) {
-            if (mediaCodec == null && surfaceReady.get()) {
-                setupCodec(surface)
-            }
-        }
     }
 
-    /**
-     * The surface backing the decoder is going away. Release the codec here
-     * rather than letting it keep rendering into a destroyed surface, which
-     * throws from the render thread on the way to the background.
-     */
+    @Synchronized
     fun onSurfaceDestroyed() {
         surfaceReady.set(false)
         pendingSurface.set(null)
-        releaseCodec()
+        codecAlive = false
+        socket?.close()
     }
 
     private fun setupCodec(surface: Surface): Boolean {
@@ -282,7 +293,7 @@ class VideoReceiver {
                 Log.w(TAG, "Configuring decoder without low-latency hints")
             }
             queuedSinceOutput.set(0)
-            lastOutputNanos = System.nanoTime()
+            firstQueuedNanos = 0L
 
             val codec = try {
                 if (decoderTier >= 2) MediaCodec.createByCodecName(softwareDecoderName())
@@ -292,6 +303,7 @@ class VideoReceiver {
                 MediaCodec.createDecoderByType(mimeType)
             }
             created = codec
+            softwareAvc = codec.name == "c2.android.avc.decoder"
             Log.i(TAG, "Decoder ${codec.name} for $mimeType, tier $decoderTier")
             codec.configure(format, surface, null, 0)
             codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
@@ -302,7 +314,21 @@ class VideoReceiver {
             // rides along as the presentation timestamp.
             val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
             frameCallbackThread = cbThread
-            codec.setOnFrameRenderedListener({ _, presentationTimeUs, _ ->
+            var firstPresentation = true
+            codec.setOnFrameRenderedListener({ _, presentationTimeUs, renderNanos ->
+                synchronized(this) {
+                    if (!codecAlive || mediaCodec !== codec) return@setOnFrameRenderedListener
+                    if (firstPresentation) {
+                        firstPresentation = false
+                        val stall = lastFailureNanos
+                        lastFailureNanos = 0L
+                        // Some codecs echo the synthetic PTS as renderNanos.
+                        // Time the callback on the watchdog's monotonic clock.
+                        val callbackNanos = System.nanoTime()
+                        val recovery = if (stall > 0) " stall_to_callback_ms=${(callbackNanos - stall) / 1_000_000}" else ""
+                        Log.i(TAG, "First presented seq=${seqFromPts(presentationTimeUs)} callback_ns=$callbackNanos codec_render_ns=$renderNanos$recovery")
+                    }
+                }
                 if (renderedCount.incrementAndGet() % ACK_EVERY == 0L) {
                     val seq = seqFromPts(presentationTimeUs)
                     onFrameRendered?.invoke(seq, decodeMicrosFor(seq))
@@ -353,18 +379,12 @@ class VideoReceiver {
         outputThread = Thread({
             val info = MediaCodec.BufferInfo()
             var rendered = 0L
-            while (codecAlive) {
+            while (codecAlive && mediaCodec === codec) {
                 try {
                     val index = codec.dequeueOutputBuffer(info, 10_000) // 10ms
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)
-                        codec.releaseOutputBuffer(index, true)
-                        lastOutputNanos = System.nanoTime()
-                        queuedSinceOutput.set(0)
-                        // One frame out is not recovery: a decoder that only
-                        // ever produces keyframes shows exactly one frame per
-                        // restart. Thirty in a row is.
-                        if (++outputsSinceStall >= 30) outputStalls = 0
+                        if (!renderOutput(codec, index)) break
                         noteReleased(seq)
                         frameCounter.incrementAndGet()
                         rendered++
@@ -373,7 +393,7 @@ class VideoReceiver {
                         Log.i(TAG, "Decoder output format: ${codec.outputFormat}")
                     }
                 } catch (e: Exception) {
-                    failCodec(codec, e)
+                    failCodec(codec, "codec error", e)
                     break
                 }
             }
@@ -383,17 +403,29 @@ class VideoReceiver {
         }
     }
 
-    private fun failCodec(codec: MediaCodec, error: Exception) {
-        synchronized(this) {
-            // A surface teardown or an old render thread must not invalidate
-            // the replacement decoder or close its new connection.
-            if (!codecAlive || mediaCodec !== codec) return
-            Log.w(TAG, "Decoder failed; reconnecting at the next fallback tier", error)
-            failedCodec.set(codec)
-            // Wake the receive coroutine. It owns recovery so the render
-            // thread never tries to join itself in releaseCodec().
-            try { socket?.close() } catch (_: Exception) {}
+    @Synchronized
+    private fun renderOutput(codec: MediaCodec, index: Int): Boolean {
+        // surfaceDestroyed() must have exclusive access before it returns.
+        if (!codecAlive || mediaCodec !== codec || !surfaceReady.get()) return false
+        codec.releaseOutputBuffer(index, true)
+        queuedSinceOutput.set(0)
+        if (++outputsSinceStall >= 30) outputStalls = 0
+        return true
+    }
+
+    /** Record a failure once. The receive coroutine owns both resources. */
+    @Synchronized
+    private fun failCodec(codec: MediaCodec, reason: String, fatal: Exception? = null) {
+        if (!isRunning || !surfaceReady.get() || !codecAlive || mediaCodec !== codec) return
+        codecAlive = false
+        lastFailureNanos = System.nanoTime()
+        outputsSinceStall = 0
+        if (fatal != null || ++outputStalls >= 2) {
+            decoderTier = (decoderTier + 1).coerceAtMost(2)
+            outputStalls = 0
         }
+        Log.w(TAG, "Decoder failure: $reason stall_ns=$lastFailureNanos next_tier=$decoderTier", fatal)
+        socket?.close()
     }
 
     fun start() {
@@ -407,7 +439,7 @@ class VideoReceiver {
             scope = newScope
 
             newScope.launch {
-                connectAndReceive()
+                receiverOwner.withLock { connectAndReceive() }
             }
 
             newScope.launch {
@@ -421,70 +453,47 @@ class VideoReceiver {
     }
 
     private suspend fun connectAndReceive() {
-        while (isRunning) {
+        val owner = currentCoroutineContext()
+        while (owner.isActive && isRunning) {
+            while (owner.isActive && isRunning && !surfaceReady.get()) delay(200)
+            val connection = Socket()
             try {
-                // Wait for surface to be ready before connecting
-                while (isRunning && !surfaceReady.get()) {
-                    Log.d(TAG, "Waiting for surface...")
-                    delay(200)
+                val codec = synchronized(this) {
+                    if (!isRunning || !owner.isActive) return
+                    val surface = pendingSurface.get()
+                    socket = connection
+                    if (surface != null && surface.isValid && setupCodec(surface)) mediaCodec else null
                 }
-                if (!isRunning) return
-
-                // Ensure codec is set up
-                val codecReady = synchronized(this@VideoReceiver) {
-                    val failed = failedCodec.getAndSet(null)
-                    if (failed != null && mediaCodec === failed) {
-                        if (decoderTier < 2) decoderTier++
-                        outputStalls = 0
-                        outputsSinceStall = 0
-                        releaseCodec()
-                    }
-                    if (mediaCodec == null) {
-                        val surface = pendingSurface.get()
-                        if (surface != null && surface.isValid) {
-                            setupCodec(surface)
-                        } else {
-                            false
-                        }
-                    } else {
-                        true
-                    }
-                }
-                if (!codecReady) {
-                    Log.w(TAG, "Codec/surface not ready, retrying...")
+                if (codec == null) {
                     delay(500)
                     continue
                 }
 
-                Log.i(TAG, "Connecting to $HOST:$PORT...")
-                socket = Socket(HOST, PORT).apply {
-                    tcpNoDelay = true
-                    soTimeout = 10000 // 10s read timeout
-                    // Small on purpose. A 1 MB receive buffer let the host run
-                    // ahead and park whole frames here, where they are pure
-                    // delay that neither side can see or skip past. Keeping it
-                    // shallow pushes backpressure back to the host, which does
-                    // know how to drop stale frames.
-                    receiveBufferSize = 128 * 1024
-                }
-                inputStream = socket?.getInputStream()
-                token?.let { t ->
-                    socket?.getOutputStream()?.apply {
-                        write(t.toByteArray(Charsets.US_ASCII))
+                connection.tcpNoDelay = true
+                // With another viewer, VAAPI keeps running. Each idle frame
+                // takes 200 ms and an IDR can be two GOPs apart (12 s at 30).
+                val idleIdrMs = 2 * streamFps.coerceIn(1, 90) * 200
+                connection.soTimeout = STREAM_TIMEOUT_MS + if (mimeType == MIME_TYPE) idleIdrMs else 0
+                connection.receiveBufferSize = 128 * 1024
+                connection.connect(InetSocketAddress(HOST, PORT))
+                val inputStream = connection.getInputStream()
+                token?.let {
+                    connection.getOutputStream().apply {
+                        write(it.toByteArray(Charsets.US_ASCII))
                         flush()
                     }
                 }
+                val connectedNanos = System.nanoTime()
                 Log.i(TAG, "Connected to video stream")
 
                 val sizeHeader = ByteArray(4)
                 // Reused across frames to avoid 60 allocations/s of multi-MB arrays
                 var packetBuf = ByteArray(512 * 1024)
                 var firstFrame = true
+                var parameters = 0
 
-                receiveLoop@ while (isRunning) {
-                    val codec = mediaCodec ?: break
-
-                    readExact(inputStream!!, sizeHeader, 4)
+                receiveLoop@ while (owner.isActive && isRunning && codecAlive) {
+                    readExact(inputStream, sizeHeader, 4)
 
                     val frameSize = ((sizeHeader[0].toInt() and 0xFF) shl 24) or
                             ((sizeHeader[1].toInt() and 0xFF) shl 16) or
@@ -499,7 +508,7 @@ class VideoReceiver {
                     if (packetBuf.size < frameSize) {
                         packetBuf = ByteArray(frameSize + frameSize / 2)
                     }
-                    readExact(inputStream!!, packetBuf, frameSize)
+                    readExact(inputStream, packetBuf, frameSize)
                     byteCounter.addAndGet(frameSize.toLong())
 
                     val packetType = packetBuf[0].toInt() and 0xFF
@@ -507,6 +516,9 @@ class VideoReceiver {
                         PACKET_TYPE_CONFIG -> {
                             val payloadSize = frameSize - 1
                             Log.i(TAG, "Received codec config: ${payloadSize}B")
+                            if (firstFrame && mimeType == MIME_TYPE) {
+                                parameters = parameters or (avcStartNals(packetBuf, 1, frameSize) and AVC_PARAMETERS)
+                            }
                             feedDecoder(codec, packetBuf, 1, payloadSize, true, 0L)
                         }
                         PACKET_TYPE_FRAME -> {
@@ -522,6 +534,14 @@ class VideoReceiver {
                                     ((packetBuf[3].toInt() and 0xFF) shl 8) or
                                     (packetBuf[4].toInt() and 0xFF)
                             if (firstFrame) {
+                                if (mimeType == MIME_TYPE) {
+                                    val nals = avcStartNals(packetBuf, FRAME_HEADER_SIZE, frameSize)
+                                    if ((parameters or nals) and AVC_PARAMETERS != AVC_PARAMETERS || nals and AVC_IDR == 0) {
+                                        continue@receiveLoop
+                                    }
+                                }
+                                Log.i(TAG, "First stream frame seq=$seq wait_ms=${(System.nanoTime() - connectedNanos) / 1_000_000}")
+                                connection.soTimeout = STREAM_TIMEOUT_MS
                                 firstFrame = false
                                 onConnected?.invoke()
                             }
@@ -538,30 +558,21 @@ class VideoReceiver {
                         }
                     }
                 }
-            } catch (e: java.io.EOFException) {
-                if (isRunning) {
-                    Log.i(TAG, "Stream ended (server closed)")
-                    onDisconnected?.invoke()
-                    delay(1000)
-                }
-            } catch (e: java.net.SocketTimeoutException) {
-                if (isRunning) {
-                    Log.w(TAG, "Stream read timeout, reconnecting")
-                    onDisconnected?.invoke()
-                    delay(500)
-                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (isRunning) {
-                    Log.e(TAG, "Stream error: ${e.message}")
-                    onDisconnected?.invoke()
-                    delay(1000)
-                }
+                if (owner.isActive && isRunning) Log.i(TAG, "Video connection ended: ${e.message}")
             } finally {
-                try {
-                    socket?.close()
-                } catch (_: Exception) {}
-                socket = null
-                inputStream = null
+                synchronized(this) {
+                    codecAlive = false
+                    socket = null
+                }
+                connection.close()
+                releaseCodec()
+            }
+            if (owner.isActive && isRunning) {
+                onDisconnected?.invoke()
+                delay(500)
             }
         }
     }
@@ -569,8 +580,7 @@ class VideoReceiver {
     /**
      * Queue one access unit into the decoder. Never silently drops frames:
      * a dropped P-frame corrupts the picture until the next keyframe. If no
-     * input buffer frees up within ~200ms the codec is genuinely stuck and we
-     * reset it instead.
+     * input buffer remains unavailable past its deadline, reconnect at a keyframe.
      */
     private fun feedDecoder(
         codec: MediaCodec, data: ByteArray, offset: Int, size: Int,
@@ -579,6 +589,7 @@ class VideoReceiver {
         try {
             var attempts = 0
             while (true) {
+                if (!codecAlive || mediaCodec !== codec) return
                 val inputIndex = codec.dequeueInputBuffer(20_000) // 20ms
                 if (inputIndex >= 0) {
                     val inputBuffer = codec.getInputBuffer(inputIndex) ?: return
@@ -596,86 +607,53 @@ class VideoReceiver {
                         flags
                     )
                     if (!isConfig) {
-                        val queued = queuedSinceOutput.incrementAndGet()
-                        if (queued == 1) firstQueuedNanos = System.nanoTime()
-                        // Silence is counted from the first frame the decoder
-                        // was given, not from when it was created. After a
-                        // reconnect on a still screen the host sends only a
-                        // keepalive at 5 fps and a keyframe once per GOP —
-                        // twelve seconds at that rate — so a fresh decoder
-                        // sat idle for seconds before its first frame, and
-                        // the moment the fourth arrived it looked like it had
-                        // been stalled all that time. It restarted, the
-                        // socket closed, the host waited for the next keyframe
-                        // again, and the picture flashed forever (#26).
-                        val silentNs = System.nanoTime() - firstQueuedNanos
-                        if (queued >= 4 && silentNs > 1_500_000_000L) {
-                            outputStalls++
-                            outputsSinceStall = 0
-                            if (outputStalls >= 2 && decoderTier < 2) {
-                                decoderTier++
-                                outputStalls = 0
-                            }
-                            Log.w(
-                                TAG,
-                                "Decoder took $queued frames and showed none in " +
-                                    "${silentNs / 1_000_000} ms — restarting as " +
-                                    when (decoderTier) {
-                                        0 -> "the hardware decoder"
-                                        1 -> "the hardware decoder without low-latency hints"
-                                        else -> "the software decoder"
-                                    }
-                            )
-                            // A fresh decoder needs the codec config and a
-                            // keyframe again, and the host sends both to a
-                            // client that (re)connects — so drop the socket
-                            // too, and let the read loop come back.
-                            resetCodec()
-                            try { socket?.close() } catch (_: Exception) {}
-                        }
+                        frameQueued(codec)
                     }
                     return
                 }
                 attempts++
-                if (attempts >= 10) {
-                    Log.w(TAG, "Decoder stuck for 200ms — resetting codec")
-                    resetCodec()
+                // On the TB-8704F this software decoder needed 14 waits
+                // both at startup and after large pictures during playback.
+                val maxAttempts = if (softwareAvc) 25 else 10
+                if (attempts >= maxAttempts) {
+                    failCodec(codec, "input stall after $attempts buffer waits")
                     return
                 }
             }
         } catch (e: IllegalStateException) {
             // CodecException is an IllegalStateException too. Some vendors
             // report a fatal native error as a plain released-state exception.
-            failCodec(codec, e)
+            failCodec(codec, "codec error", e)
         } catch (e: Exception) {
-            Log.w(TAG, "Decoder feed error", e)
+            failCodec(codec, "decoder feed error", e)
+        }
+    }
+
+    @Synchronized
+    private fun frameQueued(codec: MediaCodec) {
+        if (!codecAlive || mediaCodec !== codec) return
+        val queued = queuedSinceOutput.incrementAndGet()
+        val now = System.nanoTime()
+        if (queued == 1) firstQueuedNanos = now
+        val silence = now - firstQueuedNanos
+        if (queued >= 4 && silence > 1_500_000_000L) {
+            failCodec(codec, "output stall after $queued queued frames in ${silence / 1_000_000}ms")
         }
     }
 
     /** Tear the decoder down without touching the surface or the socket. */
     private fun releaseCodec() {
-        synchronized(this) {
-            codecAlive = false
-            outputThread?.join(500)
-            outputThread = null
-            mediaCodec?.let {
-                try { it.stop() } catch (_: Exception) {}
-                try { it.release() } catch (_: Exception) {}
-            }
-            mediaCodec = null
-            frameCallbackThread?.quitSafely()
-            frameCallbackThread = null
+        // Only the receive owner can create or release a decoder. Do not
+        // join the output thread while holding the monitor it uses to fail.
+        outputThread?.join(500)
+        outputThread = null
+        mediaCodec?.let {
+            try { it.stop() } catch (_: Exception) {}
+            try { it.release() } catch (_: Exception) {}
         }
-    }
-
-    private fun resetCodec() {
-        synchronized(this) {
-            releaseCodec()
-            val surface = pendingSurface.get()
-            if (surface != null && surface.isValid) {
-                setupCodec(surface)
-            }
-        }
+        mediaCodec = null
+        frameCallbackThread?.quitSafely()
+        frameCallbackThread = null
     }
 
     private fun readExact(stream: InputStream, buffer: ByteArray, length: Int) {
@@ -690,6 +668,7 @@ class VideoReceiver {
     fun getFps(): Float = currentFps
     fun getMbps(): Float = currentMbps
 
+    @Synchronized
     fun stop() {
         isRunning = false
         codecAlive = false
@@ -697,16 +676,13 @@ class VideoReceiver {
         try {
             socket?.close()
         } catch (_: Exception) {}
-        socket = null
-        inputStream = null
+        lastFailureNanos = 0L
 
         // Then cancel coroutines. The job is dropped rather than reused: a new
         // one is created by the next start().
         job?.cancel()
         job = null
         scope = null
-
-        releaseCodec()
 
         // The surface is deliberately left alone. It belongs to the
         // SurfaceView, which outlives any single streaming session — it stays
