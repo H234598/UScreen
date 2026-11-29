@@ -148,6 +148,7 @@ int main(int argc, char **argv)
         PW_KEY_NODE_NAME, argv[1],
         PW_KEY_NODE_DESCRIPTION, argv[2],
         PW_KEY_NODE_LATENCY, "960/48000",
+        PW_KEY_NODE_WANT_DRIVER, "false",
         PW_KEY_PRIORITY_SESSION, "1",
         NULL);
     if (!props) return 2;

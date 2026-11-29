@@ -387,12 +387,14 @@ impl AllTabletSpeakers {
     }
 
     fn start() -> Option<Child> {
+        // Let linked playback clients drive the graph. A virtual speaker
+        // that asks for a driver can keep the fan-out running after playback.
         let arguments = r#"{
             combine.mode = sink
             node.name = uscreen-speaker-all
             node.description = "Play on all Tablets"
-            combine.props = { audio.position = [ FL FR ] priority.session = 1 }
-            stream.props = { node.dont-reconnect = true }
+            combine.props = { audio.position = [ FL FR ] priority.session = 1 node.want-driver = false }
+            stream.props = { node.dont-reconnect = true node.want-driver = false }
             stream.rules = [
                 { matches = [ {
                     media.class = "Audio/Sink"
