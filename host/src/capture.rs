@@ -1082,15 +1082,18 @@ impl CaptureManager {
                 ]);
             }
         } else if encoder == "h264_vaapi" {
-            // Constant quality, for the same reason as NVENC above: a static
-            // desktop should cost nothing, and the bitrate is only a ceiling.
+            // CQP ignores maxrate. With quality and bitrate set, FFmpeg
+            // prefers QVBR and falls back to modes the driver supports.
+            let bufsize_k = (bitrate.saturating_mul(2) / fps.max(1)).max(200);
             encoder_args.extend_from_slice(&[
-                "-rc_mode".into(),
-                "CQP".into(),
-                "-qp".into(),
+                "-global_quality".into(),
                 self.config.quality.to_string(),
+                "-b:v".into(),
+                format!("{}k", bitrate),
                 "-maxrate".into(),
                 format!("{}k", bitrate),
+                "-bufsize".into(),
+                format!("{}k", bufsize_k),
                 "-bf".into(),
                 "0".into(),
                 "-g".into(),
