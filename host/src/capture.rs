@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(not(feature = "inproc-encoder"))]
 use tokio::io::AsyncReadExt;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -133,8 +133,8 @@ pub struct VideoPacket {
 }
 
 /// Settings that can change at runtime (from the GUI or the tablet app).
-/// A change restarts the encoder; an fps or resolution change also restarts
-/// the helper (the EDID is regenerated for the new mode).
+/// A change restarts the encoder. Geometry changes also restart the helper
+/// to regenerate the EDID. Frame rate changes update the running helper.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncoderSettings {
     pub encoder: String,
@@ -169,8 +169,7 @@ impl RateRequest {
 
 impl EncoderSettings {
     fn changes_capture_mode(&self, config: &CaptureConfig) -> bool {
-        self.fps != config.fps
-            || self.width != config.width
+        self.width != config.width
             || self.height != config.height
             || self.width_mm != config.width_mm
             || self.height_mm != config.height_mm
@@ -803,13 +802,14 @@ impl CaptureManager {
 
         cmd.args(["--capture-fifo", &fifo]);
         cmd.env("USCREEN_SIZE_BOUND_FIFO", "1");
+        cmd.env("USCREEN_FRAME_RATE_CONTROL", "1");
         if let Some(card) = self.config.card {
             cmd.args(["--card", &card.to_string()]);
         }
 
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().context("Failed to spawn evdi-helper")?;
@@ -1230,12 +1230,7 @@ impl CaptureManager {
                 let needs_helper_restart = self.helper_child.is_some()
                     && s.changes_capture_mode(&self.config);
                 if needs_helper_restart {
-                    // fps is baked into the helper's pacing, and the
-                    // resolution into the EDID — restart with a fresh EDID
-                    // Including the physical size: it goes into the EDID, so
-                    // a change of a millimetre restarts the helper just as a
-                    // resolution change does — and printing only w/h/fps made
-                    // that look like a restart for no reason at all.
+                    // Resolution and physical size are baked into the EDID.
                     info!(
                         "Display mode change: {}x{}@{} ({}x{}mm) → {}x{}@{} ({}x{}mm)",
                         self.config.width, self.config.height, self.config.fps,
@@ -1250,6 +1245,16 @@ impl CaptureManager {
                     Self::wait_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await;
                     if *shutdown_rx.borrow() {
                         continue 'pipeline;
+                    }
+                } else if s.fps != self.config.fps {
+                    if let Some(stdin) = self.helper_child.as_mut().and_then(|helper| helper.stdin.as_mut()) {
+                        let fps = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
+                        if !matches!(
+                            tokio::time::timeout(Duration::from_millis(250), stdin.write_all(&[fps])).await,
+                            Ok(Ok(()))
+                        ) {
+                            warn!("Could not update the capture helper's frame rate");
+                        }
                     }
                 }
                 self.config.encoder = s.encoder;

@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <limits.h>
 /* Only the public client API. The headers are upstream libevdi 1.15's, kept
@@ -27,7 +28,8 @@ static volatile int g_running = 1;
 
 static int g_capture_fifo_fd = -1;
 static const char *g_fifo_path = NULL;
-static int g_fps = 60;
+static atomic_uint g_fps = 60;
+static unsigned int g_display_refresh = 0;
 
 /* EVDI-registered framebuffer (stride-padded, written by the kernel) */
 static unsigned char *g_framebuffer = NULL;
@@ -605,6 +607,7 @@ static int g_buffer_registered = 0;
 
 static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     (void)user_data;
+    g_display_refresh = mode.refresh_rate > 0 ? (unsigned int)mode.refresh_rate : 0;
     fprintf(stderr, "[evdi-helper] Mode: %dx%d@%dHz %dbpp fmt=0x%x\n",
             mode.width, mode.height, mode.refresh_rate,
             mode.bits_per_pixel, mode.pixel_format);
@@ -789,7 +792,7 @@ static void on_update_ready(int buffer_to_be_updated, void *user_data) {
        first from inside this handler, before the grab, was tried and is
        worse (16 fps): the driver answers at once with the not-yet-grabbed
        damage and the cycle falls apart. */
-    if (g_pipeline)
+    if (g_pipeline && g_display_refresh <= atomic_load(&g_fps))
         g_last_request_ms = 0;
 }
 
@@ -887,7 +890,7 @@ static void wait_for_writer_event(long long ns) {
 static void *writer_thread(void *arg) {
     (void)arg;
     const long long ns_per_second = 1000000000LL;
-    const long long period_ns = ns_per_second / (g_fps > 0 ? g_fps : 60);
+    long long period_ns = 0;
     const long long keepalive_ns = IDLE_KEEPALIVE_MS * 1000000LL;
     long long next_allowed_ns = 0;
     long long last_write_ns = 0;
@@ -903,6 +906,11 @@ static void *writer_thread(void *arg) {
         int opened_fifo = 0;
         pthread_mutex_lock(&g_swap_mutex);
         while (g_running) {
+            const long long requested_period = ns_per_second / atomic_load(&g_fps);
+            if (requested_period != period_ns) {
+                period_ns = requested_period;
+                next_allowed_ns = last_write_ns ? last_write_ns + period_ns : 0;
+            }
             if (frame_generation != g_mode_generation) {
                 frame_generation = g_mode_generation;
                 have_frame = 0;
@@ -1050,16 +1058,15 @@ static void run_event_loop(evdi_handle handle, int card) {
         .user_data = NULL,
     };
 
-    struct pollfd fds[1];
-    fds[0].fd = evdi_get_event_ready(handle);
-    fds[0].events = POLLIN;
+    struct pollfd fds[] = {
+        { .fd = evdi_get_event_ready(handle), .events = POLLIN },
+        { .fd = getenv("USCREEN_FRAME_RATE_CONTROL") ? STDIN_FILENO : -1, .events = POLLIN },
+    };
 
     long long last_stats_ms = now_ms();
     long long last_fallback_grab_ms = 0;
     if (getenv("USCREEN_NO_PIPELINE")) g_pipeline = 0;
     long long stats_grab_base = 0;
-    long request_period_ms = 1000 / (g_fps > 0 ? g_fps : 60);
-    if (request_period_ms < 1) request_period_ms = 1;
 
     while (g_running) {
         /* Sleep exactly until the next capture request is due instead of a
@@ -1085,13 +1092,13 @@ static void run_event_loop(evdi_handle handle, int card) {
                its housekeeping (statistics, the fallback grab). */
             timeout_ms = 1000;
         } else {
-            long long due = g_last_request_ms + request_period_ms;
+            long long due = g_last_request_ms + 1000 / atomic_load(&g_fps);
             timeout_ms = (int)(due - now_ms());
             if (timeout_ms < 0) timeout_ms = 0;
             if (timeout_ms > 4) timeout_ms = 4;   /* stay responsive to events */
         }
 
-        int ret = poll(fds, 1, timeout_ms);
+        int ret = poll(fds, 2, timeout_ms);
         if (ret < 0) {
             if (errno == EINTR) continue;
             fprintf(stderr, "[evdi-helper] poll() error: %s\n", strerror(errno));
@@ -1103,6 +1110,23 @@ static void run_event_loop(evdi_handle handle, int card) {
             evdi_handle_events(handle, &evtctx);
         }
 
+        if (ret > 0 && fds[1].revents) {
+            // The host writes one byte per requested frame rate.
+            unsigned char rates[32];
+            ssize_t n = read(fds[1].fd, rates, sizeof(rates));
+            if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
+                fds[1].fd = -1;
+            unsigned int fps = atomic_load(&g_fps);
+            for (ssize_t i = 0; i < n; i++)
+                if (rates[i] >= 1 && rates[i] <= 240)
+                    fps = rates[i];
+            if (fps != atomic_load(&g_fps)) {
+                atomic_store(&g_fps, fps);
+                notify_writer();
+                fprintf(stderr, "[evdi-helper] Capture rate: %u fps card=%d\n", fps, card);
+            }
+        }
+
         if (!g_have_mode)
             continue;
 
@@ -1111,7 +1135,7 @@ static void run_event_loop(evdi_handle handle, int card) {
         /* Core capture cycle: request a fresh frame from the compositor at
            the target fps. If the kernel says pixels are ready right away,
            grab immediately; otherwise update_ready will fire and grab. */
-        if (!g_update_pending && (now - g_last_request_ms) >= request_period_ms) {
+        if (!g_update_pending && (now - g_last_request_ms) >= 1000 / atomic_load(&g_fps)) {
             g_last_request_ms = now;
             g_req_us = now_us();
             if (evdi_request_update(handle, 0)) {
@@ -1234,8 +1258,8 @@ int main(int argc, char *argv[]) {
                one of them the same card. */
             g_pin_card = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--fps") == 0 && i + 1 < argc) {
-            g_fps = atoi(argv[++i]);
-            if (g_fps < 1 || g_fps > 240) g_fps = 60;
+            int fps = atoi(argv[++i]);
+            atomic_store(&g_fps, fps >= 1 && fps <= 240 ? (unsigned int)fps : 60);
         } else if (strcmp(argv[i], "--conversion-threads") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Missing conversion thread limit\n");
@@ -1366,7 +1390,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    fprintf(stderr, "[evdi-helper] Connected. Capture at %d fps. Entering event loop.\n", g_fps);
+    fprintf(stderr, "[evdi-helper] Connected. Capture at %u fps. Entering event loop.\n", atomic_load(&g_fps));
     run_event_loop(handle, dev_idx);
 
     g_running = 0;
