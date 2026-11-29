@@ -229,7 +229,6 @@ static void fifo_keepalive(void) {
     int fds[2];
     assert(pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0);
     g_capture_fifo_fd = fds[1];
-    g_last_write_ms = 0;
     g_running = 1;
     grab_now(); /* with no publication, the writer needs the next real change */
     g_framebuffer[g_off_r] = 255;
@@ -319,7 +318,6 @@ static void fifo_reopen_replays_static_frame(void) {
     grab_now();
     g_fifo_path = path;
     g_capture_fifo_fd = original[1];
-    g_last_write_ms = 0;
     g_running = 1;
     pthread_t writer;
     assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
@@ -435,6 +433,51 @@ static void stalled_fifo_releases_the_writer(void) {
     assert(unlink(path) == 0 && rmdir(dir) == 0);
 }
 
+static unsigned char read_test_frame(int fd) {
+    struct pollfd ready = { .fd = fd, .events = POLLIN };
+    unsigned char nv12[24];
+    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    assert(read(fd, nv12, sizeof(nv12)) == (ssize_t)sizeof(nv12));
+    return nv12[0];
+}
+
+static void fifo_uses_latest_frame_at_pacing_deadline(void) {
+    int pipe_fds[2];
+    assert(pipe2(pipe_fds, O_NONBLOCK | O_CLOEXEC) == 0);
+    mode(4, 4, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    g_capture_fifo_fd = pipe_fds[1];
+    g_fps = 5;
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    assert(read_test_frame(pipe_fds[0]) == 16);
+
+    g_framebuffer[g_off_r] = 255;
+    grab_now();  /* red, superseded before the next send is allowed */
+    usleep(40000);
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    long long published = now_us();
+    grab_now();
+    unsigned char second = read_test_frame(pipe_fds[0]);
+    if (second != 235)
+        assert(read_test_frame(pipe_fds[0]) == 235);
+    long long latest_us = now_us() - published;
+
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    pthread_cond_broadcast(&g_frame_ready);
+    pthread_mutex_unlock(&g_swap_mutex);
+    pthread_join(writer, NULL);
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    g_capture_fifo_fd = -1;
+    g_fps = 60;
+    fprintf(stderr, "FIFO pacing: second luma %u, newest frame after %lld us\n", second, latest_us);
+    assert(second == 235 && "the next slot must carry the newest published frame");
+}
+
 int main(int argc, char **argv) {
     pthread_condattr_t attr;
     pthread_condattr_init(&attr);
@@ -458,6 +501,7 @@ int main(int argc, char **argv) {
     fifo_keepalive();
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
+    fifo_uses_latest_frame_at_pacing_deadline();
     no_reference_memory();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;

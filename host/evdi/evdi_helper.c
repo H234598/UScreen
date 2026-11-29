@@ -100,7 +100,6 @@ static volatile int g_buffers_ready = 0;
    encoder rather than a pipe into the ffmpeg CLI. */
 #define IDLE_KEEPALIVE_MS 200
 #define FIFO_WRITE_STALL_MS 250
-static long long g_last_write_ms = 0;
 
 static long long now_us(void);
 /* Capture-side latency: grab → NV12 → handed to the encoder's FIFO.
@@ -111,7 +110,6 @@ static int g_lat_us[LAT_SAMPLES];
 static int g_lat_count = 0;
 static long long g_grab_us = 0;      /* when the frame now in g_fill was grabbed */
 static long long g_latest_grab_us = 0;
-static long long g_write_grab_us = 0;
 
 static int cmp_int(const void *a, const void *b) {
     int x = *(const int *)a, y = *(const int *)b;
@@ -589,9 +587,11 @@ static void publish_frame(void) {
     unsigned char *dtmp = g_dirty_latest;
     g_dirty_latest = g_dirty_fill;
     g_dirty_fill = dtmp;
-    g_latest_valid = 1;
     g_latest_grab_us = g_grab_us;
-    pthread_cond_signal(&g_frame_ready);
+    if (!g_latest_valid) {
+        g_latest_valid = 1;
+        pthread_cond_signal(&g_frame_ready);
+    }
     pthread_mutex_unlock(&g_swap_mutex);
 }
 
@@ -836,23 +836,19 @@ static int try_open_fifo(const struct stat *stalled) {
     return fd;
 }
 
-/* Writer thread: sends the most recent frame, woken by the grabber rather than
-   by a timer, and rate-limited so it never exceeds the target fps.
-
-   The previous version free-ran on clock_nanosleep, entirely independent of
-   when a frame was actually grabbed. A frame published just after a tick had to
-   wait a whole period before being sent — half a frame of pure added latency on
-   average, for nothing. Waiting on the condition variable removes that: the
-   frame goes out as soon as it exists, and the minimum-interval check below
-   still caps the rate.
+/* Writer thread: choose the newest frame when the rate limiter allows a write.
+   The grabber can replace a pending frame until then. An idle writer sleeps
+   until it has work or owes the encoder a keepalive.
 
    FIFO writes remain nonblocking after open so the writer can abandon an
    unresponsive encoder without holding a framebuffer indefinitely. */
 static void *writer_thread(void *arg) {
     (void)arg;
-    const long period_ns = 1000000000L / (g_fps > 0 ? g_fps : 60);
-    struct timespec next_allowed;
-    clock_gettime(CLOCK_MONOTONIC, &next_allowed);
+    const long long ns_per_second = 1000000000LL;
+    const long long period_ns = ns_per_second / (g_fps > 0 ? g_fps : 60);
+    const long long keepalive_ns = IDLE_KEEPALIVE_MS * 1000000LL;
+    long long next_allowed_ns = 0;
+    long long last_write_ns = 0;
     int have_frame = 0;
     int frame_generation = -1;
     struct stat stalled_fifo;
@@ -872,46 +868,40 @@ static void *writer_thread(void *arg) {
             opened_fifo = 1;
         }
 
-        int size;
         pthread_mutex_lock(&g_swap_mutex);
-        /* Fresh frames signal this condition immediately. While idle, sleep
-           until the keepalive instead of waking on every frame-rate tick. */
-        while (g_running && (!g_buffers_ready || !g_latest_valid)) {
-            long wait_ns = period_ns;
-            if (have_frame && g_buffers_ready && frame_generation == g_mode_generation) {
-                /* Seed a replacement encoder with the current frame even on
-                   an idle screen. The usual keepalive interval resumes next. */
-                if (opened_fifo) break;
-                long long remaining_ms = IDLE_KEEPALIVE_MS - (now_ms() - g_last_write_ms);
-                if (remaining_ms <= 0) break;
-                wait_ns = (long)(remaining_ms * 1000000LL);
+        while (g_running) {
+            if (frame_generation != g_mode_generation) {
+                frame_generation = g_mode_generation;
+                have_frame = 0;
             }
-            struct timespec wait_until;
-            clock_gettime(CLOCK_MONOTONIC, &wait_until);
-            wait_until.tv_nsec += wait_ns;
-            while (wait_until.tv_nsec >= 1000000000L) {
-                wait_until.tv_nsec -= 1000000000L;
-                wait_until.tv_sec += 1;
+            if (!g_buffers_ready || (!g_latest_valid && !have_frame)) {
+                pthread_cond_wait(&g_frame_ready, &g_swap_mutex);
+                continue;
             }
-            if (pthread_cond_timedwait(&g_frame_ready, &g_swap_mutex,
-                                       &wait_until) == ETIMEDOUT)
+            long long deadline = next_allowed_ns;
+            /* Seed a replacement encoder immediately at the next slot.
+               An unchanged screen otherwise only needs its keepalive. */
+            if (!g_latest_valid && !opened_fifo && deadline < last_write_ns + keepalive_ns)
+                deadline = last_write_ns + keepalive_ns;
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long long now_ns = now.tv_sec * ns_per_second + now.tv_nsec;
+            if (now_ns >= deadline) {
+                last_write_ns = now_ns;
                 break;
+            }
+            struct timespec wait_until = {
+                .tv_sec = deadline / ns_per_second, .tv_nsec = deadline % ns_per_second,
+            };
+            pthread_cond_timedwait(&g_frame_ready, &g_swap_mutex, &wait_until);
         }
         if (!g_running) {
             pthread_mutex_unlock(&g_swap_mutex);
             break;
         }
-        if (!g_buffers_ready) {
-            pthread_mutex_unlock(&g_swap_mutex);
-            continue;
-        }
-        if (frame_generation != g_mode_generation) {
-            /* Buffers were reallocated; previous g_write content is gone */
-            frame_generation = g_mode_generation;
-            have_frame = 0;
-        }
-        int fresh = 0;
-        if (g_latest_valid) {
+        const int fresh = g_latest_valid;
+        const long long grab_us = g_latest_grab_us;
+        if (fresh) {
             unsigned char *tmp = g_write;
             g_write = g_latest;
             g_latest = tmp;
@@ -919,57 +909,21 @@ static void *writer_thread(void *arg) {
             g_dirty_write = g_dirty_latest;
             g_dirty_latest = dtmp;
             g_latest_valid = 0;
-            g_write_grab_us = g_latest_grab_us;
             have_frame = 1;
-            fresh = 1;
         }
-        size = g_packed_size;
-        g_writer_busy = have_frame;
+        size_t remaining = (size_t)g_packed_size;
+        const unsigned char *ptr = g_write;
+        g_writer_busy = 1;
         pthread_mutex_unlock(&g_swap_mutex);
 
-        if (!have_frame)
-            continue;  /* nothing grabbed yet for this mode */
-
-        /* Nothing changed on screen: don't re-send the identical frame.
-           A motionless desktop was still pushing 60 full NV12 frames a second
-           through the FIFO — 8.2MB each, roughly half a gigabyte per second of
-           pure memory traffic, plus an encode for every one of them, all to
-           transmit no new information. The occasional keepalive keeps the
-           encoder and the client's read timeout alive. */
-        long long now_ms_write = now_ms();
-        if (!fresh && !opened_fifo && (now_ms_write - g_last_write_ms) < IDLE_KEEPALIVE_MS) {
-            g_writer_busy = 0;
-            continue;
-        }
-        g_last_write_ms = now_ms_write;
-
-        /* Rate limit against an absolute schedule, never against "now".
-           Rebasing on now would add the wait and write time to every period,
-           so the stream drifts slower than the target — measured as 58fps
-           against a 60fps target, with ffmpeg reporting speed=0.97x. */
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long ahead_ns = (long long)(next_allowed.tv_sec - now.tv_sec) * 1000000000LL
-                           + (next_allowed.tv_nsec - now.tv_nsec);
-        if (ahead_ns > 0) {
-            struct timespec gap = { .tv_sec = ahead_ns / 1000000000LL,
-                                    .tv_nsec = ahead_ns % 1000000000LL };
-            nanosleep(&gap, NULL);
-        } else if (-ahead_ns > 4 * (long long)period_ns) {
-            /* Fallen far behind (a stalled encoder, a mode change): resync
-               instead of trying to catch up on a burst of stale frames. */
-            next_allowed = now;
-        }
-        next_allowed.tv_nsec += period_ns;
-        while (next_allowed.tv_nsec >= 1000000000L) {
-            next_allowed.tv_nsec -= 1000000000L;
-            next_allowed.tv_sec += 1;
-        }
+        /* Keep the absolute send schedule through small delays. Reset it
+           after a long idle interval or a stalled encoder. */
+        if (!next_allowed_ns || last_write_ns - next_allowed_ns > 4 * period_ns)
+            next_allowed_ns = last_write_ns;
+        next_allowed_ns += period_ns;
 
         /* Bound the time without write progress. POLLOUT guarantees room for
            some bytes, so keep the descriptor nonblocking for a whole frame. */
-        const unsigned char *ptr = g_write;
-        size_t remaining = (size_t)size;
         long long write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         while (remaining > 0 && g_running) {
             struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
@@ -1005,9 +959,9 @@ static void *writer_thread(void *arg) {
 
         /* Only freshly grabbed frames say anything about capture latency;
            keepalive repeats would report the age of stale content. */
-        if (fresh && remaining == 0 && g_write_grab_us > 0
+        if (fresh && remaining == 0 && grab_us > 0
                 && g_lat_count < LAT_SAMPLES) {
-            long long d = now_us() - g_write_grab_us;
+            long long d = now_us() - grab_us;
             if (d >= 0 && d < 1000000)
                 g_lat_us[g_lat_count++] = (int)d;
         }
