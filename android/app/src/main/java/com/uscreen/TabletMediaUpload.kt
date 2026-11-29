@@ -97,9 +97,11 @@ internal class TabletMediaUpload(
                     object : WebSocketListener() {
                         private var hostVerified = false
                         private var speakerReady = false
+                        private var speakerChunks = false
 
                         override fun onOpen(webSocket: WebSocket, response: Response) {
                             val hello = JSONObject().put("type", "hello").put("nonce", nonce)
+                            if (kind == TabletMediaKind.SPEAKER) hello.put("speaker_chunks", true)
                             if (!webSocket.send(hello.toString())) {
                                 fail(IllegalStateException("Could not authenticate with the host"))
                             }
@@ -110,7 +112,9 @@ internal class TabletMediaUpload(
                             when (reply?.optString("status")) {
                                 "challenge" -> {
                                     val hostNonce = reply.optString("nonce")
-                                    val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce"
+                                    val chunks = kind == TabletMediaKind.SPEAKER && reply.optBoolean("speaker_chunks")
+                                    val framing = if (chunks) ":speaker-chunks" else ""
+                                    val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce$framing"
                                     if (hostVerified || !hostNonce.matches(Regex("[a-f0-9]{64}")) ||
                                         !MessageDigest.isEqual(
                                             mac(secret, "$challenge:host").toByteArray(Charsets.US_ASCII),
@@ -121,6 +125,7 @@ internal class TabletMediaUpload(
                                         return
                                     }
                                     hostVerified = true
+                                    speakerChunks = chunks
                                     val rotation = camera?.rotation ?: 0
                                     val auth = JSONObject().put("type", "auth").put("rotation", rotation)
                                         .put("proof", mac(secret, "$challenge:tablet:$rotation"))
@@ -143,7 +148,10 @@ internal class TabletMediaUpload(
                         }
 
                         override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                            if (!speakerReady || bytes.size != SPEAKER_PACKET_BYTES) {
+                            val validSize = bytes.size == SPEAKER_PACKET_BYTES ||
+                                (speakerChunks && bytes.size in SPEAKER_FRAME_BYTES until SPEAKER_PACKET_BYTES &&
+                                    bytes.size % SPEAKER_FRAME_BYTES == 0)
+                            if (!speakerReady || !validSize) {
                                 fail(IllegalStateException("Invalid UScreen speaker data"))
                                 webSocket.cancel()
                                 return
@@ -232,7 +240,7 @@ internal class TabletMediaUpload(
                 ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 ?.let { playback.setPreferredDevice(it) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                // Start after at most three packets while keeping the full buffer for jitter.
+                // Cap the start threshold at 60 ms while keeping the full buffer for jitter.
                 val threshold = playback.startThresholdInFrames
                 val startupFrames = 3 * SPEAKER_PACKET_FRAMES
                 if (threshold > startupFrames) playback.setStartThresholdInFrames(startupFrames)
@@ -431,8 +439,9 @@ internal class TabletMediaUpload(
 
     companion object {
         private const val SPEAKER_RATE = 48_000
+        private const val SPEAKER_FRAME_BYTES = 2 * 2
         private const val SPEAKER_PACKET_FRAMES = SPEAKER_RATE / 50
-        private const val SPEAKER_PACKET_BYTES = SPEAKER_PACKET_FRAMES * 2 * 2
+        private const val SPEAKER_PACKET_BYTES = SPEAKER_PACKET_FRAMES * SPEAKER_FRAME_BYTES
         private val secureRandom = SecureRandom()
 
         private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }

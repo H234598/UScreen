@@ -12,9 +12,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    process::{Child, ChildStdout, Command},
+    process::{Child, Command},
     sync::{broadcast, Mutex},
 };
 use tokio::time::Instant;
@@ -69,7 +69,11 @@ impl MediaKind {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Hello {
-    Hello { nonce: String },
+    Hello {
+        nonce: String,
+        #[serde(default)]
+        speaker_chunks: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -80,6 +84,11 @@ enum Proof {
         #[serde(default)]
         rotation: u16,
     },
+}
+
+struct AuthenticatedMedia {
+    rotation: u16,
+    speaker_chunks: bool,
 }
 
 #[derive(Default)]
@@ -97,7 +106,7 @@ impl MediaSessions {
         instance: u32,
         token: Option<&str>,
     ) -> Result<()> {
-        let Ok(rotation) = authenticate(&mut ws, kind, token).await else {
+        let Ok(settings) = authenticate(&mut ws, kind, token).await else {
             send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet").await;
             return Ok(());
         };
@@ -112,7 +121,7 @@ impl MediaSessions {
             return Ok(());
         };
 
-        if let Err(error) = publish(&mut ws, kind, instance, rotation).await {
+        if let Err(error) = publish(&mut ws, kind, instance, settings).await {
             send_error(&mut ws, &error.to_string()).await;
             tracing::warn!("Tablet {:?} (slot {}): {error:#}", kind, instance + 1);
         }
@@ -137,26 +146,32 @@ async fn authenticate(
     ws: &mut WebSocketStream<TcpStream>,
     kind: MediaKind,
     secret: Option<&str>,
-) -> Result<u16> {
+) -> Result<AuthenticatedMedia> {
     let secret = secret.context("Media authentication is disabled")?;
-    let Hello::Hello { nonce } = auth_message(ws).await?;
+    let Hello::Hello { nonce, speaker_chunks } = auth_message(ws).await?;
     if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("Invalid media nonce");
     }
     let host_nonce = crate::runtime::random_hex()?;
-    let challenge = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}", kind.wire_name());
-    let response = serde_json::json!({
+    let speaker_chunks = speaker_chunks && kind == MediaKind::Speaker;
+    // Bind the framing mode to both proofs while preserving the legacy transcript.
+    let framing = if speaker_chunks { ":speaker-chunks" } else { "" };
+    let challenge = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}{framing}", kind.wire_name());
+    let mut response = serde_json::json!({
         "status": "challenge",
         "nonce": host_nonce,
         "proof": mac_hex(secret, &format!("{challenge}:host")),
     });
+    if speaker_chunks {
+        response["speaker_chunks"] = true.into();
+    }
     tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await??;
     let Proof::Auth { proof, rotation } = auth_message(ws).await?;
     let expected = mac_hex(secret, &format!("{challenge}:tablet:{rotation}"));
     if !crate::runtime::token_matches(&expected, &proof) {
         bail!("Invalid media authentication");
     }
-    Ok(rotation)
+    Ok(AuthenticatedMedia { rotation, speaker_chunks })
 }
 
 async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str) {
@@ -168,12 +183,12 @@ async fn publish(
     ws: &mut WebSocketStream<TcpStream>,
     kind: MediaKind,
     instance: u32,
-    rotation: u16,
+    settings: AuthenticatedMedia,
 ) -> Result<()> {
     let (mut command, start_error) = match kind {
         MediaKind::Microphone => (microphone_command(instance), "Could not start pw-cat (install PipeWire tools on the host)"),
-        MediaKind::Camera => (camera_command(instance, rotation)?, "Could not start FFmpeg on the host"),
-        MediaKind::Speaker => return play_on_tablet(ws, instance).await,
+        MediaKind::Camera => (camera_command(instance, settings.rotation)?, "Could not start FFmpeg on the host"),
+        MediaKind::Speaker => return play_on_tablet(ws, instance, settings.speaker_chunks).await,
     };
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true)
         .spawn().context(start_error)?;
@@ -226,7 +241,7 @@ async fn send_ready(ws: &mut WebSocketStream<TcpStream>, kind: MediaKind, instan
     Ok(())
 }
 
-async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32) -> Result<()> {
+async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, speaker_chunks: bool) -> Result<()> {
     let mut child = start_speaker_capture(instance)
         .context("Could not start pw-cat (install PipeWire tools on the host)")?;
     let stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
@@ -234,23 +249,44 @@ async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32) -> R
     send_ready(ws, MediaKind::Speaker, instance).await?;
 
     // Keep draining PipeWire through a short TCP stall. A slow tablet keeps
-    // only the latest four 20 ms packets in the host application queue.
+    // only the latest four packets, each capped at 20 ms, in the host queue.
     let (audio, packets) = broadcast::channel(4);
     tokio::select! {
         status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
-        result = capture_speaker_pcm(stdout, &audio) => result,
+        result = capture_speaker_pcm(stdout, &audio, speaker_chunks) => result,
         result = send_speaker_pcm(ws, packets) => result,
     }
 }
 
-async fn capture_speaker_pcm(mut stdout: ChildStdout, audio: &broadcast::Sender<Vec<u8>>) -> Result<()> {
+async fn capture_speaker_pcm(
+    mut stdout: impl AsyncRead + Unpin,
+    audio: &broadcast::Sender<Vec<u8>>,
+    speaker_chunks: bool,
+) -> Result<()> {
     // 20 ms of 48 kHz stereo signed 16-bit PCM.
     let mut pcm = [0; 3840];
+    const FRAME_BYTES: usize = 4;
+    let mut buffered = 0;
     loop {
-        stdout.read_exact(&mut pcm).await.context("Could not read the Linux speaker sink")?;
-        if audio.send(pcm.to_vec()).is_err() {
+        if speaker_chunks {
+            let count = stdout.read(&mut pcm[buffered..]).await.context("Could not read the Linux speaker sink")?;
+            if count == 0 {
+                bail!("Linux speaker sink closed");
+            }
+            buffered += count;
+        } else {
+            stdout.read_exact(&mut pcm).await.context("Could not read the Linux speaker sink")?;
+            buffered = pcm.len();
+        }
+        let complete = buffered - buffered % FRAME_BYTES;
+        if complete == 0 {
+            continue;
+        }
+        if audio.send(pcm[..complete].to_vec()).is_err() {
             return Ok(());
         }
+        pcm.copy_within(complete..buffered, 0);
+        buffered -= complete;
         // Give a writable socket a turn during a burst from the capture pipe.
         tokio::task::yield_now().await;
     }
@@ -427,5 +463,19 @@ mod tests {
             mac_hex("key", "The quick brown fox jumps over the lazy dog"),
             "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
         );
+    }
+
+    #[tokio::test]
+    async fn speaker_chunks_send_short_audio_without_splitting_stereo_frames() {
+        let (mut writer, reader) = tokio::io::duplex(3);
+        let (audio, mut packets) = broadcast::channel(4);
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, true).await });
+        writer.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(1), async {
+            [packets.recv().await.unwrap(), packets.recv().await.unwrap()]
+        }).await.unwrap();
+        assert_eq!(received, [vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
+        drop(writer);
+        assert!(capture.await.unwrap().is_err());
     }
 }
