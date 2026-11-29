@@ -1,19 +1,17 @@
 //! X11 sessions that are not Plasma — Cinnamon, XFCE, MATE, i3, GNOME on
-//! Xorg: switch the virtual output on with `xrandr` and pin the tablet's
-//! devices to it with `xinput map-to-output`.
+//! Xorg: switch the virtual output on with `xrandr` and map the tablet's
+//! devices to it through XInput.
 //!
 //! Plasma has its own path (KWin over D-Bus) and is left to it, also on X11.
 //! Under Wayland `xrandr` only shows an emulation, so this is for real X
 //! sessions only.
 //!
-//! The pointer device is mapped too, unlike on KWin: `map-to-output` works on
+//! The pointer device is mapped too, unlike on KWin: XInput mapping works on
 //! any absolute device, so the cursor parked where the pen was lifted needs
 //! no desktop-wide conversion here.
-//!
-//! Written from the `xrandr` and `xinput` manuals without an X11 desktop to
-//! run it on; every command's outcome is logged.
 
 use tracing::{info, warn};
+use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
 /// One native RandR subscription for the daemon. Polling the connection is
 /// nonblocking and sends no X requests; remapping runs only after an event.
@@ -273,9 +271,107 @@ fn belongs_to(listed: &str, wanted: &str) -> bool {
     }
 }
 
-/// Pin each of `wanted` to `output`. Returns how many of them `xinput` knew
-/// and accepted.
+fn coordinate_matrix(crtc: &GetCrtcInfoReply, width: u16, height: u16) -> Option<[f32; 9]> {
+    let rotations = Rotation::ROTATE0 | Rotation::ROTATE90 | Rotation::ROTATE180 | Rotation::ROTATE270;
+    let reflections = Rotation::REFLECT_X | Rotation::REFLECT_Y;
+    if width == 0 || height == 0 || crtc.width == 0 || crtc.height == 0
+        || u16::from(crtc.rotation) & !u16::from(rotations | reflections) != 0
+    {
+        return None;
+    }
+    // Each row describes one axis in the output's own unit square.
+    let mut axes: [[f32; 3]; 2] = match crtc.rotation & rotations {
+        Rotation::ROTATE0 => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        Rotation::ROTATE90 => [[0.0, -1.0, 1.0], [1.0, 0.0, 0.0]],
+        Rotation::ROTATE180 => [[-1.0, 0.0, 1.0], [0.0, -1.0, 1.0]],
+        Rotation::ROTATE270 => [[0.0, 1.0, 0.0], [-1.0, 0.0, 1.0]],
+        _ => return None,
+    };
+    for (axis, flag) in axes.iter_mut().zip([Rotation::REFLECT_X, Rotation::REFLECT_Y]) {
+        if crtc.rotation & flag == flag {
+            *axis = [-axis[0], -axis[1], 1.0 - axis[2]];
+        }
+    }
+    let w = f32::from(crtc.width) / f32::from(width);
+    let h = f32::from(crtc.height) / f32::from(height);
+    let x = f32::from(crtc.x) / f32::from(width);
+    let y = f32::from(crtc.y) / f32::from(height);
+    let [[a, b, c], [d, e, f]] = axes;
+    Some([a * w, b * w, x + c * w, d * h, e * h, y + f * h, 0.0, 0.0, 1.0])
+}
+
+fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::{randr, xinput, xproto::{self, PropMode}};
+    use randr::ConnectionExt as _;
+    use xinput::ConnectionExt as _;
+    use xproto::ConnectionExt as _;
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let geometry = conn.get_geometry(root)?.reply()?;
+    // The current RandR snapshot avoids probing every physical connector
+    // for each device as xinput map-to-output does.
+    let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+    let mut target = None;
+    for id in resources.outputs {
+        let info = conn.randr_get_output_info(id, resources.config_timestamp)?.reply()?;
+        if info.name == output.as_bytes()
+            && info.status == randr::SetConfig::SUCCESS
+            && info.connection == randr::Connection::CONNECTED
+            && info.crtc != 0
+        {
+            target = Some(info.crtc);
+            break;
+        }
+    }
+    let crtc = conn.randr_get_crtc_info(
+        target.ok_or_else(|| anyhow::anyhow!("RandR output is inactive"))?,
+        resources.config_timestamp,
+    )?.reply()?;
+    anyhow::ensure!(crtc.status == randr::SetConfig::SUCCESS, "RandR layout changed");
+    let matrix = coordinate_matrix(&crtc, geometry.width, geometry.height)
+        .ok_or_else(|| anyhow::anyhow!("Invalid RandR geometry"))?;
+
+    conn.xinput_xi_query_version(2, 0)?.reply()?;
+    let float = conn.intern_atom(true, b"FLOAT")?.reply()?.atom;
+    let property = conn.intern_atom(true, b"Coordinate Transformation Matrix")?.reply()?.atom;
+    anyhow::ensure!(float != 0 && property != 0, "XInput matrix property is unavailable");
+    let devices = conn.xinput_xi_query_device(xinput::Device::ALL)?.reply()?.infos;
+    let values = xinput::XIChangePropertyAux::Data32(matrix.map(f32::to_bits).to_vec());
+    let mut mapped = 0;
+    for name in wanted {
+        let mut found = false;
+        for device in &devices {
+            let Ok(listed) = std::str::from_utf8(&device.name) else { continue };
+            if !belongs_to(listed, name) {
+                continue;
+            }
+            let existing = conn.xinput_xi_get_property(device.deviceid, false, property, float, 0, 9)?.reply()?;
+            anyhow::ensure!(
+                existing.type_ == float && existing.bytes_after == 0
+                    && matches!(existing.items, xinput::XIGetPropertyItems::Data32(ref values) if values.len() == 9),
+                "Unexpected XInput matrix property for {listed}"
+            );
+            conn.xinput_xi_change_property(device.deviceid, PropMode::REPLACE, property, float, 9, &values)?.check()?;
+            info!("Mapped '{}' to output {}", listed, output);
+            found = true;
+        }
+        mapped += usize::from(found);
+    }
+    Ok(mapped)
+}
+
+/// Map each group of matching XInput devices onto the named output.
 pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
+    let names: Vec<String> = wanted.iter().map(|name| name.to_string()).collect();
+    let target = output.to_owned();
+    if let Ok(Ok(mapped)) =
+        tokio::task::spawn_blocking(move || map_current_devices(&names, &target)).await
+    {
+        return mapped;
+    }
+
     let Some((true, listing)) = run("xinput", &["list", "--name-only"]).await else {
         return 0;
     };
@@ -300,6 +396,29 @@ pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinate_matrix_maps_rotated_and_reflected_outputs() {
+        let mut crtc = GetCrtcInfoReply {
+            x: 512,
+            y: 128,
+            width: 256,
+            height: 256,
+            ..Default::default()
+        };
+        for (rotation, expected) in [
+            (Rotation::ROTATE0, [0.25, 0.0, 0.5, 0.0, 0.5, 0.25, 0.0, 0.0, 1.0]),
+            (Rotation::ROTATE90, [0.0, -0.25, 0.75, 0.5, 0.0, 0.25, 0.0, 0.0, 1.0]),
+            (Rotation::ROTATE180 | Rotation::REFLECT_X,
+                [0.25, 0.0, 0.5, 0.0, -0.5, 0.75, 0.0, 0.0, 1.0]),
+            (Rotation::ROTATE270 | Rotation::REFLECT_Y,
+                [0.0, 0.25, 0.5, 0.5, 0.0, 0.25, 0.0, 0.0, 1.0]),
+        ] {
+            crtc.rotation = rotation;
+            assert_eq!(coordinate_matrix(&crtc, 1024, 512), Some(expected));
+        }
+        assert!(coordinate_matrix(&crtc, 0, 512).is_none());
+    }
 
     fn hex_block(edid: &[u8]) -> String {
         edid.chunks(16)
