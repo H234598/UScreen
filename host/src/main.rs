@@ -1095,6 +1095,7 @@ async fn adb_monitor(
             found = None;
         }
 
+        let mut pending_attachments = Vec::new();
         match (&current, &found) {
             // Newly attached, or a different tablet than before.
             (None, Some(serial)) => {
@@ -1106,10 +1107,11 @@ async fn adb_monitor(
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
                 apply_tablet_profile(serial, &settings_tx);
-                if !is_fake_serial(serial) {
-                    on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
+                if is_fake_serial(serial) {
+                    let _ = tablet_tx.send(true);
+                } else {
+                    pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 }
-                let _ = tablet_tx.send(true);
                 current = found.clone();
                 relaunches = 0;
                 relaunch_backoff.delay = RELAUNCH_WAIT;
@@ -1131,8 +1133,11 @@ async fn adb_monitor(
                 announce_transport(serial);
                 let _ = serial_tx.send(Some(serial.clone()));
                 apply_tablet_profile(serial, &settings_tx);
-                on_tablet_connected(serial, video_port, input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
-                let _ = tablet_tx.send(true);
+                if is_fake_serial(serial) {
+                    let _ = tablet_tx.send(true);
+                } else {
+                    pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
+                }
                 current = found.clone();
                 relaunches = 0;
                 relaunch_backoff.delay = RELAUNCH_WAIT;
@@ -1188,16 +1193,23 @@ async fn adb_monitor(
                         }
                     });
                 }
-                let is_fake = std::env::var("USCREEN_FAKE_TABLET")
-                    .map(|f| f.split(',').any(|x| x.trim() == serial))
-                    .unwrap_or(false);
-                if !is_fake {
-                    on_tablet_connected(&serial, sess.video_port, sess.input_port, auto_launch, token.as_deref(), extra.media_token.as_deref(), app_package).await;
+                if is_fake_serial(&serial) {
+                    let _ = sess.tablet_tx.send(true);
+                } else {
+                    pending_attachments.push((
+                        serial.clone(), sess.video_port, sess.input_port, sess.tablet_tx.clone(),
+                    ));
                 }
-                let _ = sess.tablet_tx.send(true);
                 extras.insert(serial, sess);
             }
         }
+
+        // The device-side ports are per tablet. Keep the newly assigned slots
+        // independent while adb prepares their forwarding and app sessions.
+        futures_util::future::join_all(pending_attachments.iter().map(|(serial, video, input, capture)| {
+            on_tablet_connected(serial, *video, *input, capture, auto_launch, token.as_deref(),
+                extra.media_token.as_deref(), app_package)
+        })).await;
 
         // A restart can assign a different tablet to a slot while ADB still
         // forwards the previous tablet to it. Inspect only canonical devices:
@@ -1598,12 +1610,16 @@ async fn on_tablet_connected(
     serial: &str,
     video_port: u16,
     input_port: u16,
+    capture: &watch::Sender<bool>,
     auto_launch: bool,
     token: Option<&str>,
     media_token: Option<&str>,
     app_package: &str,
 ) {
-    match setup_adb_forwarding(serial, video_port, input_port, "").await {
+    let forwarding = setup_adb_forwarding(serial, video_port, input_port, "").await;
+    // The capture pipeline and Android's UI startup can now run together.
+    let _ = capture.send(true);
+    match forwarding {
         Ok(_) => {
             info!("ADB port forwarding set up ({}, {})", video_port, input_port);
             deliver_app_session(serial, token, media_token, app_package, auto_launch).await;
