@@ -25,6 +25,7 @@ const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
 
 const SYN_REPORT: u16 = 0x00;
+const SYN_REPORT_EVENT: (u16, u16, i32) = (EV_SYN, SYN_REPORT, 0);
 
 const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_FINGER: u16 = 0x145;
@@ -452,12 +453,12 @@ impl UInputDevice {
     }
 
     fn move_by(&mut self, dx: i32, dy: i32) -> Result<()> {
-        if dx == 0 && dy == 0 {
-            return Ok(());
+        match (dx, dy) {
+            (0, 0) => Ok(()),
+            (x, 0) => self.emit_events([(EV_REL, REL_X, x), SYN_REPORT_EVENT]),
+            (0, y) => self.emit_events([(EV_REL, REL_Y, y), SYN_REPORT_EVENT]),
+            (x, y) => self.emit_events([(EV_REL, REL_X, x), (EV_REL, REL_Y, y), SYN_REPORT_EVENT]),
         }
-        if dx != 0 { self.emit(EV_REL, REL_X, dx)?; }
-        if dy != 0 { self.emit(EV_REL, REL_Y, dy)?; }
-        self.syn()
     }
 
     fn press(&mut self, button: u8, down: bool) -> Result<()> {
@@ -557,17 +558,22 @@ impl UInputDevice {
     }
 
     fn emit(&mut self, type_: u16, code: u16, value: i32) -> Result<()> {
-        let ev = LinuxInputEvent {
+        self.emit_events([(type_, code, value)])
+    }
+
+    fn emit_events<const N: usize>(&mut self, events: [(u16, u16, i32); N]) -> Result<()> {
+        let events = events.map(|(type_, code, value)| LinuxInputEvent {
             tv_sec: 0,
             tv_usec: 0,
             type_,
             code,
             value,
-        };
+        });
+        // A packed array contains consecutive, fully initialised input_event records.
         let bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
-                &ev as *const LinuxInputEvent as *const u8,
-                std::mem::size_of::<LinuxInputEvent>(),
+                events.as_ptr().cast(),
+                std::mem::size_of_val(&events),
             )
         };
         self.file.write_all(bytes)?;
@@ -606,15 +612,17 @@ impl UInputDevice {
                 self.syn()?;
             }
             2 => {
-                // MOVE - combine with previous if possible
-                self.emit(EV_ABS, ABS_MT_SLOT, slot as i32)?;
-                self.emit(EV_ABS, ABS_MT_POSITION_X, x)?;
-                self.emit(EV_ABS, ABS_MT_POSITION_Y, y)?;
-                self.emit(EV_ABS, ABS_MT_PRESSURE, pressure)?;
-                self.emit(EV_ABS, ABS_X, x)?;
-                self.emit(EV_ABS, ABS_Y, y)?;
-                self.emit(EV_ABS, ABS_PRESSURE, pressure)?;
-                self.syn()?;
+                // MOVE
+                self.emit_events([
+                    (EV_ABS, ABS_MT_SLOT, slot as i32),
+                    (EV_ABS, ABS_MT_POSITION_X, x),
+                    (EV_ABS, ABS_MT_POSITION_Y, y),
+                    (EV_ABS, ABS_MT_PRESSURE, pressure),
+                    (EV_ABS, ABS_X, x),
+                    (EV_ABS, ABS_Y, y),
+                    (EV_ABS, ABS_PRESSURE, pressure),
+                    SYN_REPORT_EVENT,
+                ])?;
             }
             _ => {}
         }
@@ -683,24 +691,28 @@ impl UInputDevice {
             }
             2 => {
                 // MOVE (pressing)
-                self.emit(EV_ABS, ABS_X, x)?;
-                self.emit(EV_ABS, ABS_Y, y)?;
-                self.emit(EV_ABS, ABS_PRESSURE, contact_pressure)?;
-                self.emit(EV_ABS, ABS_TILT_X, tilt_x)?;
-                self.emit(EV_ABS, ABS_TILT_Y, tilt_y)?;
-                self.syn()?;
+                self.emit_events([
+                    (EV_ABS, ABS_X, x),
+                    (EV_ABS, ABS_Y, y),
+                    (EV_ABS, ABS_PRESSURE, contact_pressure),
+                    (EV_ABS, ABS_TILT_X, tilt_x),
+                    (EV_ABS, ABS_TILT_Y, tilt_y),
+                    SYN_REPORT_EVENT,
+                ])?;
             }
             3 => {
                 // HOVER — pen near screen, cursor follows without clicking.
                 // Requires no INPUT_PROP_DIRECT on the device (we removed it)
                 // so libinput classifies this as a tablet tool in proximity.
-                self.emit(EV_KEY, tool, 1)?;
-                self.emit(EV_ABS, ABS_X, x)?;
-                self.emit(EV_ABS, ABS_Y, y)?;
-                self.emit(EV_ABS, ABS_PRESSURE, 0)?;
-                self.emit(EV_ABS, ABS_TILT_X, tilt_x)?;
-                self.emit(EV_ABS, ABS_TILT_Y, tilt_y)?;
-                self.syn()?;
+                self.emit_events([
+                    (EV_KEY, tool, 1),
+                    (EV_ABS, ABS_X, x),
+                    (EV_ABS, ABS_Y, y),
+                    (EV_ABS, ABS_PRESSURE, 0),
+                    (EV_ABS, ABS_TILT_X, tilt_x),
+                    (EV_ABS, ABS_TILT_Y, tilt_y),
+                    SYN_REPORT_EVENT,
+                ])?;
             }
             4 => {
                 // HOVER_EXIT — pen left proximity
@@ -1963,6 +1975,32 @@ mod tests {
         let path = std::env::temp_dir().join(format!("uscreen-{}-{}", name, std::process::id()));
         let file = OpenOptions::new().create(true).truncate(true).write(true).open(&path).unwrap();
         (UInputDevice { file }, path)
+    }
+
+    #[test]
+    fn motion_reports_keep_all_axes_in_order() {
+        let (mut dev, path) = device_over_file("motionframes");
+        dev.inject_touch(100, 200, 900, 2, 3).unwrap();
+        dev.inject_pen(110, 210, 0, 4, -5, 2, false).unwrap();
+        dev.inject_pen(120, 220, 999, 7, -8, 3, true).unwrap();
+        dev.move_by(3, -2).unwrap();
+        dev.move_by(0, 8).unwrap();
+        dev.move_by(-7, 0).unwrap();
+        dev.move_by(0, 0).unwrap();
+        let f = frames(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(f, vec![
+            vec![(EV_ABS, ABS_MT_SLOT, 3), (EV_ABS, ABS_MT_POSITION_X, 100),
+                (EV_ABS, ABS_MT_POSITION_Y, 200), (EV_ABS, ABS_MT_PRESSURE, 900),
+                (EV_ABS, ABS_X, 100), (EV_ABS, ABS_Y, 200), (EV_ABS, ABS_PRESSURE, 900)],
+            vec![(EV_ABS, ABS_X, 110), (EV_ABS, ABS_Y, 210),
+                (EV_ABS, ABS_PRESSURE, 1), (EV_ABS, ABS_TILT_X, 4), (EV_ABS, ABS_TILT_Y, -5)],
+            vec![(EV_KEY, BTN_TOOL_RUBBER, 1), (EV_ABS, ABS_X, 120), (EV_ABS, ABS_Y, 220),
+                (EV_ABS, ABS_PRESSURE, 0), (EV_ABS, ABS_TILT_X, 7), (EV_ABS, ABS_TILT_Y, -8)],
+            vec![(EV_REL, REL_X, 3), (EV_REL, REL_Y, -2)],
+            vec![(EV_REL, REL_Y, 8)],
+            vec![(EV_REL, REL_X, -7)],
+        ]);
     }
 
     #[test]
