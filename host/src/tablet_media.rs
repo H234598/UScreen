@@ -5,6 +5,7 @@ use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize};
 use sha2::Sha256;
 use std::{
+    io,
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex as StdMutex, Weak},
@@ -13,7 +14,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    process::{ChildStdout, Command},
+    process::{Child, ChildStdout, Command},
     sync::{broadcast, Mutex},
 };
 use tokio::time::Instant;
@@ -226,11 +227,7 @@ async fn send_ready(ws: &mut WebSocketStream<TcpStream>, kind: MediaKind, instan
 }
 
 async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32) -> Result<()> {
-    let mut child = speaker_command(instance)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+    let mut child = start_speaker_capture(instance)
         .context("Could not start pw-cat (install PipeWire tools on the host)")?;
     let stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
     let _combined_output = AllTabletSpeakers::acquire();
@@ -331,15 +328,24 @@ impl AllTabletSpeakers {
     }
 }
 
-fn speaker_command(instance: u32) -> Command {
+fn start_speaker_capture(instance: u32) -> io::Result<Child> {
     let props = format!(
         "{{ node.name = uscreen-speaker-{} node.description = \"{}\" media.class = Audio/Sink priority.session = 1 }}",
         instance + 1, MediaKind::Speaker.label(instance),
     );
-    let mut command = Command::new("pw-cat");
-    command.args(["--record", "--raw", "--target", "0", "--rate", "48000", "--channels", "2",
-                  "--format", "s16", "--latency", "20ms", "--properties", &props, "-"]);
-    command
+    let spawn = |command: &mut Command| {
+        command.args(["--record", "--raw", "--target", "0", "--rate", "48000", "--channels", "2",
+                      "--format", "s16", "--latency", "20ms", "--properties", &props, "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    // pw-cat writes raw PCM through stdio. Flush every PipeWire chunk to the pipe.
+    match spawn(Command::new("stdbuf").args(["-o0", "--", "pw-cat"])) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => spawn(&mut Command::new("pw-cat")),
+        result => result,
+    }
 }
 
 fn microphone_command(instance: u32) -> Command {
