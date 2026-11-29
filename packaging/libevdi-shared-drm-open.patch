@@ -1,0 +1,21 @@
+diff --git a/library/evdi_lib.c b/library/evdi_lib.c
+index 5c437df..2fcc907 100644
+--- a/library/evdi_lib.c
++++ b/library/evdi_lib.c
+@@ -411,4 +411,15 @@ static int open_device(int device)
+ 	snprintf(dev, PATH_MAX, "/dev/dri/card%d", device);
+-
++
++	/*
++	 * The kernel can confirm that this descriptor is not master even
++	 * when the compositor's /proc files are unreadable.
++	 */
++	fd = open(dev, O_RDWR | O_CLOEXEC);
++	if (fd >= 0) {
++		if (!drm_is_master(fd))
++			return fd;
++		close(fd);
++	}
++
+ 	if (Xorg_running())
+ 		wait_for_master(dev);

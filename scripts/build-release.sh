@@ -31,6 +31,10 @@ distrobox enter "$CONTAINER" -- bash -lc "
   # shared object (LGPL), replaceable by the user; only the kernel module has
   # to come from the target system.
   [ -d target-deb12/evdi-src ] || git clone -q --depth 1 --branch $EVDI_TAG https://github.com/DisplayLink/evdi target-deb12/evdi-src
+  evdi_patch='$PWD/packaging/libevdi-shared-drm-open.patch'
+  if ! git -C target-deb12/evdi-src apply --reverse --check \"\$evdi_patch\" 2>/dev/null; then
+    git -C target-deb12/evdi-src apply \"\$evdi_patch\"
+  fi
   make -s -C target-deb12/evdi-src/library >/dev/null
   gcc -O3 -Ihost/evdi -o target-deb12/evdi_helper host/evdi/evdi_helper.c \\
       -Ltarget-deb12/evdi-src/library -levdi -lpthread -Wl,-rpath,'\$ORIGIN'
