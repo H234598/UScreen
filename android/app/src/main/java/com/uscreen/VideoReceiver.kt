@@ -27,6 +27,7 @@ class VideoReceiver {
         const val TAG = "UScreenVideo"
         const val MAX_FRAME_SIZE = 8 * 1024 * 1024
         private const val STREAM_TIMEOUT_MS = 10_000
+        private const val DECODER_STALL_NANOS = 1_500_000_000L
         const val PACKET_TYPE_CONFIG = 0
         const val PACKET_TYPE_FRAME = 1
         private const val AVC_PARAMETERS = (1 shl 7) or (1 shl 8)
@@ -106,6 +107,9 @@ class VideoReceiver {
     /** When the first frame since the decoder last showed one was queued. */
     @Volatile private var firstQueuedNanos = 0L
     @Volatile private var softwareAvc = false
+    // Until the first C2 output, only four queued pictures give the decoder
+    // a fair start. An IDR alone can precede the next picture by seconds.
+    private var softwareStartupWatchNanos: Long? = null
     private var outputStalls = 0
     private var outputsSinceStall = 0
     /**
@@ -304,6 +308,7 @@ class VideoReceiver {
             }
             created = codec
             softwareAvc = codec.name == "c2.android.avc.decoder"
+            softwareStartupWatchNanos = if (softwareAvc) 0L else null
             Log.i(TAG, "Decoder ${codec.name} for $mimeType, tier $decoderTier")
             codec.configure(format, surface, null, 0)
             codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
@@ -408,6 +413,7 @@ class VideoReceiver {
         // surfaceDestroyed() must have exclusive access before it returns.
         if (!codecAlive || mediaCodec !== codec || !surfaceReady.get()) return false
         codec.releaseOutputBuffer(index, true)
+        softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
         if (++outputsSinceStall >= 30) outputStalls = 0
         return true
@@ -587,6 +593,7 @@ class VideoReceiver {
         isConfig: Boolean, presentationTimeUs: Long
     ) {
         try {
+            val waitStarted = if (softwareAvc) System.nanoTime() else 0L
             var attempts = 0
             while (true) {
                 if (!codecAlive || mediaCodec !== codec) return
@@ -612,10 +619,14 @@ class VideoReceiver {
                     return
                 }
                 attempts++
-                // On the TB-8704F this software decoder needed 14 waits
-                // both at startup and after large pictures during playback.
-                val maxAttempts = if (softwareAvc) 25 else 10
-                if (attempts >= maxAttempts) {
+                // The Lenovo software decoder resumed by itself after 29
+                // timed-out dequeues on large pictures during normal playback.
+                val expired = if (softwareAvc) {
+                    System.nanoTime() - waitStarted >= DECODER_STALL_NANOS
+                } else {
+                    attempts >= 10
+                }
+                if (expired) {
                     failCodec(codec, "input stall after $attempts buffer waits")
                     return
                 }
@@ -635,9 +646,12 @@ class VideoReceiver {
         val queued = queuedSinceOutput.incrementAndGet()
         val now = System.nanoTime()
         if (queued == 1) firstQueuedNanos = now
-        val silence = now - firstQueuedNanos
-        if (queued >= 4 && silence > 1_500_000_000L) {
-            failCodec(codec, "output stall after $queued queued frames in ${silence / 1_000_000}ms")
+        if (queued < 4) return
+        if (queued == 4 && softwareStartupWatchNanos != null) softwareStartupWatchNanos = now
+        val silence = now - (softwareStartupWatchNanos ?: firstQueuedNanos)
+        if (silence > DECODER_STALL_NANOS) {
+            val sinceFirstMs = (now - firstQueuedNanos) / 1_000_000
+            failCodec(codec, "output stall after $queued queued frames in ${sinceFirstMs}ms, watchdog_ms=${silence / 1_000_000}")
         }
     }
 

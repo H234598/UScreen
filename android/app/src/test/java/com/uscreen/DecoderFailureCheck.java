@@ -83,7 +83,7 @@ public final class DecoderFailureCheck {
             field("softwareAvc").setBoolean(r, true);
             long waitStarted = System.nanoTime();
             feed.invoke(r, old, new byte[4], 0, 4, false, 10000L);
-            check(System.nanoTime() - waitStarted >= 450_000_000L, "software buffer deadline cut short");
+            check(System.nanoTime() - waitStarted >= 1_500_000_000L, "software buffer deadline cut short");
             check(first.closes == 1 && field("decoderTier").getInt(r) == 0, "first soft stall");
             check(field("mediaCodec").get(r) == old, "watchdog released the codec");
             try (CountingSocket second = bind(r, next)) {
@@ -91,6 +91,10 @@ public final class DecoderFailureCheck {
                 check(second.closes == 0, "stale failure closed replacement socket");
                 ((AtomicInteger)field("queuedSinceOutput").get(r)).set(3);
                 field("firstQueuedNanos").setLong(r, System.nanoTime() - 2_000_000_000L);
+                field("softwareStartupWatchNanos").set(r, 0L);
+                queued.invoke(r, next);
+                check(second.closes == 0, "network delay before the fourth C2 picture counted as a stall");
+                field("softwareStartupWatchNanos").set(r, System.nanoTime() - 2_000_000_000L);
                 queued.invoke(r, next);
                 check(second.closes == 1 && field("decoderTier").getInt(r) == 1, "second soft stall");
             }
