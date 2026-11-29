@@ -1686,13 +1686,11 @@ impl CaptureManager {
 
             total += n as u64;
 
-            let access_units: Vec<VideoPacket> = avi
-                .push(&buf[..n])?
+            let frames_in_read = avi.push(&buf[..n])?;
+            for mut data in frames_in_read
                 .iter()
                 .flat_map(|frame| packetizer.push_frame(frame))
-                .collect();
-
-            for mut data in access_units {
+            {
                 data.generation = generation;
                 if waiting_for_vaapi_idr && data.codec_config.is_none() {
                     continue;
@@ -1799,7 +1797,6 @@ impl Drop for CaptureManager {
 
 #[cfg(not(feature = "inproc-encoder"))]
 struct H264AnnexBPacketizer {
-    buffer: Vec<u8>,
     pending_access_unit: Vec<u8>,
     pending_has_vcl: bool,
     pending_has_idr: bool,
@@ -1813,7 +1810,6 @@ struct H264AnnexBPacketizer {
 impl H264AnnexBPacketizer {
     fn new(codec: Codec) -> Self {
         Self {
-            buffer: Vec::new(),
             pending_access_unit: Vec::new(),
             pending_has_vcl: false,
             pending_has_idr: false,
@@ -1824,24 +1820,16 @@ impl H264AnnexBPacketizer {
         }
     }
 
-    fn push(&mut self, data: &[u8]) -> Vec<VideoPacket> {
-        self.buffer.extend_from_slice(data);
-        self.process_complete_nals(false)
-    }
-
-    /// Take one whole encoded frame and release it without waiting for the
-    /// next one.
+    /// Parse a complete AVI payload. The demuxer already handles partial reads,
+    /// so NALs can be borrowed directly and the final picture emitted here.
     fn push_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
-        let mut out = self.push(frame);
-        out.extend(self.finish());
-        out
-    }
-
-    fn finish(&mut self) -> Vec<VideoPacket> {
-        let mut out = self.process_complete_nals(true);
-        if let Some(access_unit) = self.take_pending_access_unit() {
-            out.push(access_unit);
+        let mut out = Vec::new();
+        let starts = CaptureManager::find_start_codes(frame);
+        for (index, &start) in starts.iter().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(frame.len());
+            self.process_nal(&frame[start..end], &mut out);
         }
+        out.extend(self.take_pending_access_unit());
         out
     }
 
@@ -1851,48 +1839,6 @@ impl H264AnnexBPacketizer {
         } else {
             None
         }
-    }
-
-    fn process_complete_nals(&mut self, flush: bool) -> Vec<VideoPacket> {
-        let mut out = Vec::new();
-        let starts = CaptureManager::find_start_codes(&self.buffer);
-
-        if starts.is_empty() {
-            if self.buffer.len() > 3 {
-                let keep_from = self.buffer.len() - 3;
-                self.buffer.drain(..keep_from);
-            }
-            return out;
-        }
-
-        if starts[0] > 0 {
-            self.buffer.drain(..starts[0]);
-        }
-
-        let starts = CaptureManager::find_start_codes(&self.buffer);
-        if starts.len() < 2 && !flush {
-            return out;
-        }
-
-        let nal_count = if flush {
-            starts.len()
-        } else {
-            starts.len() - 1
-        };
-        for idx in 0..nal_count {
-            let start = starts[idx];
-            let end = starts.get(idx + 1).copied().unwrap_or(self.buffer.len());
-            let nal = self.buffer[start..end].to_vec();
-            self.process_nal(&nal, &mut out);
-        }
-
-        let drain_to = if flush {
-            self.buffer.len()
-        } else {
-            starts[starts.len() - 1]
-        };
-        self.buffer.drain(..drain_to);
-        out
     }
 
     fn process_nal(&mut self, nal: &[u8], out: &mut Vec<VideoPacket>) {
@@ -2099,12 +2045,9 @@ mod tests {
 
     #[test]
     fn hevc_parameter_sets_and_keyframes_are_recognised() {
-        // A NAL is only parsed once the next start code proves it complete,
-        // so anything pushed last stays buffered until finish().
         let mut incomplete = H264AnnexBPacketizer::new(Codec::Hevc);
-        incomplete.push(&hevc_nal(HEVC_NAL_VPS, &[1, 2]));
-        incomplete.push(&hevc_nal(HEVC_NAL_SPS, &[3, 4]));
-        incomplete.finish();
+        let parameters = [hevc_nal(HEVC_NAL_VPS, &[1, 2]), hevc_nal(HEVC_NAL_SPS, &[3, 4])].concat();
+        assert!(incomplete.push_frame(&parameters).is_empty());
         assert!(
             incomplete.codec_config().is_none(),
             "config is not complete without a PPS"
@@ -2117,8 +2060,7 @@ mod tests {
         data.extend_from_slice(&hevc_nal(HEVC_NAL_SPS, &[3, 4]));
         data.extend_from_slice(&hevc_nal(HEVC_NAL_PPS, &[5, 6]));
         data.extend_from_slice(&hevc_slice(19, true)); // IDR_W_RADL
-        let mut out = p.push(&data);
-        out.extend(p.finish());
+        let out = p.push_frame(&data);
         assert!(p.codec_config().is_some(), "VPS+SPS+PPS should complete it");
         assert_eq!(out.len(), 1);
         assert!(out[0].is_idr, "IDR_W_RADL must be marked as a keyframe");
@@ -2130,8 +2072,7 @@ mod tests {
         // CRA as an ordinary frame would leave a joining client waiting for a
         // keyframe the encoder never sends.
         let mut p = H264AnnexBPacketizer::new(Codec::Hevc);
-        p.push(&hevc_slice(21, true)); // CRA_NUT
-        let out = p.finish();
+        let out = p.push_frame(&hevc_slice(21, true)); // CRA_NUT
         assert_eq!(out.len(), 1);
         assert!(out[0].is_idr, "CRA is a valid random access point");
     }
@@ -2143,8 +2084,7 @@ mod tests {
         data.extend_from_slice(&hevc_slice(1, true)); // picture 1 starts
         data.extend_from_slice(&hevc_slice(1, false)); // ...continues
         data.extend_from_slice(&hevc_slice(1, true)); // picture 2 starts
-        let mut out = p.push(&data);
-        out.extend(p.finish());
+        let out = p.push_frame(&data);
         assert_eq!(out.len(), 2, "two pictures, not three slices");
     }
 
@@ -2205,14 +2145,18 @@ mod tests {
 
     #[test]
     fn packetizer_handles_start_code_split_across_reads() {
+        let mut avi = crate::avi::AviDemuxer::default();
         let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
-        assert!(packetizer.push(&[0, 0]).is_empty());
-        assert!(packetizer.push(&[0, 1, NAL_TYPE_IDR, 0x80]).is_empty());
-
-        let out = packetizer.finish();
+        let mut chunk = b"LIST\0\0\0\0movi00dc\x06\0\0\0".to_vec();
+        let idr = nal(NAL_TYPE_IDR, &[0x80]);
+        chunk.extend_from_slice(&idr[..2]);
+        assert!(avi.push(&chunk).unwrap().is_empty());
+        let frames = avi.push(&idr[2..]).unwrap();
+        assert_eq!(frames, [idr.clone()]);
+        let out = packetizer.push_frame(&frames[0]);
         assert_eq!(out.len(), 1);
         // No SPS/PPS seen, so IDR is emitted as-is
-        assert_eq!(&out[0].data[..], &[0, 0, 0, 1, NAL_TYPE_IDR, 0x80]);
+        assert_eq!(&out[0].data[..], &idr);
     }
 
     #[test]
@@ -2223,8 +2167,8 @@ mod tests {
         data.extend_from_slice(&nal(NAL_TYPE_AUD, &[0x10]));
         data.extend_from_slice(&nal(NAL_TYPE_NON_IDR, &[0x80]));
 
-        let out = packetizer.push(&data);
-        assert_eq!(out.len(), 1);
+        let out = packetizer.push_frame(&data);
+        assert_eq!(out.len(), 2);
         // No SPS/PPS seen, so IDR AU emitted as-is
         assert_eq!(
             &out[0].data[..],
@@ -2244,10 +2188,8 @@ mod tests {
             ]
         );
 
-        let out = packetizer.finish();
-        assert_eq!(out.len(), 1);
         assert_eq!(
-            &out[0].data[..],
+            &out[1].data[..],
             &[
                 0,
                 0,
@@ -2272,8 +2214,9 @@ mod tests {
         data.extend_from_slice(&nal(NAL_TYPE_PPS, &[0xac]));
         data.extend_from_slice(&nal(NAL_TYPE_IDR, &[0x80]));
 
-        assert!(packetizer.push(&data).is_empty());
-        let config = packetizer.codec_config().expect("codec config");
+        let out = packetizer.push_frame(&data);
+        assert_eq!(out.len(), 1);
+        let config = out[0].codec_config.as_ref().expect("codec config");
         assert_eq!(
             &config[..],
             &[
@@ -2293,8 +2236,6 @@ mod tests {
             ]
         );
 
-        let out = packetizer.finish();
-        assert_eq!(out.len(), 1);
         // IDR frame should now have SPS+PPS prepended
         assert_eq!(
             &out[0].data[..],
@@ -2329,24 +2270,14 @@ mod tests {
     }
 
     #[test]
-    fn packetizer_does_not_emit_partial_nals() {
+    fn packetizer_does_not_join_bytes_across_avi_payloads() {
         let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
-        let first = nal(NAL_TYPE_IDR, &[0x80, 0x11, 0x22]);
+        let idr = nal(NAL_TYPE_IDR, &[0x80, 0x11, 0x22]);
+        assert!(packetizer.push_frame(&idr[..2]).is_empty());
+        assert!(packetizer.push_frame(&idr[2..]).is_empty());
 
-        assert!(packetizer.push(&first[..4]).is_empty());
-        assert!(packetizer.push(&first[4..]).is_empty());
-
-        let mut second = nal(NAL_TYPE_NON_IDR, &[0x80]);
-        let out = packetizer.push(&second[..3]);
-        assert!(out.is_empty());
-
-        second.drain(..3);
-        let out = packetizer.push(&second);
-        assert!(out.is_empty());
-
-        let out = packetizer.finish();
-        assert_eq!(out.len(), 2);
-        // No SPS/PPS seen, IDR emitted as-is
-        assert_eq!(&out[0].data[..], &first[..]);
+        let out = packetizer.push_frame(&idr);
+        assert_eq!(out.len(), 1);
+        assert_eq!(&out[0].data[..], &idr);
     }
 }
