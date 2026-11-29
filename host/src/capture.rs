@@ -3,6 +3,7 @@ use bytes::Bytes;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(not(feature = "inproc-encoder"))]
@@ -15,6 +16,9 @@ use tracing::{error, info, warn};
 const RECONNECT_DELAY_MS: u64 = 2000;
 // Native helper device discovery alone can take five seconds.
 const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const ENCODER_START_STALL: Duration = Duration::from_secs(3);
+const RAW_PROGRESS_MAX_GAP: Duration = Duration::from_secs(2);
+const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
 /// Capture FIFO, in the per-user runtime directory. It used to be
 /// /tmp/uscreen_capture.fifo with mode 0666, which let any local account read
 /// the raw frames off it.
@@ -277,6 +281,7 @@ pub struct CaptureManager {
     stream_rx: watch::Receiver<Option<(u32, u32)>>,
     /// Identity of the FIFO the current helper stopped writing.
     fifo_stall_rx: watch::Receiver<Option<(u64, u64)>>,
+    fifo_progress_rx: watch::Receiver<Option<(u64, u64)>>,
     helper_stdout_task: Option<tokio::task::JoinHandle<()>>,
     /// DRM card index the running helper attached to, used to address the
     /// virtual output unambiguously.
@@ -308,6 +313,7 @@ impl CaptureManager {
             stream_tx,
             stream_rx,
             fifo_stall_rx: watch::channel(None).1,
+            fifo_progress_rx: watch::channel(None).1,
             helper_stdout_task: None,
             helper_card: None,
             card_tx: watch::channel(None).0,
@@ -370,6 +376,11 @@ impl CaptureManager {
             return Err(std::io::Error::last_os_error()).context("mkfifo");
         }
         Ok(())
+    }
+
+    fn fifo_identity(path: &str) -> Option<(u64, u64)> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        metadata.file_type().is_fifo().then(|| (metadata.dev(), metadata.ino()))
     }
 
     fn rotate_fifo(path: &str) -> Result<()> {
@@ -784,15 +795,21 @@ impl CaptureManager {
         let mode_tx = self.mode_tx.clone();
         let stream_tx = self.stream_tx.clone();
         let (fifo_stall_tx, fifo_stall_rx) = watch::channel(None);
+        let (fifo_progress_tx, fifo_progress_rx) = watch::channel(None);
         self.fifo_stall_rx = fifo_stall_rx;
+        self.fifo_progress_rx = fifo_progress_rx;
         self.helper_stdout_task = Some(tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(rest) = line.strip_prefix("CAPTURE_FIFO_STALLED ") {
+                let fifo_event = line.strip_prefix("CAPTURE_FIFO_STALLED ")
+                    .map(|rest| (rest, &fifo_stall_tx))
+                    .or_else(|| line.strip_prefix("CAPTURE_FIFO_PROGRESS ")
+                        .map(|rest| (rest, &fifo_progress_tx)));
+                if let Some((rest, sender)) = fifo_event {
                     let mut parts = rest.split_whitespace();
                     if let (Some(Ok(device)), Some(Ok(inode)), None) =
                         (parts.next().map(str::parse), parts.next().map(str::parse), parts.next())
                     {
-                        let _ = fifo_stall_tx.send(Some((device, inode)));
+                        let _ = sender.send(Some((device, inode)));
                     }
                     continue;
                 }
@@ -1110,6 +1127,7 @@ impl CaptureManager {
         let mut encoder_mode: Option<(u32, u32)> = None;
         let mut recovering_encoder = false;
         let mut last_fifo_repair: Option<Instant> = None;
+        let mut last_start_repair: Option<Instant> = None;
 
         'pipeline: loop {
             if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
@@ -1285,6 +1303,9 @@ impl CaptureManager {
             // type, because tokio::select! cannot take #[cfg] on its branches
             // and duplicating every arm to satisfy that would be worse.
             let generation = self.video_sessions.generation();
+            // A stuck libavcodec call cannot be cancelled like an FFmpeg child.
+            let output_ready = Arc::new(AtomicBool::new(cfg!(feature = "inproc-encoder")));
+            let mut raw_progress = None;
             let mut encode_task: tokio::task::JoinHandle<Result<()>> = {
                 #[cfg(not(feature = "inproc-encoder"))]
                 {
@@ -1299,8 +1320,9 @@ impl CaptureManager {
                         (tx.clone(), self.video_sessions.clone(), self.latency.clone());
                     let codec = Codec::from_encoder(&self.config.encoder);
                     let vaapi = matches!(self.config.encoder.as_str(), "h264_vaapi" | "vaapih264enc");
+                    let output_ready = output_ready.clone();
                     tokio::spawn(async move {
-                        Self::read_loop(stdout, tx2, sessions, lat, codec, generation, vaapi).await
+                        Self::read_loop(stdout, tx2, sessions, lat, codec, generation, vaapi, output_ready).await
                     })
                 }
                 #[cfg(feature = "inproc-encoder")]
@@ -1380,9 +1402,7 @@ impl CaptureManager {
                     } else {
                         let stalled = *self.fifo_stall_rx.borrow_and_update();
                         let fifo = fifo_path_for(self.config.instance);
-                        let current = std::fs::symlink_metadata(&fifo).ok().and_then(|meta| {
-                            meta.file_type().is_fifo().then(|| (meta.dev(), meta.ino()))
-                        });
+                        let current = Self::fifo_identity(&fifo);
                         if stalled.is_none() || stalled != current {
                             // A planned restart may already have replaced this inode.
                             resume_same_encoder = true;
@@ -1397,6 +1417,35 @@ impl CaptureManager {
                                     replace_encoder = true;
                                 }
                                 Err(error) => warn!("Could not replace stalled capture FIFO: {error}"),
+                            }
+                        }
+                    }
+                }
+                event = self.fifo_progress_rx.changed(), if !output_ready.load(Ordering::Acquire) => {
+                    resume_same_encoder = true;
+                    if event.is_err() {
+                        output_ready.store(true, Ordering::Release);
+                    } else {
+                        let reported = *self.fifo_progress_rx.borrow_and_update();
+                        let fifo = fifo_path_for(self.config.instance);
+                        if reported.is_some() && reported == Self::fifo_identity(&fifo)
+                            && !output_ready.load(Ordering::Acquire)
+                        {
+                            let now = Instant::now();
+                            let (since, previous) = raw_progress.get_or_insert((now, now));
+                            if now.duration_since(*previous) > RAW_PROGRESS_MAX_GAP {
+                                *since = now;
+                            }
+                            *previous = now;
+                            if now.duration_since(*since) >= ENCODER_START_STALL {
+                                resume_same_encoder = false;
+                                if last_start_repair.is_some_and(|last| last.elapsed() < START_REPAIR_BACKOFF) {
+                                    warn!("Replacement encoder still silent with raw frames arriving — restarting capture");
+                                } else {
+                                    warn!("Encoder produced no first frame despite raw frames arriving — replacing encoder");
+                                    last_start_repair = Some(now);
+                                    reconfigure_encoder = true;
+                                }
                             }
                         }
                     }
@@ -1590,6 +1639,7 @@ impl CaptureManager {
         codec: Codec,
         generation: u64,
         vaapi: bool,
+        output_ready: Arc<AtomicBool>,
     ) -> Result<()> {
         let mut buf = vec![0u8; 512 * 1024];
         let mut total: u64 = 0;
@@ -1598,6 +1648,7 @@ impl CaptureManager {
         let mut avi = crate::avi::AviDemuxer::default();
         let mut packetizer = H264AnnexBPacketizer::new(codec);
         let mut waiting_for_vaapi_idr = vaapi;
+        let mut first_output = Some(output_ready);
 
         loop {
             let n = stdout
@@ -1623,13 +1674,17 @@ impl CaptureManager {
 
             for mut data in access_units {
                 data.generation = generation;
+                if waiting_for_vaapi_idr && data.codec_config.is_none() {
+                    continue;
+                }
+                if let Some(ready) = first_output.take() {
+                    ready.store(true, Ordering::Release);
+                }
                 if waiting_for_vaapi_idr {
-                    let Some(config) = data.codec_config.as_ref() else {
-                        continue;
-                    };
+                    let config_len = data.codec_config.as_ref().map_or(0, |config| config.len());
                     info!(
                         "VAAPI generation {generation} ready at IDR, SPS/PPS {} bytes",
-                        config.len()
+                        config_len
                     );
                     waiting_for_vaapi_idr = false;
                     data.seq = latency.on_encoded();

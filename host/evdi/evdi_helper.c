@@ -854,6 +854,7 @@ static void *writer_thread(void *arg) {
     const long long keepalive_ns = IDLE_KEEPALIVE_MS * 1000000LL;
     long long next_allowed_ns = 0;
     long long last_write_ns = 0;
+    long long next_progress_ms = 0;
     int have_frame = 0;
     int frame_generation = -1;
     struct stat stalled_fifo;
@@ -871,6 +872,7 @@ static void *writer_thread(void *arg) {
             }
             awaiting_replacement = 0;
             opened_fifo = 1;
+            next_progress_ms = 0;
         }
 
         pthread_mutex_lock(&g_swap_mutex);
@@ -960,6 +962,18 @@ static void *writer_thread(void *arg) {
             printf("CAPTURE_FIFO_STALLED %ju %ju\n",
                    (uintmax_t)stalled_fifo.st_dev, (uintmax_t)stalled_fifo.st_ino);
             fflush(stdout);
+        }
+        if (remaining == 0 && g_capture_fifo_fd >= 0) {
+            long long now = now_ms();
+            if (now >= next_progress_ms) {
+                struct stat info;
+                if (fstat(g_capture_fifo_fd, &info) == 0) {
+                    printf("CAPTURE_FIFO_PROGRESS %ju %ju\n",
+                           (uintmax_t)info.st_dev, (uintmax_t)info.st_ino);
+                    fflush(stdout);
+                }
+                next_progress_ms = now + 1000;
+            }
         }
 
         /* Only freshly grabbed frames say anything about capture latency;
