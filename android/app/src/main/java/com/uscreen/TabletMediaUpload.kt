@@ -33,11 +33,14 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ChannelResult
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
@@ -247,18 +250,60 @@ internal class TabletMediaUpload(
             }
             playback.play()
             onActive()
-            for (packet in frames) {
-                currentCoroutineContext().ensureActive()
-                val pcm = packet.toByteArray()
-                var written = 0
-                while (written < pcm.size) {
-                    val size = playback.write(pcm, written, pcm.size - written, AudioTrack.WRITE_NON_BLOCKING)
-                    check(size >= 0) { "Tablet speaker stopped accepting PCM ($size)" }
-                    if (size == 0) delay(5) else written += size
+            val startFrames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                playback.startThresholdInFrames
+            } else {
+                playback.bufferSizeInFrames
+            }
+            var writtenFrames = 0
+            var underruns = playback.underrunCount
+            var primingHead: Int? = playback.playbackHeadPosition
+            while (true) {
+                val currentUnderruns = playback.underrunCount
+                val underrun = currentUnderruns != underruns
+                underruns = currentUnderruns
+                var next: ChannelResult<ByteString>? = null
+                if (primingHead != null || underrun) {
+                    val head = playback.playbackHeadPosition
+                    if (underrun) primingHead = head
+                    // Both frame counters wrap at 32 bits; the pending buffer is small.
+                    val queued = writtenFrames - head
+                    if (head != primingHead || queued >= startFrames) {
+                        primingHead = null
+                    } else if (queued > 0) {
+                        next = select<ChannelResult<ByteString>?> {
+                            frames.onReceiveCatching { it }
+                            onTimeout(40) { null }
+                        }
+                        if (next == null) {
+                            // A short burst can stall below the threshold at startup or after an underrun.
+                            if (playback.playbackHeadPosition == head) {
+                                val paddingFrames = startFrames - queued
+                                writeSpeakerPcm(playback, ByteArray(paddingFrames * SPEAKER_FRAME_BYTES))
+                                writtenFrames += paddingFrames
+                            }
+                            primingHead = null
+                        }
+                    }
                 }
+                val received = next ?: frames.receiveCatching()
+                received.exceptionOrNull()?.let { throw it }
+                val packet = received.getOrNull() ?: break
+                writeSpeakerPcm(playback, packet.toByteArray())
+                writtenFrames += packet.size / SPEAKER_FRAME_BYTES
             }
         } finally {
             playback.release()
+        }
+    }
+
+    private suspend fun writeSpeakerPcm(playback: AudioTrack, pcm: ByteArray) {
+        currentCoroutineContext().ensureActive()
+        var written = 0
+        while (written < pcm.size) {
+            val size = playback.write(pcm, written, pcm.size - written, AudioTrack.WRITE_NON_BLOCKING)
+            check(size >= 0) { "Tablet speaker stopped accepting PCM ($size)" }
+            if (size == 0) delay(5) else written += size
         }
     }
 
