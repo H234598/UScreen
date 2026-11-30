@@ -74,6 +74,29 @@ static int g_dirty_bytes = 0;      /* size of one mask */
 static int g_chroma_rows = 0;      /* mode height / 2 */
 static int g_packed_size = 0;          /* NV12 frame: out_w*out_h*3/2 */
 
+/* Optional, independent preview: one replaceable NV12 frame plus the frame
+   currently owned by its writer. Neither mutex nor pipe is shared with the
+   main FIFO. No reader means no scaling or allocation. */
+#define PREVIEW_MAX_W 960
+#define PREVIEW_MAX_H 600
+#define PREVIEW_PERIOD_MS 125
+#define PREVIEW_WRITE_STALL_MS 100
+static const char *g_preview_fifo_path = NULL;
+static int g_preview_fifo_fd = -1;
+static pthread_mutex_t g_preview_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_preview_cond = PTHREAD_COND_INITIALIZER;
+static unsigned char *g_preview_pending = NULL;
+static size_t g_preview_pending_size = 0;
+static unsigned int g_preview_pending_generation = 0;
+static atomic_uint g_preview_generation = 0;
+static atomic_int g_preview_reader = 0;
+static atomic_int g_preview_dirty = 0;
+static atomic_uint g_preview_stalls = 0;
+static atomic_llong g_preview_last_ms = 0;
+static int g_preview_w = 0, g_preview_h = 0;
+/* Protected by g_swap_mutex, even while the primary writer owns g_write. */
+static int g_preview_source_ready = 0;
+
 /* Integer downscale applied on the way to the encoder. The desktop keeps its
    native mode — window layout and scaling are unaffected — while the stream
    carries fewer pixels. That cuts both the bytes crossing into the encoder and
@@ -148,6 +171,279 @@ static long long now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void preview_dimensions(int src_w, int src_h, int *w, int *h) {
+    int out_w = src_w, out_h = src_h;
+    if ((long long)out_w * PREVIEW_MAX_H > (long long)out_h * PREVIEW_MAX_W) {
+        if (out_w > PREVIEW_MAX_W) {
+            out_h = (int)(((long long)out_h * PREVIEW_MAX_W + out_w / 2) / out_w);
+            out_w = PREVIEW_MAX_W;
+        }
+    } else if (out_h > PREVIEW_MAX_H) {
+        out_w = (int)(((long long)out_w * PREVIEW_MAX_H + out_h / 2) / out_h);
+        out_h = PREVIEW_MAX_H;
+    }
+    *w = (((out_w + 1) & ~1) > PREVIEW_MAX_W) ? PREVIEW_MAX_W : (out_w + 1) & ~1;
+    *h = (((out_h + 1) & ~1) > PREVIEW_MAX_H) ? PREVIEW_MAX_H : (out_h + 1) & ~1;
+    if (*w < 2) *w = 2;
+    if (*h < 2) *h = 2;
+}
+
+/* Box filter for the common exact 2:1 scale. A step of two keeps
+ * interleaved U and V independent while averaging the same four samples. */
+static void preview_half_plane(const unsigned char *src, int sw,
+                               unsigned char *dst, int dw, int dh, int step) {
+    for (int y = 0; y < dh; y++) {
+        const unsigned char *top = src + (size_t)(2 * y) * sw;
+        const unsigned char *bottom = top + sw;
+        unsigned char *out = dst + (size_t)y * dw;
+        for (int x = 0; x < dw; x += step) {
+            for (int c = 0; c < step; c++) {
+                int at = 2 * x + c;
+                out[x + c] = (top[at] + top[at + step]
+                    + bottom[at] + bottom[at + step] + 2) / 4;
+            }
+        }
+    }
+}
+
+static void preview_scale_nv12(const unsigned char *src, int sw, int sh,
+                               unsigned char *dst, int dw, int dh) {
+    if (sw == 2 * dw && sh == 2 * dh) {
+        preview_half_plane(src, sw, dst, dw, dh, 1);
+        preview_half_plane(src + (size_t)sw * sh, sw,
+                           dst + (size_t)dw * dh, dw, dh / 2, 2);
+        return;
+    }
+    for (int y = 0; y < dh; y++) {
+        const unsigned char *row = src + (size_t)(y * sh / dh) * sw;
+        unsigned char *out = dst + (size_t)y * dw;
+        for (int x = 0; x < dw; x++) out[x] = row[x * sw / dw];
+    }
+    const unsigned char *uv = src + (size_t)sw * sh;
+    unsigned char *out_uv = dst + (size_t)dw * dh;
+    for (int y = 0; y < dh / 2; y++) {
+        const unsigned char *row = uv + (size_t)(y * (sh / 2) / (dh / 2)) * sw;
+        unsigned char *out = out_uv + (size_t)y * dw;
+        for (int x = 0; x < dw / 2; x++) {
+            int sx = x * (sw / 2) / (dw / 2);
+            out[2 * x] = row[2 * sx];
+            out[2 * x + 1] = row[2 * sx + 1];
+        }
+    }
+}
+
+static int preview_publish_nv12(const unsigned char *src, int sw, int sh,
+                                unsigned int generation) {
+    if (!g_preview_fifo_path || !atomic_load(&g_preview_reader)
+            || generation != atomic_load(&g_preview_generation)) return 0;
+    long long now = now_ms();
+    int w, h;
+    preview_dimensions(sw, sh, &w, &h);
+    size_t size = (size_t)w * h * 3 / 2;
+    unsigned char *frame = malloc(size);
+    if (!frame) return 0; /* Preview allocation failure never affects capture. */
+    preview_scale_nv12(src, sw, sh, frame, w, h);
+    pthread_mutex_lock(&g_preview_mutex);
+    if (generation == atomic_load(&g_preview_generation)
+            && atomic_load(&g_preview_reader)) {
+        free(g_preview_pending);
+        g_preview_pending = frame;
+        g_preview_pending_size = size;
+        g_preview_pending_generation = generation;
+        atomic_store(&g_preview_last_ms, now);
+        frame = NULL;
+        pthread_cond_signal(&g_preview_cond);
+    }
+    pthread_mutex_unlock(&g_preview_mutex);
+    int published = frame == NULL;
+    free(frame);
+    return published;
+}
+
+/* Sample after the pacing interval instead of discarding an early change.
+ * Only the raw copy holds the capture lock. Scaling stays on this thread. */
+static void preview_sample_latest(unsigned int generation,
+                                  unsigned char **sample, size_t *capacity) {
+    if (!atomic_load(&g_preview_dirty)
+            || now_ms() - atomic_load(&g_preview_last_ms) < PREVIEW_PERIOD_MS)
+        return;
+    pthread_mutex_lock(&g_swap_mutex);
+    const unsigned char *current = g_latest_valid ? g_latest : g_write;
+    if (!g_buffers_ready || !g_preview_source_ready || !current
+            || generation != atomic_load(&g_preview_generation)) {
+        pthread_mutex_unlock(&g_swap_mutex);
+        return;
+    }
+    int w = g_out_w, h = g_out_h;
+    size_t size = (size_t)g_packed_size;
+    if (*capacity < size) {
+        pthread_mutex_unlock(&g_swap_mutex);
+        unsigned char *resized = realloc(*sample, size);
+        if (resized) {
+            *sample = resized;
+            *capacity = size;
+        }
+        return;
+    }
+    memcpy(*sample, current, size);
+    atomic_store(&g_preview_dirty, 0);
+    pthread_mutex_unlock(&g_swap_mutex);
+    if (!preview_publish_nv12(*sample, w, h, generation))
+        atomic_store(&g_preview_dirty, 1);
+}
+
+static void *preview_writer_thread(void *arg) {
+    (void)arg;
+    unsigned int opened_generation = 0;
+    int opened_w = 0, opened_h = 0;
+    unsigned char *last_frame = NULL;
+    unsigned char *sample = NULL;
+    size_t sample_capacity = 0;
+    size_t last_size = 0;
+    long long last_write_ms = 0;
+    struct stat stalled_fifo = {0};
+    int awaiting_replacement = 0;
+    while (g_running) {
+        pthread_mutex_lock(&g_preview_mutex);
+        int w = g_preview_w, h = g_preview_h;
+        unsigned int generation = atomic_load(&g_preview_generation);
+        pthread_mutex_unlock(&g_preview_mutex);
+        if (g_preview_fifo_fd >= 0 && opened_generation != generation) {
+            free(last_frame);
+            last_frame = NULL;
+            last_size = 0;
+            if (w != opened_w || h != opened_h) {
+                close(g_preview_fifo_fd);
+                g_preview_fifo_fd = -1;
+                atomic_store(&g_preview_reader, 0);
+            } else {
+                opened_generation = generation;
+            }
+        }
+        if (g_preview_fifo_fd < 0) {
+            free(sample);
+            sample = NULL;
+            sample_capacity = 0;
+            if (w < 2 || h < 2) { usleep(50000); continue; }
+            char path[PATH_MAX];
+            if (snprintf(path, sizeof(path), "%s.%dx%d", g_preview_fifo_path, w, h)
+                    >= (int)sizeof(path)) break;
+            struct stat fifo_info;
+            if (awaiting_replacement && lstat(path, &fifo_info) == 0
+                    && fifo_info.st_dev == stalled_fifo.st_dev
+                    && fifo_info.st_ino == stalled_fifo.st_ino) {
+                usleep(50000);
+                continue;
+            }
+            int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            if (fd < 0) { usleep(50000); continue; }
+            if (fstat(fd, &fifo_info) < 0 || !S_ISFIFO(fifo_info.st_mode)
+                    || (awaiting_replacement && fifo_info.st_dev == stalled_fifo.st_dev
+                        && fifo_info.st_ino == stalled_fifo.st_ino)) {
+                close(fd);
+                usleep(50000);
+                continue;
+            }
+            g_preview_fifo_fd = fd;
+            opened_generation = generation;
+            opened_w = w;
+            opened_h = h;
+            awaiting_replacement = 0;
+            free(last_frame);
+            last_frame = NULL;
+            last_size = 0;
+            pthread_mutex_lock(&g_preview_mutex);
+            free(g_preview_pending);
+            g_preview_pending = NULL;
+            g_preview_pending_size = 0;
+            pthread_mutex_unlock(&g_preview_mutex);
+            atomic_store(&g_preview_reader, 1);
+            atomic_store(&g_preview_last_ms, 0);
+            atomic_store(&g_preview_dirty, 1);
+        }
+        preview_sample_latest(opened_generation, &sample, &sample_capacity);
+        pthread_mutex_lock(&g_preview_mutex);
+        unsigned char *frame = g_preview_pending;
+        size_t remaining = g_preview_pending_size;
+        unsigned int frame_generation = g_preview_pending_generation;
+        g_preview_pending = NULL;
+        g_preview_pending_size = 0;
+        pthread_mutex_unlock(&g_preview_mutex);
+        if (!frame) {
+            if (last_frame && now_ms() - last_write_ms >= IDLE_KEEPALIVE_MS) {
+                frame = last_frame;
+                remaining = last_size;
+                frame_generation = opened_generation;
+            }
+        }
+        if (!frame) {
+            pthread_mutex_lock(&g_preview_mutex);
+            if (!g_preview_pending && g_running) {
+                struct timespec until;
+                clock_gettime(CLOCK_REALTIME, &until);
+                until.tv_nsec += 50000000L;
+                if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
+                pthread_cond_timedwait(&g_preview_cond, &g_preview_mutex, &until);
+            }
+            pthread_mutex_unlock(&g_preview_mutex);
+            struct pollfd pfd = { .fd = g_preview_fifo_fd, .events = POLLOUT };
+            int ready = poll(&pfd, 1, 0);
+            if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                close(g_preview_fifo_fd);
+                g_preview_fifo_fd = -1;
+                atomic_store(&g_preview_reader, 0);
+            }
+            continue;
+        }
+        if (frame_generation != atomic_load(&g_preview_generation)) {
+            if (frame != last_frame) free(frame);
+            continue;
+        }
+        if (frame != last_frame) {
+            free(last_frame);
+            last_frame = frame;
+            last_size = remaining;
+        }
+        unsigned char *ptr = frame;
+        long long deadline = now_ms() + PREVIEW_WRITE_STALL_MS;
+        while (remaining && g_running) {
+            if (frame_generation != atomic_load(&g_preview_generation)) {
+                pthread_mutex_lock(&g_preview_mutex);
+                int changed_size = g_preview_w != opened_w || g_preview_h != opened_h;
+                pthread_mutex_unlock(&g_preview_mutex);
+                if (changed_size) break;
+            }
+            struct pollfd pfd = { .fd = g_preview_fifo_fd, .events = POLLOUT };
+            long long wait = deadline - now_ms();
+            int ready = wait > 0 ? poll(&pfd, 1, (int)wait) : 0;
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+            ssize_t n = write(g_preview_fifo_fd, ptr, remaining);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            ptr += n;
+            remaining -= (size_t)n;
+            deadline = now_ms() + PREVIEW_WRITE_STALL_MS;
+        }
+        if (!remaining) last_write_ms = now_ms();
+        if (remaining && g_preview_fifo_fd >= 0) {
+            atomic_fetch_add(&g_preview_stalls, 1);
+            awaiting_replacement = fstat(g_preview_fifo_fd, &stalled_fifo) == 0;
+            close(g_preview_fifo_fd);
+            g_preview_fifo_fd = -1;
+            atomic_store(&g_preview_reader, 0);
+            free(last_frame);
+            last_frame = NULL;
+            last_size = 0;
+        }
+    }
+    if (g_preview_fifo_fd >= 0) close(g_preview_fifo_fd);
+    free(last_frame);
+    free(sample);
+    atomic_store(&g_preview_reader, 0);
+    return NULL;
 }
 
 static long long now_us(void) {
@@ -596,6 +892,11 @@ static void publish_frame(void) {
     g_dirty_latest = g_dirty_fill;
     g_dirty_fill = dtmp;
     g_latest_grab_us = g_grab_us;
+    g_preview_source_ready = 1;
+    if (g_preview_fifo_path && atomic_load(&g_preview_reader)) {
+        atomic_store(&g_preview_dirty, 1);
+        pthread_cond_signal(&g_preview_cond);
+    }
     if (!g_latest_valid) {
         g_latest_valid = 1;
         notify_writer();
@@ -651,6 +952,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
     pthread_mutex_lock(&g_swap_mutex);
     g_latest_valid = 0;
+    g_preview_source_ready = 0;
     g_buffers_ready = 0;
     g_mode_generation++;
     pthread_mutex_unlock(&g_swap_mutex);
@@ -694,6 +996,17 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
     /* Packed buffers hold NV12 (Y plane + half-size interleaved CbCr). */
     g_packed_size = g_out_w * g_out_h * 3 / 2;
+    int preview_w, preview_h;
+    preview_dimensions(g_out_w, g_out_h, &preview_w, &preview_h);
+    pthread_mutex_lock(&g_preview_mutex);
+    g_preview_w = preview_w;
+    g_preview_h = preview_h;
+    atomic_fetch_add(&g_preview_generation, 1);
+    free(g_preview_pending);
+    g_preview_pending = NULL;
+    g_preview_pending_size = 0;
+    pthread_cond_signal(&g_preview_cond);
+    pthread_mutex_unlock(&g_preview_mutex);
     free(g_fill);   g_fill = malloc(g_packed_size);
     free(g_latest); g_latest = malloc(g_packed_size);
     free(g_write);  g_write = malloc(g_packed_size);
@@ -1242,12 +1555,15 @@ static int wait_for_device(int timeout_ms) {
 int main(int argc, char *argv[]) {
     const char *edid_path = NULL;
     const char *fifo_path = NULL;
+    const char *preview_fifo_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--edid") == 0 && i + 1 < argc) {
             edid_path = argv[++i];
         } else if (strcmp(argv[i], "--capture-fifo") == 0 && i + 1 < argc) {
             fifo_path = argv[++i];
+        } else if (strcmp(argv[i], "--preview-fifo") == 0 && i + 1 < argc) {
+            preview_fifo_path = argv[++i];
         } else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) {
             g_scale = atoi(argv[++i]);
             if (g_scale < 1) g_scale = 1;
@@ -1276,7 +1592,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (!edid_path) {
-        fprintf(stderr, "Usage: %s --edid <edid.bin> [--capture-fifo <path>] [--fps <n>] [--scale <1-4>] [--conversion-threads <1-%d>]\n", argv[0], MAX_CONV_THREADS);
+        fprintf(stderr, "Usage: %s --edid <edid.bin> [--capture-fifo <path>] [--preview-fifo <path>] [--fps <n>] [--scale <1-4>] [--conversion-threads <1-%d>]\n", argv[0], MAX_CONV_THREADS);
         return 1;
     }
 
@@ -1380,6 +1696,7 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
 
     pthread_t writer = 0;
+    pthread_t preview_writer = 0;
     if (fifo_path) {
         g_fifo_path = fifo_path;
         conv_pool_init();   /* spawn NV12 conversion workers before first grab */
@@ -1387,6 +1704,18 @@ int main(int argc, char *argv[]) {
         if (pthread_create(&writer, NULL, writer_thread, NULL) != 0) {
             fprintf(stderr, "[evdi-helper] Failed to start writer thread\n");
             return 1;
+        }
+        if (preview_fifo_path) {
+            g_preview_fifo_path = preview_fifo_path;
+            if (pthread_create(&preview_writer, NULL, preview_writer_thread, NULL) != 0) {
+                fprintf(stderr, "[evdi-helper] Failed to start preview writer thread\n");
+                g_running = 0;
+                pthread_mutex_lock(&g_swap_mutex);
+                notify_writer();
+                pthread_mutex_unlock(&g_swap_mutex);
+                pthread_join(writer, NULL);
+                return 1;
+            }
         }
     }
 
@@ -1399,6 +1728,10 @@ int main(int argc, char *argv[]) {
     notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     if (writer) pthread_join(writer, NULL);
+    pthread_mutex_lock(&g_preview_mutex);
+    pthread_cond_signal(&g_preview_cond);
+    pthread_mutex_unlock(&g_preview_mutex);
+    if (preview_writer) pthread_join(preview_writer, NULL);
     if (g_writer_event >= 0) close(g_writer_event);
     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
     free(g_framebuffer);
@@ -1406,6 +1739,7 @@ int main(int argc, char *argv[]) {
     free(g_fill);
     free(g_latest);
     free(g_write);
+    free(g_preview_pending);
     free(g_dirty_fill);
     free(g_dirty_latest);
     free(g_dirty_write);

@@ -19,6 +19,8 @@ mod kwin;
 mod input;
 mod latency;
 mod osk;
+#[cfg(not(feature = "inproc-encoder"))]
+mod preview;
 mod runtime;
 mod stream;
 mod tablet_media;
@@ -354,6 +356,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
     });
     let card_rx = capture_mgr.card_rx();
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview_size_rx = capture_mgr.stream_size_rx();
     let latency = capture_mgr.latency_tracker();
     let stream_srv = stream::StreamServer::new(
         stream_config,
@@ -454,6 +458,16 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             error!("Input server failed: {}", e);
         }
     });
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview = preview::PreviewServer::start(
+        0, mirror_token.as_deref(), capture::Codec::from_encoder(&encoder).name(),
+        preview_size_rx, shutdown_tx.subscribe(),
+    );
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview_video_port = preview.as_ref().map(|(port, _)| *port);
+    #[cfg(feature = "inproc-encoder")]
+    let preview_video_port = None;
 
     // Fields the user overrode on the command line for this run only. They
     // must not be written back: a flag is not a settings change, and
@@ -599,6 +613,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         mirror_sources,
         mirror_controls,
         mirror_token,
+        preview_video_port,
         cli_rates: CliRates {
             fps: cli.fps,
             bitrate: cli.bitrate,
@@ -683,6 +698,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     osk::restore().await;
 
     stream_handle.abort();
+    #[cfg(not(feature = "inproc-encoder"))]
+    if let Some((_, handle)) = preview { handle.abort(); }
     input_handle.abort();
     adb_handle.abort();
     save_handle.abort();
@@ -849,6 +866,7 @@ struct ExtraSessionTemplate {
     mirror_sources: std::collections::HashMap<String, String>,
     mirror_controls: std::collections::HashMap<String, MirrorControl>,
     mirror_token: Option<String>,
+    preview_video_port: Option<u16>,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
     video_port: u16,
@@ -885,6 +903,7 @@ struct ExtraSession {
     stop_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     video_port: u16,
+    preview_video_port: Option<u16>,
     input_port: u16,
 }
 
@@ -931,6 +950,8 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
     let settings_tx_keep = settings_tx.clone();
     let mut cap = capture::CaptureManager::new(cfg.clone(), !t.mirror_controls.is_empty(), t.assigned_tablets.subscribe());
     let card_rx = cap.card_rx();
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview_size_rx = cap.stream_size_rx();
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
     let stream_srv = stream::StreamServer::new(
@@ -962,6 +983,15 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut mode_rx = t.mode_tx.subscribe();
     let mut tasks = Vec::new();
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview_video_port = preview::PreviewServer::start(
+        instance, t.mirror_token.as_deref(), &t.codec, preview_size_rx, stop_rx.clone(),
+    ).map(|(port, task)| {
+        tasks.push(task);
+        port
+    });
+    #[cfg(feature = "inproc-encoder")]
+    let preview_video_port = None;
     tasks.push(tokio::spawn(async move {
         let mut last = false;
         loop {
@@ -1025,6 +1055,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
         stop_tx,
         tasks,
         video_port,
+        preview_video_port,
         input_port,
         settings_tx: settings_tx_keep,
     })
@@ -1114,6 +1145,16 @@ async fn adb_monitor(
     let mut display_slots: std::collections::HashMap<_, _> = config::FileConfig::load().tablets
         .into_iter().filter_map(|(serial, profile)| Some((serial, profile.display_slot?)))
         .collect();
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview_available = {
+        let (result, available) = watch::channel(false);
+        if extra.mirror_token.is_some() && extra.codec == capture::Codec::H264.name() {
+            tokio::spawn(async move {
+                let _ = result.send(preview::x264_available().await);
+            });
+        }
+        available
+    };
 
     if adb_output(tokio::process::Command::new("adb").arg("version")).await.is_err() {
         warn!("Could not query the adb version. Check that adb is installed and responding.");
@@ -1441,12 +1482,33 @@ async fn adb_monitor(
                 .into_iter().chain(extras.values().map(|session| {
                     (session.hardware.as_str(), session.video_port)
                 })).filter(|_| display_mode).collect();
-            let reconciles = mirrors.iter().filter(|serial| is_network_serial(serial)).map(|serial| {
+            let mut preview_ports = std::collections::HashSet::new();
+            let mut network_mirrors: Vec<_> = mirrors.iter().filter(|serial| is_network_serial(serial)).collect();
+            network_mirrors.sort_unstable_by(|a, b| hardware_id(a, &hardware_ids).cmp(hardware_id(b, &hardware_ids)));
+            let reconciles = network_mirrors.into_iter().map(|serial| {
                 let hardware = hardware_id(serial, &hardware_ids);
                 let preferred = &extra.mirror_sources[hardware];
                 let control = &extra.mirror_controls[hardware];
                 let source = app_states.get(serial).is_some_and(|available| *available == Some(true))
                     .then(|| mirror_source(preferred, &sources)).flatten();
+                #[cfg(not(feature = "inproc-encoder"))]
+                let on_pan = *preview_available.borrow()
+                    && bluetooth_routes.get(serial).is_some_and(Option::is_some);
+                #[cfg(feature = "inproc-encoder")]
+                let on_pan = false;
+                let source = source.map(|(hardware, full_port)| {
+                    let preview = if full_port == video_port {
+                        extra.preview_video_port
+                    } else {
+                        extras.values().find(|session| session.video_port == full_port)
+                            .and_then(|session| session.preview_video_port)
+                    };
+                    // The preview encoder currently owns one raw reader per
+                    // source. Additional mirrors keep the normal feed.
+                    let port = preview.filter(|port| on_pan && preview_ports.insert(*port))
+                        .unwrap_or(full_port);
+                    (hardware, port)
+                });
                 let reconcile = reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
                     source, control, mirror_routes.get(serial).copied(), refresh,
                     auto_launch, &extra);

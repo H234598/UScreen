@@ -618,7 +618,7 @@ impl StreamServer {
 
     /// Best-effort: a kernel that refuses the hint is not a reason to fail the
     /// connection, it just means latency behaves as it did before.
-    fn set_send_buffer(socket: &TcpStream, bytes: libc::c_int) {
+    pub(crate) fn set_send_buffer(socket: &TcpStream, bytes: libc::c_int) {
         let fd = socket.as_raw_fd();
         let rc = unsafe {
             libc::setsockopt(
@@ -641,7 +641,7 @@ impl StreamServer {
     /// byte. The tablet hands it to the decoder as the presentation timestamp
     /// and echoes it back once the frame is on screen, which is what makes
     /// end-to-end latency measurable on a single clock.
-    async fn write_frame(
+    pub(crate) async fn write_frame(
         socket: &mut (impl AsyncWrite + Unpin),
         seq: u32,
         payload: &[u8],

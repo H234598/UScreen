@@ -389,6 +389,11 @@ impl CaptureManager {
         self.video_sessions.clone()
     }
 
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub fn stream_size_rx(&self) -> watch::Receiver<Option<(u32, u32)>> {
+        self.stream_rx.clone()
+    }
+
     /// Frame size the encoder must be configured for.
     ///
     /// This is what the helper emits, which is the negotiated display mode
@@ -809,6 +814,10 @@ impl CaptureManager {
         }
 
         cmd.args(["--capture-fifo", &fifo]);
+        // The helper opens this independent, size-bound FIFO only while a
+        // preview reader exists; it does not change the EVDI mode or main FIFO.
+        #[cfg(not(feature = "inproc-encoder"))]
+        cmd.args(["--preview-fifo", &crate::runtime::preview_fifo_path_for(self.config.instance).to_string_lossy()]);
         cmd.env("USCREEN_SIZE_BOUND_FIFO", "1");
         cmd.env("USCREEN_FRAME_RATE_CONTROL", "1");
         if let Some(card) = self.config.card {
@@ -1935,7 +1944,7 @@ impl Drop for CaptureManager {
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
-struct H264AnnexBPacketizer {
+pub(crate) struct H264AnnexBPacketizer {
     pending_access_unit: Vec<u8>,
     pending_has_vcl: bool,
     pending_has_idr: bool,
@@ -1947,7 +1956,7 @@ struct H264AnnexBPacketizer {
 
 #[cfg(not(feature = "inproc-encoder"))]
 impl H264AnnexBPacketizer {
-    fn new(codec: Codec) -> Self {
+    pub(crate) fn new(codec: Codec) -> Self {
         Self {
             pending_access_unit: Vec::new(),
             pending_has_vcl: false,
@@ -1961,7 +1970,7 @@ impl H264AnnexBPacketizer {
 
     /// Parse a complete AVI payload. The demuxer already handles partial reads,
     /// so NALs can be borrowed directly and the final picture emitted here.
-    fn push_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
+    pub(crate) fn push_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
         let mut out = Vec::new();
         let starts = CaptureManager::find_start_codes(frame);
         for (index, &start) in starts.iter().enumerate() {

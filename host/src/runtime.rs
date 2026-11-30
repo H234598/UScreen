@@ -49,6 +49,16 @@ pub fn fifo_path_for(instance: u32) -> PathBuf {
     }
 }
 
+/// Optional raw preview branch; never shared with the main encoder reader.
+#[cfg(not(feature = "inproc-encoder"))]
+pub fn preview_fifo_path_for(instance: u32) -> PathBuf {
+    if instance == 0 {
+        runtime_dir().join("preview.fifo")
+    } else {
+        runtime_dir().join(format!("preview-{}.fifo", instance))
+    }
+}
+
 /// 64 hex characters from the kernel's RNG. Generated once per daemon run and
 /// written to the runtime directory (0600) for anything else of ours that
 /// needs it; it is never sent anywhere except to the tablet, over adb.

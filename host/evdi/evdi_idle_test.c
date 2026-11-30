@@ -600,7 +600,128 @@ static void fifo_uses_latest_frame_at_pacing_deadline(void) {
     assert(second == 235 && "the next slot must carry the newest published frame");
 }
 
+static void preview_half_scale_averages_luma_and_separate_chroma() {
+    const unsigned char source[] = {
+        0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15,
+        10, 20, 30, 40, 50, 60, 70, 80,
+    };
+    const unsigned char expected[] = {3, 5, 11, 13, 40, 50};
+    unsigned char actual[sizeof(expected)] = {0};
+    preview_scale_nv12(source, 4, 4, actual, 2, 2);
+    assert(memcmp(expected, actual, sizeof(expected)) == 0);
+}
+
+static void blocked_preview_never_stalls_main_fifo(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/uscreen-preview.XXXXXX", tmp ? tmp : "/tmp");
+    assert(mkdtemp(dir));
+    snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    snprintf(path, sizeof(path), "%s.4x4", base);
+    assert(mkfifo(path, 0600) == 0);
+    int blocked = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(blocked >= 0);
+    int filler = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(filler >= 0);
+    unsigned char junk[4096] = {0};
+    while (write(filler, junk, sizeof(junk)) > 0) {}
+    assert(errno == EAGAIN);
+    close(filler);
+
+    int main_pipe[2];
+    assert(pipe2(main_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
+    mode(4, 4, FOURCC('X','R','2','4'));
+    black_frame();
+    g_preview_fifo_path = base;
+    g_capture_fifo_fd = main_pipe[1];
+    g_running = 1;
+    pthread_t preview, main_writer;
+    assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
+    assert(pthread_create(&main_writer, NULL, writer_thread, NULL) == 0);
+    long long deadline = now_ms() + 1000;
+    while (!atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
+    assert(atomic_load(&g_preview_reader));
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    int saw_red = 0;
+    deadline = now_ms() + 1000;
+    while (!saw_red && now_ms() < deadline) {
+        unsigned char value = read_test_frame(main_pipe[0]);
+        saw_red = value == 63;
+    }
+    assert(saw_red && "normal video must keep delivering with a blocked preview reader");
+    deadline = now_ms() + 1000;
+    while (!atomic_load(&g_preview_stalls) && now_ms() < deadline) usleep(1000);
+    assert(atomic_load(&g_preview_stalls) > 0);
+
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    notify_writer();
+    pthread_mutex_unlock(&g_swap_mutex);
+    pthread_mutex_lock(&g_preview_mutex);
+    pthread_cond_signal(&g_preview_cond);
+    pthread_mutex_unlock(&g_preview_mutex);
+    pthread_join(preview, NULL);
+    pthread_join(main_writer, NULL);
+    close(main_pipe[0]); close(main_pipe[1]); close(blocked);
+    g_capture_fifo_fd = -1;
+    g_preview_fifo_path = NULL;
+    unlink(path); rmdir(dir);
+    fprintf(stderr, "Preview: blocked reader retired %u times; main FIFO delivered red\n",
+            atomic_load(&g_preview_stalls));
+}
+
+static void preview_only_reader_gets_static_frame(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/uscreen-preview-static.XXXXXX", tmp ? tmp : "/tmp");
+    assert(mkdtemp(dir));
+    snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    snprintf(path, sizeof(path), "%s.4x4", base);
+    assert(mkfifo(path, 0600) == 0);
+    int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0);
+    mode(4, 4, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(g_latest_valid);
+    g_preview_fifo_path = base;
+    g_running = 1;
+    pthread_t preview;
+    assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
+    long long deadline = now_ms() + 1000;
+    while (!atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
+    assert(atomic_load(&g_preview_reader));
+    assert(read_test_frame(reader) == 16);
+    assert(read_test_frame(reader) == 16); /* idle keepalive, no main reader */
+    /* Force the final change inside the preview pacing interval. It must
+       still arrive once the interval opens, even without further damage. */
+    atomic_store(&g_preview_last_ms, now_ms());
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    int red = 0;
+    for (int frame = 0; frame < 5 && !red; frame++) {
+        red = read_test_frame(reader) == 63;
+    }
+    assert(red && "the final change must survive preview pacing");
+    g_running = 0;
+    pthread_mutex_lock(&g_preview_mutex);
+    pthread_cond_signal(&g_preview_cond);
+    pthread_mutex_unlock(&g_preview_mutex);
+    pthread_join(preview, NULL);
+    close(reader);
+    g_preview_fifo_fd = -1;
+    g_preview_fifo_path = NULL;
+    unlink(path); rmdir(dir);
+}
+
 int main(int argc, char **argv) {
+    int preview_w, preview_h;
+    preview_dimensions(2960, 1848, &preview_w, &preview_h);
+    assert(preview_w == 960 && preview_h == 600);
+    preview_dimensions(800, 480, &preview_w, &preview_h);
+    assert(preview_w == 800 && preview_h == 480);
     const int small_sample[] = {4000, 19000};
     assert(capture_percentile(small_sample, 1, 95) == 4000);
     assert(capture_percentile(small_sample, 2, 50) == 19000);
@@ -629,6 +750,9 @@ int main(int argc, char **argv) {
     mode_change_does_not_wait_for_an_inflight_frame();
     fifo_never_sends_a_new_geometry_to_the_old_reader();
     no_reference_memory();
+    preview_half_scale_averages_luma_and_separate_chroma();
+    blocked_preview_never_stalls_main_fifo();
+    preview_only_reader_gets_static_frame();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;
     pthread_cond_broadcast(&g_pool_go);
