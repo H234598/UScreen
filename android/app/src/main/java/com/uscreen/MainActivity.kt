@@ -116,7 +116,15 @@ class MainActivity : ComponentActivity() {
         applyOledCare()
         frontMediaCamera = prefs.frontMediaCamera
         applyOrientation()
-        videoReceiver = VideoReceiver()
+        videoReceiver = VideoReceiver().apply {
+            setOledBlack(oledCare)
+            onOledFilterUnavailable = {
+                runOnUiThread {
+                    if (oledCare) Toast.makeText(this@MainActivity,
+                        R.string.settings_oled_filter_unavailable, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         touchCapture = TouchCapture().also {
             externalInput = ExternalInputCapture(this, it).apply { allow(prefs.shareExternalInput) }
             it.onExternalInputStateChanged = { state ->
@@ -231,7 +239,7 @@ class MainActivity : ComponentActivity() {
 
         val content = ComposeView(this)
         content.setContent {
-            UScreenTheme {
+            UScreenTheme(oledCare) {
                 UScreenMain(
                     penOnly = penOnlyMode,
                     updateAvailable = updateAvailable,
@@ -281,6 +289,7 @@ class MainActivity : ComponentActivity() {
                         oledCare = enabled
                         prefs.oledCare = enabled
                         applyOledCare()
+                        videoReceiver?.setOledBlack(enabled)
                     },
                     onOledStandby = { standby ->
                         oledStandby = standby
@@ -654,6 +663,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+        if (oledStandby) return super.onGenericMotionEvent(event)
         val w = window.decorView.width
         val h = window.decorView.height
         if (w > 0 && h > 0 && touchCapture?.handleHoverEvent(event, w, h) == true) {
@@ -741,12 +751,12 @@ private enum class MonitorPicker { Mirror, Text }
 private data class MonitorOption(val id: String?, val label: String)
 
 @Composable
-fun UScreenTheme(content: @Composable () -> Unit) {
+fun UScreenTheme(oledCare: Boolean, content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = darkColorScheme(
             primary = Accent,
             secondary = Color(0xFF03DAC6),
-            background = Color(0xFF0A0A0A),
+            background = if (oledCare) Color.Black else Color(0xFF0A0A0A),
             surface = Color(0xFF16161F),
             surfaceVariant = Color(0xFF20202C),
         )

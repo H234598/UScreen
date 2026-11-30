@@ -28,9 +28,10 @@
     <string name="settings_camera_down">Kamera unten</string>
     <string name="settings_screen_protection">Bildschirmschutz</string>
     <string name="settings_oled">OLED-Schutz</string>
-    <string name="settings_oled_detail">Senkt die Helligkeit und verschiebt die Bildschirmtasten regelmäßig.</string>
-    <string name="settings_black_standby">Bildschirm jetzt schwärzen</string>
-    <string name="settings_black_standby_detail">Pausiert das Bild. Zum Fortsetzen auf den Bildschirm tippen.</string>
+    <string name="settings_oled_detail">Macht fast schwarze Bildpixel ganz schwarz, senkt die Helligkeit und verschiebt die Bildschirmtasten regelmäßig.</string>
+    <string name="settings_oled_filter_unavailable">Das Gerät konnte fast schwarze Bildpixel nicht ganz schwarz darstellen. Die Helligkeit bleibt gesenkt.</string>
+    <string name="settings_black_standby">Bild pausieren (Schwarzbild)</string>
+    <string name="settings_black_standby_detail">Stoppt das Video auf diesem Tablet während einer Pause. Zum Fortsetzen auf den Bildschirm tippen.</string>
     <string name="settings_blank_pen">Schwarzer Bildschirm im Grafiktablettmodus</string>
     <string name="settings_blank_pen_detail">Schaltet die Anzeige nach wenigen Sekunden schwarz. Die Einstellungen für Stift und Touch gelten weiter.</string>
     <string name="settings_mirror_input">Computer vom Spiegel-Tablet aus bedienen</string>

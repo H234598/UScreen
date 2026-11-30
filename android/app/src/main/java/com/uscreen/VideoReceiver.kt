@@ -88,6 +88,7 @@ class VideoReceiver {
      * no clock synchronisation between the two devices is needed.
      */
     var onFrameRendered: ((seq: Int, tabletAckUs: Int, surfaceUs: Long?) -> Unit)? = null
+    var onOledFilterUnavailable: (() -> Unit)? = null
 
     /** First presented frame of a decoder, tagged with the owning start() run. */
     var onFirstFrameRendered: ((run: Long) -> Unit)? = null
@@ -160,6 +161,9 @@ class VideoReceiver {
     @Volatile var currentMbps = 0f; private set
 
     private val pendingSurface = MutableStateFlow<Surface?>(null)
+    private var oledBlack = false
+    private var oledFilterUnavailable = false
+    private val needsOledFilter get() = oledBlack && !oledFilterUnavailable
 
     /**
      * Recreated on every [start].
@@ -192,7 +196,30 @@ class VideoReceiver {
         socket?.close()
     }
 
-    private fun setupCodec(surface: Surface, timings: FrameTimings): Boolean {
+    @Synchronized
+    fun setOledBlack(enabled: Boolean) {
+        if (oledBlack == enabled) return
+        oledBlack = enabled
+        oledFilterUnavailable = false
+        if (isRunning) {
+            codecAlive = false
+            retryImmediately = true
+            socket?.close()
+        }
+    }
+
+    @Synchronized
+    private fun failOledFilter(connection: Socket, error: Exception) {
+        if (socket !== connection || connection.isClosed || !isRunning || !needsOledFilter) return
+        oledFilterUnavailable = true
+        codecAlive = false
+        retryImmediately = true
+        connection.close()
+        Log.w(TAG, "OLED video filter unavailable, using direct video", error)
+        onOledFilterUnavailable?.invoke()
+    }
+
+    private fun setupCodec(surface: Surface, timings: FrameTimings, oled: OledVideoRenderer?): Boolean {
         var created: MediaCodec? = null
         try {
             val width = formatWidth
@@ -256,16 +283,14 @@ class VideoReceiver {
 
             // Android can deliver this notification after the surface render.
             // The host's sequence number rides along as the media timestamp.
-            val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
-            frameCallbackThread = cbThread
             var firstPresentation = true
             val callbackRun = runEpoch
-            codec.setOnFrameRenderedListener({ _, presentationTimeUs, renderNanos ->
+            val present: (Long, Long) -> Unit = present@{ presentationTimeUs, renderNanos ->
                 val callbackNanos = System.nanoTime()
                 val seq = seqFromPts(presentationTimeUs)
                 synchronized(this) {
                     if (!codecAlive || mediaCodec !== codec || runEpoch != callbackRun)
-                        return@setOnFrameRenderedListener
+                        return@present
                     if (firstPresentation) {
                         firstPresentation = false
                         val stall = lastFailureNanos
@@ -273,7 +298,8 @@ class VideoReceiver {
                         // Some codecs echo the synthetic PTS as renderNanos.
                         // Time the callback on the watchdog's monotonic clock.
                         val recovery = if (stall > 0) " stall_to_callback_ms=${(callbackNanos - stall) / 1_000_000}" else ""
-                        Log.i(TAG, "First presented seq=$seq callback_ns=$callbackNanos codec_render_ns=$renderNanos$recovery")
+                        val path = if (oled == null) "codec_render_ns=$renderNanos" else "path=oled_gl"
+                        Log.i(TAG, "First presented seq=$seq callback_ns=$callbackNanos $path$recovery")
                         onFirstFrameRendered?.invoke(callbackRun)
                     }
                 }
@@ -282,12 +308,22 @@ class VideoReceiver {
                     if (sample != null) timings.report(sample, callbackNanos)?.let { Log.i(TAG, it) }
                     onFrameRendered?.invoke(seq, sample?.acknowledgementUs ?: -1, sample?.arrivalToSurfaceUs)
                 }
-            }, Handler(cbThread.looper))
+            }
+            if (oled == null) {
+                val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
+                frameCallbackThread = cbThread
+                codec.setOnFrameRenderedListener({ _, pts, renderNanos -> present(pts, renderNanos) },
+                    Handler(cbThread.looper))
+            } else {
+                // An EGL swap queues a frame for composition. It supplies no
+                // hardware display timestamp, so only send the acknowledgement.
+                oled.onPresented = { timestamp -> present(timestamp / 1000L, 0L) }
+            }
 
             codec.start()
             mediaCodec = codec
             codecAlive = true
-            startOutputThread(codec, timings)
+            startOutputThread(codec, timings, oled != null)
             Log.i(TAG, "Codec configured and started with surface")
             return true
         } catch (e: Exception) {
@@ -324,7 +360,7 @@ class VideoReceiver {
      * surface as soon as they're ready, independent of network reads. This is
      * what keeps the display latency at "one frame", not "one network stall".
      */
-    private fun startOutputThread(codec: MediaCodec, timings: FrameTimings) {
+    private fun startOutputThread(codec: MediaCodec, timings: FrameTimings, oled: Boolean) {
         outputThread = Thread({
             val info = MediaCodec.BufferInfo()
             var rendered = 0L
@@ -333,7 +369,7 @@ class VideoReceiver {
                     val index = codec.dequeueOutputBuffer(info, 10_000) // 10ms
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)
-                        if (!renderOutput(codec, index, seq, timings)) break
+                        if (!renderOutput(codec, index, seq, timings, oled)) break
                         frameCounter.incrementAndGet()
                         rendered++
                         if (rendered <= 2) Log.i(TAG, "Rendered output frame #$rendered")
@@ -357,7 +393,7 @@ class VideoReceiver {
     }
 
     @Synchronized
-    private fun renderOutput(codec: MediaCodec, index: Int, seq: Int, timings: FrameTimings): Boolean {
+    private fun renderOutput(codec: MediaCodec, index: Int, seq: Int, timings: FrameTimings, oled: Boolean): Boolean {
         // surfaceDestroyed() must have exclusive access before it returns.
         if (!codecAlive || mediaCodec !== codec || pendingSurface.value == null) return false
         // The codec PTS still identifies the frame. Give SurfaceView the
@@ -365,7 +401,9 @@ class VideoReceiver {
         // decoded frames arrive within one refresh interval.
         val displayTime = System.nanoTime()
         timings.releasing(seq, displayTime)
-        codec.releaseOutputBuffer(index, displayTime)
+        // SurfaceTexture echoes the timestamp, so the GPU can identify the
+        // frame it actually submitted even when it skipped an older buffer.
+        codec.releaseOutputBuffer(index, if (oled) ptsFor(seq) * 1000L else displayTime)
         softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
         if (++outputsSinceStall >= STABLE_OUTPUT_FRAMES) outputStalls = 0
@@ -430,22 +468,43 @@ class VideoReceiver {
     private suspend fun connectAndReceive() {
         val owner = currentCoroutineContext()
         while (owner.isActive && isRunning) {
-            if (pendingSurface.value == null) pendingSurface.filterNotNull().first()
+            val window = pendingSurface.filterNotNull().first()
             val connection = Socket()
             val tierBeforeSetup = decoderTier
             val retryWithoutDelay: Boolean
+            var oled: OledVideoRenderer? = null
             try {
                 val timings = FrameTimings()
+                val filtered = synchronized(this) {
+                    if (!isRunning || !owner.isActive) return
+                    socket = connection
+                    needsOledFilter
+                }
+                val output = if (filtered) {
+                    val renderer = OledVideoRenderer(window) { error -> failOledFilter(connection, error) }
+                    oled = renderer
+                    try {
+                        withTimeoutOrNull(2500) { renderer.start() }
+                            ?: error("Timed out opening the OLED display surface")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        failOledFilter(connection, error)
+                        continue
+                    }
+                } else window
                 val codec = synchronized(this) {
                     if (!isRunning || !owner.isActive) return
-                    val surface = pendingSurface.value
-                    socket = connection
-                    if (surface != null && surface.isValid && setupCodec(surface, timings)) mediaCodec else null
+                    if (!connection.isClosed && pendingSurface.value === window &&
+                        filtered == needsOledFilter && output.isValid && setupCodec(output, timings, oled)
+                    ) mediaCodec else null
                 }
                 if (codec == null) {
                     // A rejected configuration can advance the decoder tier.
                     // Trying that different tier is bounded by the fallback ladder.
-                    if (pendingSurface.value != null && decoderTier == tierBeforeSetup) {
+                    if (filtered && window.isValid && decoderTier == tierBeforeSetup && !connection.isClosed) {
+                        failOledFilter(connection, IllegalStateException("Decoder refused the OLED display surface"))
+                    } else if (pendingSurface.value != null && decoderTier == tierBeforeSetup && !connection.isClosed) {
                         delay(RETRY_DELAY_MS)
                     }
                     continue
@@ -555,6 +614,7 @@ class VideoReceiver {
                 retryWithoutDelay = finishAttempt()
                 connection.close()
                 releaseCodec()
+                oled?.close()
             }
             if (owner.isActive && isRunning) {
                 onDisconnected?.invoke()
