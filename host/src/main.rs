@@ -2549,7 +2549,7 @@ struct MirrorReconnectState {
 #[derive(Clone, Eq, PartialEq)]
 enum MirrorReconnectTarget {
     Discovery(adb_mdns::Offer),
-    Pan { hardware: String, endpoint: SocketAddr, interface: String },
+    Pan { hardware: String, endpoint: SocketAddr },
 }
 
 impl MirrorReconnectTarget {
@@ -2575,18 +2575,25 @@ impl MirrorReconnectTarget {
     }
 
     async fn pan_is_still_active(&self) -> bool {
-        let Self::Pan { endpoint, interface, .. } = self else { return false };
-        connected_pan_interface(*endpoint).await.as_deref() == Some(interface)
+        let Self::Pan { endpoint, .. } = self else { return false };
+        connected_pan_interface(*endpoint).await.is_some()
     }
 
     async fn verify(&self) -> bool {
-        if adb_hardware_id(&self.endpoint().to_string()).await.as_deref() != Some(self.hardware()) {
-            return false;
-        }
         match self {
-            Self::Discovery(_) => true,
-            Self::Pan { .. } => self.pan_is_still_active().await,
+            Self::Discovery(_) => self.confirm_identity().await,
+            Self::Pan { endpoint, .. } => {
+                // Linux can recreate the BNEP interface between attempts.
+                // The route must stay on one live PAN during this probe.
+                let Some(interface) = connected_pan_interface(*endpoint).await else { return false };
+                self.confirm_identity().await
+                    && connected_pan_interface(*endpoint).await.as_deref() == Some(interface.as_str())
+            }
         }
+    }
+
+    async fn confirm_identity(&self) -> bool {
+        adb_hardware_id(&self.endpoint().to_string()).await.as_deref() == Some(self.hardware())
     }
 }
 
@@ -2802,11 +2809,13 @@ async fn reconnect_pan(state: &std::sync::Mutex<MirrorReconnectState>) -> bool {
         shared.last_pan = Some(hardware.clone());
         (hardware, endpoint)
     };
-    let Some(interface) = connected_pan_interface(endpoint).await else { return false };
+    if connected_pan_interface(endpoint).await.is_none() {
+        return false;
+    }
     let reserved = {
         let mut shared = state.lock().unwrap();
         let known = shared.remembered_pan.get(&hardware) == Some(&endpoint);
-        let route = MirrorReconnectTarget::Pan { hardware, endpoint, interface };
+        let route = MirrorReconnectTarget::Pan { hardware, endpoint };
         (known && shared.reserve(&route)).then_some(route)
     };
     let Some(route) = reserved else { return false };
@@ -3284,7 +3293,7 @@ mod tests {
             assert!(!state.needs_discovery(&mirrors));
             assert_eq!(state.next_pan(), Some((&identity, endpoint)));
             assert!(state.reserve(&MirrorReconnectTarget::Pan {
-                hardware: identity, endpoint, interface: "pan0".into(),
+                hardware: identity, endpoint,
             }));
             assert!(state.next_pan().is_none());
         }
@@ -3310,7 +3319,7 @@ mod tests {
     fn pan_reservation_survives_an_empty_listing_after_an_uncertain_connect() {
         let mut state = MirrorReconnectState::default();
         assert!(state.reserve(&MirrorReconnectTarget::Pan {
-            hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(), interface: "pan0".into(),
+            hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(),
         }));
         let pending = state.unconfirmed.front().unwrap();
         assert!(pending.must_quarantine(false, false, false));
