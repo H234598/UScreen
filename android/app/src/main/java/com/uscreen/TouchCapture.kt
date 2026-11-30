@@ -989,6 +989,7 @@ class TouchCapture {
     private fun notePenActivity(vw: Float, vh: Float) {
         lastPenNanos = System.nanoTime()
         liftTouches()
+        if (touchpadMode) pad.cancel()
     }
 
     /**

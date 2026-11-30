@@ -116,7 +116,7 @@ internal class TouchpadGestures(
         val dy = sampleScrollY
         sampleScrollX = 0f
         sampleScrollY = 0f
-        if (!allowScroll || mode != Mode.SCROLLING || contacts.size < 2) return
+        if (mode != Mode.SCROLLING || contacts.size < 2) return
 
         if (!scrollSlopPassed) {
             scrollSlopPassed = contacts.values.any { hypot(it.x - it.downX, it.y - it.downY) > SLOP_PX }
@@ -124,7 +124,7 @@ internal class TouchpadGestures(
             // A pinch can exceed the tap slop without moving its centre.
             travelled = true
         }
-        if (dx == 0f && dy == 0f) return
+        if (!allowScroll || dx == 0f && dy == 0f) return
 
         // Send one average per sample. Individual fingers can move in
         // opposite directions while their centre moves in just one.

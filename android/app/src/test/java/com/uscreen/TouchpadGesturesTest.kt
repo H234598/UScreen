@@ -149,6 +149,25 @@ class TouchpadGesturesTest {
         assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f)), scrollAnchors)
     }
 
+    @Test fun suppressedMovementDoesNotBecomeARightClickOnLift() {
+        val g = pad()
+        g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
+        g.move(0, 100f, 130f)
+        g.finishMotionSample(allowScroll = false)
+        g.up(0, 20); g.up(1, 30)
+        assertTrue(log.isEmpty())
+    }
+
+    @Test fun thePenCanCancelAnUnfinishedMotionSample() {
+        val g = pad()
+        g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
+        g.move(0, 100f, 130f)
+        g.cancel()
+        g.finishMotionSample()
+        g.up(0, 20); g.up(1, 30)
+        assertTrue(log.isEmpty())
+    }
+
     @Test fun twoFingerTapIsARightClick() {
         val g = pad()
         g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 10)
