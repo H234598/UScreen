@@ -2103,8 +2103,10 @@ async fn reconcile_mirror(
         control.target.send_if_modified(|target| target.take().is_some());
     }
     let Some(list) = adb_reverse_list(serial).await else {
-        control.target.send_if_modified(|target| target.take().is_some());
-        return None;
+        // A failed read cannot tell us whether the forwards still exist.
+        // Forgetting a confirmed route here forces a rebind and app restart
+        // on the next successful check, even when neither forward changed.
+        return previous.filter(|route| *route == next);
     };
     let repair = !reverse_present(&list, video_port, control_port);
     if repair {
