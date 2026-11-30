@@ -651,7 +651,11 @@ class TouchCapture {
                             2, slotOf(event, i))
                     }
                 }
-                if (touchpadMode) pad.finishMotionSample()
+                if (touchpadMode) {
+                    // A stylus in the same sample can take over after a
+                    // finger was already visited. Never warp after the pen.
+                    pad.finishMotionSample(allowScroll = touchEnabled && !penIsActive())
+                }
             }
 
             // S-Pen side button. Fired as a discrete event while hovering or

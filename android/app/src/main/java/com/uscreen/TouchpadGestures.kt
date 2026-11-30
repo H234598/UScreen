@@ -43,6 +43,7 @@ internal class TouchpadGestures(
     private var travelled = false
     private var lastTapUp = -1L
     private var dragCandidate = false
+    private var scrollSlopPassed = false
     private var scrollStarted = false
     private var scrollAnchor = ScrollAnchor(0f, 0f)
     private var sampleScrollX = 0f
@@ -53,6 +54,7 @@ internal class TouchpadGestures(
             startTime = time
             maxFingers = 0
             travelled = false
+            scrollSlopPassed = false
             scrollStarted = false
             dragCandidate = lastTapUp >= 0 && time - lastTapUp <= DOUBLE_TAP_MS
             mode = Mode.TAP_OR_MOVE
@@ -109,17 +111,16 @@ internal class TouchpadGestures(
     }
 
     /** Finish a motion sample after all its pointer positions have been updated. */
-    fun finishMotionSample() {
+    fun finishMotionSample(allowScroll: Boolean = true) {
         val dx = sampleScrollX
         val dy = sampleScrollY
         sampleScrollX = 0f
         sampleScrollY = 0f
-        if (mode != Mode.SCROLLING || contacts.size < 2) return
+        if (!allowScroll || mode != Mode.SCROLLING || contacts.size < 2) return
 
-        val starting = !scrollStarted
-        if (starting) {
-            val far = contacts.values.any { hypot(it.x - it.downX, it.y - it.downY) > SLOP_PX }
-            if (!far) return
+        if (!scrollSlopPassed) {
+            scrollSlopPassed = contacts.values.any { hypot(it.x - it.downX, it.y - it.downY) > SLOP_PX }
+            if (!scrollSlopPassed) return
             // A pinch can exceed the tap slop without moving its centre.
             travelled = true
         }
@@ -127,8 +128,9 @@ internal class TouchpadGestures(
 
         // Send one average per sample. Individual fingers can move in
         // opposite directions while their centre moves in just one.
+        val anchor = if (scrollStarted) null else scrollAnchor
         scrollStarted = true
-        out.scroll(-dx / contacts.size, -dy / contacts.size, if (starting) scrollAnchor else null)
+        out.scroll(-dx / contacts.size, -dy / contacts.size, anchor)
     }
 
     fun up(id: Int, time: Long) {

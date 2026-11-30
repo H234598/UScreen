@@ -129,10 +129,23 @@ class TouchpadGesturesTest {
         g.move(0, 125f, 100f)
         g.move(1, 175f, 100f)
         g.finishMotionSample()
-        g.move(0, 125f, 130f)
-        g.move(1, 175f, 130f)
+        g.move(0, 109f, 102f)
+        g.move(1, 195f, 102f)
         g.finishMotionSample()
-        assertEquals(listOf("scroll 0,-30"), log)
+        assertEquals(listOf("scroll -2,-2"), log)
+        assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f)), scrollAnchors)
+    }
+
+    @Test fun aSuppressedSampleLeavesNoWheelDeltaOrAnchorBehind() {
+        val g = pad()
+        g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
+        g.move(0, 100f, 130f)
+        g.finishMotionSample(allowScroll = false)
+        assertTrue(log.isEmpty())
+        g.move(0, 100f, 140f)
+        g.move(1, 200f, 110f)
+        g.finishMotionSample()
+        assertEquals(listOf("scroll 0,-10"), log)
         assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f)), scrollAnchors)
     }
 
