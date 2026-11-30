@@ -230,29 +230,78 @@ pub async fn reverse_listing(serial: &str, transport_id: u64) -> Result<Option<S
 }
 
 async fn query_reverse_listing(address: SocketAddr, serial: &str, transport_id: u64) -> Result<Option<Vec<u8>>> {
-    let selector = format!("host:tport:serial:{serial}");
-    let size = u16::try_from(selector.len()).context("ADB transport selector is too long")?;
-    let request = format!("{size:04X}{selector}");
-
     tokio::time::timeout(REVERSE_TIMEOUT, async {
-        let mut socket = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(address)).await??;
-        socket.set_nodelay(true)?;
-        let status = request_status(&mut socket, request.as_bytes()).await?;
-        if &status == b"FAIL" {
-            let message = read_frame(&mut socket, REVERSE_TIMEOUT).await?;
-            if message == b"unknown host service" {
-                return Ok(None);
-            }
-        }
-        anyhow::ensure!(&status == b"OKAY", "ADB did not select the requested device");
-        let mut selected = [0; 8];
-        socket.read_exact(&mut selected).await?;
-        // Pin both the serial and the ID on this socket. IDs are relative
-        // to one ADB server and can be reused after it restarts.
-        anyhow::ensure!(u64::from_ne_bytes(selected) == transport_id, "the ADB transport changed");
+        let Some(mut socket) = select_reverse_transport(address, serial, transport_id).await? else {
+            return Ok(None);
+        };
         send_request(&mut socket, b"0014reverse:list-forward").await?;
         Ok(Some(read_frame(&mut socket, REVERSE_TIMEOUT).await?))
     }).await.context("querying ADB reverse routes timed out")?
+}
+
+/// Bind both fixed ports after the Activity has stopped. False means both
+/// selectors rejected the extension before any route could have changed.
+pub async fn rebind_reverse_pair(serial: &str, transport_id: u64, ports: [(u16, u16); 2]) -> Result<bool> {
+    rebind_reverse_pair_on(DEFAULT_ADDRESS, serial, transport_id, ports).await
+}
+
+async fn rebind_reverse_pair_on(address: SocketAddr, serial: &str, transport_id: u64,
+    ports: [(u16, u16); 2]) -> Result<bool> {
+    tokio::time::timeout(REVERSE_TIMEOUT, async {
+        let (video, control) = tokio::join!(
+            select_reverse_transport(address, serial, transport_id),
+            select_reverse_transport(address, serial, transport_id),
+        );
+        let (mut video, mut control) = match (video?, control?) {
+            (Some(video), Some(control)) => (video, control),
+            (None, None) => return Ok(false),
+            _ => anyhow::bail!("ADB transport selection changed while opening reverse routes"),
+        };
+        // A failure on one port must not cancel the other command halfway
+        // through. The caller treats either failure as an unconfirmed pair.
+        let (video, control) = tokio::join!(set_reverse(&mut video, ports[0]), set_reverse(&mut control, ports[1]));
+        video?;
+        control?;
+        Ok(true)
+    }).await.context("setting the ADB reverse pair timed out")?
+}
+
+async fn set_reverse(socket: &mut TcpStream, (device, host): (u16, u16)) -> Result<()> {
+    let service = format!("reverse:forward:tcp:{device};tcp:{host}");
+    let request = format!("{:04X}{service}", service.len());
+    // The local ADB server acknowledges opening the service. Only adbd's
+    // second status confirms that it bound the port on the tablet.
+    send_request(socket, request.as_bytes()).await?;
+    let mut status = [0; 4];
+    socket.read_exact(&mut status).await?;
+    if &status == b"FAIL" {
+        let message = read_frame(socket, REVERSE_TIMEOUT).await?;
+        anyhow::bail!("ADB reverse tcp:{device} failed: {}", String::from_utf8_lossy(&message));
+    }
+    anyhow::ensure!(&status == b"OKAY", "missing Android acknowledgement for reverse tcp:{device}");
+    Ok(())
+}
+
+async fn select_reverse_transport(address: SocketAddr, serial: &str, transport_id: u64) -> Result<Option<TcpStream>> {
+    let selector = format!("host:tport:serial:{serial}");
+    let size = u16::try_from(selector.len()).context("ADB transport selector is too long")?;
+    let request = format!("{size:04X}{selector}");
+    let mut socket = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(address)).await??;
+    socket.set_nodelay(true)?;
+    let status = request_status(&mut socket, request.as_bytes()).await?;
+    if &status == b"FAIL" {
+        let message = read_frame(&mut socket, REVERSE_TIMEOUT).await?;
+        if message == b"unknown host service" {
+            return Ok(None);
+        }
+    }
+    anyhow::ensure!(&status == b"OKAY", "ADB did not select the requested device");
+    let mut selected = [0; 8];
+    socket.read_exact(&mut selected).await?;
+    // Pin both the serial and the ID on this socket. IDs are relative
+    // to one ADB server and can be reused after it restarts.
+    anyhow::ensure!(u64::from_ne_bytes(selected) == transport_id, "the ADB transport changed");
+    Ok(Some(socket))
 }
 
 /// Wake device reconciliation when the managed ADB server publishes a change.
@@ -463,6 +512,81 @@ mod tests {
             let result = query_reverse_listing(address, REVERSE_TEST_SERIAL, 19).await;
             if unsupported {
                 assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(result.is_err());
+            }
+            mock.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_pair_sends_both_requests_and_requires_both_android_acknowledgements() {
+        let ports = [(8890, 31890), (8891, 31891)];
+        for (secondary_reply, success) in [
+            (b"OKAYOKAY00048891".as_slice(), true),
+            (b"OKAYFAIL0009port busy".as_slice(), false),
+            (b"OKAY".as_slice(), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mock = tokio::spawn(async move {
+                let (mut video, _) = listener.accept().await.unwrap();
+                let (mut control, _) = listener.accept().await.unwrap();
+                for socket in [&mut video, &mut control] {
+                    let mut selector = [0; REVERSE_TEST_SELECTOR.len()];
+                    socket.read_exact(&mut selector).await.unwrap();
+                    assert_eq!(&selector, REVERSE_TEST_SELECTOR);
+                    socket.write_all(b"OKAY").await.unwrap();
+                    socket.write_all(&19_u64.to_ne_bytes()).await.unwrap();
+                }
+                // Wait for both mutations before acknowledging either one.
+                let mut requests = Vec::new();
+                for socket in [&mut video, &mut control] {
+                    requests.push(read_frame(socket, REVERSE_TIMEOUT).await.unwrap());
+                }
+                requests.sort_unstable();
+                assert_eq!(requests, [b"reverse:forward:tcp:8890;tcp:31890".to_vec(),
+                                      b"reverse:forward:tcp:8891;tcp:31891".to_vec()]);
+                video.write_all(b"OKAYOKAY").await.unwrap();
+                control.write_all(secondary_reply).await.unwrap();
+            });
+            let result = rebind_reverse_pair_on(address, REVERSE_TEST_SERIAL, 19, ports).await;
+            if success {
+                assert!(result.unwrap());
+            } else {
+                assert!(result.is_err());
+            }
+            mock.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_pair_selects_both_transports_before_mutating_either() {
+        let selection = |id: u64| [b"OKAY".as_slice(), &id.to_ne_bytes()].concat();
+        let unsupported = b"FAIL0014unknown host service".to_vec();
+        for (first, second, legacy) in [
+            (unsupported.clone(), unsupported.clone(), true),
+            (selection(19), unsupported, false),
+            (selection(19), selection(18), false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mock = tokio::spawn(async move {
+                let (mut first_socket, _) = listener.accept().await.unwrap();
+                let (mut second_socket, _) = listener.accept().await.unwrap();
+                for (socket, response) in [(&mut first_socket, first), (&mut second_socket, second)] {
+                    let mut selector = [0; REVERSE_TEST_SELECTOR.len()];
+                    socket.read_exact(&mut selector).await.unwrap();
+                    assert_eq!(&selector, REVERSE_TEST_SELECTOR);
+                    socket.write_all(&response).await.unwrap();
+                }
+                for socket in [&mut first_socket, &mut second_socket] {
+                    assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                }
+            });
+            let result = rebind_reverse_pair_on(address, REVERSE_TEST_SERIAL, 19, [(8890, 31890), (8891, 31891)]).await;
+            if legacy {
+                assert!(!result.unwrap());
             } else {
                 assert!(result.is_err());
             }

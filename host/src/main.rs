@@ -2395,7 +2395,7 @@ async fn reconcile_mirror(
             }
             // Android lists listeners from all transports using its own IDs.
             // Reassert both forwards on the selected transport when repairing cold.
-            setup_adb_forwarding(serial, video_port, control_port, "").await
+            setup_cold_mirror_forwarding(serial, transport_id, video_port, control_port, on_pan).await
         };
         if let Err(error) = forwarding {
             warn!(%serial, %source, warm = paused.is_some(), "Could not route tablet mirror: {error:#}");
@@ -2426,7 +2426,7 @@ async fn reconcile_mirror(
         }
         // A failed resume may include losing the original control connection.
         // Reestablish the whole pair before starting a replacement Activity.
-        if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, "").await {
+        if let Err(error) = setup_cold_mirror_forwarding(serial, transport_id, video_port, control_port, on_pan).await {
             warn!(%serial, "Could not restore tablet mirror after failed video resume: {error:#}");
             return (None, false);
         }
@@ -3588,6 +3588,16 @@ async fn setup_adb_forwarding(serial: &str, video_port: u16, input_port: u16, ex
         set_adb_reverse(serial, device, host, ADB_COMMAND_TIMEOUT).await?;
     }
     Ok(())
+}
+
+async fn setup_cold_mirror_forwarding(serial: &str, transport_id: Option<u64>,
+    video_port: u16, input_port: u16, on_pan: bool) -> Result<()> {
+    if let Some(id) = transport_id.filter(|_| on_pan && adb_server::managed_default()) {
+        if adb_server::rebind_reverse_pair(serial, id, reverse_ports(video_port, input_port)).await? {
+            return Ok(());
+        }
+    }
+    setup_adb_forwarding(serial, video_port, input_port, "").await
 }
 
 async fn set_adb_reverse(serial: &str, device: u16, host: u16, timeout: Duration) -> Result<()> {
