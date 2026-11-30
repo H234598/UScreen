@@ -519,8 +519,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                         continue
                     }
                 } else window
-                fun outputIsCurrent() = socket === connection && !connection.isClosed &&
-                    pendingSurface.value === window && filtered == needsOledFilter && output.isValid
+                fun outputIsCurrent() = socket === connection && pendingSurface.value === window &&
+                    window.isValid && filtered == needsOledFilter && output.isValid
 
                 // A mirror can ask the host for its first keyframe while the
                 // decoder configures. A normal viewer can cause a VAAPI
@@ -528,21 +528,24 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 val mirrorToken = token?.takeIf { it.length == 64 && openMirrorAhead &&
                     tierBeforeSetup == 0 && confirmedMirror() }
                 val openedAhead = if (mirrorToken != null && synchronized(this) {
-                        owner.isActive && isRunning && !mirrorPause.isPaused && outputIsCurrent()
+                        owner.isActive && isRunning && !mirrorPause.isPaused &&
+                            !connection.isClosed && outputIsCurrent()
                     }) {
                     try {
                         openVideoConnection(connection, mirrorToken)
                     } catch (error: IOException) {
-                        // The reverse listener may still be coming up. Try
-                        // the original ordering once, without the retry delay.
-                        openMirrorAhead = false
-                        if (owner.isActive && isRunning) Log.i(TAG, "Early mirror connection ended: ${error.message}")
+                        // Keep decoder-first for this run after a real connection
+                        // error. Let a replacement surface try the overlap again.
+                        if (synchronized(this) { owner.isActive && isRunning && outputIsCurrent() }) {
+                            openMirrorAhead = false
+                            Log.i(TAG, "Early mirror connection ended: ${error.message}")
+                        }
                         continue
                     }
                 } else null
                 val codec = synchronized(this) {
                     if (!isRunning || !owner.isActive) return
-                    if (!mirrorPause.isPaused && outputIsCurrent() && setupCodec(output, timings, oled)
+                    if (!mirrorPause.isPaused && !connection.isClosed && outputIsCurrent() && setupCodec(output, timings, oled)
                     ) mediaCodec else null
                 }
                 if (codec == null) {
