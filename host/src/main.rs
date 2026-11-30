@@ -1278,6 +1278,7 @@ async fn adb_monitor(
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
         let before_listing = adb_events.generation();
+        let listing_started = Instant::now();
         let (restarted, devices) = match adb_server.ensure().await {
             Ok(restarted) => {
                 adb_unavailable = false;
@@ -1705,6 +1706,8 @@ async fn adb_monitor(
                     control.monitors.send_if_modified(|state| state.update(sources.clone(), None));
                 }
             }
+            let reconnect_state = &mirror_reconnect.shared;
+            let device_events = &adb_events;
             let reconciles: Vec<_> = network_mirrors.into_iter().map(|serial| {
                 let hardware = hardware_id(serial, &hardware_ids);
                 let preferred = &extra.mirror_sources[hardware];
@@ -1752,12 +1755,15 @@ async fn adb_monitor(
                 });
                 let transport_id = transport_ids.get(serial.as_str()).copied();
                 let requested = source.as_ref().map(|(_, port, _, _)| MirrorRoute { video_port: *port, transport_id });
-                let reconcile = reconcile_mirror(serial, transport_id,
-                    source, control, previous, refresh,
-                    auto_launch, app_package, on_pan);
                 let available = sources.clone();
                 async move {
-                    let (route, app_started) = reconcile.await;
+                    let mut fallback = (!on_pan && previous.is_none()).then_some(WlanFallback {
+                        reconnect_state, device_events, generation, hardware, serial, listing_started, deferred: false,
+                    });
+                    let (route, app_started) = reconcile_mirror(serial, transport_id,
+                        source, control, previous, refresh, auto_launch, app_package, on_pan,
+                        fallback.as_mut(),
+                    ).await;
                     control.monitors.send_if_modified(|state| {
                         let displayed = if route == requested {
                             route.and(chosen)
@@ -1770,7 +1776,7 @@ async fn adb_monitor(
                         };
                         state.update(available.clone(), displayed)
                     });
-                    (serial, hardware, route, app_started)
+                    (serial, hardware, route, app_started, fallback.is_some_and(|fallback| fallback.deferred))
                 }
             }).collect();
             let updates = pending_mirror_selections.clone();
@@ -1794,7 +1800,12 @@ async fn adb_monitor(
             } else {
                 pending_mirror_selections.clear();
             }
-            for (serial, hardware, route, app_started) in results {
+            let mut list_again = false;
+            for (serial, hardware, route, app_started, deferred) in results {
+                if deferred {
+                    info!(%serial, %hardware, "Rechecking mirror devices before starting WLAN fallback");
+                    list_again = true;
+                }
                 if app_started {
                     // Our successful restart supersedes a visibility check
                     // taken while the app was stopped for repair.
@@ -1805,6 +1816,9 @@ async fn adb_monitor(
                 } else {
                     mirror_routes.remove(serial);
                 }
+            }
+            if list_again {
+                continue;
             }
         }
 
@@ -2290,6 +2304,7 @@ async fn reconcile_mirror(
     auto_launch: bool,
     package: &str,
     on_pan: bool,
+    mut wlan_fallback: Option<&mut WlanFallback<'_>>,
 ) -> (Option<MirrorRoute>, bool) {
     let control_port = control.port;
     let Some((source, video_port, target, on_demand)) = source else {
@@ -2303,6 +2318,9 @@ async fn reconcile_mirror(
     };
     let next = MirrorRoute { video_port, transport_id };
     let rebind = previous != Some(next);
+    if rebind && defer_wlan(&mut wlan_fallback, false).await {
+        return (previous, false);
+    }
     let restart_pending = control.restart_pending.load(std::sync::atomic::Ordering::Relaxed);
     if !rebind && !refresh && !restart_pending {
         control.target.send_if_modified(|current| replace_if_different(current, target));
@@ -2352,7 +2370,13 @@ async fn reconcile_mirror(
             let (device, host) = reverse_ports(video_port, control_port)[0];
             set_adb_reverse(serial, device, host, switch_timeout).await
         } else {
+            if defer_wlan(&mut wlan_fallback, false).await {
+                return (previous, false);
+            }
             if !control.stop_for_rebind(serial, package).await {
+                return (None, false);
+            }
+            if defer_wlan(&mut wlan_fallback, false).await {
                 return (None, false);
             }
             // Android lists listeners from all transports using its own IDs.
@@ -2396,6 +2420,12 @@ async fn reconcile_mirror(
     let start_app = repair_route || restart_pending
         || (auto_launch && app_running(serial, package).await == Some(false));
     if start_app {
+        // PAN may have finished verifying while the temporary WLAN forwards
+        // were being installed. Let a fresh device listing choose the route
+        // before launching an Activity we would immediately have to stop.
+        if defer_wlan(&mut wlan_fallback, true).await {
+            return (None, false);
+        }
         if !deliver_app_session(serial, Some(&control.video_token), Some(&control.speaker_token),
             Some(&control.input_token), package, true).await
         {
@@ -2633,6 +2663,7 @@ fn eligible_tablets(
 }
 
 const MIRROR_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+const PAN_VERIFICATION_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MirrorReconnectJob {
@@ -2661,11 +2692,19 @@ struct MirrorReconnectState {
 struct RememberedPan {
     endpoint: SocketAddr,
     retry_after: Option<Instant>,
+    verification: watch::Sender<PanVerification>,
+}
+
+#[derive(Clone, Copy)]
+enum PanVerification {
+    Idle,
+    InProgress(Instant),
+    Confirmed(Instant),
 }
 
 impl RememberedPan {
     fn new(endpoint: SocketAddr) -> Self {
-        Self { endpoint, retry_after: None }
+        Self { endpoint, retry_after: None, verification: watch::channel(PanVerification::Idle).0 }
     }
 }
 
@@ -2788,6 +2827,14 @@ impl MirrorReconnectState {
 
     fn knows_pan(&self, hardware: &str, endpoint: SocketAddr) -> bool {
         self.remembered_pan.get(hardware).is_some_and(|pan| pan.endpoint == endpoint)
+    }
+
+    fn update_pan_verification(&self, route: &MirrorReconnectTarget, verification: PanVerification) {
+        if let MirrorReconnectTarget::Pan { hardware, endpoint } = route {
+            if let Some(pan) = self.remembered_pan.get(hardware).filter(|pan| pan.endpoint == *endpoint) {
+                pan.verification.send_replace(verification);
+            }
+        }
     }
 
     fn is_pan_endpoint(&self, endpoint: SocketAddr) -> bool {
@@ -2958,8 +3005,12 @@ impl MirrorReconnect {
         }
         // Reservations still need verification. A connection opened on
         // the old server no longer authorizes disconnect on the new one.
-        for pending in &mut self.shared.lock().unwrap().unconfirmed {
+        let mut shared = self.shared.lock().unwrap();
+        for pending in &mut shared.unconfirmed {
             pending.disconnect = false;
+        }
+        for pan in shared.remembered_pan.values() {
+            pan.verification.send_replace(PanVerification::Idle);
         }
     }
 }
@@ -2978,6 +3029,47 @@ async fn wait_for_reconnect_job(slot: &mut Option<tokio::task::JoinHandle<()>>) 
         warn!(%error, "Mirror reconnect job failed; unconfirmed connections remain quarantined");
     }
     *slot = None;
+}
+
+struct WlanFallback<'a> {
+    reconnect_state: &'a std::sync::Mutex<MirrorReconnectState>,
+    device_events: &'a adb_server::DeviceEvents,
+    generation: u64,
+    hardware: &'a str,
+    serial: &'a str,
+    listing_started: Instant,
+    deferred: bool,
+}
+
+async fn defer_wlan(fallback: &mut Option<&mut WlanFallback<'_>>, wait: bool) -> bool {
+    let Some(fallback) = fallback.as_mut() else { return false };
+    fallback.deferred = fallback.device_events.generation() != fallback.generation || preferred_pan_ready(
+        fallback.reconnect_state, fallback.hardware, fallback.serial, fallback.listing_started, wait,
+    ).await || fallback.device_events.generation() != fallback.generation;
+    fallback.deferred
+}
+
+async fn preferred_pan_ready(
+    state: &std::sync::Mutex<MirrorReconnectState>,
+    hardware: &str,
+    serial: &str,
+    listing_started: Instant,
+    wait: bool,
+) -> bool {
+    let verification = state.lock().unwrap().remembered_pan.get(hardware)
+        .filter(|pan| serial.parse::<SocketAddr>().ok() != Some(pan.endpoint))
+        .map(|pan| pan.verification.subscribe());
+    let Some(mut updates) = verification else { return false };
+    let current = *updates.borrow_and_update();
+    let confirmed = |verification| matches!(verification, PanVerification::Confirmed(at) if at >= listing_started);
+    if wait && matches!(current, PanVerification::InProgress(at) if at >= listing_started) {
+        // Only a PAN connection already checking its identity gets a short
+        // grace period. A missing link must not hold up the WLAN fallback.
+        return matches!(tokio::time::timeout(PAN_VERIFICATION_GRACE, updates.wait_for(|verification| {
+            !matches!(verification, PanVerification::InProgress(_))
+        })).await, Ok(Ok(result)) if confirmed(*result));
+    }
+    confirmed(current)
 }
 
 async fn adb_hardware_id(serial: &str) -> Option<String> {
@@ -3018,10 +3110,22 @@ async fn reconnect_mirrors(
 }
 
 async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectState>, pending: UnconfirmedMirror) -> bool {
+    if pending.disconnect {
+        state.lock().unwrap().update_pan_verification(&pending.route, PanVerification::InProgress(Instant::now()));
+    }
     let confirmed = pending.route.verify().await == MirrorProbe::Verified;
+    if !confirmed {
+        state.lock().unwrap().update_pan_verification(&pending.route, PanVerification::Idle);
+    }
     let disconnected = !confirmed && pending.disconnect
         && disconnect_unconfirmed_mirror(&pending.route).await;
-    let retry_pan = state.lock().unwrap().finish_pending_check(&pending.route, confirmed, disconnected);
+    let retry_pan = {
+        let mut state = state.lock().unwrap();
+        if confirmed {
+            state.update_pan_verification(&pending.route, PanVerification::Confirmed(Instant::now()));
+        }
+        state.finish_pending_check(&pending.route, confirmed, disconnected)
+    };
     if confirmed {
         info!(hardware = %pending.route.hardware(), endpoint = %pending.route.endpoint(),
             "Reconnected configured tablet mirror");
@@ -3104,6 +3208,9 @@ async fn connect_reserved_mirror(
             .expect("automatic connection remains quarantined");
         pending.disconnect = disconnect;
         pending.uncertain_pan &= !disconnect && (retry_uncertain_pan || connected.is_err());
+        if disconnect {
+            shared.update_pan_verification(&route, PanVerification::InProgress(Instant::now()));
+        }
     }
     // Probe even after a timeout: adb may have opened the transport before its
     // client stopped. Never infer hardware identity from connect's exit status.
@@ -3114,11 +3221,16 @@ async fn connect_reserved_mirror(
         probe = route.verify().await;
     }
     if probe == MirrorProbe::Verified {
-        state.lock().unwrap().unconfirmed.retain(|pending| pending.route != route);
+        {
+            let mut state = state.lock().unwrap();
+            state.update_pan_verification(&route, PanVerification::Confirmed(Instant::now()));
+            state.unconfirmed.retain(|pending| pending.route != route);
+        }
         info!(hardware = %route.hardware(), %endpoint, "Reconnected configured tablet mirror");
         // The next ordinary poll rechecks identity, transport and app state,
         // then uses the existing mirror forwarding and token-delivery path.
     } else {
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::Idle);
         warn!(hardware = %route.hardware(), %endpoint, reason = ?probe, "Mirror route not verified; excluding automatic connection");
         if disconnect && !route.retry_verification(probe) && disconnect_unconfirmed_mirror(&route).await {
             state.lock().unwrap().unconfirmed.retain(|pending| pending.route != route);
@@ -3927,7 +4039,8 @@ esac
             let check_confirmed_route = attempt == 4;
             let (route, app_started) = reconcile_mirror("fixture", Some(1),
                 Some(("source", 39801, Some(mapped.clone()), false)), &mirror,
-                check_confirmed_route.then_some(expected), check_confirmed_route, false, "com.uscreen.media", false).await;
+                check_confirmed_route.then_some(expected), check_confirmed_route, false, "com.uscreen.media", false,
+                None).await;
             if attempt < 3 {
                 assert!(route.is_none() && !app_started);
                 assert!(mirror.target.borrow().is_none());
@@ -3939,7 +4052,8 @@ esac
                 assert!(!mirror.can_route(false));
             }
         }
-        let events = std::fs::read_to_string(std::path::PathBuf::from(dir).join("events")).unwrap();
+        let event_log = std::path::PathBuf::from(dir).join("events");
+        let events = std::fs::read_to_string(&event_log).unwrap();
         assert_eq!(events.lines().collect::<Vec<_>>(), [
             "list", "stop",
             "list", "stop", "video", "input",
@@ -3947,6 +4061,63 @@ esac
             "list", "stop", "video", "input", "start",
             "list", "stop", "video", "input", "start",
         ]);
+        let pan = MirrorReconnectTarget::Pan {
+            hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(),
+        };
+        let state = std::sync::Mutex::new(MirrorReconnectState::default());
+        state.lock().unwrap().remembered_pan.insert("PAD".into(), RememberedPan::new(pan.endpoint()));
+        let listing_started = Instant::now();
+        state.lock().unwrap().update_pan_verification(&pan, PanVerification::InProgress(listing_started));
+        let publish_pan = async {
+            while !std::fs::read_to_string(&event_log).unwrap()[events.len()..]
+                .starts_with("list\nstop\nvideo\ninput\n")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            state.lock().unwrap().update_pan_verification(&pan, PanVerification::Confirmed(Instant::now()));
+        };
+        let device_events = adb_server::DeviceEvents::start();
+        let mut fallback = WlanFallback {
+            reconnect_state: &state, device_events: &device_events, generation: device_events.generation(),
+            hardware: "PAD", serial: "fixture", listing_started, deferred: false,
+        };
+        let switch = reconcile_mirror("fixture", Some(1),
+            Some(("source", 39801, Some(mapped), false)), &mirror,
+            None, false, false, "com.uscreen.media", false, Some(&mut fallback));
+        let ((route, app_started), ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(switch, publish_pan)
+        }).await.unwrap();
+        assert!(route.is_none() && !app_started && mirror.can_route(false));
+        assert!(fallback.deferred);
+        let afterward = std::fs::read_to_string(&event_log).unwrap();
+        assert_eq!(&afterward[events.len()..], "list\nstop\nvideo\ninput\n");
+        fallback.generation = device_events.generation().wrapping_add(1);
+        assert!(defer_wlan(&mut Some(&mut fallback), true).await);
+    }
+
+    #[tokio::test]
+    async fn wlan_waits_briefly_for_a_pan_identity_check_from_its_own_listing() {
+        let route = MirrorReconnectTarget::Pan {
+            hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(),
+        };
+        let wlan = "192.0.2.2:1234";
+        let state = std::sync::Mutex::new(MirrorReconnectState::default());
+        state.lock().unwrap().remembered_pan.insert("PAD".into(), RememberedPan::new(route.endpoint()));
+        let listing = Instant::now();
+        assert!(!preferred_pan_ready(&state, "PAD", wlan, listing, true).await);
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(listing));
+        assert!(!preferred_pan_ready(&state, "PAD", wlan, listing, false).await);
+        assert!(!preferred_pan_ready(&state, "PAD", wlan, listing, true).await);
+
+        let publish = async {
+            tokio::task::yield_now().await;
+            state.lock().unwrap().update_pan_verification(&route, PanVerification::Confirmed(listing));
+        };
+        let (ready, ()) = tokio::join!(preferred_pan_ready(&state, "PAD", wlan, listing, true), publish);
+        assert!(ready);
+        assert!(!preferred_pan_ready(&state, "OTHER", wlan, listing, true).await);
+        assert!(!preferred_pan_ready(&state, "PAD", "192.0.2.1:1234", listing, true).await);
+        assert!(!preferred_pan_ready(&state, "PAD", wlan, listing + Duration::from_millis(1), true).await);
     }
 
     #[tokio::test]
