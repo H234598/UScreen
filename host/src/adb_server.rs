@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const TRACK_RETRY: Duration = Duration::from_secs(5);
+const REVERSE_TIMEOUT: Duration = Duration::from_secs(2);
 static MANAGED_EXECUTABLE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 pub fn managed_default() -> bool {
@@ -220,6 +221,39 @@ pub async fn device_listing() -> Result<Vec<u8>> {
         .context("the ADB server stopped before listing devices")
 }
 
+/// Read one tablet's reverse routes. None means the server lacks the
+/// transport-selection extension, so the caller may use the legacy CLI.
+pub async fn reverse_listing(serial: &str, transport_id: u64) -> Result<Option<String>> {
+    let rows = query_reverse_listing(DEFAULT_ADDRESS, serial, transport_id).await?;
+    Ok(rows.map(|rows| String::from_utf8_lossy(&rows).into_owned()))
+}
+
+async fn query_reverse_listing(address: SocketAddr, serial: &str, transport_id: u64) -> Result<Option<Vec<u8>>> {
+    let selector = format!("host:tport:serial:{serial}");
+    let size = u16::try_from(selector.len()).context("ADB transport selector is too long")?;
+    let request = format!("{size:04X}{selector}");
+
+    tokio::time::timeout(REVERSE_TIMEOUT, async {
+        let mut socket = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(address)).await??;
+        socket.set_nodelay(true)?;
+        let status = request_status(&mut socket, request.as_bytes()).await?;
+        if &status == b"FAIL" {
+            let message = read_frame(&mut socket, REVERSE_TIMEOUT).await?;
+            if message == b"unknown host service" {
+                return Ok(None);
+            }
+        }
+        anyhow::ensure!(&status == b"OKAY", "ADB did not select the requested device");
+        let mut selected = [0; 8];
+        socket.read_exact(&mut selected).await?;
+        // Pin both the serial and the ID on this socket. IDs are relative
+        // to one ADB server and can be reused after it restarts.
+        anyhow::ensure!(u64::from_ne_bytes(selected) == transport_id, "the ADB transport changed");
+        send_request(&mut socket, b"0014reverse:list-forward").await?;
+        Ok(Some(read_frame(&mut socket, REVERSE_TIMEOUT).await?))
+    }).await.context("querying ADB reverse routes timed out")?
+}
+
 /// Wake device reconciliation when the managed ADB server publishes a change.
 /// The main watcher still gets a fresh listing before making routing decisions.
 pub struct DeviceEvents {
@@ -271,14 +305,14 @@ async fn track_devices(address: SocketAddr, wake: &watch::Sender<Option<Vec<u8>>
     let (mut socket, initial) = tokio::time::timeout(PROBE_TIMEOUT, async {
         let mut socket = TcpStream::connect(address).await?;
         send_request(&mut socket, b"0014host:track-devices-l").await?;
-        let initial = read_frame(&mut socket).await?;
+        let initial = read_frame(&mut socket, PROBE_TIMEOUT).await?;
         Ok::<_, anyhow::Error>((socket, initial))
     }).await.context("opening the ADB device subscription timed out")??;
 
     // The first frame may include a change that happened before subscribing.
     wake.send_replace(Some(initial));
     loop {
-        match read_frame(&mut socket).await {
+        match read_frame(&mut socket, PROBE_TIMEOUT).await {
             Ok(frame) => {
                 wake.send_if_modified(|previous| {
                     if previous.as_ref() == Some(&frame) {
@@ -313,24 +347,30 @@ async fn query(address: SocketAddr, request: &[u8]) -> Result<Option<Vec<u8>>> {
     };
     tokio::time::timeout(PROBE_TIMEOUT, async {
         send_request(&mut socket, request).await?;
-        Ok(Some(read_frame(&mut socket).await?))
+        Ok(Some(read_frame(&mut socket, PROBE_TIMEOUT).await?))
     }).await.context("the ADB endpoint did not respond")?
 }
 
 async fn send_request(socket: &mut TcpStream, request: &[u8]) -> Result<()> {
-    socket.write_all(request).await?;
-    let mut status = [0; 4];
-    socket.read_exact(&mut status).await?;
+    let status = request_status(socket, request).await?;
     anyhow::ensure!(&status == b"OKAY", "the ADB endpoint rejected the request");
     Ok(())
 }
 
-async fn read_frame(socket: &mut TcpStream) -> Result<Vec<u8>> {
+async fn request_status(socket: &mut TcpStream, request: &[u8]) -> Result<[u8; 4]> {
+    socket.write_all(request).await?;
+    let mut status = [0; 4];
+    socket.read_exact(&mut status).await?;
+    Ok(status)
+}
+
+async fn read_frame(socket: &mut TcpStream, frame_timeout: Duration) -> Result<Vec<u8>> {
     let mut length = [0; 4];
     // A healthy subscription may be idle indefinitely between frames.
     socket.read_exact(&mut length[..1]).await?;
-    tokio::time::timeout(PROBE_TIMEOUT, async {
+    tokio::time::timeout(frame_timeout, async {
         socket.read_exact(&mut length[1..]).await?;
+        anyhow::ensure!(length.iter().all(u8::is_ascii_hexdigit), "invalid ADB frame length");
         let size = u16::from_str_radix(std::str::from_utf8(&length)?, 16)?;
         let mut reply = vec![0; usize::from(size)];
         socket.read_exact(&mut reply).await?;
@@ -344,6 +384,73 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+
+    const REVERSE_TEST_SERIAL: &str = "192.0.2.1:1234";
+    const REVERSE_TEST_SELECTOR: &[u8; 36] = b"0020host:tport:serial:192.0.2.1:1234";
+
+    #[tokio::test]
+    async fn reverse_listing_reads_only_after_selecting_the_expected_transport() {
+        for rows in [b"".as_slice(), b"host-3 tcp:8890 tcp:8894\n".as_slice()] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mock = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut selection = [0; REVERSE_TEST_SELECTOR.len()];
+                socket.read_exact(&mut selection).await.unwrap();
+                assert_eq!(&selection, REVERSE_TEST_SELECTOR);
+                socket.write_all(b"OKAY").await.unwrap();
+                socket.write_all(&19_u64.to_ne_bytes()).await.unwrap();
+                let mut request = [0; 24];
+                socket.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"0014reverse:list-forward");
+                socket.write_all(format!("OKAY{:04X}", rows.len()).as_bytes()).await.unwrap();
+                socket.write_all(rows).await.unwrap();
+            });
+            let result = query_reverse_listing(address, REVERSE_TEST_SERIAL, 19).await.unwrap();
+            assert_eq!(result.as_deref(), Some(rows));
+            mock.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reverse_listing_distinguishes_legacy_support_from_failed_queries() {
+        let cases = [
+            (b"FAIL0014unknown host service".as_slice(), None, true),
+            (b"FAIL000Edevice offline".as_slice(), None, false),
+            (b"OKAY".as_slice(), Some((18_u64, None)), false),
+            (b"OKAY".as_slice(), Some((19_u64, Some(b"OKAY0005bad".as_slice()))), false),
+            (b"OKAY".as_slice(), Some((19_u64, Some(b"OKAY+001x".as_slice()))), false),
+        ];
+        for (status, selected, unsupported) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mock = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut selection = [0; REVERSE_TEST_SELECTOR.len()];
+                socket.read_exact(&mut selection).await.unwrap();
+                assert_eq!(&selection, REVERSE_TEST_SELECTOR);
+                socket.write_all(status).await.unwrap();
+                if let Some((id, response)) = selected {
+                    socket.write_all(&id.to_ne_bytes()).await.unwrap();
+                    if let Some(response) = response {
+                        let mut request = [0; 24];
+                        socket.read_exact(&mut request).await.unwrap();
+                        assert_eq!(&request, b"0014reverse:list-forward");
+                        socket.write_all(response).await.unwrap();
+                    } else {
+                        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                    }
+                }
+            });
+            let result = query_reverse_listing(address, REVERSE_TEST_SERIAL, 19).await;
+            if unsupported {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(result.is_err());
+            }
+            mock.await.unwrap();
+        }
+    }
 
     #[test]
     fn client_identity_follows_sdk_symlinks_and_changes_at_path_precedence() {

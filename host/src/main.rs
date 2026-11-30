@@ -1437,7 +1437,7 @@ async fn adb_monitor(
         if let Some(old) = current.as_ref() {
             if found.as_ref() != Some(old)
                 && attached.contains(old)
-                && !release_forwarding(old, video_port, input_port).await
+                && !release_forwarding(old, transport_ids.get(old.as_str()).copied(), video_port, input_port).await
             {
                 found = current.clone();
             }
@@ -1454,7 +1454,7 @@ async fn adb_monitor(
         for serial in gone {
             let session = &extras[&serial];
             if attached.contains(&serial)
-                && !release_forwarding(&serial, session.video_port, session.input_port).await
+                && !release_forwarding(&serial, transport_ids.get(serial.as_str()).copied(), session.video_port, session.input_port).await
             {
                 continue;
             }
@@ -1752,7 +1752,8 @@ async fn adb_monitor(
                 && (!is_network_serial(serial) || hardware_ids.contains_key(*serial))
         });
         futures_util::future::join_all(unassigned.map(|serial| {
-            release_stale_forwarding(serial, video_port, input_port, extra.slot_count.max(1))
+            release_stale_forwarding(serial, transport_ids.get(serial.as_str()).copied(),
+                video_port, input_port, extra.slot_count.max(1))
         })).await;
 
         // Retain the periodic repair checks even when ADB events wake this
@@ -1827,7 +1828,9 @@ async fn adb_monitor(
                     .chain(current.as_deref().map(|serial| (serial, video_port, input_port)))
                     .filter(|(serial, _, _)| devices.iter().any(|d| d == serial) && !is_fake_serial(serial))
                     .collect();
-                let repairs = routes.iter().map(|&(serial, video, input)| restore_forwarding(serial, video, input));
+                let repairs = routes.iter().map(|&(serial, video, input)| {
+                    restore_forwarding(serial, transport_ids.get(serial).copied(), video, input)
+                });
                 // An unresolved WLAN address could still be an alias for
                 // another route. Only parallelize writes across known devices.
                 if routes.iter().all(|(serial, _, _)| {
@@ -2229,7 +2232,7 @@ async fn reconcile_mirror(
     let Some((source, video_port, target, on_demand)) = source else {
         control.target.send_if_modified(|target| target.take().is_some());
         if let Some(old) = previous {
-            if !release_forwarding(serial, old.video_port, control_port).await {
+            if !release_forwarding(serial, transport_id, old.video_port, control_port).await {
                 return (previous, false);
             }
         }
@@ -2246,7 +2249,7 @@ async fn reconcile_mirror(
     if rebind {
         control.target.send_if_modified(|target| target.take().is_some());
     }
-    let Some(list) = adb_reverse_list(serial).await else {
+    let Some(list) = adb_reverse_list(serial, transport_id).await else {
         // A failed read cannot tell us whether the forwards still exist.
         // Forgetting a confirmed route here forces a rebind and app restart
         // on the next successful check, even when neither forward changed.
@@ -3211,7 +3214,14 @@ fn reverse_maps(list: &str, device: u16, host: u16) -> bool {
     })
 }
 
-async fn adb_reverse_list(serial: &str) -> Option<String> {
+async fn adb_reverse_list(serial: &str, transport_id: Option<u64>) -> Option<String> {
+    if let Some(id) = transport_id.filter(|_| adb_server::managed_default()) {
+        // A detached or replaced transport is unknown. Only a server that
+        // lacks the selector may fall back to the older CLI path.
+        if let Some(list) = adb_server::reverse_listing(serial, id).await.ok()? {
+            return Some(list);
+        }
+    }
     let out = adb_output(adb_server::command()
         .args(["-s", serial, "reverse", "--list"])).await.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -3219,8 +3229,8 @@ async fn adb_reverse_list(serial: &str) -> Option<String> {
 
 /// A device that stays attached after its session ends must lose only our old
 /// forwards before those listener ports can be assigned to another tablet.
-async fn release_forwarding(serial: &str, video_port: u16, input_port: u16) -> bool {
-    let Some(list) = adb_reverse_list(serial).await else { return false };
+async fn release_forwarding(serial: &str, transport_id: Option<u64>, video_port: u16, input_port: u16) -> bool {
+    let Some(list) = adb_reverse_list(serial, transport_id).await else { return false };
     for (device_port, host_port) in reverse_ports(video_port, input_port) {
         if !reverse_maps(&list, device_port, host_port) {
             continue;
@@ -3237,14 +3247,14 @@ async fn release_forwarding(serial: &str, video_port: u16, input_port: u16) -> b
 
 /// Reclaim only complete pairs targeting a slot of this daemon. Leave other
 /// users of adb reverse, including a different configured port range, alone.
-async fn release_stale_forwarding(serial: &str, video_port: u16, input_port: u16, slots: u32) {
-    let Some(list) = adb_reverse_list(serial).await else { return };
+async fn release_stale_forwarding(serial: &str, transport_id: Option<u64>, video_port: u16, input_port: u16, slots: u32) {
+    let Some(list) = adb_reverse_list(serial, transport_id).await else { return };
     for slot in 0..slots {
         // capacity() has already checked that both ports fit in u16.
         let offset = (slot * 2) as u16;
         let (video, input) = (video_port + offset, input_port + offset);
         if reverse_present(&list, video, input) {
-            if release_forwarding(serial, video, input).await {
+            if release_forwarding(serial, transport_id, video, input).await {
                 info!("Removed stale UScreen ADB forwarding on {}", serial);
             }
             break;
@@ -3254,8 +3264,8 @@ async fn release_stale_forwarding(serial: &str, video_port: u16, input_port: u16
 
 /// Set the port forwards up again when they have disappeared from a tablet
 /// that is still attached. Does nothing when adb cannot answer.
-async fn restore_forwarding(serial: &str, video_port: u16, input_port: u16) {
-    let Some(list) = adb_reverse_list(serial).await else { return };
+async fn restore_forwarding(serial: &str, transport_id: Option<u64>, video_port: u16, input_port: u16) {
+    let Some(list) = adb_reverse_list(serial, transport_id).await else { return };
     if reverse_present(&list, video_port, input_port) {
         return;
     }
