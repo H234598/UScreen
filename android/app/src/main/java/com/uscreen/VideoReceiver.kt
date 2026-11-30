@@ -39,6 +39,9 @@ class VideoReceiver {
         const val PACKET_TYPE_FRAME = 1
         private const val AVC_PARAMETERS = (1 shl 7) or (1 shl 8)
         private const val AVC_IDR = 1 shl 5
+        // Only one video endpoint in the process, including Activity replacement.
+        private val receiverOwner = Mutex()
+        private val mirrorPause = MirrorVideoPauseGate()
 
         /** Leading SPS/PPS and first VCL in an Annex B access unit. */
         private fun avcStartNals(data: ByteArray, start: Int, end: Int): Int {
@@ -72,7 +75,7 @@ class VideoReceiver {
     }
 
     private var socket: Socket? = null
-    private val receiverOwner = Mutex()
+    private var streamingSocket: Socket? = null
     @Volatile private var mediaCodec: MediaCodec? = null
     private var outputThread: Thread? = null
     @Volatile private var lastFailureNanos = 0L
@@ -430,7 +433,7 @@ class VideoReceiver {
 
     fun start() {
         synchronized(this) {
-            if (isRunning) return
+            if (isRunning || mirrorPause.isPaused) return
             isRunning = true
             runEpoch++
             // Fresh job/scope per start — see the field docs.
@@ -456,9 +459,31 @@ class VideoReceiver {
     /** Replace only the video owner; the Activity's surface and control channel survive. */
     @Synchronized
     fun restartForMirror(): Long? {
-        if (!isRunning || pendingSurface.value?.isValid != true) return null
+        if (mirrorPause.isPaused || !isRunning || pendingSurface.value?.isValid != true) return null
         stop()
         start()
+        return runEpoch
+    }
+
+    suspend fun pauseForMirror(ticket: Long): Boolean {
+        synchronized(this) {
+            // An open attempt without a decoded packet may still be waiting
+            // in adbd's listener backlog. Such a switch needs the cold path.
+            val current = socket ?: return false
+            if (!isRunning || current !== streamingSocket || current.isClosed ||
+                !mirrorPause.pause(ticket)) return false
+            stop()
+        }
+        // The receiver owns socket/codec teardown in finally. Acquiring this
+        // lock also waits for a cancelled receiver of an earlier Activity.
+        return receiverOwner.withLock { mirrorPause.owns(ticket) }
+    }
+
+    @Synchronized
+    fun resumeForMirror(ticket: Long, startVideo: Boolean): Long? {
+        if (startVideo && pendingSurface.value?.isValid != true) return null
+        if (!mirrorPause.resume(ticket)) return null
+        if (startVideo) start()
         return runEpoch
     }
 
@@ -467,7 +492,7 @@ class VideoReceiver {
 
     private suspend fun connectAndReceive() {
         val owner = currentCoroutineContext()
-        while (owner.isActive && isRunning) {
+        while (owner.isActive && isRunning && !mirrorPause.isPaused) {
             val window = pendingSurface.filterNotNull().first()
             val connection = Socket()
             val tierBeforeSetup = decoderTier
@@ -476,7 +501,7 @@ class VideoReceiver {
             try {
                 val timings = FrameTimings()
                 val filtered = synchronized(this) {
-                    if (!isRunning || !owner.isActive) return
+                    if (!isRunning || !owner.isActive || mirrorPause.isPaused) return
                     socket = connection
                     needsOledFilter
                 }
@@ -595,6 +620,9 @@ class VideoReceiver {
                             )
                             if (!queued) break@receiveLoop
                             if (firstFrame) {
+                                synchronized(this) {
+                                    if (socket === connection && isRunning) streamingSocket = connection
+                                }
                                 connection.soTimeout = STREAM_TIMEOUT_MS
                                 firstFrame = false
                                 onConnected?.invoke()
@@ -627,6 +655,7 @@ class VideoReceiver {
     private fun finishAttempt(): Boolean {
         codecAlive = false
         socket = null
+        streamingSocket = null
         val immediate = retryImmediately
         retryImmediately = false
         return immediate
@@ -757,6 +786,7 @@ class VideoReceiver {
     fun stop() {
         isRunning = false
         codecAlive = false
+        streamingSocket = null
         retryImmediately = false
         // Close socket first to unblock any pending reads
         try {

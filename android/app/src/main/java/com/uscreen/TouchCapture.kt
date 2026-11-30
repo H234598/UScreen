@@ -14,6 +14,7 @@ import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 
 internal enum class ExternalInputState { DISCONNECTED, UNSUPPORTED, IDLE, STARTING, READY, FAILED }
@@ -37,6 +38,7 @@ class TouchCapture {
         // 5 palm). It was 6 here until 1.2.5, so no palm was ever filtered.
         private const val TOOL_TYPE_PALM = 5
         const val RECONNECT_DELAY_MS = 2000L
+        private val nextMirrorVideoTicket = AtomicLong()
     }
 
     @Volatile private var webSocket: WebSocket? = null
@@ -65,11 +67,14 @@ class TouchCapture {
         (!hostControls.mirror || (hostControls.switchMirror && mirrorInput))
     private var reconnectJob: Job? = null
     private var surfaceView: SurfaceView? = null
-    private data class MirrorVideoRequest(val socket: WebSocket, val request: Long, val ticket: Long)
+    private enum class MirrorVideoPhase { PAUSING, PAUSED, STARTING }
+    private data class MirrorVideoRequest(
+        val socket: WebSocket, val request: Long, val ticket: Long, val phase: MirrorVideoPhase
+    )
     private var pendingMirrorVideo: MirrorVideoRequest? = null
-    private var nextMirrorVideoTicket = 0L
     /** Dispatched to the Activity; the ticket also binds its eventual reply to this socket. */
-    internal var onMirrorVideoRestart: ((Long) -> Unit)? = null
+    internal var onMirrorVideoPause: ((Long) -> Unit)? = null
+    internal var onMirrorVideoRestart: ((Long, Boolean) -> Unit)? = null
 
     /** Set from the host's greeting: it is using us as a graphics tablet for
      *  its own screen, so no video will arrive and none should be waited for. */
@@ -146,6 +151,7 @@ class TouchCapture {
                         put("type", "auth")
                         put("token", t)
                         put("mirror_video_restart", true)
+                        put("mirror_video_pause", true)
                     }
                     if (!sendControlMessage(webSocket, auth)) return
                 } ?: Log.w(TAG, "No session token yet — the host will send one")
@@ -174,6 +180,7 @@ class TouchCapture {
                 val o = JSONObject(text)
                 var mirrorTicket: Long? = null
                 var mirrorAllowed = false
+                var mirrorStatus = ""
                 synchronized(this@TouchCapture) {
                     if (!wantConnection || this@TouchCapture.webSocket !== webSocket) return
                     val status = o.optString("status")
@@ -225,23 +232,45 @@ class TouchCapture {
                         val selected = if (o.isNull("selected")) null else o.optString("selected").ifBlank { null }
                         onTextMonitors?.invoke(TextMonitors(available, selected))
                         return
-                    } else if (status == "mirror_video_restart") {
+                    } else if (status == "mirror_video_pause" || status == "mirror_video_resume" ||
+                        status == "mirror_video_restart") {
                         val request = o.opt("request")
                         if (request !is Int && request !is Long) return
                         val number = (request as Number).toLong()
                         if (number < 0) return
-                        val ticket = ++nextMirrorVideoTicket
-                        pendingMirrorVideo = MirrorVideoRequest(webSocket, number, ticket)
-                        mirrorTicket = ticket
+                        val pending = pendingMirrorVideo
+                        val next = if (status == "mirror_video_resume") {
+                            if (pending?.phase != MirrorVideoPhase.PAUSED || pending.socket !== webSocket ||
+                                pending.request != number) return
+                            pending.copy(phase = MirrorVideoPhase.STARTING)
+                        } else {
+                            if (pending != null) return
+                            val phase = if (status == "mirror_video_pause") MirrorVideoPhase.PAUSING
+                                        else MirrorVideoPhase.STARTING
+                            MirrorVideoRequest(webSocket, number, nextMirrorVideoTicket.incrementAndGet(), phase)
+                        }
+                        pendingMirrorVideo = next
+                        mirrorTicket = next.ticket
+                        mirrorStatus = status
                         mirrorAllowed = hostControls.mirror && hostControls.switchMirror
                     }
                 }
                 mirrorTicket?.let { ticket ->
-                    val handler = onMirrorVideoRestart
-                    if (!mirrorAllowed || handler == null) sendMirrorVideoReady(ticket, false)
-                    else try { handler(ticket) } catch (error: Exception) {
-                        Log.w(TAG, "Mirror video restart could not be dispatched", error)
-                        sendMirrorVideoReady(ticket, false)
+                    val pause = mirrorStatus == "mirror_video_pause"
+                    try {
+                        val dispatched = if (!mirrorAllowed) false else if (pause) {
+                            onMirrorVideoPause?.invoke(ticket) != null
+                        } else {
+                            onMirrorVideoRestart?.invoke(ticket, mirrorStatus == "mirror_video_resume") != null
+                        }
+                        if (!dispatched) {
+                            if (pause) sendMirrorVideoPaused(ticket, false)
+                            else sendMirrorVideoReady(ticket, false)
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "Mirror video request could not be dispatched", error)
+                        if (pause) sendMirrorVideoPaused(ticket, false)
+                        else sendMirrorVideoReady(ticket, false)
                     }
                     return
                 }
@@ -374,11 +403,22 @@ class TouchCapture {
     @Synchronized
     internal fun sendMirrorVideoReady(ticket: Long, ready: Boolean): Boolean {
         val pending = pendingMirrorVideo ?: return false
-        if (pending.ticket != ticket || webSocket !== pending.socket || !wantConnection || !isConnected)
-            return false
+        if (pending.phase != MirrorVideoPhase.STARTING || !isMirrorVideoRequestCurrent(ticket)) return false
         pendingMirrorVideo = null
         return sendControlMessage(pending.socket, JSONObject().apply {
             put("type", "mirror_video_ready")
+            put("request", pending.request)
+            put("ready", ready)
+        })
+    }
+
+    @Synchronized
+    internal fun sendMirrorVideoPaused(ticket: Long, ready: Boolean): Boolean {
+        val pending = pendingMirrorVideo ?: return false
+        if (pending.phase != MirrorVideoPhase.PAUSING || !isMirrorVideoRequestCurrent(ticket)) return false
+        pendingMirrorVideo = if (ready) pending.copy(phase = MirrorVideoPhase.PAUSED) else null
+        return sendControlMessage(pending.socket, JSONObject().apply {
+            put("type", "mirror_video_paused")
             put("request", pending.request)
             put("ready", ready)
         })
@@ -397,7 +437,12 @@ class TouchCapture {
 
     @Synchronized
     internal fun failPendingMirrorVideoRestart() {
-        pendingMirrorVideo?.ticket?.let { sendMirrorVideoReady(it, false) }
+        val pending = pendingMirrorVideo ?: return
+        when (pending.phase) {
+            MirrorVideoPhase.PAUSING -> sendMirrorVideoPaused(pending.ticket, false)
+            MirrorVideoPhase.PAUSED -> Unit
+            MirrorVideoPhase.STARTING -> sendMirrorVideoReady(pending.ticket, false)
+        }
     }
 
     @Synchronized

@@ -52,7 +52,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -149,8 +151,11 @@ class MainActivity : ComponentActivity() {
                     else Toast.makeText(this, "The computer could not paste the text", Toast.LENGTH_SHORT).show()
                 }
             }
-            it.onMirrorVideoRestart = { ticket ->
-                runOnUiThread { restartMirrorVideo(ticket) }
+            it.onMirrorVideoPause = { ticket ->
+                lifecycleScope.launch { pauseMirrorVideo(ticket) }
+            }
+            it.onMirrorVideoRestart = { ticket, resume ->
+                runOnUiThread { restartMirrorVideo(ticket, resume) }
             }
             it.setMirrorInput(mirrorScreen && mirrorInput)
             it.setTouchEnabled(prefs.touchEnabled)
@@ -509,14 +514,29 @@ class MainActivity : ComponentActivity() {
 
     private fun wantsVideo() = !penOnlyMode && (!hostControls.mirror || mirrorScreen)
 
+    private suspend fun pauseMirrorVideo(ticket: Long) {
+        val control = touchCapture ?: return
+        if (!control.isMirrorVideoRequestCurrent(ticket)) return
+        val receiver = videoReceiver
+        val ready = activityStarted && hostControls.mirror && wantsVideo() &&
+            receiver?.pauseForMirror(ticket) == true
+        control.sendMirrorVideoPaused(ticket, ready)
+    }
+
     /** Called on the UI thread; audio, SurfaceView, input and WS keep their owners. */
-    private fun restartMirrorVideo(ticket: Long) {
+    private fun restartMirrorVideo(ticket: Long, resume: Boolean) {
         val control = touchCapture ?: return
         if (!control.isMirrorVideoRequestCurrent(ticket)) return
         mirrorVideoSwitch.cancel()
         val receiver = videoReceiver
         if (!activityStarted || !hostControls.mirror || receiver == null || penOnlyMode) {
             control.sendMirrorVideoReady(ticket, false)
+            return
+        }
+        if (resume) {
+            val run = receiver.resumeForMirror(ticket, mirrorScreen)
+            if (run == null || !mirrorScreen) control.sendMirrorVideoReady(ticket, run != null)
+            else mirrorVideoSwitch.arm(ticket, run)
             return
         }
         if (!mirrorScreen) {
