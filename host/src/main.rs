@@ -1931,7 +1931,7 @@ async fn adb_monitor(
                             "The app is not running on the tablet — launching it again (next try in {:?} if it does not stay up)",
                             delay
                         );
-                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true).await;
+                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true, None).await;
                     }
                     _ => {}
                 }
@@ -1952,7 +1952,7 @@ async fn adb_monitor(
                             );
                         }
                         info!("Delivering the session token to the app (attempt {}, next in {:?})", relaunches, delay);
-                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true).await;
+                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true, None).await;
                     }
                 }
             }
@@ -1963,7 +1963,7 @@ async fn adb_monitor(
                     if let Some(session) = extras.get_mut(&serial) {
                         let delay = session.relaunch_backoff.record_attempt(Instant::now());
                         info!(%serial, ?delay, "Redelivering the session token to a tablet");
-                        deliver_app_session(&serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true).await;
+                        deliver_app_session(&serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true, None).await;
                     }
                 }
             }
@@ -2420,14 +2420,11 @@ async fn reconcile_mirror(
     let start_app = repair_route || restart_pending
         || (auto_launch && app_running(serial, package).await == Some(false));
     if start_app {
-        // PAN may have finished verifying while the temporary WLAN forwards
-        // were being installed. Let a fresh device listing choose the route
-        // before launching an Activity we would immediately have to stop.
-        if defer_wlan(&mut wlan_fallback, true).await {
+        if defer_wlan(&mut wlan_fallback, false).await {
             return (None, false);
         }
         if !deliver_app_session(serial, Some(&control.video_token), Some(&control.speaker_token),
-            Some(&control.input_token), package, true).await
+            Some(&control.input_token), package, true, wlan_fallback).await
         {
             return (None, false);
         }
@@ -2480,7 +2477,7 @@ async fn on_tablet_connected(
                 warn!(%serial, "Could not reopen tablet sessions after Bluetooth ADB handoff");
                 return false;
             }
-            deliver_app_session(serial, token, media_token, None, app_package, auto_launch).await;
+            deliver_app_session(serial, token, media_token, None, app_package, auto_launch, None).await;
             true
         }
         Err(e) => {
@@ -2500,12 +2497,20 @@ async fn on_tablet_connected(
 /// to exactly the attacker it exists to keep out — and a failed auth on the
 /// control socket can make the daemon spawn this on demand.
 async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Option<&str>,
-    control_token: Option<&str>, app_package: &str, launch: bool) -> bool {
-    use tokio::io::AsyncWriteExt;
+    control_token: Option<&str>, app_package: &str, launch: bool,
+    mut wlan_fallback: Option<&mut WlanFallback<'_>>) -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const SPEAKER_READY: &[u8] = b"USCREEN_SPEAKER_READY\n";
     if !launch && media_token.is_none() {
         return true;
     }
     let mut cmd = String::new();
+    let pan_updates = if launch && media_token.is_some() {
+        wlan_fallback.as_ref().and_then(|fallback| fallback.pan_updates()
+            .map(|updates| (updates, fallback.listing_started)))
+    } else {
+        None
+    };
     if let Some(secret) = media_token {
         // This receiver requires the shell's DUMP permission. The ordinary
         // exported launcher Activity must never accept a media secret.
@@ -2513,6 +2518,10 @@ async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Opt
         cmd.push_str(secret);
         cmd.push_str(" >/dev/null 2>&1\n");
     }
+    if pan_updates.is_some() {
+        cmd.push_str("printf 'USCREEN_SPEAKER_READY\\n'\n");
+    }
+    let speaker_end = cmd.len();
     if launch {
         cmd.push_str(&format!("am start -n {app_package}/com.uscreen.MainActivity"));
         if let Some(t) = token {
@@ -2530,7 +2539,7 @@ async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Opt
     let child = adb_server::command()
         .args(["-s", serial, "shell"])
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(if pan_updates.is_some() { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn();
@@ -2541,19 +2550,47 @@ async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Opt
             return false;
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(cmd.as_bytes()).await.is_err() || stdin.shutdown().await.is_err() {
-            warn!("Could not send the UScreen session to the tablet's adb shell");
-            return false;
-        }
-    } else {
-        return false;
-    }
-    match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
-        Ok(Ok(st)) if st.success() => {
+    let Some(mut stdin) = child.stdin.take() else { return false };
+    let mut stdout = child.stdout.take();
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        let payload = if let Some((mut updates, listing_started)) = pan_updates {
+            // Hold the Activity command until the provisioning phase ends.
+            // Both phases stay on the same ADB transport even if its serial
+            // gets reused. The marker is emitted even on older apps that do
+            // not support the media broadcast.
+            let Some(stdout) = stdout.as_mut() else { return Ok(false) };
+            stdin.write_all(&cmd.as_bytes()[..speaker_end]).await?;
+            let confirmed = async {
+                if updates.wait_for(|state| state.confirmed_since(listing_started)).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut ready = [0; SPEAKER_READY.len()];
+            tokio::select! {
+                _ = confirmed => {
+                    if let Some(fallback) = &mut wlan_fallback { fallback.deferred = true; }
+                    return Ok(false);
+                }
+                read = stdout.read_exact(&mut ready) => { read?; }
+            }
+            if ready.as_slice() != SPEAKER_READY || defer_wlan(&mut wlan_fallback, true).await {
+                return Ok(false);
+            }
+            &cmd.as_bytes()[speaker_end..]
+        } else {
+            cmd.as_bytes()
+        };
+        stdin.write_all(payload).await?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        child.wait().await.map(|status| status.success())
+    }).await;
+    match result {
+        Ok(Ok(true)) => {
             if launch { info!("UScreen app launched on tablet"); }
             true
         }
+        Ok(Ok(false)) if wlan_fallback.is_some_and(|fallback| fallback.deferred) => false,
         _ => {
             warn!("Could not deliver the UScreen session to the tablet");
             false
@@ -2702,6 +2739,12 @@ enum PanVerification {
     Confirmed(Instant),
 }
 
+impl PanVerification {
+    fn confirmed_since(&self, since: Instant) -> bool {
+        matches!(*self, Self::Confirmed(at) if at >= since)
+    }
+}
+
 impl RememberedPan {
     fn new(endpoint: SocketAddr) -> Self {
         Self { endpoint, retry_after: None, verification: watch::channel(PanVerification::Idle).0 }
@@ -2827,6 +2870,11 @@ impl MirrorReconnectState {
 
     fn knows_pan(&self, hardware: &str, endpoint: SocketAddr) -> bool {
         self.remembered_pan.get(hardware).is_some_and(|pan| pan.endpoint == endpoint)
+    }
+
+    fn other_pan(&self, hardware: &str, serial: &str) -> Option<&RememberedPan> {
+        self.remembered_pan.get(hardware)
+            .filter(|pan| serial.parse::<SocketAddr>().ok() != Some(pan.endpoint))
     }
 
     fn update_pan_verification(&self, route: &MirrorReconnectTarget, verification: PanVerification) {
@@ -3048,6 +3096,13 @@ struct WlanFallback<'a> {
     deferred: bool,
 }
 
+impl WlanFallback<'_> {
+    fn pan_updates(&self) -> Option<watch::Receiver<PanVerification>> {
+        self.reconnect_state.lock().unwrap().other_pan(self.hardware, self.serial)
+            .map(|pan| pan.verification.subscribe())
+    }
+}
+
 async fn defer_wlan(fallback: &mut Option<&mut WlanFallback<'_>>, wait: bool) -> bool {
     let Some(fallback) = fallback.as_mut() else { return false };
     fallback.deferred = fallback.device_events.generation() != fallback.generation || preferred_pan_ready(
@@ -3063,20 +3118,18 @@ async fn preferred_pan_ready(
     listing_started: Instant,
     wait: bool,
 ) -> bool {
-    let verification = state.lock().unwrap().remembered_pan.get(hardware)
-        .filter(|pan| serial.parse::<SocketAddr>().ok() != Some(pan.endpoint))
+    let verification = state.lock().unwrap().other_pan(hardware, serial)
         .map(|pan| pan.verification.subscribe());
     let Some(mut updates) = verification else { return false };
     let current = *updates.borrow_and_update();
-    let confirmed = |verification| matches!(verification, PanVerification::Confirmed(at) if at >= listing_started);
     if wait && matches!(current, PanVerification::InProgress(at) if at.elapsed() <= PAN_VERIFICATION_GRACE) {
         // A live PAN can already be opening its ADB transport when this
         // listing starts. Give it a short chance to confirm its identity.
         return matches!(tokio::time::timeout(PAN_VERIFICATION_GRACE, updates.wait_for(|verification| {
             !matches!(verification, PanVerification::InProgress(_))
-        })).await, Ok(Ok(result)) if confirmed(*result));
+        })).await, Ok(Ok(result)) if result.confirmed_since(listing_started));
     }
-    confirmed(current)
+    current.confirmed_since(listing_started)
 }
 
 async fn adb_hardware_id(serial: &str) -> Option<String> {
@@ -4003,9 +4056,20 @@ case "$1" in
         ;;
       '')
         test -f stopped
-        cat >/dev/null
-        printf 'start\n' >> events
-        if test ! -f start_failed; then touch start_failed; exit 1; fi
+        while IFS= read -r line; do
+          case "$line" in
+            "am start "*)
+              printf 'start\n' >> events
+              if test ! -f start_failed; then touch start_failed; exit 1; fi
+              ;;
+            "printf 'USCREEN_SPEAKER_READY\n'")
+              printf 'media\n' >> events
+              while test ! -f media_release; do sleep 0.01; done
+              if test -f media_disconnect; then exit 1; fi
+              printf 'USCREEN_SPEAKER_READY\n'
+              ;;
+          esac
+        done
         ;;
       *) exit 91 ;;
     esac
@@ -4080,11 +4144,12 @@ esac
         state.lock().unwrap().update_pan_verification(&pan, PanVerification::InProgress(listing_started));
         let publish_pan = async {
             while !std::fs::read_to_string(&event_log).unwrap()[events.len()..]
-                .starts_with("list\nstop\nvideo\ninput\n")
+                .starts_with("list\nstop\nvideo\ninput\nmedia\n")
             {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             state.lock().unwrap().update_pan_verification(&pan, PanVerification::Confirmed(Instant::now()));
+            std::fs::write(event_log.with_file_name("media_release"), "").unwrap();
         };
         let device_events = adb_server::DeviceEvents::start();
         let mut fallback = WlanFallback {
@@ -4100,7 +4165,23 @@ esac
         assert!(route.is_none() && !app_started && mirror.can_route(false));
         assert!(fallback.deferred);
         let afterward = std::fs::read_to_string(&event_log).unwrap();
-        assert_eq!(&afterward[events.len()..], "list\nstop\nvideo\ninput\n");
+        assert_eq!(&afterward[events.len()..], "list\nstop\nvideo\ninput\nmedia\n");
+        state.lock().unwrap().update_pan_verification(&pan, PanVerification::Idle);
+        fallback.listing_started = Instant::now();
+        let (route, app_started) = reconcile_mirror("fixture", Some(1),
+            Some(("source", 39801, Some(input::MirrorTarget::Card(3)), false)), &mirror,
+            None, false, false, "com.uscreen.media", false, Some(&mut fallback)).await;
+        assert_eq!(route, Some(expected));
+        assert!(app_started && !fallback.deferred);
+        let ended = std::fs::read_to_string(&event_log).unwrap();
+        assert_eq!(&ended[afterward.len()..], "list\nstop\nvideo\ninput\nmedia\nstart\n");
+        std::fs::write(event_log.with_file_name("media_disconnect"), "").unwrap();
+        let (route, app_started) = reconcile_mirror("fixture", Some(1),
+            Some(("source", 39801, Some(input::MirrorTarget::Card(3)), false)), &mirror,
+            None, false, false, "com.uscreen.media", false, Some(&mut fallback)).await;
+        assert!(route.is_none() && !app_started && !fallback.deferred);
+        let disconnected = std::fs::read_to_string(&event_log).unwrap();
+        assert_eq!(&disconnected[ended.len()..], "list\nstop\nvideo\ninput\nmedia\n");
         fallback.generation = device_events.generation().wrapping_add(1);
         assert!(defer_wlan(&mut Some(&mut fallback), true).await);
     }
