@@ -1043,26 +1043,61 @@ async fn kwin_device_property(sysname: &str, property: &str) -> Option<String> {
     .await
 }
 
-/// The last mode and card read for a mapping attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirrorTarget {
+    Card(u32),
+    X11Output(String),
+}
+
+#[derive(Clone)]
+enum MappingTarget {
+    Card(watch::Receiver<Option<u32>>),
+    Mirror(watch::Receiver<Option<MirrorTarget>>),
+}
+
+impl MappingTarget {
+    fn snapshot(&mut self) -> Option<MirrorTarget> {
+        match self {
+            Self::Card(receiver) => receiver.borrow_and_update().map(MirrorTarget::Card),
+            Self::Mirror(receiver) => receiver.borrow_and_update().clone(),
+        }
+    }
+
+    fn pending(&self) -> bool {
+        match self {
+            Self::Card(receiver) => receiver.has_changed().unwrap_or(true),
+            Self::Mirror(receiver) => receiver.has_changed().unwrap_or(true),
+        }
+    }
+
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        match self {
+            Self::Card(receiver) => receiver.changed().await,
+            Self::Mirror(receiver) => receiver.changed().await,
+        }
+    }
+}
+
+/// The last mode and destination read for a mapping attempt.
 pub(crate) struct MappingUpdates {
     mode: watch::Receiver<bool>,
-    card: watch::Receiver<Option<u32>>,
+    target: MappingTarget,
     require_all: bool,
 }
 
 impl MappingUpdates {
     pub(crate) fn pending(&self) -> bool {
-        self.mode.has_changed().unwrap_or(true) || self.card.has_changed().unwrap_or(true)
+        self.mode.has_changed().unwrap_or(true) || self.target.pending()
     }
 
     pub(crate) async fn retry(&self) -> bool {
         // Leave the original receivers unread so the mapper picks up the update.
         let mut mode = self.mode.clone();
-        let mut card = self.card.clone();
+        let mut target = self.target.clone();
         tokio::select! {
             biased;
             _ = mode.changed() => false,
-            _ = card.changed() => false,
+            _ = target.changed() => false,
             _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => true,
         }
     }
@@ -1277,6 +1312,12 @@ async fn map_devices_on_x11(
         warn!("X11 has no output to map onto — touch and pen will address the whole desktop");
         return None;
     };
+    map_x11_output(pen_only, ident, output, updates).await
+}
+
+async fn map_x11_output(pen_only: bool, ident: &DeviceIdentity, output: String,
+    updates: &MappingUpdates) -> Option<String> {
+    if updates.pending() { return None; }
     if std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase().contains("CINNAMON")
         && !crate::gnome::map_cinnamon_devices(UINPUT_VENDOR, ident.product_touch, ident.product_pen,
             (!pen_only).then_some(output.as_str())).await {
@@ -1542,7 +1583,7 @@ impl InputServer {
             let mut updates = MappingUpdates {
                 require_all: false,
                 mode: self.mode_tx.subscribe(),
-                card: self.card_rx.clone(),
+                target: MappingTarget::Card(self.card_rx.clone()),
             };
             let devices = uinput.clone();
             let ident_map = ident.clone();
@@ -1551,7 +1592,10 @@ impl InputServer {
                 let mut first = true;
                 loop {
                     let pen_only = *updates.mode.borrow_and_update();
-                    let card = *updates.card.borrow_and_update();
+                    let card = match updates.target.snapshot() {
+                        Some(MirrorTarget::Card(card)) => Some(card),
+                        _ => None,
+                    };
                     if !first {
                         if let Ok(mut guard) = devices.lock() {
                             guard.release_all();
@@ -1569,7 +1613,7 @@ impl InputServer {
                     loop {
                         tokio::select! {
                             r = updates.mode.changed() => { if r.is_err() { return; } }
-                            r = updates.card.changed() => { if r.is_err() { return; } }
+                            r = updates.target.changed() => { if r.is_err() { return; } }
                             r = async {
                                 match output_changes.as_mut() {
                                     Some(rx) => rx.changed().await,
@@ -1664,7 +1708,7 @@ pub struct MirrorInputConfig {
     pub codec: String,
     pub instance: u32,
     pub speaker_token: String,
-    pub target: watch::Receiver<Option<u32>>,
+    pub target: watch::Receiver<Option<MirrorTarget>>,
     pub selection: Arc<Mutex<Option<MirrorSelection>>>,
     pub monitors: watch::Receiver<MirrorMonitors>,
     pub wake: Arc<tokio::sync::Notify>,
@@ -1818,7 +1862,7 @@ async fn handle_mirror_input(
     let mut restarts = config.video_switch.attach(supports_video_restart);
     let mut pending_video: Option<MirrorVideoRequest> = None;
     let (mode, mode_rx) = watch::channel(false);
-    let mut mapping = MappingUpdates { mode: mode_rx, card: config.target, require_all: true };
+    let mut mapping = MappingUpdates { mode: mode_rx, target: MappingTarget::Mirror(config.target), require_all: true };
     let latency = crate::latency::LatencyTracker::new(config.instance);
     let mut ident = DeviceIdentity::for_instance(config.instance);
     ident.device_count = 2;
@@ -1829,7 +1873,7 @@ async fn handle_mirror_input(
     loop {
         let message = tokio::select! {
             biased;
-            result = mapping.card.changed() => {
+            result = mapping.target.changed() => {
                 result?;
                 mapped = configure_mirror_input(&session, &ident, &mut mapping, enabled).await?;
                 restore_mirror_external(&mut ws, &session, config.instance, external_request, mapped).await?;
@@ -1965,14 +2009,14 @@ async fn configure_mirror_input(
     mapping: &mut MappingUpdates,
     enabled: bool,
 ) -> Result<bool> {
-    let card = *mapping.card.borrow_and_update();
+    let target = mapping.target.snapshot();
     {
         let Some(mut state) = session.lock_current() else { return Ok(false) };
         state.external.disable();
         state.release_all();
         state.mapped_output = None;
     }
-    let Some(card) = card.filter(|_| enabled) else { return Ok(false) };
+    let Some(target) = target.filter(|_| enabled) else { return Ok(false) };
     let devices = session.devices.clone();
     let ident_owned = ident.clone();
     tokio::task::spawn_blocking(move || {
@@ -1980,7 +2024,10 @@ async fn configure_mirror_input(
         state.ensure_devices(&ident_owned, false);
         Ok::<_, anyhow::Error>(())
     }).await??;
-    let output = map_devices_to_output(false, ident, Some(card), mapping).await;
+    let output = match target {
+        MirrorTarget::Card(card) => map_devices_to_output(false, ident, Some(card), mapping).await,
+        MirrorTarget::X11Output(name) => map_x11_output(false, ident, name, mapping).await,
+    };
     if mapping.pending() { return Ok(false); }
     let ready = output.is_some();
     if let Some(mut state) = session.lock_current() {

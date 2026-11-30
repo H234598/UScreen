@@ -1,6 +1,5 @@
-//! Optional small H.264 rendition of the same EVDI NV12 source.
-//! A reader owns its encoder child and size-bound FIFO. No reader means no
-//! child, no raw-frame conversion, and no change to the normal stream.
+//! On-demand H.264 streams for EVDI previews and physical X11 outputs.
+//! An authenticated viewer owns its encoder child and any required FIFO.
 
 use crate::capture::{Codec, H264AnnexBPacketizer};
 use anyhow::{Context, Result};
@@ -34,22 +33,53 @@ pub async fn x264_available() -> bool {
                 .any(|line| line.split_whitespace().nth(1) == Some("libx264")))
 }
 
+pub async fn x11grab_available() -> bool {
+    let probe = Command::new("ffmpeg")
+        .args(["-hide_banner", "-devices"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    matches!(tokio::time::timeout(Duration::from_secs(3), probe).await,
+        Ok(Ok(output)) if output.status.success()
+            && String::from_utf8_lossy(&output.stdout).lines()
+                .any(|line| line.split_whitespace().nth(1) == Some("x11grab")))
+}
+
+#[derive(Clone)]
+enum Source {
+    Evdi {
+        size: watch::Receiver<Option<(u32, u32)>>,
+        fifo_base: PathBuf,
+    },
+    Desktop {
+        region: crate::x11::DesktopRegion,
+        preview: bool,
+    },
+}
+
 pub struct PreviewServer {
     listener: TcpListener,
     token: String,
-    source_size: watch::Receiver<Option<(u32, u32)>>,
-    fifo_base: PathBuf,
+    source: Source,
+    readers: usize,
 }
 
 pub(crate) fn dimensions((sw, sh): (u32, u32)) -> (u32, u32) {
+    fit_dimensions((sw, sh), (960, 600))
+}
+
+fn fit_dimensions((sw, sh): (u32, u32), (max_width, max_height): (u32, u32)) -> (u32, u32) {
     let (mut w, mut h) = (sw, sh);
-    if u64::from(w) * 600 > u64::from(h) * 960 {
-        if w > 960 { h = ((u64::from(h) * 960 + u64::from(w / 2)) / u64::from(w)) as u32; w = 960; }
-    } else if h > 600 {
-        w = ((u64::from(w) * 600 + u64::from(h / 2)) / u64::from(h)) as u32;
-        h = 600;
+    if u64::from(w) * u64::from(max_height) > u64::from(h) * u64::from(max_width) {
+        if w > max_width {
+            h = ((u64::from(h) * u64::from(max_width) + u64::from(w / 2)) / u64::from(w)) as u32;
+            w = max_width;
+        }
+    } else if h > max_height {
+        w = ((u64::from(w) * u64::from(max_height) + u64::from(h / 2)) / u64::from(h)) as u32;
+        h = max_height;
     }
-    (((w + 1) & !1).clamp(2, 960), ((h + 1) & !1).clamp(2, 600))
+    (((w + 1) & !1).clamp(2, max_width), ((h + 1) & !1).clamp(2, max_height))
 }
 
 impl PreviewServer {
@@ -62,34 +92,38 @@ impl PreviewServer {
     ) -> Option<(u16, tokio::task::JoinHandle<()>)> {
         // Mirrors with an HEVC greeting keep their normal video port.
         let token = token.filter(|_| codec == Codec::H264.name())?;
-        let bind = || -> Result<_> {
-            let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-            tcp.set_nonblocking(true)?;
-            let port = tcp.local_addr()?.port();
-            Ok((port, TcpListener::from_std(tcp)?))
+        let source = Source::Evdi {
+            size: source_size, fifo_base: crate::runtime::preview_fifo_path_for(instance),
         };
-        let (port, listener) = match bind() {
-            Ok(bound) => bound,
-            Err(error) => {
-                warn!(instance, "Could not bind preview listener: {error:#}");
-                return None;
-            }
-        };
-        let server = Self {
-            listener, token: token.to_owned(), source_size,
-            fifo_base: crate::runtime::preview_fifo_path_for(instance),
+        let (port, handle) = match Self::spawn(source, token, 1, shutdown) {
+            Ok(result) => result,
+            Err(error) => { warn!(instance, "Could not bind preview listener: {error:#}"); return None; }
         };
         info!(port, instance, "Preview listener ready");
-        let handle = tokio::spawn(async move {
-            if let Err(error) = server.run(shutdown).await {
-                warn!(instance, "Preview listener failed: {error:#}");
-            }
-        });
         Some((port, handle))
     }
 
+    pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, token: &str, readers: usize,
+        shutdown: watch::Receiver<bool>) -> Result<(u16, tokio::task::JoinHandle<()>)> {
+        Self::spawn(Source::Desktop { region, preview }, token, readers, shutdown)
+    }
+
+    fn spawn(source: Source, token: &str, readers: usize, shutdown: watch::Receiver<bool>)
+        -> Result<(u16, tokio::task::JoinHandle<()>)> {
+        let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        tcp.set_nonblocking(true)?;
+        let port = tcp.local_addr()?.port();
+        let server = Self { listener: TcpListener::from_std(tcp)?, token: token.to_owned(), source, readers };
+        let handle = tokio::spawn(async move {
+            if let Err(error) = server.run(shutdown).await {
+                warn!(port, "Mirror video listener failed: {error:#}");
+            }
+        });
+        Ok((port, handle))
+    }
+
     async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
-        let one_reader = std::sync::Arc::new(Semaphore::new(1));
+        let readers = std::sync::Arc::new(Semaphore::new(self.readers));
         let mut clients = tokio::task::JoinSet::new();
         loop {
             let accepted = tokio::select! {
@@ -103,15 +137,18 @@ impl PreviewServer {
             let (socket, peer) = accepted?;
             socket.set_nodelay(true)?;
             crate::stream::StreamServer::set_send_buffer(&socket, 16 * 1024);
-            let Ok(permit) = one_reader.clone().try_acquire_owned() else { continue };
+            let Ok(permit) = readers.clone().try_acquire_owned() else { continue };
             let token = self.token.clone();
-            let size = self.source_size.clone();
             let stop = shutdown.clone();
-            let fifo_base = self.fifo_base.clone();
+            let source = self.source.clone();
             clients.spawn(async move {
                 let _permit = permit;
-                if let Err(error) = serve(socket, &fifo_base, &token, size, stop).await {
-                    warn!(%peer, "Preview session ended: {error:#}");
+                let result = match source {
+                    Source::Evdi { size, fifo_base } => serve(socket, &fifo_base, &token, size, stop).await,
+                    Source::Desktop { region, preview } => serve_desktop(socket, &token, region, preview, stop).await,
+                };
+                if let Err(error) = result {
+                    warn!(%peer, "Mirror video session ended: {error:#}");
                 }
             });
         }
@@ -168,11 +205,8 @@ fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, fifo_base: &std::path::Path, token: &str,
                mut size_rx: watch::Receiver<Option<(u32, u32)>>,
-               mut shutdown: watch::Receiver<bool>) -> Result<()> {
-    let mut presented = [0u8; 64];
-    tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut presented)).await??;
-    let claimed = std::str::from_utf8(&presented).unwrap_or("");
-    anyhow::ensure!(crate::runtime::token_matches(token, claimed), "invalid preview credential");
+               shutdown: watch::Receiver<bool>) -> Result<()> {
+    authenticate(&mut socket, token).await?;
     let raw_size = {
         let source = tokio::time::timeout(START_TIMEOUT, size_rx.wait_for(Option::is_some)).await??;
         (*source).context("preview source unavailable")?
@@ -181,7 +215,55 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, fifo_base: &std
     let fifo = sized_fifo(fifo_base, size);
     create_fifo(&fifo)?;
     let _fifo_lease = FifoLease(fifo.clone());
-    let mut child = Command::new("ffmpeg").args(encoder_args(size, &fifo))
+    stream_encoder(socket, encoder_args(size, &fifo), Some((size_rx, raw_size)), shutdown).await
+}
+
+async fn authenticate(socket: &mut (impl AsyncRead + Unpin), token: &str) -> Result<()> {
+    let mut presented = [0u8; 64];
+    tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut presented)).await??;
+    let claimed = std::str::from_utf8(&presented).unwrap_or("");
+    anyhow::ensure!(crate::runtime::token_matches(token, claimed), "invalid mirror video credential");
+    Ok(())
+}
+
+fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, display: &str) -> Vec<String> {
+    let (fps, rate, buffer, crf, limit) = if preview {
+        (PREVIEW_FPS, PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30, (960, 600))
+    } else {
+        (30, 8000, 1000, 23, (1920, 1200))
+    };
+    let size = fit_dimensions((region.width, region.height), limit);
+    let geometry = format!("{}x{}", region.width, region.height);
+    // x11grab timestamps start at the wall clock. Base the AVI timestamps on
+    // the first captured frame so the muxer does not see billions of gaps.
+    let filter = format!(
+        "scale={}:{}:flags=fast_bilinear:out_color_matrix=bt709,setpts=PTS-STARTPTS",
+        size.0, size.1,
+    );
+    vec![
+        "-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer", "-nofind_stream_info",
+        "-f", "x11grab", "-video_size", &geometry, "-framerate", &fps.to_string(),
+        "-grab_x", &region.x.to_string(), "-grab_y", &region.y.to_string(), "-i", display,
+        "-an", "-vf", &filter, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv",
+        "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-tune", "zerolatency",
+        "-crf", &crf.to_string(), "-maxrate", &format!("{rate}k"), "-bufsize", &format!("{buffer}k"),
+        "-bf", "0", "-g", &fps.to_string(), "-keyint_min", &fps.to_string(),
+        "-x264-params", "scenecut=0:repeat-headers=1", "-flush_packets", "1", "-f", "avi", "pipe:1",
+    ].into_iter().map(str::to_owned).collect()
+}
+
+async fn serve_desktop<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, token: &str,
+    region: crate::x11::DesktopRegion, preview: bool, shutdown: watch::Receiver<bool>) -> Result<()> {
+    authenticate(&mut socket, token).await?;
+    let display = std::env::var("DISPLAY").context("Missing X11 display")?;
+    stream_encoder(socket, desktop_encoder_args(region, preview, &display), None, shutdown).await
+}
+
+type SizeWatch = (watch::Receiver<Option<(u32, u32)>>, (u32, u32));
+
+async fn stream_encoder<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, args: Vec<String>,
+    mut size_watch: Option<SizeWatch>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    let mut child = Command::new("ffmpeg").args(args)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit())
         .kill_on_drop(true).spawn().context("start preview encoder")?;
     let mut stdout = child.stdout.take().context("preview encoder stdout")?;
@@ -198,8 +280,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, fifo_base: &std
         loop {
             let read = tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => break Ok(()),
-                changed = size_rx.changed() => {
-                    if changed.is_err() || *size_rx.borrow() != Some(raw_size) { break Ok(()); }
+                source_changed = async {
+                    let Some((size_rx, raw_size)) = size_watch.as_mut() else { return std::future::pending().await };
+                    size_rx.changed().await.is_err() || *size_rx.borrow() != Some(*raw_size)
+                } => {
+                    if source_changed { break Ok(()); }
                     continue;
                 }
                 _ = &mut startup, if first => break Err(anyhow::anyhow!("preview encoder produced no IDR")),
@@ -237,6 +322,25 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
     use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn desktop_profiles_crop_the_same_output_and_keep_pan_small() {
+        let region = crate::x11::DesktopRegion { x: 1079, y: 1200, width: 1920, height: 1080 };
+        for (preview, fps, scale, rate) in [
+            (true, "8", "960:540", "250k"),
+            (false, "30", "1920:1080", "8000k"),
+        ] {
+            let args = desktop_encoder_args(region, preview, ":0");
+            let value = |key| args.windows(2).find(|pair| pair[0] == key).unwrap()[1].as_str();
+            assert_eq!(value("-grab_x"), "1079");
+            assert_eq!(value("-grab_y"), "1200");
+            assert_eq!(value("-video_size"), "1920x1080");
+            assert_eq!(value("-framerate"), fps);
+            assert_eq!(value("-maxrate"), rate);
+            assert!(value("-vf").starts_with(&format!("scale={scale}:")));
+            assert!(value("-vf").ends_with(",setpts=PTS-STARTPTS"));
+        }
+    }
 
     #[test]
     fn preview_never_upscales_or_exceeds_measured_profile() {

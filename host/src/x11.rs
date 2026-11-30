@@ -506,6 +506,34 @@ pub async fn primary_output(ours: &[String]) -> Option<String> {
     real.iter().find(|o| o.primary).or_else(|| real.first()).map(|o| o.name.clone())
 }
 
+#[cfg(not(feature = "inproc-encoder"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+pub async fn desktop_regions() -> Option<Vec<(String, DesktopRegion)>> {
+    let targets: Vec<_> = crate::vdisplay::evdi_connectors().into_iter()
+        .map(|connector| Target { name: connector.name, edid: connector.edid }).collect();
+    let mut regions: Vec<_> = current_outputs(&targets, |_| true).await?.into_iter()
+        .filter(|output| output.connected && !is_ours(output, &targets))
+        .filter_map(|output| {
+            let (width, height, x, y) = output.geometry?;
+            if width < 2 || height < 2 { return None; }
+            let region = DesktopRegion {
+                x: u32::try_from(x).ok()?, y: u32::try_from(y).ok()?,
+                width: u32::try_from(width).ok()?, height: u32::try_from(height).ok()?,
+            };
+            Some((output.name, region))
+        }).collect();
+    regions.sort_unstable_by(|(a, first), (b, second)| (first.y, first.x, a).cmp(&(second.y, second.x, b)));
+    Some(regions)
+}
+
 /// Whether the `xinput` device `listed` is `wanted` or one of its sub-devices
 /// (`"UScreen Pen Pen (0)"`), and not the next tablet's `"UScreen Pen 2"`.
 fn belongs_to(listed: &str, wanted: &str) -> bool {
