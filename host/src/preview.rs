@@ -234,6 +234,7 @@ fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, displa
     };
     let size = fit_dimensions((region.width, region.height), limit);
     let geometry = format!("{}x{}", region.width, region.height);
+    let fps = fps.to_string();
     // x11grab timestamps start at the wall clock. Base the AVI timestamps on
     // the first captured frame so the muxer does not see billions of gaps.
     let filter = format!(
@@ -242,12 +243,14 @@ fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, displa
     );
     vec![
         "-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer", "-nofind_stream_info",
-        "-f", "x11grab", "-video_size", &geometry, "-framerate", &fps.to_string(),
+        "-f", "x11grab", "-video_size", &geometry, "-framerate", &fps,
         "-grab_x", &region.x.to_string(), "-grab_y", &region.y.to_string(), "-i", display,
-        "-an", "-vf", &filter, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv",
+        // Set the encoder rate explicitly. The X11 clock's microsecond time
+        // base otherwise produces an out-of-spec H.264 macroblock rate.
+        "-an", "-vf", &filter, "-r", &fps, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv",
         "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-tune", "zerolatency",
         "-crf", &crf.to_string(), "-maxrate", &format!("{rate}k"), "-bufsize", &format!("{buffer}k"),
-        "-bf", "0", "-g", &fps.to_string(), "-keyint_min", &fps.to_string(),
+        "-bf", "0", "-g", &fps, "-keyint_min", &fps,
         "-x264-params", "scenecut=0:repeat-headers=1", "-flush_packets", "1", "-f", "avi", "pipe:1",
     ].into_iter().map(str::to_owned).collect()
 }
@@ -336,6 +339,10 @@ mod tests {
             assert_eq!(value("-grab_y"), "1200");
             assert_eq!(value("-video_size"), "1920x1080");
             assert_eq!(value("-framerate"), fps);
+            let input = args.iter().position(|arg| arg == "-i").unwrap();
+            let output_rate = args.iter().position(|arg| arg == "-r").unwrap();
+            assert!(output_rate > input);
+            assert_eq!(value("-r"), fps);
             assert_eq!(value("-maxrate"), rate);
             assert!(value("-vf").starts_with(&format!("scale={scale}:")));
             assert!(value("-vf").ends_with(",setpts=PTS-STARTPTS"));
