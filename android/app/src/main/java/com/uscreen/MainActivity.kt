@@ -1014,7 +1014,7 @@ internal fun UScreenMain(
             MonitorPickerDialog(if (mirror) "Select mirror monitor" else "Select input monitor", options, selected,
                 monitorListTimedOut, onClose = { monitorPicker = null }) { monitor ->
                 val sent = if (mirror) {
-                    monitor == selected || monitor?.toIntOrNull()?.let { touchCapture?.selectMirrorMonitor(it) } == true
+                    monitor?.toIntOrNull()?.let { touchCapture?.selectMirrorMonitor(it) } == true
                 } else {
                     touchCapture?.selectTextMonitor(monitor) == true
                 }
