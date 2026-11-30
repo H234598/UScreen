@@ -143,7 +143,7 @@ internal fun SettingsGroup(title: String? = null, content: @Composable ColumnSco
 }
 
 @Composable
-private fun SettingsLink(title: String, detail: String, onClick: () -> Unit) {
+internal fun SettingsLink(title: String, detail: String, onClick: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(role = Role.Button, onClick = onClick)
             .heightIn(min = 56.dp).padding(horizontal = 6.dp, vertical = 10.dp),

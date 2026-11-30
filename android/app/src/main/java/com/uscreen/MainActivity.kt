@@ -1205,6 +1205,7 @@ internal fun UScreenMain(
                             externalInput?.allow(it && mirrorCanInput)
                         }
                     }
+                    WirelessDebuggingSettings()
                 },
                 video = {
                     StreamSettings(
