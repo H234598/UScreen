@@ -50,15 +50,16 @@ struct VerifiedClient {
 }
 
 impl ServerGuard {
-    pub async fn ensure(&mut self) -> Result<()> {
+    /// Return whether the listener was absent and had to be reestablished.
+    pub async fn ensure(&mut self) -> Result<bool> {
         if !managed_default() {
-            return Ok(());
+            return Ok(false);
         }
         let expected = self.client_protocol().await?;
         if let Some(actual) = probe(DEFAULT_ADDRESS).await? {
             check_protocol(expected, actual)?;
             self.use_verified_executable();
-            return Ok(());
+            return Ok(false);
         }
 
         // A fresh exec check is cheap on this path and catches a missing
@@ -86,7 +87,7 @@ impl ServerGuard {
             }
         }).await.context("starting ADB in a separate user scope timed out")??;
         self.use_verified_executable();
-        Ok(())
+        Ok(true)
     }
 
     fn use_verified_executable(&self) {
@@ -257,14 +258,21 @@ async fn query_reverse_listing(address: SocketAddr, serial: &str, transport_id: 
 /// Wake device reconciliation when the managed ADB server publishes a change.
 /// The main watcher still gets a fresh listing before making routing decisions.
 pub struct DeviceEvents {
-    changes: watch::Receiver<Option<Vec<u8>>>,
+    changes: watch::Receiver<DeviceSnapshot>,
     last_listing: Option<Vec<u8>>,
+    listed_generation: u64,
     task: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct DeviceSnapshot {
+    rows: Option<Vec<u8>>,
+    generation: u64,
 }
 
 impl DeviceEvents {
     pub fn start() -> Self {
-        let (wake, changes) = watch::channel(None);
+        let (wake, changes) = watch::channel(DeviceSnapshot::default());
         let task = managed_default().then(|| tokio::spawn(async move {
             loop {
                 if let Err(error) = track_devices(DEFAULT_ADDRESS, &wake).await {
@@ -273,19 +281,25 @@ impl DeviceEvents {
                 tokio::time::sleep(TRACK_RETRY).await;
             }
         }));
-        Self { changes, last_listing: None, task }
+        Self { changes, last_listing: None, listed_generation: 0, task }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.changes.borrow().generation
     }
 
     pub fn record_listing(&mut self, rows: Vec<u8>) {
         self.last_listing = Some(rows);
+        self.listed_generation = self.generation();
     }
 
     pub async fn changed(&mut self) {
         while self.changes.changed().await.is_ok() {
             let update = self.changes.borrow_and_update();
             // Compare before the next fresh read, so an event arriving during
-            // that read stays queued. None means a live subscription closed.
-            if update.is_none() || *update != self.last_listing {
+            // that read stays queued. Even an identical listing can follow
+            // the loss of the previous subscription.
+            if update.generation != self.listed_generation || update.rows != self.last_listing {
                 return;
             }
         }
@@ -301,7 +315,7 @@ impl Drop for DeviceEvents {
     }
 }
 
-async fn track_devices(address: SocketAddr, wake: &watch::Sender<Option<Vec<u8>>>) -> Result<()> {
+async fn track_devices(address: SocketAddr, wake: &watch::Sender<DeviceSnapshot>) -> Result<()> {
     let (mut socket, initial) = tokio::time::timeout(PROBE_TIMEOUT, async {
         let mut socket = TcpStream::connect(address).await?;
         send_request(&mut socket, b"0014host:track-devices-l").await?;
@@ -310,21 +324,25 @@ async fn track_devices(address: SocketAddr, wake: &watch::Sender<Option<Vec<u8>>
     }).await.context("opening the ADB device subscription timed out")??;
 
     // The first frame may include a change that happened before subscribing.
-    wake.send_replace(Some(initial));
+    wake.send_modify(|snapshot| snapshot.rows = Some(initial));
     loop {
         match read_frame(&mut socket, PROBE_TIMEOUT).await {
             Ok(frame) => {
-                wake.send_if_modified(|previous| {
-                    if previous.as_ref() == Some(&frame) {
+                wake.send_if_modified(|snapshot| {
+                    if snapshot.rows.as_ref() == Some(&frame) {
                         return false;
                     }
-                    *previous = Some(frame);
+                    snapshot.rows = Some(frame);
                     true
                 });
             }
             Err(error) => {
-                // Let the normal lifecycle check detect a stopped ADB server.
-                wake.send_replace(None);
+                // A new server can reuse every transport ID in its first
+                // listing. Keep the boundary even when watch coalesces rows.
+                wake.send_modify(|snapshot| {
+                    snapshot.rows = None;
+                    snapshot.generation = snapshot.generation.wrapping_add(1);
+                });
                 return Err(error);
             }
         }
@@ -488,14 +506,54 @@ mod tests {
 
     #[tokio::test]
     async fn tracker_does_not_wake_for_the_already_read_listing() {
-        let (wake, changes) = watch::channel(None);
-        let mut tracker = DeviceEvents { changes, last_listing: Some(b"previous".to_vec()), task: None };
-        wake.send_replace(Some(b"previous".to_vec()));
+        let (wake, changes) = watch::channel(DeviceSnapshot::default());
+        let mut tracker = DeviceEvents { changes, last_listing: None, listed_generation: 0, task: None };
+        tracker.record_listing(b"previous".to_vec());
+        wake.send_modify(|snapshot| snapshot.rows = Some(b"previous".to_vec()));
         assert!(tokio::time::timeout(Duration::from_millis(10), tracker.changed()).await.is_err());
-        wake.send_replace(Some(b"new".to_vec()));
+        wake.send_modify(|snapshot| snapshot.rows = Some(b"new".to_vec()));
         tokio::time::timeout(Duration::from_secs(1), tracker.changed()).await.unwrap();
-        wake.send_replace(None);
+        wake.send_modify(|snapshot| {
+            snapshot.rows = None;
+            snapshot.generation += 1;
+        });
         tokio::time::timeout(Duration::from_secs(1), tracker.changed()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tracker_keeps_the_server_boundary_when_a_transport_id_is_reused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let rows = b"192.0.2.2:5555 device transport_id:7\n";
+        let mock = tokio::spawn(async move {
+            for stay_open in [false, true] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 24];
+                socket.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request, b"0014host:track-devices-l");
+                socket.write_all(format!("OKAY{:04x}", rows.len()).as_bytes()).await.unwrap();
+                socket.write_all(rows).await.unwrap();
+                if stay_open {
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        let (wake, mut updates) = watch::channel(DeviceSnapshot::default());
+        let mut events = DeviceEvents { changes: updates.clone(), last_listing: None, listed_generation: 0, task: None };
+        events.record_listing(rows.to_vec());
+
+        assert!(track_devices(address, &wake).await.is_err());
+        let replacement = tokio::spawn(async move { track_devices(address, &wake).await });
+        tokio::time::timeout(Duration::from_secs(1), updates.wait_for(|snapshot| {
+            snapshot.rows.as_deref() == Some(rows)
+        })).await.unwrap().unwrap();
+
+        // The intermediate EOF was replaced by the identical listing before
+        // the consumer was scheduled, but its generation still forces a wake.
+        tokio::time::timeout(Duration::from_secs(1), events.changed()).await.unwrap();
+        assert_eq!(events.generation(), 1);
+        replacement.abort();
+        mock.abort();
     }
 
     #[tokio::test]
@@ -513,7 +571,7 @@ mod tests {
                 socket.write_all(bytes).await.unwrap();
             }
         });
-        let (wake, mut updates) = watch::channel(None);
+        let (wake, mut updates) = watch::channel(DeviceSnapshot::default());
         let tracker = tokio::spawn(async move { track_devices(address, &wake).await });
 
         tokio::time::timeout(Duration::from_secs(1), updates.changed()).await.unwrap().unwrap();
@@ -541,7 +599,7 @@ mod tests {
                 assert_eq!(&request, b"0014host:track-devices-l");
                 socket.write_all(reply).await.unwrap();
             });
-            let (wake, updates) = watch::channel(None);
+            let (wake, updates) = watch::channel(DeviceSnapshot::default());
             assert!(track_devices(address, &wake).await.is_err());
             assert!(!updates.has_changed().unwrap());
             mock.await.unwrap();

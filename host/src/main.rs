@@ -1217,7 +1217,7 @@ async fn adb_monitor(
     let mut missing_since = std::collections::HashMap::new();
     let mut retry_forwarding = std::collections::HashSet::new();
     let mut restart_after_pan_handoff = std::collections::HashSet::new();
-    let mut mirror_routes = std::collections::HashMap::new();
+    let mut mirror_routes: HashMap<String, (String, MirrorRoute)> = HashMap::new();
     let mut mirror_selections = std::collections::HashMap::new();
     let mut pending_mirror_selections = std::collections::HashMap::new();
     let mut display_slots = std::collections::HashMap::new();
@@ -1270,25 +1270,47 @@ async fn adb_monitor(
     let mut adb_unavailable = false;
     let mut adb_server = adb_server::ServerGuard::default();
     let mut adb_events = adb_server::DeviceEvents::start();
+    let mut adb_generation = adb_events.generation();
     const DEVICE_POLL: Duration = Duration::from_secs(2);
     let mut device_poll = tokio::time::interval_at(tokio::time::Instant::now() + DEVICE_POLL, DEVICE_POLL);
     device_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
-        let devices = match adb_server.ensure().await {
-            Ok(()) => {
+        let before_listing = adb_events.generation();
+        let (restarted, devices) = match adb_server.ensure().await {
+            Ok(restarted) => {
                 adb_unavailable = false;
-                adb_devices(managed_adb.then_some(&mut adb_events)).await
+                (restarted, adb_devices(managed_adb.then_some(&mut adb_events)).await)
             }
             Err(error) => {
                 if !adb_unavailable {
                     warn!("ADB is temporarily unavailable: {error:#}");
                 }
                 adb_unavailable = true;
-                None
+                (false, None)
             }
         };
+        let generation = adb_events.generation();
+        let lost_server = restarted || generation != adb_generation;
+        if lost_server || devices.is_none() {
+            // A replacement server can reuse a numeric transport ID for the
+            // same network address. Recheck identity before using any routes.
+            adb_generation = generation;
+            hardware_ids.clear();
+            bluetooth_routes.clear();
+            app_states.clear();
+        }
+        if lost_server {
+            network_transports.clear();
+            mirror_routes.clear();
+            retry_forwarding.extend(current.iter().chain(extras.keys()).cloned());
+            mirror_reconnect.forget_server().await;
+        }
+        if generation != before_listing {
+            // This listing can have come from either side of the interruption.
+            continue;
+        }
         let detected = match devices {
             Some(devices) => devices,
             None if fake_tablets.is_some() => Vec::new(),
@@ -1325,12 +1347,12 @@ async fn adb_monitor(
                     hardware_ids.remove(serial);
                     bluetooth_routes.remove(serial);
                     app_states.remove(serial);
+                    mirror_routes.remove(serial);
+                    retry_forwarding.insert(serial.clone());
                 }
             }
         }
         devices = select_devices(devices, &adb_transport, &mut hardware_ids, &mut bluetooth_routes, &extra.mirror_sources).await;
-        mirror_reconnect.observe_selected(&devices, &hardware_ids, &bluetooth_routes, &extra.mirror_sources);
-        mirror_reconnect.start(&adb_transport, &extra.mirror_sources);
         app_states.retain(|serial, _| devices.contains(serial));
         let refresh = last_app_scan.elapsed() >= std::time::Duration::from_secs(10);
         if refresh {
@@ -1348,10 +1370,20 @@ async fn adb_monitor(
                 *previous = status;
             }
         }
+        if adb_events.generation() != generation {
+            continue;
+        }
+        mirror_reconnect.observe_selected(&devices, &hardware_ids, &bluetooth_routes, &extra.mirror_sources);
+        mirror_reconnect.start(&adb_transport, &extra.mirror_sources);
         let candidates = scanned.then(|| devices.clone()).unwrap_or_default();
         let (mirrors, normal): (Vec<_>, Vec<_>) = devices.into_iter()
             .partition(|serial| extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids)));
-        devices = eligible_tablets(normal, &app_states);
+        let primary_hardware = serial_tx.borrow().clone();
+        devices = eligible_tablets(normal, &app_states, |serial| {
+            let hardware = hardware_id(serial, &hardware_ids);
+            (current.as_deref() == Some(serial) && primary_hardware.as_deref() == Some(hardware))
+                || extras.get(serial).is_some_and(|session| session.hardware == hardware)
+        });
         let mut pending_attachments = Vec::new();
         let replacement = |old: &str, hardware: &str| {
             devices.iter().find(|serial| {
@@ -1363,9 +1395,8 @@ async fn adb_monitor(
                 && (bluetooth_routes.get(old).is_some_and(Option::is_some)
                     || bluetooth_routes.get(new).is_some_and(Option::is_some))
         };
-        let primary_hardware = serial_tx.borrow().clone();
         if let Some((old, hardware)) = current.as_ref().zip(primary_hardware.as_deref()) {
-            if let Some(serial) = replacement(old, hardware) {
+            if let Some(serial) = replacement(old, hardware).filter(|serial| !extras.contains_key(serial)) {
                 info!(%hardware, from = %old, to = %serial, "Changing ADB transport for tablet slot 1");
                 announce_transport(&serial);
                 if pan_handoff_with_live_source(old, &serial) {
@@ -1379,7 +1410,9 @@ async fn adb_monitor(
         // address the same device-side listeners, so never remove the old
         // reverse mappings after handing them to the new transport.
         let handoffs: Vec<_> = extras.iter().filter_map(|(old, session)| {
-            replacement(old, &session.hardware).map(|serial| (old.clone(), serial))
+            replacement(old, &session.hardware)
+                .filter(|serial| current.as_ref() != Some(serial) && !extras.contains_key(serial))
+                .map(|serial| (old.clone(), serial))
         }).collect();
         for (old, serial) in handoffs {
             let session = extras.remove(&old).expect("handoff owns an existing slot");
@@ -1393,6 +1426,32 @@ async fn adb_monitor(
             ));
             extras.insert(serial, session);
         }
+
+        // The same ADB address can now reach a different physical tablet.
+        // Retire old slots locally, without removing forwards on the new peer.
+        let changed_owner = |serial: &str, owner: &str| network_owner_changed(serial, owner, &hardware_ids);
+        if let Some(serial) = current.as_deref().filter(|serial| {
+            primary_hardware.as_deref().is_some_and(|owner| changed_owner(serial, owner))
+        }) {
+            info!(%serial, "ADB address now belongs to a different tablet");
+            retry_forwarding.remove(serial);
+            restart_after_pan_handoff.remove(serial);
+            current = None;
+            let _ = serial_tx.send(None);
+            let _ = tablet_tx.send(false);
+        }
+        let mut stopping = Vec::new();
+        let replaced: Vec<_> = extras.iter().filter_map(|(serial, session)| {
+            changed_owner(serial, &session.hardware).then(|| serial.clone())
+        }).collect();
+        for serial in replaced {
+            let session = extras.remove(&serial).expect("replaced tablet owns an existing slot");
+            info!(%serial, slot = session.instance + 1, "ADB address now belongs to a different tablet");
+            retry_forwarding.remove(&serial);
+            restart_after_pan_handoff.remove(&serial);
+            stopping.push(session.stop());
+        }
+        let can_modify_forwarding = |serial: &str| !is_network_serial(serial) || hardware_ids.contains_key(serial);
 
         let now = Instant::now();
         missing_since.retain(|serial, _| current.as_ref() == Some(serial) || extras.contains_key(serial));
@@ -1419,7 +1478,9 @@ async fn adb_monitor(
         }).into_iter().chain(extras.iter().map(|(serial, session)| {
             (serial, session.video_port, session.input_port, &session.tablet_tx)
         })) {
-            if retry_forwarding.contains(serial) && devices.contains(serial) {
+            if retry_forwarding.contains(serial) && devices.contains(serial)
+                && !pending_attachments.iter().any(|(pending, ..)| pending == serial)
+            {
                 pending_attachments.push((serial.clone(), video, input, capture.clone()));
             }
         }
@@ -1437,7 +1498,8 @@ async fn adb_monitor(
         if let Some(old) = current.as_ref() {
             if found.as_ref() != Some(old)
                 && attached.contains(old)
-                && !release_forwarding(old, transport_ids.get(old.as_str()).copied(), video_port, input_port).await
+                && (!can_modify_forwarding(old)
+                    || !release_forwarding(old, transport_ids.get(old.as_str()).copied(), video_port, input_port).await)
             {
                 found = current.clone();
             }
@@ -1450,11 +1512,11 @@ async fn adb_monitor(
             .filter(|s| (!devices.contains(*s) && !awaiting_transport(s)) || found.as_ref() == Some(*s))
             .cloned()
             .collect();
-        let mut stopping = Vec::new();
         for serial in gone {
             let session = &extras[&serial];
             if attached.contains(&serial)
-                && !release_forwarding(&serial, transport_ids.get(serial.as_str()).copied(), session.video_port, session.input_port).await
+                && (!can_modify_forwarding(&serial)
+                    || !release_forwarding(&serial, transport_ids.get(serial.as_str()).copied(), session.video_port, session.input_port).await)
             {
                 continue;
             }
@@ -1615,7 +1677,8 @@ async fn adb_monitor(
 
         if !extra.mirror_controls.is_empty() {
             use config::MirrorSourceId;
-            mirror_routes.retain(|serial, _| mirrors.contains(serial));
+            mirror_routes.retain(|serial, _| mirrors.contains(serial)
+                || attached.contains(serial) && is_network_serial(serial) && !hardware_ids.contains_key(serial));
             #[cfg(not(feature = "inproc-encoder"))]
             let (can_preview, can_capture_desktop) = *preview_available.borrow_and_update();
             #[cfg(not(feature = "inproc-encoder"))]
@@ -1647,7 +1710,11 @@ async fn adb_monitor(
                 let preferred = &extra.mirror_sources[hardware];
                 let control = &extra.mirror_controls[hardware];
                 let selected = mirror_selections.entry(hardware.to_owned()).or_default();
-                let chosen = control.can_route(app_states.get(serial) == Some(&Some(true)))
+                let previous = mirror_routes.get(serial)
+                    .filter(|(owner, _)| owner == hardware)
+                    .map(|(_, route)| *route);
+                let app_available = app_states.get(serial).copied().flatten().unwrap_or(previous.is_some());
+                let chosen = control.can_route(app_available)
                     .then(|| {
                         let command = control.selection.lock().unwrap().take();
                         let before = command.as_ref().map(|_| selected.clone());
@@ -1686,7 +1753,7 @@ async fn adb_monitor(
                 let transport_id = transport_ids.get(serial.as_str()).copied();
                 let requested = source.as_ref().map(|(_, port, _, _)| MirrorRoute { video_port: *port, transport_id });
                 let reconcile = reconcile_mirror(serial, transport_id,
-                    source, control, mirror_routes.get(serial).copied(), refresh,
+                    source, control, previous, refresh,
                     auto_launch, app_package, on_pan);
                 let available = sources.clone();
                 async move {
@@ -1703,7 +1770,7 @@ async fn adb_monitor(
                         };
                         state.update(available.clone(), displayed)
                     });
-                    (serial, route, app_started)
+                    (serial, hardware, route, app_started)
                 }
             }).collect();
             let updates = pending_mirror_selections.clone();
@@ -1727,14 +1794,14 @@ async fn adb_monitor(
             } else {
                 pending_mirror_selections.clear();
             }
-            for (serial, route, app_started) in results {
+            for (serial, hardware, route, app_started) in results {
                 if app_started {
                     // Our successful restart supersedes a visibility check
                     // taken while the app was stopped for repair.
                     app_states.insert(serial.clone(), Some(true));
                 }
                 if let Some(route) = route {
-                    mirror_routes.insert(serial.clone(), route);
+                    mirror_routes.insert(serial.clone(), (hardware.to_owned(), route));
                 } else {
                     mirror_routes.remove(serial);
                 }
@@ -1749,7 +1816,6 @@ async fn adb_monitor(
                 && !extras.contains_key(*serial)
                 && !extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
                 && !is_fake_serial(serial)
-                && (!is_network_serial(serial) || hardware_ids.contains_key(*serial))
         });
         futures_util::future::join_all(unassigned.map(|serial| {
             release_stale_forwarding(serial, transport_ids.get(serial.as_str()).copied(),
@@ -1831,17 +1897,7 @@ async fn adb_monitor(
                 let repairs = routes.iter().map(|&(serial, video, input)| {
                     restore_forwarding(serial, transport_ids.get(serial).copied(), video, input)
                 });
-                // An unresolved WLAN address could still be an alias for
-                // another route. Only parallelize writes across known devices.
-                if routes.iter().all(|(serial, _, _)| {
-                    !is_network_serial(serial) || hardware_ids.contains_key(*serial)
-                }) {
-                    futures_util::future::join_all(repairs).await;
-                } else {
-                    for repair in repairs {
-                        repair.await;
-                    }
-                }
+                futures_util::future::join_all(repairs).await;
                 let Some(serial) = current.as_deref() else { continue };
                 if !devices.iter().any(|device| device == serial) {
                     continue;
@@ -2568,9 +2624,11 @@ fn extra_display_slot(
 fn eligible_tablets(
     devices: Vec<String>,
     app_states: &std::collections::HashMap<String, Option<bool>>,
+    assigned: impl Fn(&str) -> bool,
 ) -> Vec<String> {
     devices.into_iter()
-        .filter(|serial| app_states.get(serial) == Some(&Some(true)) || is_fake_serial(serial))
+        .filter(|serial| is_fake_serial(serial)
+            || app_states.get(serial).copied().flatten().unwrap_or_else(|| assigned(serial)))
         .collect()
 }
 
@@ -2879,6 +2937,18 @@ impl MirrorReconnect {
         }
         self.job = None;
     }
+
+    async fn forget_server(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.abort();
+            let _ = job.await;
+        }
+        // Reservations still need verification. A connection opened on
+        // the old server no longer authorizes disconnect on the new one.
+        for pending in &mut self.shared.lock().unwrap().unconfirmed {
+            pending.disconnect = false;
+        }
+    }
 }
 
 impl Drop for MirrorReconnect {
@@ -3093,9 +3163,7 @@ async fn select_devices(
             devices.retain(|candidate| candidate != serial);
         }
     }
-    if !mirror_sources.is_empty() {
-        prefer_configured_mirrors(&mut devices, hardware_ids, mirror_sources);
-    }
+    prefer_configured_mirrors(&mut devices, hardware_ids, mirror_sources);
     dedupe_by_hardware(devices, hardware_ids, bluetooth_routes)
 }
 
@@ -3104,11 +3172,14 @@ fn prefer_configured_mirrors(
     hardware_ids: &std::collections::HashMap<String, String>,
     mirror_sources: &std::collections::HashMap<String, String>,
 ) {
-    // A configured mirror stays a mirror if its USB cable is also present.
-    // Wait for network identities to resolve before assigning display slots.
+    // Neither a network address nor its ADB transport ID identifies the
+    // physical tablet. Wait for a hardware ID before assigning or writing.
     devices.retain(|serial| !is_network_serial(serial) || is_fake_serial(serial) || hardware_ids.contains_key(serial));
-    devices.sort_by_key(|serial| !hardware_ids.get(serial)
-        .is_some_and(|id| mirror_sources.contains_key(id)));
+    if !mirror_sources.is_empty() {
+        // A configured mirror stays a mirror if its USB cable is also present.
+        devices.sort_by_key(|serial| !hardware_ids.get(serial)
+            .is_some_and(|id| mirror_sources.contains_key(id)));
+    }
 }
 
 fn filter_by_transport(devices: Vec<String>, transport: &str) -> Vec<String> {
@@ -3124,6 +3195,10 @@ fn filter_by_transport(devices: Vec<String>, transport: &str) -> Vec<String> {
 
 fn hardware_id<'a>(serial: &'a str, ids: &'a std::collections::HashMap<String, String>) -> &'a str {
     ids.get(serial).map_or(serial, String::as_str)
+}
+
+fn network_owner_changed(serial: &str, owner: &str, ids: &HashMap<String, String>) -> bool {
+    ids.get(serial).is_some_and(|observed| observed != owner)
 }
 
 /// Keep one entry per physical tablet. USB already comes first. A verified
@@ -3612,11 +3687,39 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_network_mirrors_cannot_take_a_display_slot() {
-        let mut devices = ["source", "192.0.2.1:1234"].map(str::to_owned).to_vec();
-        let mirrors = [("PAD".into(), "source".into())].into();
-        prefer_configured_mirrors(&mut devices, &Default::default(), &mirrors);
-        assert_eq!(devices, ["source"]);
+    fn unresolved_network_devices_cannot_take_a_display_slot() {
+        for mirrors in [HashMap::new(), [("PAD".into(), "source".into())].into()] {
+            let mut devices = ["source", "192.0.2.1:1234"].map(str::to_owned).to_vec();
+            prefer_configured_mirrors(&mut devices, &Default::default(), &mirrors);
+            assert_eq!(devices, ["source"]);
+        }
+    }
+
+    #[test]
+    fn address_reuse_retires_only_a_slot_with_a_confirmed_new_owner() {
+        let endpoint = "192.0.2.1:1234";
+        assert!(!network_owner_changed(endpoint, "PAD-A", &HashMap::new()));
+        for hardware in ["PAD-A", "PAD-B"] {
+            let ids = [(endpoint.to_owned(), hardware.to_owned())].into();
+            assert_eq!(network_owner_changed(endpoint, "PAD-A", &ids), hardware == "PAD-B");
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_the_adb_server_invalidates_cleanup_ownership_but_keeps_quarantine() {
+        let endpoint = "192.0.2.1:1234";
+        let mut reconnect = MirrorReconnect::default();
+        reconnect.shared.lock().unwrap().unconfirmed.push_back(UnconfirmedMirror {
+            route: MirrorReconnectTarget::Pan { endpoint: endpoint.parse().unwrap(), hardware: "PAD".into() },
+            disconnect: true,
+            uncertain_pan: false,
+            check_after: None,
+        });
+        reconnect.job = Some(tokio::spawn(std::future::pending()));
+        reconnect.forget_server().await;
+        assert!(reconnect.job.is_none());
+        assert!(reconnect.quarantines(endpoint));
+        assert!(!reconnect.shared.lock().unwrap().unconfirmed[0].disconnect);
     }
 
     #[test]
@@ -3807,7 +3910,7 @@ esac
             ("unknown".into(), None),
             ("right".into(), Some(true)),
         ]);
-        let tablets = eligible_tablets(devices, &app_states);
+        let tablets = eligible_tablets(devices, &app_states, |_| false);
         assert_eq!(tablets, ["left", "s5e", "right"]);
         assert_eq!(pick_device(&tablets, Some("s5e"), |_| None, |_| true).as_deref(), Some("s5e"));
         assert_eq!(pick_device(&tablets, None, |_| None, |_| true).as_deref(), Some("left"));
@@ -3825,6 +3928,13 @@ esac
         assert_eq!(extra_display_slot(3, Some(2), |_| false, |_| true), Some(2));
         assert_eq!(extra_display_slot(3, None, |_| false, |slot| slot == 1), Some(2));
         assert_eq!(extra_display_slot(3, None, |slot| slot == 2, |_| true), None);
+    }
+
+    #[test]
+    fn unknown_app_status_preserves_an_existing_slot_but_cannot_claim_one() {
+        let devices = ["existing", "new", "stopped"].map(String::from).to_vec();
+        let status = [("existing".into(), None), ("stopped".into(), Some(false))].into();
+        assert_eq!(eligible_tablets(devices, &status, |serial| serial != "new"), ["existing"]);
     }
 
     #[test]
