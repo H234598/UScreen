@@ -28,7 +28,8 @@ const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
 
 const SYN_REPORT: u16 = 0x00;
-const SYN_REPORT_EVENT: (u16, u16, i32) = (EV_SYN, SYN_REPORT, 0);
+type InputRecord = (u16, u16, i32);
+const SYN_REPORT_EVENT: InputRecord = (EV_SYN, SYN_REPORT, 0);
 
 const BTN_TOUCH: u16 = 0x14a;
 const BTN_TOOL_FINGER: u16 = 0x145;
@@ -357,6 +358,12 @@ struct LinuxInputEvent {
     value: i32,
 }
 
+impl From<InputRecord> for LinuxInputEvent {
+    fn from((type_, code, value): InputRecord) -> Self {
+        Self { tv_sec: 0, tv_usec: 0, type_, code, value }
+    }
+}
+
 /// A uinput virtual input device for injecting touch/pen events into Linux.
 /// Touch and pen are SEPARATE devices: libinput classifies a touchscreen and
 /// a tablet pen differently and rejects a device that mixes both.
@@ -509,8 +516,7 @@ impl UInputDevice {
             2 => BTN_MIDDLE,
             _ => BTN_LEFT,
         };
-        self.emit(EV_KEY, code, down as i32)?;
-        self.syn()
+        self.emit_events([(EV_KEY, code, down as i32), SYN_REPORT_EVENT])
     }
 
     /// Scroll by `dx`/`dy` in high-resolution units (120 per wheel notch, the
@@ -520,25 +526,19 @@ impl UInputDevice {
         if dx == 0 && dy == 0 {
             return Ok(());
         }
-        if dy != 0 {
-            self.emit(EV_REL, REL_WHEEL_HI_RES, dy)?;
-            rest.1 += dy;
-            let notches = rest.1 / 120;
-            if notches != 0 {
-                self.emit(EV_REL, REL_WHEEL, notches)?;
-                rest.1 -= notches * 120;
-            }
-        }
-        if dx != 0 {
-            self.emit(EV_REL, REL_HWHEEL_HI_RES, dx)?;
-            rest.0 += dx;
-            let notches = rest.0 / 120;
-            if notches != 0 {
-                self.emit(EV_REL, REL_HWHEEL, notches)?;
-                rest.0 -= notches * 120;
-            }
-        }
-        self.syn()
+        let total_x = i64::from(rest.0) + i64::from(dx);
+        let total_y = i64::from(rest.1) + i64::from(dy);
+        let notches_x = (total_x / 120) as i32;
+        let notches_y = (total_y / 120) as i32;
+        self.emit_selected_events([
+            (dy != 0).then_some((EV_REL, REL_WHEEL_HI_RES, dy)),
+            (notches_y != 0).then_some((EV_REL, REL_WHEEL, notches_y)),
+            (dx != 0).then_some((EV_REL, REL_HWHEEL_HI_RES, dx)),
+            (notches_x != 0).then_some((EV_REL, REL_HWHEEL, notches_x)),
+            Some(SYN_REPORT_EVENT),
+        ])?;
+        *rest = ((total_x % 120) as i32, (total_y % 120) as i32);
+        Ok(())
     }
 
     unsafe fn abs_setup(fd: i32, code: u16, min: i32, max: i32, resolution: i32) -> Result<()> {
@@ -603,19 +603,26 @@ impl UInputDevice {
         self.emit_events([(type_, code, value)])
     }
 
-    fn emit_events<const N: usize>(&mut self, events: [(u16, u16, i32); N]) -> Result<()> {
-        let events = events.map(|(type_, code, value)| LinuxInputEvent {
-            tv_sec: 0,
-            tv_usec: 0,
-            type_,
-            code,
-            value,
-        });
+    fn emit_events<const N: usize>(&mut self, events: [InputRecord; N]) -> Result<()> {
+        self.write_events(&events.map(LinuxInputEvent::from))
+    }
+
+    fn emit_selected_events<const N: usize>(&mut self, events: [Option<InputRecord>; N]) -> Result<()> {
+        let mut records = [LinuxInputEvent::from(SYN_REPORT_EVENT); N];
+        let mut len = 0;
+        for event in events.into_iter().flatten() {
+            records[len] = event.into();
+            len += 1;
+        }
+        self.write_events(&records[..len])
+    }
+
+    fn write_events(&mut self, events: &[LinuxInputEvent]) -> Result<()> {
         // A packed array contains consecutive, fully initialised input_event records.
         let bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
                 events.as_ptr().cast(),
-                std::mem::size_of_val(&events),
+                std::mem::size_of_val(events),
             )
         };
         self.file.write_all(bytes)?;
@@ -632,31 +639,31 @@ impl UInputDevice {
         match action {
             0 => {
                 // DOWN
-                self.emit(EV_ABS, ABS_MT_SLOT, slot as i32)?;
-                self.emit(EV_ABS, ABS_MT_TRACKING_ID, slot as i32)?;
-                self.emit(EV_ABS, ABS_MT_POSITION_X, x)?;
-                self.emit(EV_ABS, ABS_MT_POSITION_Y, y)?;
-                self.emit(EV_ABS, ABS_MT_PRESSURE, pressure)?;
-                if !other_contacts {
-                    self.emit(EV_KEY, BTN_TOUCH, 1)?;
-                    self.emit(EV_KEY, BTN_TOOL_FINGER, 1)?;
-                }
-                self.emit(EV_ABS, ABS_X, x)?;
-                self.emit(EV_ABS, ABS_Y, y)?;
-                self.emit(EV_ABS, ABS_PRESSURE, pressure)?;
-                self.syn()?;
+                self.emit_selected_events([
+                    Some((EV_ABS, ABS_MT_SLOT, slot as i32)),
+                    Some((EV_ABS, ABS_MT_TRACKING_ID, slot as i32)),
+                    Some((EV_ABS, ABS_MT_POSITION_X, x)),
+                    Some((EV_ABS, ABS_MT_POSITION_Y, y)),
+                    Some((EV_ABS, ABS_MT_PRESSURE, pressure)),
+                    (!other_contacts).then_some((EV_KEY, BTN_TOUCH, 1)),
+                    (!other_contacts).then_some((EV_KEY, BTN_TOOL_FINGER, 1)),
+                    Some((EV_ABS, ABS_X, x)),
+                    Some((EV_ABS, ABS_Y, y)),
+                    Some((EV_ABS, ABS_PRESSURE, pressure)),
+                    Some(SYN_REPORT_EVENT),
+                ])?;
             }
             1 => {
                 // UP
-                self.emit(EV_ABS, ABS_MT_SLOT, slot as i32)?;
-                self.emit(EV_ABS, ABS_MT_TRACKING_ID, -1)?;
                 // These report the state of the whole device, not this slot.
-                if !other_contacts {
-                    self.emit(EV_KEY, BTN_TOUCH, 0)?;
-                    self.emit(EV_KEY, BTN_TOOL_FINGER, 0)?;
-                    self.emit(EV_ABS, ABS_PRESSURE, 0)?;
-                }
-                self.syn()?;
+                self.emit_selected_events([
+                    Some((EV_ABS, ABS_MT_SLOT, slot as i32)),
+                    Some((EV_ABS, ABS_MT_TRACKING_ID, -1)),
+                    (!other_contacts).then_some((EV_KEY, BTN_TOUCH, 0)),
+                    (!other_contacts).then_some((EV_KEY, BTN_TOOL_FINGER, 0)),
+                    (!other_contacts).then_some((EV_ABS, ABS_PRESSURE, 0)),
+                    Some(SYN_REPORT_EVENT),
+                ])?;
             }
             2 => {
                 // MOVE
@@ -706,16 +713,17 @@ impl UInputDevice {
                 // then the tip come down. Announcing both in a single event
                 // frame makes the first tap after picking up the pen land at
                 // the previous cursor position, or get dropped entirely.
-                self.emit(EV_KEY, tool, 1)?;
-                self.emit(EV_ABS, ABS_X, x)?;
-                self.emit(EV_ABS, ABS_Y, y)?;
-                self.emit(EV_ABS, ABS_TILT_X, tilt_x)?;
-                self.emit(EV_ABS, ABS_TILT_Y, tilt_y)?;
-                self.syn()?;
-
-                self.emit(EV_KEY, BTN_TOUCH, 1)?;
-                self.emit(EV_ABS, ABS_PRESSURE, contact_pressure)?;
-                self.syn()?;
+                self.emit_events([
+                    (EV_KEY, tool, 1),
+                    (EV_ABS, ABS_X, x),
+                    (EV_ABS, ABS_Y, y),
+                    (EV_ABS, ABS_TILT_X, tilt_x),
+                    (EV_ABS, ABS_TILT_Y, tilt_y),
+                    SYN_REPORT_EVENT,
+                    (EV_KEY, BTN_TOUCH, 1),
+                    (EV_ABS, ABS_PRESSURE, contact_pressure),
+                    SYN_REPORT_EVENT,
+                ])?;
             }
             1 => {
                 // UP, in two frames, mirroring DOWN.
@@ -725,16 +733,17 @@ impl UInputDevice {
                 // ignores axes in the frame that takes the tool out, so with
                 // everything in one frame the last stretch of every stroke was
                 // cut by a sample.
-                self.emit(EV_ABS, ABS_X, x)?;
-                self.emit(EV_ABS, ABS_Y, y)?;
-                self.emit(EV_ABS, ABS_TILT_X, tilt_x)?;
-                self.emit(EV_ABS, ABS_TILT_Y, tilt_y)?;
-                self.emit(EV_KEY, BTN_TOUCH, 0)?;
-                self.emit(EV_ABS, ABS_PRESSURE, 0)?;
-                self.syn()?;
-
-                self.emit(EV_KEY, tool, 0)?;
-                self.syn()?;
+                self.emit_events([
+                    (EV_ABS, ABS_X, x),
+                    (EV_ABS, ABS_Y, y),
+                    (EV_ABS, ABS_TILT_X, tilt_x),
+                    (EV_ABS, ABS_TILT_Y, tilt_y),
+                    (EV_KEY, BTN_TOUCH, 0),
+                    (EV_ABS, ABS_PRESSURE, 0),
+                    SYN_REPORT_EVENT,
+                    (EV_KEY, tool, 0),
+                    SYN_REPORT_EVENT,
+                ])?;
             }
             2 => {
                 // MOVE (pressing)
@@ -763,21 +772,21 @@ impl UInputDevice {
             }
             4 => {
                 // HOVER_EXIT — pen left proximity
-                self.emit(EV_KEY, BTN_TOUCH, 0)?;
-                self.emit(EV_KEY, BTN_TOOL_PEN, 0)?;
-                self.emit(EV_KEY, BTN_TOOL_RUBBER, 0)?;
-                self.emit(EV_ABS, ABS_PRESSURE, 0)?;
-                self.syn()?;
+                self.emit_events([
+                    (EV_KEY, BTN_TOUCH, 0),
+                    (EV_KEY, BTN_TOOL_PEN, 0),
+                    (EV_KEY, BTN_TOOL_RUBBER, 0),
+                    (EV_ABS, ABS_PRESSURE, 0),
+                    SYN_REPORT_EVENT,
+                ])?;
             }
             5 => {
                 // STYLUS BUTTON DOWN (S Pen side button → right-click in GIMP)
-                self.emit(EV_KEY, BTN_STYLUS, 1)?;
-                self.syn()?;
+                self.emit_events([(EV_KEY, BTN_STYLUS, 1), SYN_REPORT_EVENT])?;
             }
             6 => {
                 // STYLUS BUTTON UP
-                self.emit(EV_KEY, BTN_STYLUS, 0)?;
-                self.syn()?;
+                self.emit_events([(EV_KEY, BTN_STYLUS, 0), SYN_REPORT_EVENT])?;
             }
             _ => {}
         }
@@ -3508,12 +3517,19 @@ mod tests {
         dev.scroll_by(0, 90, &mut rest).unwrap(); // not a notch yet
         dev.scroll_by(0, 90, &mut rest).unwrap(); // 180 total: one notch, 60 left
         dev.scroll_by(-240, 0, &mut rest).unwrap(); // two notches left
+        dev.scroll_by(125, -185, &mut rest).unwrap();
+        dev.scroll_by(0, 0, &mut rest).unwrap();
         let f = frames(&path);
         let _ = std::fs::remove_file(&path);
+        assert_eq!(f.len(), 4);
         assert_eq!(f[0], vec![(EV_REL, REL_WHEEL_HI_RES, 90)]);
         assert_eq!(f[1], vec![(EV_REL, REL_WHEEL_HI_RES, 90), (EV_REL, REL_WHEEL, 1)]);
         assert_eq!(f[2], vec![(EV_REL, REL_HWHEEL_HI_RES, -240), (EV_REL, REL_HWHEEL, -2)]);
-        assert_eq!(rest, (0, 60));
+        assert_eq!(f[3], vec![
+            (EV_REL, REL_WHEEL_HI_RES, -185), (EV_REL, REL_WHEEL, -1),
+            (EV_REL, REL_HWHEEL_HI_RES, 125), (EV_REL, REL_HWHEEL, 1),
+        ]);
+        assert_eq!(rest, (5, -5));
     }
 
     #[test]
