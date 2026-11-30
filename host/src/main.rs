@@ -866,6 +866,12 @@ struct MirrorControl {
     speaker_token: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MirrorRoute {
+    video_port: u16,
+    transport_id: Option<u64>,
+}
+
 /// One extra tablet's running pipeline.
 struct ExtraSession {
     instance: u32,
@@ -1435,15 +1441,25 @@ async fn adb_monitor(
                 .into_iter().chain(extras.values().map(|session| {
                     (session.hardware.as_str(), session.video_port)
                 })).filter(|_| display_mode).collect();
-            for serial in mirrors.iter().filter(|serial| is_network_serial(serial)) {
+            let reconciles = mirrors.iter().filter(|serial| is_network_serial(serial)).map(|serial| {
                 let hardware = hardware_id(serial, &hardware_ids);
                 let preferred = &extra.mirror_sources[hardware];
                 let control = &extra.mirror_controls[hardware];
                 let source = app_states.get(serial).is_some_and(|available| *available == Some(true))
                     .then(|| mirror_source(preferred, &sources)).flatten();
-                reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
-                    source, control, &mut mirror_routes, refresh,
-                    auto_launch, &extra).await;
+                let reconcile = reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
+                    source, control, mirror_routes.get(serial).copied(), refresh,
+                    auto_launch, &extra);
+                async move { (serial, reconcile.await) }
+            });
+            // Each mirror belongs to a different physical device. A timeout
+            // on the slow Bluetooth link must not delay the Wi-Fi mirror.
+            for (serial, route) in futures_util::future::join_all(reconciles).await {
+                if let Some(route) = route {
+                    mirror_routes.insert(serial.clone(), route);
+                } else {
+                    mirror_routes.remove(serial);
+                }
             }
         }
 
@@ -1877,36 +1893,35 @@ async fn reconcile_mirror(
     transport_id: Option<u64>,
     source: Option<(&str, u16)>,
     control: &MirrorControl,
-    routes: &mut std::collections::HashMap<String, u16>,
+    previous: Option<MirrorRoute>,
     refresh: bool,
     auto_launch: bool,
     config: &ExtraSessionTemplate,
-) {
+) -> Option<MirrorRoute> {
     let control_port = control.port;
-    let previous = routes.get(serial).copied();
     let Some((source, video_port)) = source else {
         if let Some(old) = previous {
-            if release_forwarding(serial, old, control_port).await {
-                routes.remove(serial);
+            if !release_forwarding(serial, old.video_port, control_port).await {
+                return previous;
             }
         }
-        return;
+        return None;
     };
-    let switched = previous != Some(video_port);
-    if !switched && !refresh {
-        return;
+    let next = MirrorRoute { video_port, transport_id };
+    let rebind = previous != Some(next);
+    if !rebind && !refresh {
+        return previous;
     }
 
-    let Some(list) = adb_reverse_list(serial).await else { return };
-    let rebind = switched || reverse_owned_by_other_transport(&list, video_port, control_port, transport_id);
+    let Some(list) = adb_reverse_list(serial).await else { return previous };
     let repair = !reverse_present(&list, video_port, control_port);
     if rebind || repair {
-        // ADB lists the device's reverse listeners across transports.
-        // Matching ports can still be owned by the previous connection.
+        // Android lists listeners from all transports using its own IDs.
+        // Rebind on changes to the transport tracked by the host ADB server.
         let existing = if rebind { "" } else { &list };
         if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, existing).await {
             warn!(%serial, "Could not route tablet mirror: {error:#}");
-            return;
+            return previous;
         }
     }
     let package = config.app_package.as_str();
@@ -1914,15 +1929,15 @@ async fn reconcile_mirror(
         // ADB can redirect new connections while the old decoder socket
         // remains open. Restart only the mirror so it follows the new route.
         if !matches!(adb_shell_query(serial, &["am", "force-stop", package]).await, Some((0, _))) {
-            warn!(%serial, "Could not restart tablet mirror after changing its source");
-            return;
+            warn!(%serial, "Could not restart tablet mirror after changing its route");
+            return previous;
         }
-        routes.insert(serial.to_owned(), video_port);
         info!(%serial, %source, video_port, "Tablet mirror routed to active display");
     }
     if rebind || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
         deliver_app_session(serial, config.mirror_token.as_deref(), Some(&control.speaker_token), package, true).await;
     }
+    Some(next)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2297,24 +2312,6 @@ fn reverse_present(list: &str, video_port: u16, input_port: u16) -> bool {
         .into_iter().all(|(device, host)| reverse_maps(list, device, host))
 }
 
-fn reverse_owned_by_other_transport(
-    list: &str, video_port: u16, input_port: u16, transport_id: Option<u64>,
-) -> bool {
-    let Some(transport_id) = transport_id else { return false };
-    reverse_ports(video_port, input_port).into_iter().any(|(device, host)| {
-        let remote = format!("tcp:{device}");
-        let local = format!("tcp:{host}");
-        list.lines().any(|line| {
-            let mut fields = line.split_whitespace();
-            let owner = fields.next().and_then(|field| field.strip_prefix("host-"))
-                .and_then(|field| field.parse::<u64>().ok());
-            owner.is_some_and(|owner| owner != transport_id)
-                && fields.next() == Some(remote.as_str())
-                && fields.next() == Some(local.as_str())
-        })
-    })
-}
-
 fn reverse_maps(list: &str, device: u16, host: u16) -> bool {
     let remote = format!("tcp:{device}");
     let local = format!("tcp:{host}");
@@ -2657,17 +2654,6 @@ mod tests {
             "R52W10ABCDE".to_string(),
         )]);
         assert_eq!(dedupe_by_hardware(devices, &ids, &Default::default()), vec!["R52W10ABCDE".to_string()]);
-    }
-
-    #[test]
-    fn matching_mirror_ports_can_belong_to_an_old_adb_transport() {
-        let ports = "host-26 tcp:8890 tcp:8894\nhost-26 tcp:8891 tcp:46327\n";
-        assert!(reverse_present(ports, 8894, 46327));
-        assert!(reverse_owned_by_other_transport(ports, 8894, 46327, Some(27)));
-        assert!(!reverse_owned_by_other_transport(ports, 8894, 46327, Some(26)));
-        assert!(!reverse_owned_by_other_transport(ports, 8894, 46327, None));
-        let legacy = "UsbFfs tcp:8890 tcp:8894\nUsbFfs tcp:8891 tcp:46327\n";
-        assert!(!reverse_owned_by_other_transport(legacy, 8894, 46327, Some(27)));
     }
 
     #[test]
