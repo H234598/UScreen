@@ -90,11 +90,21 @@ async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
     );
 }
 
-pub async fn is_pan(endpoint: SocketAddr) -> bool {
-    matches!(
-        tokio::time::timeout(Duration::from_millis(750), pan_interface(endpoint)).await,
-        Ok(Ok(_))
-    )
+pub async fn active_interface(endpoint: SocketAddr) -> Option<String> {
+    tokio::time::timeout(Duration::from_millis(750), pan_interface(endpoint))
+        .await
+        .ok()?
+        .ok()
+}
+
+pub async fn link_is_up(interface: &str) -> bool {
+    let net = Path::new("/sys/class/net");
+    // ADB can keep reporting an established TCP transport after the
+    // underlying Bluetooth link has lost carrier or disappeared.
+    tokio::fs::read_to_string(net.join(interface).join("carrier"))
+        .await
+        .is_ok_and(|carrier| carrier.trim() == "1")
+        && is_pan_device(net, interface).await.unwrap_or(false)
 }
 
 pub async fn connect(endpoint: SocketAddr) -> Result<()> {

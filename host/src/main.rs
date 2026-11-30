@@ -1122,7 +1122,7 @@ async fn adb_monitor(
 
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
-        let mut devices = match adb_devices().await {
+        let detected = match adb_devices().await {
             Some(devices) => devices,
             None if fake_tablets.is_some() => Vec::new(),
             None => {
@@ -1130,6 +1130,10 @@ async fn adb_monitor(
                 continue;
             }
         };
+        let transport_ids: std::collections::HashMap<_, _> = detected.iter()
+            .filter_map(|device| Some((device.serial.as_str(), device.transport_id?)))
+            .collect();
+        let mut devices: Vec<_> = detected.iter().map(|device| device.serial.clone()).collect();
         let attached = devices.clone();
         // Test hook: pretend a serial is attached so a second pipeline can be
         // exercised with one physical tablet and a loopback client.
@@ -1170,8 +1174,8 @@ async fn adb_monitor(
         };
         let pan_handoff_with_live_source = |old: &str, new: &str| {
             auto_launch && attached.iter().any(|serial| serial == old)
-                && (bluetooth_routes.get(old) == Some(&true)
-                    || bluetooth_routes.get(new) == Some(&true))
+                && (bluetooth_routes.get(old).is_some_and(Option::is_some)
+                    || bluetooth_routes.get(new).is_some_and(Option::is_some))
         };
         let primary_hardware = serial_tx.borrow().clone();
         if let Some((old, hardware)) = current.as_ref().zip(primary_hardware.as_deref()) {
@@ -1424,7 +1428,7 @@ async fn adb_monitor(
         }
 
         if !extra.mirror_controls.is_empty() {
-            mirror_routes.retain(|serial, _| attached.contains(serial));
+            mirror_routes.retain(|serial, _| mirrors.contains(serial));
             let display_mode = !*extra.mode_tx.borrow();
             let primary_hardware = serial_tx.borrow().clone();
             let sources: Vec<_> = primary_hardware.as_deref().map(|hardware| (hardware, video_port))
@@ -1437,7 +1441,8 @@ async fn adb_monitor(
                 let control = &extra.mirror_controls[hardware];
                 let source = app_states.get(serial).is_some_and(|available| *available == Some(true))
                     .then(|| mirror_source(preferred, &sources)).flatten();
-                reconcile_mirror(serial, source, control, &mut mirror_routes, refresh,
+                reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
+                    source, control, &mut mirror_routes, refresh,
                     auto_launch, &extra).await;
             }
         }
@@ -1600,7 +1605,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
     }
 
     let Some(serial) = adb_devices().await.unwrap_or_default()
-        .into_iter().find(|s| transport_of(s) == Transport::Usb)
+        .into_iter().map(|device| device.serial).find(|s| transport_of(s) == Transport::Usb)
     else {
         anyhow::bail!(
             "No tablet on USB. Plug the cable in for this one step — the tablet has to be told \
@@ -1866,8 +1871,10 @@ fn mirror_source<'a>(preferred: &str, sources: &[(&'a str, u16)]) -> Option<(&'a
         .or_else(|| sources.iter().copied().min_by_key(|&(_, port)| port))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_mirror(
     serial: &str,
+    transport_id: Option<u64>,
     source: Option<(&str, u16)>,
     control: &MirrorControl,
     routes: &mut std::collections::HashMap<String, u16>,
@@ -1891,15 +1898,19 @@ async fn reconcile_mirror(
     }
 
     let Some(list) = adb_reverse_list(serial).await else { return };
+    let rebind = switched || reverse_owned_by_other_transport(&list, video_port, control_port, transport_id);
     let repair = !reverse_present(&list, video_port, control_port);
-    if repair {
-        if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, &list).await {
+    if rebind || repair {
+        // ADB lists the device's reverse listeners across transports.
+        // Matching ports can still be owned by the previous connection.
+        let existing = if rebind { "" } else { &list };
+        if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, existing).await {
             warn!(%serial, "Could not route tablet mirror: {error:#}");
             return;
         }
     }
     let package = config.app_package.as_str();
-    if switched {
+    if rebind {
         // ADB can redirect new connections while the old decoder socket
         // remains open. Restart only the mirror so it follows the new route.
         if !matches!(adb_shell_query(serial, &["am", "force-stop", package]).await, Some((0, _))) {
@@ -1909,7 +1920,7 @@ async fn reconcile_mirror(
         routes.insert(serial.to_owned(), video_port);
         info!(%serial, %source, video_port, "Tablet mirror routed to active display");
     }
-    if switched || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
+    if rebind || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
         deliver_app_session(serial, config.mirror_token.as_deref(), Some(&control.speaker_token), package, true).await;
     }
 }
@@ -2126,7 +2137,7 @@ async fn select_devices(
     devices: Vec<String>,
     transport: &str,
     hardware_ids: &mut std::collections::HashMap<String, String>,
-    bluetooth_routes: &mut std::collections::HashMap<String, bool>,
+    bluetooth_routes: &mut std::collections::HashMap<String, Option<String>>,
     mirror_sources: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
     let mut devices = filter_by_transport(devices, transport);
@@ -2144,7 +2155,7 @@ async fn select_devices(
         .filter(|serial| !bluetooth_routes.contains_key(*serial))
         .filter_map(|serial| {
             let endpoint = serial.parse::<std::net::SocketAddr>().ok()?;
-            Some(async move { (serial.clone(), bluetooth::is_pan(endpoint).await) })
+            Some(async move { (serial.clone(), bluetooth::active_interface(endpoint).await) })
         });
     let (probed_ids, routes) = tokio::join!(
         futures_util::future::join_all(probes),
@@ -2153,6 +2164,15 @@ async fn select_devices(
     bluetooth_routes.extend(routes);
     hardware_ids.extend(probed_ids.into_iter().flatten());
     hardware_ids.retain(|k, _| devices.contains(k));
+    let pan_links = bluetooth_routes.iter().filter_map(|(serial, interface)| {
+        let interface = interface.as_deref()?;
+        Some(async move { (serial.as_str(), bluetooth::link_is_up(interface).await) })
+    });
+    for (serial, up) in futures_util::future::join_all(pan_links).await {
+        if !up {
+            devices.retain(|candidate| candidate != serial);
+        }
+    }
     if !mirror_sources.is_empty() {
         // A configured mirror stays a mirror if its USB cable is also present.
         // Wait for network identities to resolve before assigning display slots.
@@ -2184,9 +2204,9 @@ fn hardware_id<'a>(serial: &'a str, ids: &'a std::collections::HashMap<String, S
 fn dedupe_by_hardware(
     devices: Vec<String>,
     hardware_ids: &std::collections::HashMap<String, String>,
-    bluetooth_routes: &std::collections::HashMap<String, bool>,
+    bluetooth_routes: &std::collections::HashMap<String, Option<String>>,
 ) -> Vec<String> {
-    let is_pan = |serial: &str| bluetooth_routes.get(serial) == Some(&true);
+    let is_pan = |serial: &str| bluetooth_routes.get(serial).is_some_and(Option::is_some);
     let mut indices = std::collections::HashMap::new();
     let mut selected: Vec<String> = Vec::new();
     for serial in devices {
@@ -2201,24 +2221,32 @@ fn dedupe_by_hardware(
     selected
 }
 
+struct AdbDevice {
+    serial: String,
+    transport_id: Option<u64>,
+}
+
 /// Every device in state "device", USB entries first.
-async fn adb_devices() -> Option<Vec<String>> {
-    let out = adb_output(tokio::process::Command::new("adb").arg("devices")).await.ok()?;
+async fn adb_devices() -> Option<Vec<AdbDevice>> {
+    let out = adb_output(tokio::process::Command::new("adb").args(["devices", "-l"])).await.ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut ready: Vec<String> = text
+    let mut ready: Vec<_> = text
         .lines()
         .skip(1)
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let serial = parts.next()?;
             let state = parts.next()?;
-            (state == "device").then(|| serial.to_string())
+            (state == "device").then(|| AdbDevice {
+                serial: serial.to_owned(),
+                transport_id: parts.find_map(|part| part.strip_prefix("transport_id:")?.parse().ok()),
+            })
         })
         .collect();
-    ready.sort_by_key(|s| transport_of(s) != Transport::Usb);
+    ready.sort_by_key(|device| transport_of(&device.serial) != Transport::Usb);
     Some(ready)
 }
 
@@ -2267,6 +2295,24 @@ fn adb_reverse_command(serial: &str, device_port: u16, host_port: u16) -> tokio:
 fn reverse_present(list: &str, video_port: u16, input_port: u16) -> bool {
     reverse_ports(video_port, input_port)
         .into_iter().all(|(device, host)| reverse_maps(list, device, host))
+}
+
+fn reverse_owned_by_other_transport(
+    list: &str, video_port: u16, input_port: u16, transport_id: Option<u64>,
+) -> bool {
+    let Some(transport_id) = transport_id else { return false };
+    reverse_ports(video_port, input_port).into_iter().any(|(device, host)| {
+        let remote = format!("tcp:{device}");
+        let local = format!("tcp:{host}");
+        list.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            let owner = fields.next().and_then(|field| field.strip_prefix("host-"))
+                .and_then(|field| field.parse::<u64>().ok());
+            owner.is_some_and(|owner| owner != transport_id)
+                && fields.next() == Some(remote.as_str())
+                && fields.next() == Some(local.as_str())
+        })
+    })
 }
 
 fn reverse_maps(list: &str, device: u16, host: u16) -> bool {
@@ -2614,6 +2660,17 @@ mod tests {
     }
 
     #[test]
+    fn matching_mirror_ports_can_belong_to_an_old_adb_transport() {
+        let ports = "host-26 tcp:8890 tcp:8894\nhost-26 tcp:8891 tcp:46327\n";
+        assert!(reverse_present(ports, 8894, 46327));
+        assert!(reverse_owned_by_other_transport(ports, 8894, 46327, Some(27)));
+        assert!(!reverse_owned_by_other_transport(ports, 8894, 46327, Some(26)));
+        assert!(!reverse_owned_by_other_transport(ports, 8894, 46327, None));
+        let legacy = "UsbFfs tcp:8890 tcp:8894\nUsbFfs tcp:8891 tcp:46327\n";
+        assert!(!reverse_owned_by_other_transport(legacy, 8894, 46327, Some(27)));
+    }
+
+    #[test]
     fn pan_replaces_only_the_same_tablets_wifi_connection() {
         let wifi = "adb-pad._adb-tls-connect._tcp";
         let pan = "192.0.2.2:4242";
@@ -2621,7 +2678,7 @@ mod tests {
             (wifi.to_owned(), "pad".to_owned()),
             (pan.to_owned(), "pad".to_owned()),
         ]);
-        let routes = std::collections::HashMap::from([(pan.to_owned(), true)]);
+        let routes = std::collections::HashMap::from([(pan.to_owned(), Some("bnep0".to_owned()))]);
         let devices = [wifi, "other", pan].map(str::to_owned).into();
         assert_eq!(dedupe_by_hardware(devices, &ids, &routes), [pan, "other"]);
         let devices = ["pad", wifi, "other", pan].map(str::to_owned).into();
