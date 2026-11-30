@@ -31,9 +31,9 @@ const PREVIEW_RATE_K: u32 = 220;
 const PREVIEW_BUFFER_K: u32 = 64;
 const DESKTOP_FPS: u32 = 30;
 // mpdecimate scans overlapping 8x8 blocks and skips edge pixels. Put every
-// visible RGB pixel inside an inspected block, then remove the temporary pad.
+// visible pixel inside an inspected block, then remove the temporary pad.
 const DESKTOP_DEDUP_FILTER: &str =
-    "format=gbrp,pad=iw+32:ih+32:16:16,mpdecimate=hi=0:lo=0:frac=0:max=4,crop=iw-32:ih-32:16:16";
+    "pad=iw+32:ih+32:16:16,mpdecimate=hi=0:lo=0:frac=0:max=4,crop=iw-32:ih-32:16:16";
 
 // A listener forced to stop can still be dropping its lease when a replacement
 // listener opens the same slot. Serialize pathname changes between both tasks.
@@ -63,13 +63,25 @@ pub async fn x11grab_available() -> bool {
                 .any(|line| line.split_whitespace().nth(1) == Some("x11grab")))
 }
 
-pub async fn desktop_deduplication_available() -> bool {
-    // Exercise the full filter graph and output options, which older or
-    // differently configured FFmpeg builds may only partially support.
+#[derive(Clone, Copy, Default)]
+pub struct DesktopDeduplication {
+    full: bool,
+    preview: bool,
+}
+
+pub async fn desktop_deduplication_available() -> DesktopDeduplication {
+    let (full, preview) = tokio::join!(probe_desktop_deduplication(false), probe_desktop_deduplication(true));
+    DesktopDeduplication { full, preview }
+}
+
+async fn probe_desktop_deduplication(preview: bool) -> bool {
+    // Exercise both filter graphs and their output options. FFmpeg builds
+    // may differ in the pixel formats supported by mpdecimate.
+    let fps = if preview { PREVIEW_FPS } else { DESKTOP_FPS };
     let probe = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-               "color=s=16x16:r=30,format=bgr0", "-t", "1.2"])
-        .args(desktop_output_args((16, 16), false, true))
+               &format!("color=s=16x16:r={fps},format=bgr0"), "-t", "1.2"])
+        .args(desktop_output_args((16, 16), preview, true))
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
@@ -84,7 +96,7 @@ enum Source {
     Desktop {
         region: crate::x11::DesktopRegion,
         preview: bool,
-        deduplicate: watch::Receiver<bool>,
+        deduplicate: watch::Receiver<DesktopDeduplication>,
     },
 }
 
@@ -200,7 +212,7 @@ impl PreviewServer {
         Some((port, handle))
     }
 
-    pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, deduplicate: watch::Receiver<bool>,
+    pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, deduplicate: watch::Receiver<DesktopDeduplication>,
         mirrors: &MirrorViewers, readers: usize,
         shutdown: watch::Receiver<bool>) -> Result<(u16, tokio::task::JoinHandle<()>)> {
         Self::spawn(Source::Desktop { region, preview, deduplicate }, mirrors, readers, shutdown)
@@ -358,13 +370,15 @@ fn desktop_output_args(region: (u32, u32), preview: bool, deduplicate: bool) -> 
     let fps = fps.to_string();
     // x11grab timestamps start at the wall clock. Base the AVI timestamps on
     // the first captured frame so the muxer does not see billions of gaps.
-    let mut filter = format!(
-        "scale={}:{}:flags=fast_bilinear:out_color_matrix=bt709,setpts=PTS-STARTPTS",
-        size.0, size.1,
-    );
-    if deduplicate {
-        filter = format!("{DESKTOP_DEDUP_FILTER},{filter}");
-    }
+    let scale = format!("scale={}:{}:flags=fast_bilinear:out_color_matrix=bt709", size.0, size.1);
+    let filter = match (deduplicate, preview) {
+        // Compare the pixels the preview can actually transmit. Doing this
+        // after downscaling avoids scanning and padding the full desktop.
+        (true, true) => format!("{scale},format=yuv420p,{DESKTOP_DEDUP_FILTER}"),
+        (true, false) => format!("format=gbrp,{DESKTOP_DEDUP_FILTER},{scale}"),
+        (false, _) => scale,
+    };
+    let filter = format!("{filter},setpts=PTS-STARTPTS");
     let mut args: Vec<_> = ["-an", "-vf", &filter].into_iter().map(str::to_owned).collect();
     // A codec clock in 30 Hz ticks avoids x11grab's microsecond macroblock
     // rate. VFR also stops FFmpeg from reinserting the duplicates we removed.
@@ -437,7 +451,8 @@ async fn encode(source: &Source, frames: broadcast::Sender<EncodedFrame>, mut id
         }
         Source::Desktop { region, preview, deduplicate } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
-            let deduplicate = *deduplicate.borrow();
+            let support = *deduplicate.borrow();
+            let deduplicate = if *preview { support.preview } else { support.full };
             debug!(deduplicate, preview, "Starting physical mirror encoder");
             let args = desktop_encoder_args(*region, *preview, deduplicate, &display);
             run_encoder(args, None, idle, frames, ready).await
@@ -681,13 +696,14 @@ mod tests {
 
     #[tokio::test]
     async fn desktop_duplicates_are_removed_without_delaying_periodic_idrs() {
-        if !desktop_deduplication_available().await {
-            return;
-        }
-        for (preview, fps, frame_count, idrs) in [
-            (false, DESKTOP_FPS, 13, [0, 6, 12]),
-            (true, PREVIEW_FPS, 5, [0, 2, 4]),
+        let support = desktop_deduplication_available().await;
+        for (preview, supported, fps, frame_count, idrs) in [
+            (false, support.full, DESKTOP_FPS, 13, [0, 6, 12]),
+            (true, support.preview, PREVIEW_FPS, 5, [0, 2, 4]),
         ] {
+            if !supported {
+                continue;
+            }
             let size = (64, 64);
             let mut encoder = Command::new("ffmpeg")
                 .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "bgr0",

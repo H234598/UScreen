@@ -1,4 +1,4 @@
-use crate::preview::PreviewServer;
+use crate::preview::{DesktopDeduplication, PreviewServer};
 use crate::stream::MirrorViewers;
 use crate::x11::DesktopRegion;
 use anyhow::Result;
@@ -15,7 +15,7 @@ pub struct DesktopMirror {
 }
 
 impl DesktopMirror {
-    fn start(number: u16, region: DesktopRegion, deduplicate: watch::Receiver<bool>, mirrors: &MirrorViewers,
+    fn start(number: u16, region: DesktopRegion, deduplicate: watch::Receiver<DesktopDeduplication>, mirrors: &MirrorViewers,
         viewers: usize) -> Result<Self> {
         let (lifetime, shutdown) = watch::channel(false);
         let (full, _) =
@@ -44,12 +44,12 @@ pub struct DesktopMirrors {
     numbers: HashMap<String, u16>,
     next_number: Option<u16>,
     changes: Option<watch::Receiver<()>>,
-    deduplicate: watch::Receiver<bool>,
+    deduplicate: watch::Receiver<DesktopDeduplication>,
     dirty: bool,
 }
 
 impl DesktopMirrors {
-    pub fn new(first_number: Option<u16>, enabled: bool, deduplicate: watch::Receiver<bool>) -> Self {
+    pub fn new(first_number: Option<u16>, enabled: bool, deduplicate: watch::Receiver<DesktopDeduplication>) -> Self {
         Self {
             active: HashMap::new(),
             numbers: HashMap::new(),

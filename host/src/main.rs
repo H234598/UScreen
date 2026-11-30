@@ -1232,7 +1232,7 @@ async fn adb_monitor(
     #[cfg(not(feature = "inproc-encoder"))]
     let (mut preview_available, mut desktop_mirrors) = {
         let (result, available) = watch::channel((false, false));
-        let (dedup_result, deduplicate) = watch::channel(false);
+        let (dedup_result, deduplicate) = watch::channel(preview::DesktopDeduplication::default());
         let on_x11 = !extra.mirrors.is_empty() && x11::active();
         if !extra.mirrors.is_empty() && extra.codec == capture::Codec::H264.name() {
             tokio::spawn(async move {
