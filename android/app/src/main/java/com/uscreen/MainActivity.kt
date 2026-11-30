@@ -18,7 +18,6 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -75,7 +74,6 @@ class MainActivity : ComponentActivity() {
     private var mirrorMonitors by mutableStateOf<MirrorMonitors?>(null)
     private var textMonitors by mutableStateOf<TextMonitors?>(null)
     private var oledCare by mutableStateOf(false)
-    private var oledStandby by mutableStateOf(false)
     private var textDraft by mutableStateOf<String?>(null)
     private val voiceInput = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
@@ -263,7 +261,6 @@ class MainActivity : ComponentActivity() {
                     mirrorMonitors = mirrorMonitors,
                     textMonitors = textMonitors,
                     oledCare = oledCare,
-                    oledStandby = oledStandby,
                     textDraft = textDraft,
                     onMirrorScreen = { enabled ->
                         mirrorScreen = enabled
@@ -290,10 +287,6 @@ class MainActivity : ComponentActivity() {
                         prefs.oledCare = enabled
                         applyOledCare()
                         videoReceiver?.setOledBlack(enabled)
-                    },
-                    onOledStandby = { standby ->
-                        oledStandby = standby
-                        updateVideo()
                     },
                     onInputButton = ::openTextInput,
                     onTextDraft = { textDraft = it },
@@ -514,7 +507,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun wantsVideo() = !oledStandby && !penOnlyMode && (!hostControls.mirror || mirrorScreen)
+    private fun wantsVideo() = !penOnlyMode && (!hostControls.mirror || mirrorScreen)
 
     /** Called on the UI thread; audio, SurfaceView, input and WS keep their owners. */
     private fun restartMirrorVideo(ticket: Long) {
@@ -526,7 +519,7 @@ class MainActivity : ComponentActivity() {
             control.sendMirrorVideoReady(ticket, false)
             return
         }
-        if (!mirrorScreen || oledStandby) {
+        if (!mirrorScreen) {
             // Compose may not have removed the SurfaceView yet. A hidden
             // mirror is ready immediately only after its surface is gone.
             receiver.stop()
@@ -663,7 +656,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
-        if (oledStandby) return super.onGenericMotionEvent(event)
         val w = window.decorView.width
         val h = window.decorView.height
         if (w > 0 && h > 0 && touchCapture?.handleHoverEvent(event, w, h) == true) {
@@ -790,14 +782,12 @@ internal fun UScreenMain(
     mirrorMonitors: MirrorMonitors? = null,
     textMonitors: TextMonitors? = null,
     oledCare: Boolean = false,
-    oledStandby: Boolean = false,
     textDraft: String? = null,
     onMirrorScreen: (Boolean) -> Unit = {},
     onMirrorInput: (Boolean) -> Unit = {},
     onLoadMirrorMonitors: () -> Boolean = { false },
     onLoadTextMonitors: () -> Boolean = { false },
     onOledCare: (Boolean) -> Unit = {},
-    onOledStandby: (Boolean) -> Unit = {},
     onInputButton: (Int) -> Unit = {},
     onTextDraft: (String?) -> Unit = {},
     onSubmitText: (String) -> Unit = {},
@@ -835,13 +825,7 @@ internal fun UScreenMain(
     }
     val openMirrorPicker: (() -> Unit)? = if (canChooseMirror) ({ openMonitorPicker(MonitorPicker.Mirror, onLoadMirrorMonitors) }) else null
     val openTextPicker: (() -> Unit)? = if (canChooseText) ({ openMonitorPicker(MonitorPicker.Text, onLoadTextMonitors) }) else null
-    SideEffect { externalInput?.cover(oledStandby || showSettings || monitorPicker != null || showThanks || textDraft != null) }
-    if (oledStandby) {
-        BackHandler { onOledStandby(false) }
-        Box(Modifier.fillMaxSize().background(Color.Black)
-            .clickable(onClickLabel = "Resume display") { onOledStandby(false) })
-        return
-    }
+    SideEffect { externalInput?.cover(showSettings || monitorPicker != null || showThanks || textDraft != null) }
     LaunchedEffect(canChooseMirror, canChooseText) {
         if ((!canChooseMirror && monitorPicker == MonitorPicker.Mirror) ||
             (!canChooseText && monitorPicker == MonitorPicker.Text)) monitorPicker = null
@@ -1125,10 +1109,6 @@ internal fun UScreenMain(
                         },
                         oledCare = oledCare,
                         onOledCare = onOledCare,
-                        onBlackStandby = {
-                            showSettings = false
-                            onOledStandby(true)
-                        },
                         blankPenOnly = blankInPenMode,
                         onBlankPenOnlyChange = {
                             blankInPenMode = it

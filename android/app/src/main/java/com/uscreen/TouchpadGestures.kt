@@ -23,8 +23,6 @@ internal class TouchpadGestures(
     private val out: Output,
     /** Pointer speed: pixels of finger travel to pixels sent to the computer. */
     var gain: Float = DEFAULT_GAIN,
-    /** Content follows the fingers, as on a phone. */
-    var naturalScroll: Boolean = true,
 ) {
     interface Output {
         fun move(dx: Float, dy: Float)
@@ -110,12 +108,9 @@ internal class TouchpadGestures(
                     scrollStarted = true
                     travelled = true
                 }
-                // The average of the fingers' travel, shared out per event so
-                // two fingers moving together scroll at one finger's speed.
-                val sx = dx / contacts.size
-                val sy = dy / contacts.size
-                val sign = if (naturalScroll) 1f else -1f
-                out.scroll(sx * sign, sy * sign, if (starting) scrollAnchor else null)
+                // Average the fingers' travel and use wheel direction:
+                // dragging down sends a negative wheel delta.
+                out.scroll(-dx / contacts.size, -dy / contacts.size, if (starting) scrollAnchor else null)
             }
             else -> {}
         }

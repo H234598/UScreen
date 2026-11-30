@@ -15,8 +15,7 @@ class TouchpadGesturesTest {
             scrollAnchors += anchor
         }
     }
-    private fun pad(gain: Float = 1f, natural: Boolean = true) =
-        TouchpadGestures(out, gain, natural)
+    private fun pad(gain: Float = 1f) = TouchpadGestures(out, gain)
 
     @Test fun quickTapIsALeftClick() {
         val g = pad()
@@ -78,7 +77,7 @@ class TouchpadGesturesTest {
         g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
         g.move(0, 100f, 130f)
         g.move(1, 200f, 130f)
-        assertEquals(listOf("scroll 0,15", "scroll 0,15"), log)
+        assertEquals(listOf("scroll 0,-15", "scroll 0,-15"), log)
         assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f), null), scrollAnchors)
     }
 
@@ -97,11 +96,12 @@ class TouchpadGesturesTest {
         )
     }
 
-    @Test fun scrollDirectionCanBeInverted() {
-        val g = pad(natural = false)
+    @Test fun wheelAxesOpposeFingerTravel() {
+        val g = pad()
         g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
-        g.move(0, 100f, 130f)
-        assertEquals(listOf("scroll 0,-15"), log)
+        g.move(0, 130f, 130f)
+        g.move(1, 170f, 70f)
+        assertEquals(listOf("scroll -15,-15", "scroll 15,15"), log)
     }
 
     @Test fun twoFingerTapIsARightClick() {

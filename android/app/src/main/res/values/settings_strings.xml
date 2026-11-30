@@ -30,8 +30,6 @@
     <string name="settings_oled">OLED protection</string>
     <string name="settings_oled_detail">Turns near-black video pixels fully black, lowers brightness and shifts the on-screen buttons periodically.</string>
     <string name="settings_oled_filter_unavailable">This device could not turn near-black video pixels fully black. The screen dimming is still active.</string>
-    <string name="settings_black_standby">Pause with a black screen</string>
-    <string name="settings_black_standby_detail">Stops video on this tablet until you return. Tap the screen to resume.</string>
     <string name="settings_blank_pen">Blank screen in graphics tablet mode</string>
     <string name="settings_blank_pen_detail">Blanks the screen after a few seconds. Pen and touch settings still apply.</string>
     <string name="settings_mirror_input">Control computer from this mirror</string>

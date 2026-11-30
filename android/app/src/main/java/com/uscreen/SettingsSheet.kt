@@ -222,7 +222,6 @@ internal fun DisplaySettings(
     onOrientationChange: (Int) -> Unit,
     oledCare: Boolean,
     onOledCare: (Boolean) -> Unit,
-    onBlackStandby: () -> Unit,
     blankPenOnly: Boolean,
     onBlankPenOnlyChange: (Boolean) -> Unit,
 ) {
@@ -262,13 +261,6 @@ internal fun DisplaySettings(
             oledCare,
             onChange = onOledCare,
         )
-        if (oledCare) {
-            SettingsLink(
-                stringResource(R.string.settings_black_standby),
-                stringResource(R.string.settings_black_standby_detail),
-                onBlackStandby,
-            )
-        }
         if (!mirror) {
             SettingSwitch(
                 stringResource(R.string.settings_blank_pen),
