@@ -57,6 +57,8 @@ class MainActivity : ComponentActivity() {
     private var showThanks by mutableStateOf(false)
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
+    private val mirrorVideoSwitch = MirrorVideoSwitchGate()
+    private var activityStarted = false
     private lateinit var externalInput: ExternalInputCapture
     private var externalInputState by mutableStateOf(ExternalInputState.DISCONNECTED)
     private lateinit var prefs: Prefs
@@ -126,6 +128,9 @@ class MainActivity : ComponentActivity() {
                     else Toast.makeText(this, "The computer could not paste the text", Toast.LENGTH_SHORT).show()
                 }
             }
+            it.onMirrorVideoRestart = { ticket ->
+                runOnUiThread { restartMirrorVideo(ticket) }
+            }
             it.setMirrorInput(mirrorScreen && mirrorInput)
             it.setTouchEnabled(prefs.touchEnabled)
             it.setTouchpadMode(prefs.touchpadMode)
@@ -141,6 +146,13 @@ class MainActivity : ComponentActivity() {
             if (!prefs.thankedOnce) {
                 prefs.thankedOnce = true
                 runOnUiThread { showThanks = true }
+            }
+        }
+        videoReceiver?.onFirstFrameRendered = { run ->
+            runOnUiThread {
+                mirrorVideoSwitch.firstPresented(run)?.let { ticket ->
+                    touchCapture?.sendMirrorVideoReady(ticket, true)
+                }
             }
         }
         videoReceiver?.streamFps = prefs.fps
@@ -257,6 +269,8 @@ class MainActivity : ComponentActivity() {
                         touchCapture?.setSurfaceView(surfaceView, externalInput::mouseClick)
                     },
                     onSurfaceDestroyed = {
+                        mirrorVideoSwitch.cancel()
+                        touchCapture?.failPendingMirrorVideoRestart()
                         externalInput.attach(null)
                         videoReceiver?.onSurfaceDestroyed()
                     },
@@ -439,6 +453,11 @@ class MainActivity : ComponentActivity() {
         val controlToken = prefs.controlToken ?: token
         val control = touchCapture
         val changed = control?.token != controlToken || videoReceiver?.token != token
+        if (changed) {
+            mirrorVideoSwitch.cancel()
+            control?.failPendingMirrorVideoRestart()
+            control?.cancelMirrorVideoRestart()
+        }
         control?.token = controlToken
         videoReceiver?.token = token
         if (changed) stopMedia()
@@ -458,8 +477,35 @@ class MainActivity : ComponentActivity() {
 
     private fun wantsVideo() = !penOnlyMode && (!hostControls.mirror || mirrorScreen)
 
+    /** Called on the UI thread; audio, SurfaceView, input and WS keep their owners. */
+    private fun restartMirrorVideo(ticket: Long) {
+        val control = touchCapture ?: return
+        if (!control.isMirrorVideoRequestCurrent(ticket)) return
+        mirrorVideoSwitch.cancel()
+        val receiver = videoReceiver
+        if (!activityStarted || !hostControls.mirror || receiver == null || penOnlyMode) {
+            control.sendMirrorVideoReady(ticket, false)
+            return
+        }
+        if (!mirrorScreen) {
+            // Compose may not have removed the SurfaceView yet. A hidden
+            // mirror is ready immediately only after its surface is gone.
+            receiver.stop()
+            control.sendMirrorVideoReady(ticket, !receiver.hasSurface())
+            return
+        }
+        val run = receiver.restartForMirror()
+        if (run == null) control.sendMirrorVideoReady(ticket, false)
+        else mirrorVideoSwitch.arm(ticket, run)
+    }
+
     private fun updateVideo() {
-        if (wantsVideo()) videoReceiver?.start() else videoReceiver?.stop()
+        if (wantsVideo()) videoReceiver?.start() else {
+            videoReceiver?.stop()
+            mirrorVideoSwitch.cancel()?.let { ticket ->
+                touchCapture?.sendMirrorVideoReady(ticket, false)
+            }
+        }
     }
 
     private fun updateMirrorInput() {
@@ -602,6 +648,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        activityStarted = true
         externalInput.start()
         mediaSecret = prefs.mediaSecret
         prefs.addMediaSecretListener(mediaSecretListener)
@@ -637,6 +684,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        activityStarted = false
+        mirrorVideoSwitch.cancel()
+        touchCapture?.failPendingMirrorVideoRestart()
+        touchCapture?.cancelMirrorVideoRestart()
         externalInput.stop()
         prefs.removeMediaSecretListener(mediaSecretListener)
         stopMedia()

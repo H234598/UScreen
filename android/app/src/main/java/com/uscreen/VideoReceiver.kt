@@ -89,6 +89,10 @@ class VideoReceiver {
      */
     var onFrameRendered: ((seq: Int, tabletAckUs: Int, surfaceUs: Long?) -> Unit)? = null
 
+    /** First presented frame of a decoder, tagged with the owning start() run. */
+    var onFirstFrameRendered: ((run: Long) -> Unit)? = null
+    private var runEpoch = 0L
+
     /// Which bitstream the host is sending. Set from the host's greeting
     /// before the stream starts; the frames carry nothing that says which
     /// codec they are, so guessing wrong means a decoder that never outputs.
@@ -255,11 +259,13 @@ class VideoReceiver {
             val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
             frameCallbackThread = cbThread
             var firstPresentation = true
+            val callbackRun = runEpoch
             codec.setOnFrameRenderedListener({ _, presentationTimeUs, renderNanos ->
                 val callbackNanos = System.nanoTime()
                 val seq = seqFromPts(presentationTimeUs)
                 synchronized(this) {
-                    if (!codecAlive || mediaCodec !== codec) return@setOnFrameRenderedListener
+                    if (!codecAlive || mediaCodec !== codec || runEpoch != callbackRun)
+                        return@setOnFrameRenderedListener
                     if (firstPresentation) {
                         firstPresentation = false
                         val stall = lastFailureNanos
@@ -268,6 +274,7 @@ class VideoReceiver {
                         // Time the callback on the watchdog's monotonic clock.
                         val recovery = if (stall > 0) " stall_to_callback_ms=${(callbackNanos - stall) / 1_000_000}" else ""
                         Log.i(TAG, "First presented seq=$seq callback_ns=$callbackNanos codec_render_ns=$renderNanos$recovery")
+                        onFirstFrameRendered?.invoke(callbackRun)
                     }
                 }
                 if (renderedCount.incrementAndGet() % ACK_EVERY == 0L) {
@@ -387,6 +394,7 @@ class VideoReceiver {
         synchronized(this) {
             if (isRunning) return
             isRunning = true
+            runEpoch++
             // Fresh job/scope per start — see the field docs.
             val newJob = SupervisorJob()
             val newScope = CoroutineScope(Dispatchers.IO + newJob)
@@ -406,6 +414,18 @@ class VideoReceiver {
             }
         }
     }
+
+    /** Replace only the video owner; the Activity's surface and control channel survive. */
+    @Synchronized
+    fun restartForMirror(): Long? {
+        if (!isRunning || pendingSurface.value?.isValid != true) return null
+        stop()
+        start()
+        return runEpoch
+    }
+
+    @Synchronized
+    fun hasSurface(): Boolean = pendingSurface.value?.isValid == true
 
     private suspend fun connectAndReceive() {
         val owner = currentCoroutineContext()
