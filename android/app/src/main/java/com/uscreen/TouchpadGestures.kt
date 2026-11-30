@@ -1,6 +1,5 @@
 package com.uscreen
 
-import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
@@ -46,6 +45,8 @@ internal class TouchpadGestures(
     private var dragCandidate = false
     private var scrollStarted = false
     private var scrollAnchor = ScrollAnchor(0f, 0f)
+    private var sampleScrollX = 0f
+    private var sampleScrollY = 0f
 
     fun down(id: Int, x: Float, y: Float, time: Long) {
         if (contacts.isEmpty()) {
@@ -100,20 +101,34 @@ internal class TouchpadGestures(
             }
             Mode.MOVING, Mode.DRAGGING -> out.move(dx * gain, dy * gain)
             Mode.SCROLLING -> {
-                if (contacts.size < 2) return
-                val starting = !scrollStarted
-                if (starting) {
-                    val far = contacts.values.any { hypot(it.x - it.downX, it.y - it.downY) > SLOP_PX }
-                    if (!far) return
-                    scrollStarted = true
-                    travelled = true
-                }
-                // Average the fingers' travel and use wheel direction:
-                // dragging down sends a negative wheel delta.
-                out.scroll(-dx / contacts.size, -dy / contacts.size, if (starting) scrollAnchor else null)
+                sampleScrollX += dx
+                sampleScrollY += dy
             }
             else -> {}
         }
+    }
+
+    /** Finish a motion sample after all its pointer positions have been updated. */
+    fun finishMotionSample() {
+        val dx = sampleScrollX
+        val dy = sampleScrollY
+        sampleScrollX = 0f
+        sampleScrollY = 0f
+        if (mode != Mode.SCROLLING || contacts.size < 2) return
+
+        val starting = !scrollStarted
+        if (starting) {
+            val far = contacts.values.any { hypot(it.x - it.downX, it.y - it.downY) > SLOP_PX }
+            if (!far) return
+            // A pinch can exceed the tap slop without moving its centre.
+            travelled = true
+        }
+        if (dx == 0f && dy == 0f) return
+
+        // Send one average per sample. Individual fingers can move in
+        // opposite directions while their centre moves in just one.
+        scrollStarted = true
+        out.scroll(-dx / contacts.size, -dy / contacts.size, if (starting) scrollAnchor else null)
     }
 
     fun up(id: Int, time: Long) {
@@ -155,6 +170,8 @@ internal class TouchpadGestures(
         contacts.clear()
         mode = Mode.IDLE
         lastTapUp = -1
+        sampleScrollX = 0f
+        sampleScrollY = 0f
     }
 
     private fun click(button: Int) {

@@ -77,8 +77,10 @@ class TouchpadGesturesTest {
         g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
         g.move(0, 100f, 130f)
         g.move(1, 200f, 130f)
-        assertEquals(listOf("scroll 0,-15", "scroll 0,-15"), log)
-        assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f), null), scrollAnchors)
+        assertTrue(log.isEmpty())
+        g.finishMotionSample()
+        assertEquals(listOf("scroll 0,-30"), log)
+        assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f)), scrollAnchors)
     }
 
     @Test fun aNewScrollUsesTheFingerPositionsWhenTheSecondFingerLands() {
@@ -87,21 +89,51 @@ class TouchpadGesturesTest {
         g.move(0, 140f, 100f)
         g.down(1, 300f, 200f, 10)
         g.move(1, 300f, 240f)
+        g.finishMotionSample()
         g.up(0, 30); g.up(1, 40)
         g.down(1, 40f, 300f, 500); g.down(0, 20f, 100f, 510)
         g.move(0, 20f, 130f)
+        g.finishMotionSample()
         assertEquals(
             listOf(TouchpadGestures.ScrollAnchor(220f, 150f), TouchpadGestures.ScrollAnchor(30f, 200f)),
             scrollAnchors,
         )
     }
 
-    @Test fun wheelAxesOpposeFingerTravel() {
+    @Test fun wheelAxesOpposeTheAverageAndPreserveARealReversal() {
         val g = pad()
         g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
-        g.move(0, 130f, 130f)
-        g.move(1, 170f, 70f)
-        assertEquals(listOf("scroll -15,-15", "scroll 15,15"), log)
+        g.move(0, 124f, 124f)
+        g.move(1, 194f, 94f)
+        g.finishMotionSample()
+        g.move(0, 114f, 112f)
+        g.move(1, 184f, 82f)
+        g.finishMotionSample()
+        assertEquals(listOf("scroll -9,-9", "scroll 10,12"), log)
+        assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f), null), scrollAnchors)
+    }
+
+    @Test fun aPinchDoesNotScrollOrTurnIntoATap() {
+        val g = pad()
+        g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
+        g.move(0, 125f, 100f)
+        g.move(1, 175f, 100f)
+        g.finishMotionSample()
+        g.up(0, 20); g.up(1, 30)
+        assertTrue(log.isEmpty())
+    }
+
+    @Test fun aPinchDoesNotConsumeTheScrollAnchor() {
+        val g = pad()
+        g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
+        g.move(0, 125f, 100f)
+        g.move(1, 175f, 100f)
+        g.finishMotionSample()
+        g.move(0, 125f, 130f)
+        g.move(1, 175f, 130f)
+        g.finishMotionSample()
+        assertEquals(listOf("scroll 0,-30"), log)
+        assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f)), scrollAnchors)
     }
 
     @Test fun twoFingerTapIsARightClick() {
@@ -122,9 +154,11 @@ class TouchpadGesturesTest {
         val g = pad()
         g.down(0, 100f, 100f, 0); g.down(1, 200f, 100f, 5)
         g.move(0, 100f, 140f)
+        g.finishMotionSample()
         log.clear()
         g.up(1, 40)
         g.move(0, 150f, 200f)
+        g.finishMotionSample()
         g.up(0, 80)
         assertTrue(log.isEmpty())
     }

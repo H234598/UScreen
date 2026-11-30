@@ -651,6 +651,7 @@ class TouchCapture {
                             2, slotOf(event, i))
                     }
                 }
+                if (touchpadMode) pad.finishMotionSample()
             }
 
             // S-Pen side button. Fired as a discrete event while hovering or
