@@ -2552,6 +2552,13 @@ enum MirrorReconnectTarget {
     Pan { hardware: String, endpoint: SocketAddr },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MirrorProbe {
+    Verified,
+    Unavailable,
+    WrongHardware,
+}
+
 impl MirrorReconnectTarget {
     fn endpoint(&self) -> SocketAddr {
         match self {
@@ -2579,21 +2586,36 @@ impl MirrorReconnectTarget {
         connected_pan_interface(*endpoint).await.is_some()
     }
 
-    async fn verify(&self) -> bool {
+    async fn verify(&self) -> MirrorProbe {
         match self {
             Self::Discovery(_) => self.confirm_identity().await,
             Self::Pan { endpoint, .. } => {
                 // Linux can recreate the BNEP interface between attempts.
                 // The route must stay on one live PAN during this probe.
-                let Some(interface) = connected_pan_interface(*endpoint).await else { return false };
-                self.confirm_identity().await
-                    && connected_pan_interface(*endpoint).await.as_deref() == Some(interface.as_str())
+                let Some(interface) = connected_pan_interface(*endpoint).await else {
+                    return MirrorProbe::Unavailable;
+                };
+                let identity = self.confirm_identity().await;
+                if identity == MirrorProbe::Verified
+                    && connected_pan_interface(*endpoint).await.as_deref() != Some(interface.as_str())
+                {
+                    return MirrorProbe::Unavailable;
+                }
+                identity
             }
         }
     }
 
-    async fn confirm_identity(&self) -> bool {
-        adb_hardware_id(&self.endpoint().to_string()).await.as_deref() == Some(self.hardware())
+    async fn confirm_identity(&self) -> MirrorProbe {
+        match adb_hardware_id(&self.endpoint().to_string()).await {
+            Some(hardware) if hardware == self.hardware() => MirrorProbe::Verified,
+            Some(_) => MirrorProbe::WrongHardware,
+            None => MirrorProbe::Unavailable,
+        }
+    }
+
+    fn retry_verification(&self, probe: MirrorProbe) -> bool {
+        matches!(self, Self::Pan { .. }) && probe == MirrorProbe::Unavailable
     }
 }
 
@@ -2782,7 +2804,7 @@ async fn reconnect_mirrors(
 }
 
 async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectState>, pending: UnconfirmedMirror) {
-    let confirmed = pending.route.verify().await;
+    let confirmed = pending.route.verify().await == MirrorProbe::Verified;
     let disconnected = !confirmed && pending.disconnect
         && disconnect_unconfirmed_mirror(&pending.route).await;
     let retry_pan = {
@@ -2796,6 +2818,10 @@ async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectStat
         !confirmed && pending.uncertain_pan && !attached
             && shared.remembered_pan.get(pending.route.hardware()) == Some(&pending.route.endpoint())
     };
+    if confirmed {
+        info!(hardware = %pending.route.hardware(), endpoint = %pending.route.endpoint(),
+            "Reconnected configured tablet mirror");
+    }
     if retry_pan && pending.route.pan_is_still_active().await {
         connect_reserved_mirror(state, pending.route, true).await;
     }
@@ -2880,14 +2906,20 @@ async fn connect_reserved_mirror(
     }
     // Probe even after a timeout: adb may have opened the transport before its
     // client stopped. Never infer hardware identity from connect's exit status.
-    if route.verify().await {
+    let mut probe = route.verify().await;
+    // ADB can acknowledge connect while the wireless transport is still
+    // initializing. Keep this exact endpoint reserved as it settles.
+    if disconnect && route.retry_verification(probe) {
+        probe = route.verify().await;
+    }
+    if probe == MirrorProbe::Verified {
         state.lock().unwrap().unconfirmed.retain(|pending| pending.route != route);
         info!(hardware = %route.hardware(), %endpoint, "Reconnected configured tablet mirror");
         // The next ordinary poll rechecks identity, transport and app state,
         // then uses the existing mirror forwarding and token-delivery path.
     } else {
-        warn!(hardware = %route.hardware(), %endpoint, "Mirror route not verified; excluding automatic connection");
-        if disconnect && disconnect_unconfirmed_mirror(&route).await {
+        warn!(hardware = %route.hardware(), %endpoint, reason = ?probe, "Mirror route not verified; excluding automatic connection");
+        if disconnect && !route.retry_verification(probe) && disconnect_unconfirmed_mirror(&route).await {
             state.lock().unwrap().unconfirmed.retain(|pending| pending.route != route);
         }
     }
@@ -3324,6 +3356,8 @@ mod tests {
         let pending = state.unconfirmed.front().unwrap();
         assert!(pending.must_quarantine(false, false, false));
         assert!(!pending.must_quarantine(true, false, false));
+        assert!(pending.route.retry_verification(MirrorProbe::Unavailable));
+        assert!(!pending.route.retry_verification(MirrorProbe::WrongHardware));
     }
 
     #[test]
