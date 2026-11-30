@@ -15,6 +15,11 @@ val keystoreProps = Properties().apply {
 android {
     namespace = "com.uscreen"
     compileSdk = 34
+    ndkVersion = "26.3.11579264"
+
+    externalNativeBuild {
+        ndkBuild { path = file("src/main/jni/Android.mk") }
+    }
 
     defaultConfig {
         applicationId = providers.gradleProperty("uscreenApplicationId").getOrElse("com.uscreen")

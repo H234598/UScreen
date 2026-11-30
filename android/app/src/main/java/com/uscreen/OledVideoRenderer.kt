@@ -1,14 +1,19 @@
 package com.uscreen
 
+import android.annotation.SuppressLint
 import android.graphics.SurfaceTexture
+import android.hardware.DataSpace
 import android.opengl.EGL14.*
 import android.opengl.EGLConfig
 import android.opengl.EGLExt
 import android.opengl.GLES11Ext.GL_TEXTURE_EXTERNAL_OES
 import android.opengl.GLES20.*
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.view.Surface
+import androidx.annotation.Keep
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -37,6 +42,7 @@ internal class OledVideoRenderer(
     private var matrixUniform = 0
     private var viewportWidth = 0
     private var viewportHeight = 0
+    private var bufferDataSpace = -1
     private val transform = FloatArray(16)
     private val size = IntArray(2)
     private val vertices = ByteBuffer.allocateDirect(16 * Float.SIZE_BYTES)
@@ -114,6 +120,7 @@ internal class OledVideoRenderer(
                 viewportHeight = size[1]
                 glViewport(0, 0, viewportWidth, viewportHeight)
             }
+            setOutputDataSpace(frames)
             frames.getTransformMatrix(transform)
             glUniformMatrix4fv(matrixUniform, 1, false, transform, 0)
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
@@ -124,6 +131,27 @@ internal class OledVideoRenderer(
         } catch (error: Exception) {
             painting = false
             onFailure(error)
+        }
+    }
+
+    @SuppressLint("InlinedApi") // Constants are stable bits. Reading the texture tag needs API 33.
+    private fun setOutputDataSpace(frames: SurfaceTexture) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        val source = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) frames.dataSpace else 0
+        // SamplerExternalOES has already expanded the decoder's limited-range
+        // YUV, so the EGL window contains full-range RGB. Preserve the primaries
+        // and transfer function for the device's own compositor.
+        val rgb = if (source == DataSpace.DATASPACE_UNKNOWN ||
+            DataSpace.getStandard(source) == DataSpace.STANDARD_UNSPECIFIED
+        ) {
+            DataSpace.STANDARD_BT709 or DataSpace.TRANSFER_SMPTE_170M or DataSpace.RANGE_FULL
+        } else {
+            (source and DataSpace.getRange(source).inv()) or DataSpace.RANGE_FULL
+        }
+        if (rgb == bufferDataSpace) return
+        bufferDataSpace = rgb
+        if (!OledDataSpace.setBuffersDataSpace(window, rgb)) {
+            Log.w(VideoReceiver.TAG, "Could not apply the OLED RGB dataspace to the display window")
         }
     }
 
@@ -180,7 +208,7 @@ internal class OledVideoRenderer(
             attribute vec2 position;
             attribute vec2 uv;
             uniform mat4 transform;
-            varying vec2 sampleUv;
+            varying mediump vec2 sampleUv;
             void main() {
                 gl_Position = vec4(position, 0.0, 1.0);
                 sampleUv = (transform * vec4(uv, 0.0, 1.0)).xy;
@@ -189,7 +217,7 @@ internal class OledVideoRenderer(
         const val FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
-            varying vec2 sampleUv;
+            varying mediump vec2 sampleUv;
             uniform samplerExternalOES video;
             void main() {
                 vec3 rgb = texture2D(video, sampleUv).rgb;
@@ -198,4 +226,11 @@ internal class OledVideoRenderer(
             }
         """
     }
+}
+
+@Keep
+private object OledDataSpace {
+    init { System.loadLibrary("uscreen_color") }
+
+    @JvmStatic external fun setBuffersDataSpace(window: Surface, dataSpace: Int): Boolean
 }
