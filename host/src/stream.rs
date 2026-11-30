@@ -447,6 +447,7 @@ impl StreamServer {
         let mut last_generation = None;
         let mut last_sent_config: Option<Bytes> = None;
         let mut first_idr_sent = false;
+        let mut replay_origin = replay.front().map(|packet| (packet.generation, packet.seq));
 
         // New clients can only start decoding at an IDR
         let mut wait_for_idr = true;
@@ -456,6 +457,33 @@ impl StreamServer {
 
         let mut pending = VecDeque::new();
         loop {
+            if let Some(origin) = replay_origin {
+                // Reconsider before selecting a packet, including before the
+                // first write. The shared cache retains the whole newer GOP even
+                // if its IDR has already left the ring. Snapshot and subscribe
+                // under the publication lock so every subsequent reference frame
+                // is covered exactly once.
+                let state = session.sessions.state.lock().unwrap();
+                if state.requested != Some(session.id)
+                    && state.gop.packets.front().is_some_and(|start| {
+                        start.is_idr
+                            && start.codec_config.is_some()
+                            && start.generation == state.generation
+                            && (start.generation, start.seq) != origin
+                    })
+                {
+                    dropped += replay.len() as u64;
+                    replay = state.gop.packets.clone();
+                    rx = rx.resubscribe();
+                    wait_for_idr = true;
+                    healthy_delivery = None;
+                    // Finish this replacement replay even if more IDRs arrive;
+                    // repeated replacement could otherwise starve its tail.
+                    replay_origin = None;
+                } else if replay.is_empty() {
+                    replay_origin = None;
+                }
+            }
             if let Some(packet) = replay.pop_front() {
                 pending.push_back(packet);
             } else {
@@ -965,6 +993,146 @@ mod tests {
         assert!(!request_idr.load(Ordering::SeqCst));
         drop(tx);
         task.await.unwrap().unwrap();
+    }
+
+    async fn check_generation_change_before_replay_starts(overflow: bool) {
+        let sessions = VideoSessions::new(true);
+        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        sessions.publish_vaapi_packet(&tx, first_packet(0));
+        let (session, reader) = sessions.join(&rx, Viewer::Mirror);
+
+        sessions.close_generation();
+        let end = if overflow { 20 } else { 12 };
+        for seq in 10_u32..=end {
+            let mut packet = first_packet(1);
+            packet.seq = seq;
+            packet.is_idr = seq == 10;
+            packet.codec_config = (seq == 10).then(|| Bytes::from_static(b"new"));
+            sessions.publish_vaapi_packet(&tx, packet);
+        }
+        drop(tx);
+
+        let (mut wire, mut writer) = tokio::io::duplex(1);
+        let send = async {
+            StreamServer::send_video(&mut writer, reader, &session).await.unwrap();
+            drop(writer);
+        };
+        let receive = async {
+            let mut actual = Vec::new();
+            wire.read_to_end(&mut actual).await.unwrap();
+            let mut expected = b"\0\0\0\x04\0new".to_vec();
+            for seq in 10_u32..=end {
+                expected.extend_from_slice(b"\0\0\0\x08\x01");
+                expected.extend_from_slice(&seq.to_be_bytes());
+                expected.extend_from_slice(b"idr");
+            }
+            // Compare through EOF to catch duplicated IDRs and missing tails.
+            assert_eq!(actual, expected);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(send, receive);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generation_change_before_replay_starts_sends_new_gop_once() {
+        check_generation_change_before_replay_starts(false).await;
+    }
+
+    #[tokio::test]
+    async fn generation_change_before_replay_starts_recovers_overflowed_gop() {
+        check_generation_change_before_replay_starts(true).await;
+    }
+
+    #[tokio::test]
+    async fn blocked_join_replay_switches_once_to_a_complete_newer_gop() {
+        async fn read_frame(wire: &mut tokio::io::DuplexStream, seq: u32) {
+            assert_eq!(wire.read_u32().await.unwrap(), 8);
+            assert_eq!(wire.read_u8().await.unwrap(), PACKET_TYPE_FRAME);
+            assert_eq!(wire.read_u32().await.unwrap(), seq);
+            let mut payload = [0; 3];
+            wire.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"idr");
+        }
+
+        for (overflow, change_generation, complete) in [
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+            (false, false, false),
+        ] {
+            let sessions = VideoSessions::new(true);
+            let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+            let publish = |seq, is_idr, generation, config| {
+                let mut packet = first_packet(generation);
+                packet.seq = seq;
+                packet.is_idr = is_idr;
+                packet.codec_config = config;
+                sessions.publish_vaapi_packet(&tx, packet);
+            };
+            publish(0, true, 0, Some(Bytes::from_static(b"config")));
+            publish(1, false, 0, None);
+            publish(2, false, 0, None);
+            let (session, reader) = sessions.join(&rx, Viewer::Mirror);
+            let (mut wire, mut writer) = tokio::io::duplex(1);
+            let receive = async {
+                // Only one byte of the config length has been written.
+                assert_eq!(wire.read_u8().await.unwrap(), 0);
+                if change_generation {
+                    sessions.close_generation();
+                }
+                let generation = u64::from(change_generation);
+                publish(10, true, generation, complete.then(|| Bytes::from_static(b"new")));
+                if change_generation {
+                    publish(100, true, 0, Some(Bytes::from_static(b"stale")));
+                }
+                let end = if overflow { 20 } else { 12 };
+                for seq in 11..=end {
+                    publish(seq, false, generation, None);
+                }
+                // The old config and its paired IDR must still finish intact.
+                let mut config_tail = [0; 10];
+                wire.read_exact(&mut config_tail).await.unwrap();
+                assert_eq!(&config_tail, b"\0\0\x07\0config");
+                read_frame(&mut wire, 0).await;
+
+                if !complete {
+                    // An IDR without codec parameters cannot replace a complete
+                    // cached reference chain. Keep its unsent P-frames.
+                    for seq in [1, 2, 10, 11, 12] {
+                        read_frame(&mut wire, seq).await;
+                    }
+                    return;
+                }
+
+                // Block the replacement too. Further IDRs must not repeatedly
+                // replace its replay and starve the reference chain's tail.
+                assert_eq!(wire.read_u8().await.unwrap(), 0);
+                publish(30, true, generation, Some(Bytes::from_static(b"last")));
+                publish(31, false, generation, None);
+                let mut new_config_tail = [0; 7];
+                wire.read_exact(&mut new_config_tail).await.unwrap();
+                assert_eq!(&new_config_tail, b"\0\0\x04\0new");
+                for seq in 10..=end {
+                    read_frame(&mut wire, seq).await;
+                }
+                let mut last_config = [0; 9];
+                wire.read_exact(&mut last_config).await.unwrap();
+                assert_eq!(&last_config, b"\0\0\0\x05\0last");
+                read_frame(&mut wire, 30).await;
+                read_frame(&mut wire, 31).await;
+            };
+            let send = async {
+                StreamServer::send_video(&mut writer, reader, &session).await.unwrap();
+            };
+            // The sender remains subscribed after the checked live tail.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::select! {
+                    _ = send => panic!("sender ended before the live tail"),
+                    _ = receive => {},
+                }
+            }).await.unwrap();
+        }
     }
 
     #[tokio::test]
