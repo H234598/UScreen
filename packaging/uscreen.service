@@ -5,6 +5,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+Environment=USCREEN_MANAGE_ADB=1
 ExecStart=/usr/bin/uscreen start
 ExecStop=/usr/bin/uscreen stop
 Restart=on-failure

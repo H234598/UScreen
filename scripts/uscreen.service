@@ -9,6 +9,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+Environment=USCREEN_MANAGE_ADB=1
 # No --edid here on purpose: passing one pins the virtual display to a single
 # baked-in resolution and disables auto-resolution, so the display would stop
 # following the tablet. Without it the daemon generates an EDID at runtime for

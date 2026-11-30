@@ -2,11 +2,15 @@
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+#[path = "../../shared/adb_endpoint.rs"]
+mod adb_endpoint;
 #[path = "../../shared/tablet_limit.rs"]
 mod tablet_limit;
 #[path = "../../shared/config_store.rs"]
@@ -247,14 +251,9 @@ fn poll_status() -> Status {
         }
     }
 
-    // Not `adb get-state`: it fails outright as soon as two devices are
-    // reachable, which is the normal state with `adb tcpip` in use - the
-    // window would have said "no tablet" while the daemon was streaming.
-    if let Ok(out) = Command::new("adb").args(["devices", "-l"]).output() {
-        let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(text) = adb_device_listing() {
         let ready: Vec<&str> = text
             .lines()
-            .skip(1)
             .filter(|l| l.split_whitespace().nth(1) == Some("device"))
             .collect();
         // Prefer the USB entry (no colon in the serial), like the daemon does.
@@ -270,6 +269,30 @@ fn poll_status() -> Status {
         }
     }
     s
+}
+
+fn adb_device_listing() -> Option<String> {
+    if adb_endpoint::explicitly_configured() {
+        let output = Command::new("adb").args(["devices", "-l"]).output().ok()?;
+        return output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+
+    // A status check should never start the default server or replace it
+    // because of a mismatch with the adb executable on PATH.
+    let timeout = Duration::from_millis(500);
+    let mut socket = TcpStream::connect_timeout(&adb_endpoint::DEFAULT_ADDRESS, timeout).ok()?;
+    socket.set_read_timeout(Some(timeout)).ok()?;
+    socket.set_write_timeout(Some(timeout)).ok()?;
+    socket.write_all(b"000Ehost:devices-l").ok()?;
+    let mut header = [0; 8];
+    socket.read_exact(&mut header).ok()?;
+    if &header[..4] != b"OKAY" {
+        return None;
+    }
+    let size = u16::from_str_radix(std::str::from_utf8(&header[4..]).ok()?, 16).ok()?;
+    let mut rows = vec![0; usize::from(size)];
+    socket.read_exact(&mut rows).ok()?;
+    Some(String::from_utf8_lossy(&rows).into_owned())
 }
 
 /// One-time privileged setup via the desktop's graphical password prompt:

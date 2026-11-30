@@ -1,6 +1,9 @@
 #[cfg(not(feature = "inproc-encoder"))]
 mod avi;
+#[path = "../../shared/adb_endpoint.rs"]
+mod adb_endpoint;
 mod adb_mdns;
+mod adb_server;
 mod bluetooth;
 mod capture;
 mod config;
@@ -1197,7 +1200,7 @@ async fn adb_monitor(
         (available, desktop_mirror::DesktopMirrors::new(first_desktop, on_x11))
     };
 
-    if adb_output(tokio::process::Command::new("adb").arg("version")).await.is_err() {
+    if adb_output(adb_server::command().arg("version")).await.is_err() {
         warn!("Could not query the adb version. Check that adb is installed and responding.");
     }
 
@@ -1209,10 +1212,24 @@ async fn adb_monitor(
     let mut app_states = std::collections::HashMap::new();
     let mut last_app_scan = std::time::Instant::now();
     let app_package = extra.app_package.as_str();
+    let mut adb_unavailable = false;
 
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
-        let detected = match adb_devices().await {
+        let devices = match adb_server::ensure().await {
+            Ok(()) => {
+                adb_unavailable = false;
+                adb_devices().await
+            }
+            Err(error) => {
+                if !adb_unavailable {
+                    warn!("ADB is temporarily unavailable: {error:#}");
+                }
+                adb_unavailable = true;
+                None
+            }
+        };
+        let detected = match devices {
             Some(devices) => devices,
             None if fake_tablets.is_some() => Vec::new(),
             None => {
@@ -1665,7 +1682,7 @@ async fn adb_monitor(
                 // tablet is not reachable, so this costs nothing while it is
                 // off or out of range.
                 if current.is_none() && !wifi_address.is_empty() && adb_transport != "usb" {
-                    let out = tokio::process::Command::new("adb")
+                    let out = adb_server::command()
                         .args(["connect", &wifi_address])
                         .output()
                         .await;
@@ -1768,7 +1785,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
     if off {
         let address = config::FileConfig::load().wifi_address;
         if !address.is_empty() {
-            let _ = tokio::process::Command::new("adb")
+            let _ = adb_server::command()
                 .args(["disconnect", &address])
                 .output()
                 .await;
@@ -1792,7 +1809,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
     };
 
     println!("Switching {} to Wi-Fi…", serial);
-    let out = tokio::process::Command::new("adb")
+    let out = adb_server::command()
         .args(["-s", &serial, "tcpip", "5555"])
         .output()
         .await?;
@@ -1811,7 +1828,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
     };
     let address = format!("{}:5555", ip);
 
-    let out = tokio::process::Command::new("adb").args(["connect", &address]).output().await?;
+    let out = adb_server::command().args(["connect", &address]).output().await?;
     let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !said.contains("connected") {
         anyhow::bail!("adb connect {} did not take: {}", address, said);
@@ -1840,7 +1857,7 @@ async fn tablet_ip(serial: &str) -> Option<String> {
         vec!["-s", serial, "shell", "ip", "route", "get", "1.1.1.1"],
         vec!["-s", serial, "shell", "ip", "-f", "inet", "addr"],
     ] {
-        let Ok(out) = tokio::process::Command::new("adb").args(&args).output().await else {
+        let Ok(out) = adb_server::command().args(&args).output().await else {
             continue;
         };
         let text = String::from_utf8_lossy(&out.stdout);
@@ -2026,7 +2043,7 @@ async fn adb_output(command: &mut tokio::process::Command) -> Result<std::proces
 }
 
 async fn adb_shell_query(serial: &str, args: &[&str]) -> Option<(i32, String)> {
-    let out = adb_output(tokio::process::Command::new("adb")
+    let out = adb_output(adb_server::command()
         .args(["-s", serial, "shell"]).args(args)).await.ok()?;
     if !out.stderr.is_empty() {
         return None;
@@ -2246,7 +2263,7 @@ async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Opt
     }
     cmd.push_str("exit\n");
 
-    let child = tokio::process::Command::new("adb")
+    let child = adb_server::command()
         .args(["-s", serial, "shell"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -2472,7 +2489,7 @@ async fn adb_hardware_id(serial: &str) -> Option<String> {
 
 async fn disconnect_unconfirmed_mirror(offer: &adb_mdns::Offer) -> bool {
     let endpoint = offer.endpoint.to_string();
-    adb_output(tokio::process::Command::new("adb").args(["disconnect", &endpoint]))
+    adb_output(adb_server::command().args(["disconnect", &endpoint]))
         .await.is_ok_and(|out| out.status.success() && out.stderr.is_empty())
 }
 
@@ -2505,7 +2522,7 @@ async fn reconnect_mirrors(
     if mirrors.keys().all(|hardware| state.lock().unwrap().live.contains(hardware)) {
         return;
     }
-    let Ok(out) = adb_output(tokio::process::Command::new("adb").args(["mdns", "services"])).await else { return };
+    let Ok(out) = adb_output(adb_server::command().args(["mdns", "services"])).await else { return };
     if !out.status.success() {
         return;
     }
@@ -2521,7 +2538,7 @@ async fn reconnect_mirrors(
         offer
     };
     let endpoint = offer.endpoint.to_string();
-    let connected = adb_output(tokio::process::Command::new("adb").args(["connect", &endpoint])).await;
+    let connected = adb_output(adb_server::command().args(["connect", &endpoint])).await;
     let disconnect = connected.as_ref().is_ok_and(|out| out.status.success()
         && out.stderr.is_empty()
         && String::from_utf8_lossy(&out.stdout).trim() == format!("connected to {endpoint}"));
@@ -2656,14 +2673,17 @@ struct AdbDevice {
 
 /// Every device in state "device", USB entries first.
 async fn adb_devices() -> Option<Vec<AdbDevice>> {
-    let out = adb_output(tokio::process::Command::new("adb").args(["devices", "-l"])).await.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = if adb_server::managed_default() {
+        adb_server::device_listing().await.ok()?
+    } else {
+        let out = adb_output(adb_server::command().args(["devices", "-l"])).await.ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
     let mut ready: Vec<_> = text
         .lines()
-        .skip(1)
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let serial = parts.next()?;
@@ -2680,7 +2700,7 @@ async fn adb_devices() -> Option<Vec<AdbDevice>> {
 
 #[allow(dead_code)]
 async fn adb_device_serial() -> Option<String> {
-    let out = tokio::process::Command::new("adb")
+    let out = adb_server::command()
         .arg("devices")
         .output()
         .await
@@ -2713,7 +2733,7 @@ fn reverse_ports(video_port: u16, input_port: u16) -> [(u16, u16); 2] {
 fn adb_reverse_command(serial: &str, device_port: u16, host_port: u16) -> tokio::process::Command {
     let remote = format!("tcp:{device_port}");
     let local = format!("tcp:{host_port}");
-    let mut command = tokio::process::Command::new("adb");
+    let mut command = adb_server::command();
     command.args(["-s", serial, "reverse", &remote, &local]);
     command
 }
@@ -2737,7 +2757,7 @@ fn reverse_maps(list: &str, device: u16, host: u16) -> bool {
 }
 
 async fn adb_reverse_list(serial: &str) -> Option<String> {
-    let out = adb_output(tokio::process::Command::new("adb")
+    let out = adb_output(adb_server::command()
         .args(["-s", serial, "reverse", "--list"])).await.ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -2750,7 +2770,7 @@ async fn release_forwarding(serial: &str, video_port: u16, input_port: u16) -> b
         if !reverse_maps(&list, device_port, host_port) {
             continue;
         }
-        if !adb_output(tokio::process::Command::new("adb")
+        if !adb_output(adb_server::command()
             .args(["-s", serial, "reverse", "--remove", &format!("tcp:{device_port}")]))
             .await.is_ok_and(|out| out.status.success())
         {
