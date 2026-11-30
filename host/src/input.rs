@@ -1949,12 +1949,12 @@ async fn paste_text(session: &InputSession, instance: u32, text: String) -> Resu
     let _lease = CLIPBOARD_PASTE.lock().await;
     ensure_external_devices(session.devices.clone(), instance).await?;
     anyhow::ensure!(session.lock_current().is_some(), "Input session ended");
-    set_desktop_clipboard(text).await?;
+    let shortcut = set_desktop_clipboard(text).await?;
     let mut state = session.lock_current().context("Input session ended")?;
-    state.external.paste()
+    state.external.paste(shortcut)
 }
 
-async fn set_desktop_clipboard(text: String) -> Result<()> {
+async fn set_desktop_clipboard(text: String) -> Result<external::PasteShortcut> {
     use tokio::io::AsyncWriteExt;
 
     if std::env::var_os("WAYLAND_DISPLAY").is_none()
@@ -1965,7 +1965,12 @@ async fn set_desktop_clipboard(text: String) -> Result<()> {
             if owner.is_none() {
                 *owner = Some(arboard::Clipboard::new().context("Open the desktop clipboard")?);
             }
-            owner.as_mut().unwrap().set_text(text).context("Set the desktop clipboard")
+            owner.as_mut().unwrap().set_text(text).context("Set the desktop clipboard")?;
+            Ok(if crate::x11::focused_ghostty() {
+                external::PasteShortcut::Terminal
+            } else {
+                external::PasteShortcut::Standard
+            })
         }).await?;
     }
     let mut child = tokio::process::Command::new("wl-copy")
@@ -1983,7 +1988,7 @@ async fn set_desktop_clipboard(text: String) -> Result<()> {
         child.wait().await
     }).await?.context("Write text to the desktop clipboard")?;
     anyhow::ensure!(status.success(), "Clipboard command failed: {status}");
-    Ok(())
+    Ok(external::PasteShortcut::Standard)
 }
 
 fn text_status(result: Result<()>) -> Message {
@@ -2546,6 +2551,25 @@ fn handle_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_emits_and_releases_the_desktop_shortcut() {
+        use external::PasteShortcut;
+        let (keyboard, keyboard_path) = device_over_file("paste-keyboard");
+        let (mouse, mouse_path) = device_over_file("paste-mouse");
+        let mut devices = external::ExternalInput::over_files(keyboard, mouse);
+        devices.paste(PasteShortcut::Standard).unwrap();
+        devices.paste(PasteShortcut::Terminal).unwrap();
+        let actual: Vec<_> = frames(&keyboard_path).into_iter().flatten().collect();
+        drop(devices);
+        std::fs::remove_file(keyboard_path).unwrap();
+        std::fs::remove_file(mouse_path).unwrap();
+        assert_eq!(actual, [
+            (EV_KEY, 29, 1), (EV_KEY, 47, 1), (EV_KEY, 47, 0), (EV_KEY, 29, 0),
+            (EV_KEY, 29, 1), (EV_KEY, 42, 1), (EV_KEY, 47, 1), (EV_KEY, 47, 0),
+            (EV_KEY, 42, 0), (EV_KEY, 29, 0),
+        ]);
+    }
 
     #[tokio::test]
     async fn legacy_mirror_token_can_view_but_only_its_own_control_token_can_switch() {

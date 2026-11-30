@@ -95,6 +95,40 @@ pub fn active() -> bool {
         && command_exists("xinput")
 }
 
+/// Ghostty handles Ctrl+Shift+V itself. Ctrl+V goes to the terminal child.
+pub fn focused_ghostty() -> bool {
+    focused_window_class().as_deref().is_some_and(is_ghostty_class)
+}
+
+fn focused_window_class() -> Option<Vec<u8>> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let root = conn.setup().roots[screen].root;
+    let active = conn.intern_atom(true, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+    let window = if active != 0 {
+        conn.get_property(false, root, active, AtomEnum::WINDOW, 0, 1)
+            .ok()?.reply().ok()?.value32().and_then(|mut values| values.next())
+            .filter(|&window| window != 0)
+    } else {
+        None
+    };
+    let window = match window {
+        Some(window) => window,
+        None => conn.get_input_focus().ok()?.reply().ok()?.focus,
+    };
+    let class = conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
+        .ok()?.reply().ok()?;
+    Some(class.value)
+}
+
+fn is_ghostty_class(property: &[u8]) -> bool {
+    property.split(|&byte| byte == 0).nth(1).is_some_and(|class| {
+        class.eq_ignore_ascii_case(b"com.mitchellh.ghostty") || class.eq_ignore_ascii_case(b"ghostty")
+    })
+}
+
 async fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
     let out = tokio::process::Command::new(program)
         .args(args)
@@ -613,6 +647,15 @@ pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ghostty_paste_is_limited_to_the_window_class() {
+        assert!(is_ghostty_class(b"ghostty\0com.mitchellh.ghostty\0"));
+        assert!(is_ghostty_class(b"custom-instance\0Ghostty\0"));
+        assert!(!is_ghostty_class(b"ghostty\0TextEditor\0"));
+        assert!(!is_ghostty_class(b"ghostty"));
+        assert!(!is_ghostty_class(b""));
+    }
 
     #[test]
     fn coordinate_matrix_maps_rotated_and_reflected_outputs() {

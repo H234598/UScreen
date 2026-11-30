@@ -62,12 +62,25 @@ pub(super) struct ExternalInput {
     scroll_rest: (i32, i32),
 }
 
+pub(super) enum PasteShortcut {
+    Standard,
+    Terminal,
+}
+
 impl ExternalInput {
-    pub(super) fn paste(&mut self) -> Result<()> {
+    pub(super) fn paste(&mut self, shortcut: PasteShortcut) -> Result<()> {
+        const LEFT_CTRL: u16 = 29;
+        const LEFT_SHIFT: u16 = 42;
+        const V: u16 = 47;
+
         self.release();
         let keyboard = &mut self.devices.as_mut()
             .ok_or_else(|| anyhow::anyhow!("No keyboard for text input"))?.keyboard;
-        for (key, value) in [(29, 1), (47, 1), (47, 0), (29, 0)] {
+        let keys: &[u16] = match shortcut {
+            PasteShortcut::Standard => &[LEFT_CTRL, V],
+            PasteShortcut::Terminal => &[LEFT_CTRL, LEFT_SHIFT, V],
+        };
+        for (key, value) in keys.iter().map(|&key| (key, 1)).chain(keys.iter().rev().map(|&key| (key, 0))) {
             keyboard.emit(EV_KEY, key, value)?;
             keyboard.syn()?;
         }
