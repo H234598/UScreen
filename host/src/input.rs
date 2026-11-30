@@ -2169,7 +2169,7 @@ async fn set_desktop_clipboard(text: String, monitor: Option<String>) -> Result<
             let focused = crate::x11::focused_paste_window();
             anyhow::ensure!(target.is_none() || target == focused.map(|(window, _)| window),
                 "The text input window lost focus");
-            Ok(if focused.is_some_and(|(_, ghostty)| ghostty) {
+            Ok(if focused.is_some_and(|(_, shift_paste)| shift_paste) {
                 external::PasteShortcut::Terminal
             } else {
                 external::PasteShortcut::Standard

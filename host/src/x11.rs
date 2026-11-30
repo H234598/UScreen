@@ -96,7 +96,27 @@ pub fn active() -> bool {
         && command_exists("xinput")
 }
 
-/// Ghostty handles Ctrl+Shift+V itself. Ctrl+V goes to the terminal child.
+// X11 window classes for terminals whose default clipboard shortcut is
+// Ctrl+Shift+V. A program can use its executable name or its application ID.
+const SHIFT_PASTE_CLASSES: &[&[u8]] = &[
+    b"Alacritty", b"org.alacritty.Alacritty",
+    b"Ghostty", b"com.mitchellh.ghostty",
+    b"kgx", b"org.gnome.Console",
+    b"Gnome-terminal", b"org.gnome.Terminal",
+    b"kitty",
+    b"konsole", b"org.kde.konsole",
+    b"Lxterminal",
+    b"Mate-terminal", b"org.mate.Terminal",
+    b"Ptyxis", b"app.devsuite.Ptyxis", b"org.gnome.Ptyxis",
+    b"qterminal", b"org.lxqt.qterminal",
+    b"st", b"st-256color",
+    b"Terminator",
+    b"Tilix", b"com.gexperts.Tilix",
+    b"wezterm", b"org.wezfurlong.wezterm",
+    b"Xfce4-terminal", b"org.xfce.Terminal",
+];
+
+/// The focused X11 window and whether its clipboard shortcut uses Shift.
 pub fn focused_paste_window() -> Option<(u32, bool)> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
@@ -117,12 +137,14 @@ pub fn focused_paste_window() -> Option<(u32, bool)> {
     };
     let class = conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
         .ok()?.reply().ok()?;
-    Some((window, is_ghostty_class(&class.value)))
+    Some((window, uses_shift_paste(&class.value)))
 }
 
-fn is_ghostty_class(property: &[u8]) -> bool {
+fn uses_shift_paste(property: &[u8]) -> bool {
+    // WM_CLASS contains an instance name followed by the application class.
+    // Match the class only, since launchers can choose an arbitrary instance.
     property.split(|&byte| byte == 0).nth(1).is_some_and(|class| {
-        class.eq_ignore_ascii_case(b"com.mitchellh.ghostty") || class.eq_ignore_ascii_case(b"ghostty")
+        SHIFT_PASTE_CLASSES.iter().any(|known| class.eq_ignore_ascii_case(known))
     })
 }
 
@@ -710,12 +732,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ghostty_paste_is_limited_to_the_window_class() {
-        assert!(is_ghostty_class(b"ghostty\0com.mitchellh.ghostty\0"));
-        assert!(is_ghostty_class(b"custom-instance\0Ghostty\0"));
-        assert!(!is_ghostty_class(b"ghostty\0TextEditor\0"));
-        assert!(!is_ghostty_class(b"ghostty"));
-        assert!(!is_ghostty_class(b""));
+    fn shift_paste_matches_known_terminal_classes() {
+        for class in [
+            b"custom-instance\0Alacritty\0".as_slice(),
+            b"ghostty\0com.mitchellh.ghostty\0",
+            b"kgx\0org.gnome.Console\0",
+            b"gnome-terminal-server\0Gnome-terminal\0",
+            b"custom-instance\0Kitty\0",
+            b"konsole\0org.kde.konsole\0",
+            b"lxterminal\0Lxterminal\0",
+            b"mate-terminal\0Mate-terminal\0",
+            b"ptyxis\0app.devsuite.Ptyxis\0",
+            b"qterminal\0QTerminal\0",
+            b"st-256color\0st-256color\0",
+            b"terminator\0Terminator\0",
+            b"tilix\0com.gexperts.Tilix\0",
+            b"wezterm\0org.wezfurlong.wezterm\0",
+            b"xfce4-terminal\0Xfce4-terminal\0",
+        ] {
+            assert!(uses_shift_paste(class), "{class:?}");
+        }
+    }
+
+    #[test]
+    fn shift_paste_ignores_instances_and_unlisted_windows() {
+        for class in [
+            b"ghostty\0TextEditor\0".as_slice(),
+            b"gnome-terminal\0Code\0",
+            b"gnome-terminal\0Gnome-terminal-preferences\0",
+            b"term\0Konsole-extra\0",
+            b"xterm\0XTerm\0",
+            b"ghostty",
+            b"",
+        ] {
+            assert!(!uses_shift_paste(class), "{class:?}");
+        }
     }
 
     #[test]
