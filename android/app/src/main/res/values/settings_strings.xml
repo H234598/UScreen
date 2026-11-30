@@ -15,7 +15,7 @@
     <string name="settings_connection">Connection</string>
     <string name="settings_adb_wifi">Wireless debugging (Wi-Fi ADB)</string>
     <string name="settings_adb_wifi_detail">Turning this off may disconnect UScreen over Wi-Fi and Bluetooth PAN.</string>
-    <string name="settings_adb_wifi_restricted">Android blocks debugging for this profile.</string>
+    <string name="settings_adb_wifi_restricted">The direct switch is unavailable for this Android profile.</string>
     <string name="settings_adb_wifi_unknown">Android does not expose this status to UScreen.</string>
     <string name="settings_adb_wifi_developer_options_required">Enable Android developer options first.</string>
     <string name="settings_adb_wifi_permission_required">Use Android settings to change Wi-Fi ADB or enable the direct switch once over ADB.</string>
@@ -25,6 +25,7 @@
     <string name="settings_adb_wifi_setup_detail">Run this on the computer over an already authorized ADB connection. Replace TABLET with the ADB serial. This permission also covers other protected system settings.</string>
     <string name="settings_adb_wifi_setup_command" translatable="false">adb -s TABLET shell pm grant %1$s android.permission.WRITE_SECURE_SETTINGS</string>
     <string name="settings_adb_wifi_change_failed">Android rejected the change.</string>
+    <string name="settings_adb_wifi_no_network">Connect the tablet to a Wi-Fi network first.</string>
     <string name="settings_adb_wifi_open_failed">Open Developer options from Android Settings directly.</string>
     <string name="settings_video">Video and diagnostics</string>
     <string name="settings_video_summary">Picture quality and live stream statistics</string>

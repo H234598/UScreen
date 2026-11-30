@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +43,7 @@ private data class AdbWifiState(
 }
 
 private fun Context.readAdbWifiState(): AdbWifiState {
+    val users = getSystemService(UserManager::class.java)
     val enabled = when (readGlobalInt(ADB_WIFI_ENABLED)) {
         0 -> false
         1 -> true
@@ -49,8 +52,9 @@ private fun Context.readAdbWifiState(): AdbWifiState {
     return AdbWifiState(
         enabled = enabled,
         developerOptions = readGlobalInt(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED) == 1,
-        restricted = getSystemService(UserManager::class.java)
-            ?.hasUserRestriction(UserManager.DISALLOW_DEBUGGING_FEATURES) == true,
+        // This is a device-wide setting. Keep secondary profiles on the
+        // Android settings path, which applies the OS's admin policy.
+        restricted = users?.let { !it.isSystemUser || it.hasUserRestriction(UserManager.DISALLOW_DEBUGGING_FEATURES) } != false,
         granted = checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED,
     )
 }
@@ -71,6 +75,14 @@ private fun Context.setAdbWifiEnabled(enabled: Boolean): Boolean {
         false
     } catch (_: IllegalArgumentException) {
         false
+    }
+}
+
+@Suppress("DEPRECATION") // Check all networks, including Wi-Fi behind a VPN or without internet.
+private fun Context.hasConnectedWifi(): Boolean {
+    val networks = getSystemService(ConnectivityManager::class.java) ?: return false
+    return networks.allNetworks.any { network ->
+        networks.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     }
 }
 
@@ -119,8 +131,13 @@ internal fun WirelessDebuggingSettings() {
             checked = status.enabled == true,
             enabled = status.canChange,
         ) { enabled ->
-            error = if (context.setAdbWifiEnabled(enabled)) null else R.string.settings_adb_wifi_change_failed
-            status = context.readAdbWifiState()
+            if (enabled && !context.hasConnectedWifi()) {
+                error = R.string.settings_adb_wifi_no_network
+            } else {
+                val written = context.setAdbWifiEnabled(enabled)
+                status = context.readAdbWifiState()
+                error = if (written && status.enabled == enabled) null else R.string.settings_adb_wifi_change_failed
+            }
         }
         SettingsLink(stringResource(R.string.settings_adb_wifi_open_android),
             stringResource(R.string.settings_adb_wifi_open_android_detail)) {

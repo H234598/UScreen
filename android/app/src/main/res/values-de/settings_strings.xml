@@ -15,7 +15,7 @@
     <string name="settings_connection">Verbindung</string>
     <string name="settings_adb_wifi">Kabelloses Debugging (WLAN-ADB)</string>
     <string name="settings_adb_wifi_detail">Beim Ausschalten können WLAN- und Bluetooth-PAN-Verbindungen zu UScreen getrennt werden.</string>
-    <string name="settings_adb_wifi_restricted">Android hat Debugging für dieses Profil gesperrt.</string>
+    <string name="settings_adb_wifi_restricted">Für dieses Android-Profil ist der direkte Schalter nicht verfügbar.</string>
     <string name="settings_adb_wifi_unknown">Android stellt den Status in UScreen nicht bereit.</string>
     <string name="settings_adb_wifi_developer_options_required">Aktiviere zuerst die Android-Entwickleroptionen.</string>
     <string name="settings_adb_wifi_permission_required">Du kannst WLAN-ADB in Android einstellen oder den direkten Schalter einmalig per ADB freischalten.</string>
@@ -24,6 +24,7 @@
     <string name="settings_adb_wifi_setup">Direkten Schalter freischalten</string>
     <string name="settings_adb_wifi_setup_detail">Führe diesen Befehl am Computer über eine bereits autorisierte ADB-Verbindung aus. Ersetze TABLET durch die ADB-Seriennummer. Die Berechtigung umfasst auch andere geschützte Systemeinstellungen.</string>
     <string name="settings_adb_wifi_change_failed">Android hat die Änderung abgelehnt.</string>
+    <string name="settings_adb_wifi_no_network">Verbinde das Tablet zuerst mit einem WLAN.</string>
     <string name="settings_adb_wifi_open_failed">Öffne die Entwickleroptionen direkt in den Android-Einstellungen.</string>
     <string name="settings_video">Video und Diagnose</string>
     <string name="settings_video_summary">Bildqualität und Live-Statistik</string>
