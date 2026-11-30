@@ -2239,21 +2239,29 @@ async fn reconcile_mirror(
     if repair {
         control.target.send_if_modified(|target| target.take().is_some());
     }
-    let warm_switch = previous.is_some_and(|old| {
+    let can_pause = previous.is_some_and(|old| {
         old.video_port != video_port && old.same_transport(next)
             && reverse_present(&list, old.video_port, control_port)
     }) && !restart_pending && control.video_switch.available();
+    let paused = if can_pause {
+        // If the ACK or a subsequent reverse operation is lost, the app may
+        // still be paused. Retain the cold restart obligation until resume.
+        control.restart_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        control.video_switch.pause().await
+    } else {
+        None
+    };
     let repair_route = rebind || repair;
     if repair_route {
         // ADB replaces its host allowlist before Android applies the reverse.
         // Stop a cold client before replacing that pair so its old video or
         // control sockets cannot race the update with their reconnect loop.
-        if !warm_switch && !control.stop_for_rebind(serial, package).await {
+        if paused.is_none() && !control.stop_for_rebind(serial, package).await {
             return (None, false);
         }
         // Android lists listeners from all transports using its own IDs.
         // Reassert both forwards on the selected transport when repairing cold.
-        let existing = if warm_switch { &list } else { "" };
+        let existing = if paused.is_some() { &list } else { "" };
         if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, existing).await {
             warn!(%serial, "Could not route tablet mirror: {error:#}");
             // The video port can already have changed while replacing the
@@ -2264,13 +2272,22 @@ async fn reconcile_mirror(
     // An on-demand encoder and a Bluetooth delivery may need more time for
     // the first presented frame than joining an already shared full stream.
     let first_frame_timeout = Duration::from_secs(if on_demand { 5 } else { 3 });
-    if warm_switch && control.video_switch.restart(first_frame_timeout).await {
-        control.target.send_if_modified(|current| replace_if_different(current, target));
-        info!(%serial, %source, video_port, "Tablet mirror switched video source in place");
-        return (Some(next), false);
-    }
-    if warm_switch && !control.stop_for_rebind(serial, package).await {
-        return (None, false);
+    if let Some(paused) = paused {
+        if paused.resume(first_frame_timeout).await {
+            control.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            control.target.send_if_modified(|current| replace_if_different(current, target));
+            info!(%serial, %source, video_port, "Tablet mirror switched video source after confirming pause");
+            return (Some(next), false);
+        }
+        if !control.stop_for_rebind(serial, package).await {
+            return (None, false);
+        }
+        // A failed resume may include losing the original control connection.
+        // Reestablish the whole pair before starting a replacement Activity.
+        if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, "").await {
+            warn!(%serial, "Could not restore tablet mirror after failed video resume: {error:#}");
+            return (None, false);
+        }
     }
     let start_app = repair_route || restart_pending
         || (auto_launch && app_running(serial, package).await == Some(false));
