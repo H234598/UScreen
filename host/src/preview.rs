@@ -149,8 +149,11 @@ fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
     let buffer = format!("{PREVIEW_BUFFER_K}k");
     let size_arg = format!("{}x{}", size.0, size.1);
     let fifo_arg = fifo.to_string_lossy();
+    // The raw format is fully specified. With nobuffer, probing consumes the
+    // first frame and can leave startup waiting for an idle keepalive.
     vec![
         "-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer",
+        "-nofind_stream_info",
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-colorspace", "bt709", "-color_range", "tv",
         "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &size_arg,
@@ -258,7 +261,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn separate_fifo_encoder_emits_a_decodable_idr_on_the_normal_wire_format() {
+    async fn separate_fifo_encoder_sends_idr_from_the_first_raw_frame() {
         if !std::process::Command::new("ffmpeg").arg("-version").output().is_ok() {
             return; // Optional external encoder is absent on this build host.
         }
@@ -272,6 +275,7 @@ mod tests {
         let (_stop_tx, stop_rx) = watch::channel(false);
         let server_task = tokio::spawn(async move { serve(server, &base, &token, size_rx, stop_rx).await });
         client.write_all("a".repeat(64).as_bytes()).await.unwrap();
+        let (release_writer, keep_fifo_open) = tokio::sync::oneshot::channel::<()>();
         let writer = tokio::task::spawn_blocking(move || {
             let until = std::time::Instant::now() + Duration::from_secs(5);
             while !fifo.exists() && std::time::Instant::now() < until {
@@ -279,13 +283,15 @@ mod tests {
             }
             let mut raw = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
             let frame = vec![0x80u8; 320 * 200 * 3 / 2];
-            for _ in 0..12 { raw.write_all(&frame).unwrap(); }
+            raw.write_all(&frame).unwrap();
+            // The next raw frame may be delayed on a still desktop.
+            let _ = keep_fifo_open.blocking_recv();
         });
         let got = tokio::time::timeout(Duration::from_secs(10), async {
             let mut saw_config = false;
             loop {
                 let mut size = [0u8; 4];
-                client.read_exact(&mut size).await.unwrap();
+                client.read_exact(&mut size).await.expect("preview closed before sending an IDR");
                 let size = u32::from_be_bytes(size) as usize;
                 assert!(size < 256 * 1024);
                 let mut packet = vec![0u8; size];
@@ -297,9 +303,10 @@ mod tests {
                     break packet.len();
                 }
             }
-        }).await.unwrap();
-        assert!(got > 5);
+        }).await;
+        drop(release_writer);
         writer.await.unwrap();
+        assert!(got.expect("preview must emit an IDR from the only raw frame") > 5);
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap();
         assert!(!fifo_check.exists(), "preview FIFO must follow the reader lifetime");
