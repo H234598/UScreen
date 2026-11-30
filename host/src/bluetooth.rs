@@ -36,12 +36,31 @@ fn valid_interface(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-async fn bnep(name: &str) -> Result<bool> {
-    if !valid_interface(name) {
-        bail!("Invalid network interface name");
+async fn bluetooth_port(path: &Path) -> bool {
+    tokio::fs::read_to_string(path.join("uevent"))
+        .await
+        .is_ok_and(|info| info.lines().any(|line| line == "DEVTYPE=bluetooth"))
+}
+
+async fn is_pan_device(net: &Path, interface: &str) -> Result<bool> {
+    let device = net.join(interface);
+    if bluetooth_port(&device).await {
+        return Ok(true);
     }
-    let info = command("ethtool", &["-i", name]).await?;
-    Ok(info.lines().any(|line| line.trim() == "driver: bnep"))
+
+    // BlueZ's NAP server puts BNEP links in a bridge. Only accept a
+    // bridge with a live Bluetooth port and no other forwarding ports.
+    let Ok(mut ports) = tokio::fs::read_dir(device.join("brif")).await else {
+        return Ok(false);
+    };
+    let mut has_port = false;
+    while let Some(port) = ports.next_entry().await? {
+        if !bluetooth_port(&net.join(port.file_name())).await {
+            return Ok(false);
+        }
+        has_port = true;
+    }
+    Ok(has_port)
 }
 
 async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
@@ -61,29 +80,9 @@ async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
     if route.gateway.is_some() || !valid_interface(&route.dev) {
         bail!("{address} must be directly reachable over Bluetooth PAN");
     }
-    if bnep(&route.dev).await? {
+    // The kernel identifies BNEP devices independently of their name.
+    if is_pan_device(Path::new("/sys/class/net"), &route.dev).await? {
         return Ok(route.dev.clone());
-    }
-
-    // BlueZ's NAP server puts BNEP links in a bridge. Only accept a
-    // bridge with a live BNEP port and no non-Bluetooth forwarding ports.
-    let ports = Path::new("/sys/class/net").join(&route.dev).join("brif");
-    if let Ok(mut ports) = tokio::fs::read_dir(ports).await {
-        let mut has_port = false;
-        while let Some(port) = ports.next_entry().await? {
-            let name = port.file_name();
-            let name = name.to_str().context("Invalid Bluetooth bridge port name")?;
-            if !bnep(name).await? {
-                bail!(
-                    "Interface {} also has non-Bluetooth forwarding ports",
-                    route.dev
-                );
-            }
-            has_port = true;
-        }
-        if has_port {
-            return Ok(route.dev.clone());
-        }
     }
     bail!(
         "The route to {address} uses {}, which is not a Bluetooth PAN",
@@ -115,4 +114,26 @@ pub async fn connect(endpoint: SocketAddr) -> Result<()> {
     }
     println!("ADB tablet {address} is connected over Bluetooth PAN ({interface}).");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{create_dir, create_dir_all, write};
+
+    #[tokio::test]
+    async fn recognizes_renamed_pan_ports_and_bluetooth_only_bridges() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = dir.path();
+        let pan = "enp0s20f0u10";
+        create_dir(net.join(pan)).unwrap();
+        write(net.join(pan).join("uevent"), "DEVTYPE=bluetooth\n").unwrap();
+        create_dir_all(net.join("bridge/brif")).unwrap();
+        assert!(is_pan_device(net, pan).await.unwrap());
+        assert!(!is_pan_device(net, "bridge").await.unwrap());
+        write(net.join("bridge/brif").join(pan), "").unwrap();
+        assert!(is_pan_device(net, "bridge").await.unwrap());
+        write(net.join("bridge/brif/ethernet"), "").unwrap();
+        assert!(!is_pan_device(net, "bridge").await.unwrap());
+    }
 }
