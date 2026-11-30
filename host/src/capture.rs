@@ -1120,13 +1120,13 @@ impl CaptureManager {
         } else if encoder == "h264_vaapi" {
             // CQP ignores maxrate. With quality and bitrate set, FFmpeg
             // prefers QVBR and falls back to modes the driver supports.
-            // A two-frame window at low bitrates starves text-heavy frames.
-            // On constrained streams, give text a little more room and spend
-            // fewer bits on intermediate intra frames. Keep the IDR cadence.
+            // Give low-bitrate text and scene changes more room within the
+            // same rate cap. At 4 Mbit/s this allows a 650 kbit VBV window.
+            // Keep the closed GOP so recovery still gets a complete IDR.
             let low_bitrate = bitrate <= 4_000;
             let two_frames_k = bitrate.saturating_mul(2) / fps.max(1);
             let low_rate_window_k = if low_bitrate {
-                bitrate * 11 / 80
+                bitrate * 13 / 80
             } else {
                 (bitrate / 8).min(500)
             };
