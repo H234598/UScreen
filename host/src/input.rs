@@ -1846,13 +1846,13 @@ impl MirrorVideoSwitch {
         self.client.lock().unwrap().as_ref().is_some_and(|client| !client.is_closed())
     }
 
-    pub async fn pause(&self) -> Option<PausedMirrorVideo> {
+    pub async fn pause(&self, timeout: std::time::Duration) -> Option<PausedMirrorVideo> {
         let client = self.client.lock().unwrap().clone()?;
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
         // Hold the exact sender through resume. A newly authenticated control
         // socket cannot own a pause acknowledged by its predecessor.
         let paused = PausedMirrorVideo { client, id };
-        paused.request(MirrorVideoPhase::Pause, std::time::Duration::from_secs(2)).await.then_some(paused)
+        paused.request(MirrorVideoPhase::Pause, timeout).await.then_some(paused)
     }
 }
 
@@ -3031,7 +3031,7 @@ mod tests {
 
         for ready in [true, false] {
             let switch = video_switch.clone();
-            let mut result = tokio::spawn(async move { switch.pause().await });
+            let mut result = tokio::spawn(async move { switch.pause(std::time::Duration::from_secs(2)).await });
             let message = client.next().await.unwrap().unwrap();
             let request: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             assert_eq!(request["status"], "mirror_video_pause");
@@ -3063,7 +3063,7 @@ mod tests {
             assert!(resumed.await.unwrap());
         }
         let switch = video_switch.clone();
-        let result = tokio::spawn(async move { switch.pause().await });
+        let result = tokio::spawn(async move { switch.pause(std::time::Duration::from_secs(2)).await });
         let message = client.next().await.unwrap().unwrap();
         let request: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
         client.send(Message::Text(serde_json::json!({

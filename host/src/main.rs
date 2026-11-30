@@ -1661,16 +1661,16 @@ async fn adb_monitor(
                         }
                         chosen
                     }).flatten();
+                let on_pan = bluetooth_routes.get(serial).is_some_and(Option::is_some);
                 #[cfg(not(feature = "inproc-encoder"))]
-                let on_pan = can_preview
-                    && bluetooth_routes.get(serial).is_some_and(Option::is_some);
+                let use_preview = can_preview && on_pan;
                 #[cfg(feature = "inproc-encoder")]
-                let on_pan = false;
+                let use_preview = false;
                 let source = chosen.and_then(|(source, number)| {
                     #[cfg(not(feature = "inproc-encoder"))]
                     if let MirrorSourceId::X11Output(output) = source {
                         return desktop_mirrors.active.get(output).map(|desktop| {
-                            (output.as_str(), desktop.port(on_pan), Some(input::MirrorTarget::X11Output(output.clone())), true)
+                            (output.as_str(), desktop.port(use_preview), Some(input::MirrorTarget::X11Output(output.clone())), true)
                         });
                     }
                     let full_port = video_port + (number - 1) * 2;
@@ -1680,14 +1680,14 @@ async fn adb_monitor(
                         extras.values().find(|session| session.video_port == full_port)
                             .map_or((None, None), |session| (session.preview_video_port, *session.card.borrow()))
                     };
-                    let port = preview.filter(|_| on_pan).unwrap_or(full_port);
+                    let port = preview.filter(|_| use_preview).unwrap_or(full_port);
                     Some((source.name(), port, card.map(input::MirrorTarget::Card), port != full_port))
                 });
                 let transport_id = transport_ids.get(serial.as_str()).copied();
                 let requested = source.as_ref().map(|(_, port, _, _)| MirrorRoute { video_port: *port, transport_id });
                 let reconcile = reconcile_mirror(serial, transport_id,
                     source, control, mirror_routes.get(serial).copied(), refresh,
-                    auto_launch, app_package);
+                    auto_launch, app_package, on_pan);
                 let available = sources.clone();
                 async move {
                     let (route, app_started) = reconcile.await;
@@ -2163,10 +2163,16 @@ fn parse_app_visibility(text: &str, package: &str) -> Option<bool> {
     if observed || !has_activity { Some(false) } else { None }
 }
 
+const ADB_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn adb_output(command: &mut tokio::process::Command) -> Result<std::process::Output> {
+    adb_output_with_timeout(command, ADB_COMMAND_TIMEOUT).await
+}
+
+async fn adb_output_with_timeout(command: &mut tokio::process::Command, timeout: Duration) -> Result<std::process::Output> {
     command.kill_on_drop(true);
-    Ok(tokio::time::timeout(std::time::Duration::from_secs(2), command.output())
-        .await.context("ADB command did not finish within 2 seconds")??)
+    Ok(tokio::time::timeout(timeout, command.output())
+        .await.with_context(|| format!("ADB command did not finish within {} seconds", timeout.as_secs()))??)
 }
 
 async fn adb_shell_query(serial: &str, args: &[&str]) -> Option<(i32, String)> {
@@ -2227,6 +2233,7 @@ async fn reconcile_mirror(
     refresh: bool,
     auto_launch: bool,
     package: &str,
+    on_pan: bool,
 ) -> (Option<MirrorRoute>, bool) {
     let control_port = control.port;
     let Some((source, video_port, target, on_demand)) = source else {
@@ -2263,11 +2270,18 @@ async fn reconcile_mirror(
         old.video_port != video_port && old.same_transport(next)
             && reverse_present(&list, old.video_port, control_port)
     }) && !restart_pending && control.video_switch.available();
+    // ADB multiplexes video and control over one PAN link. Allow time for
+    // queued video to clear before restarting an otherwise healthy Activity.
+    let switch_timeout = if on_pan { Duration::from_secs(4) } else { ADB_COMMAND_TIMEOUT };
     let paused = if can_pause {
         // If the ACK or a subsequent reverse operation is lost, the app may
         // still be paused. Retain the cold restart obligation until resume.
         control.restart_pending.store(true, std::sync::atomic::Ordering::Relaxed);
-        control.video_switch.pause().await
+        let paused = control.video_switch.pause(switch_timeout).await;
+        if paused.is_none() {
+            warn!(%serial, %source, "Tablet mirror did not confirm video pause");
+        }
+        paused
     } else {
         None
     };
@@ -2276,14 +2290,21 @@ async fn reconcile_mirror(
         // ADB replaces its host allowlist before Android applies the reverse.
         // Stop a cold client before replacing that pair so its old video or
         // control sockets cannot race the update with their reconnect loop.
-        if paused.is_none() && !control.stop_for_rebind(serial, package).await {
-            return (None, false);
-        }
-        // Android lists listeners from all transports using its own IDs.
-        // Reassert both forwards on the selected transport when repairing cold.
-        let existing = if paused.is_some() { &list } else { "" };
-        if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, existing).await {
-            warn!(%serial, "Could not route tablet mirror: {error:#}");
+        let forwarding = if paused.is_some() {
+            // Pause was confirmed on the control connection and both old
+            // forwards were present. Only the video port needs replacing.
+            let (device, host) = reverse_ports(video_port, control_port)[0];
+            set_adb_reverse(serial, device, host, switch_timeout).await
+        } else {
+            if !control.stop_for_rebind(serial, package).await {
+                return (None, false);
+            }
+            // Android lists listeners from all transports using its own IDs.
+            // Reassert both forwards on the selected transport when repairing cold.
+            setup_adb_forwarding(serial, video_port, control_port, "").await
+        };
+        if let Err(error) = forwarding {
+            warn!(%serial, %source, warm = paused.is_some(), "Could not route tablet mirror: {error:#}");
             // The video port can already have changed while replacing the
             // control port failed. Force the next poll to verify both again.
             return (None, false);
@@ -2291,7 +2312,13 @@ async fn reconcile_mirror(
     }
     // An on-demand encoder and a Bluetooth delivery may need more time for
     // the first presented frame than joining an already shared full stream.
-    let first_frame_timeout = Duration::from_secs(if on_demand { 5 } else { 3 });
+    let first_frame_timeout = if on_demand && on_pan {
+        // The preview writer allows eight seconds for the first IDR. Leave
+        // time for the tablet to render it and send the control response.
+        Duration::from_secs(9)
+    } else {
+        Duration::from_secs(if on_demand { 5 } else { 3 })
+    };
     if let Some(paused) = paused {
         if paused.resume(first_frame_timeout).await {
             control.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2299,6 +2326,7 @@ async fn reconcile_mirror(
             info!(%serial, %source, video_port, "Tablet mirror switched video source after confirming pause");
             return (Some(next), false);
         }
+        warn!(%serial, %source, "Tablet mirror did not confirm presentation after video resume");
         if !control.stop_for_rebind(serial, package).await {
             return (None, false);
         }
@@ -3283,14 +3311,14 @@ async fn setup_adb_forwarding(serial: &str, video_port: u16, input_port: u16, ex
         if reverse_maps(existing, device, host) {
             continue;
         }
-        let r = adb_output(&mut adb_reverse_command(serial, device, host)).await?;
-        if !r.status.success() {
-            anyhow::bail!(
-                "adb reverse failed: {}",
-                String::from_utf8_lossy(&r.stderr).trim()
-            );
-        }
+        set_adb_reverse(serial, device, host, ADB_COMMAND_TIMEOUT).await?;
     }
+    Ok(())
+}
+
+async fn set_adb_reverse(serial: &str, device: u16, host: u16, timeout: Duration) -> Result<()> {
+    let result = adb_output_with_timeout(&mut adb_reverse_command(serial, device, host), timeout).await?;
+    anyhow::ensure!(result.status.success(), "adb reverse failed: {}", String::from_utf8_lossy(&result.stderr).trim());
     Ok(())
 }
 
@@ -3704,7 +3732,7 @@ esac
             let check_confirmed_route = attempt == 4;
             let (route, app_started) = reconcile_mirror("fixture", Some(1),
                 Some(("source", 39801, Some(mapped.clone()), false)), &mirror,
-                check_confirmed_route.then_some(expected), check_confirmed_route, false, "com.uscreen.media").await;
+                check_confirmed_route.then_some(expected), check_confirmed_route, false, "com.uscreen.media", false).await;
             if attempt < 3 {
                 assert!(route.is_none() && !app_started);
                 assert!(mirror.target.borrow().is_none());

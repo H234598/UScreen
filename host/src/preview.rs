@@ -349,7 +349,6 @@ fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, dedupl
 }
 
 fn desktop_output_args(region: (u32, u32), preview: bool, deduplicate: bool) -> Vec<String> {
-    let deduplicate = deduplicate && !preview;
     let (fps, rate, buffer, crf, limit, preset) = if preview {
         (PREVIEW_FPS, PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30, (960, 600), "veryfast")
     } else {
@@ -438,7 +437,7 @@ async fn encode(source: &Source, frames: broadcast::Sender<EncodedFrame>, mut id
         }
         Source::Desktop { region, preview, deduplicate } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
-            let deduplicate = !preview && *deduplicate.borrow();
+            let deduplicate = *deduplicate.borrow();
             debug!(deduplicate, preview, "Starting physical mirror encoder");
             let args = desktop_encoder_args(*region, *preview, deduplicate, &display);
             run_encoder(args, None, idle, frames, ready).await
@@ -685,31 +684,36 @@ mod tests {
         if !desktop_deduplication_available().await {
             return;
         }
-        let size = (64, 64);
-        let mut encoder = Command::new("ffmpeg")
-            .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "bgr0",
-                   "-video_size", "64x64", "-framerate", "30", "-i", "pipe:0"])
-            .args(desktop_output_args(size, false, true))
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .kill_on_drop(true).spawn().unwrap();
-        let mut stdin = encoder.stdin.take().unwrap();
-        let raw = vec![32; size.0 as usize * size.1 as usize * 4];
-        let input = tokio::spawn(async move {
-            for _ in 0..(DESKTOP_FPS * 2 + 5) {
-                stdin.write_all(&raw).await.unwrap();
-            }
-        });
-        let output = tokio::time::timeout(START_TIMEOUT, encoder.wait_with_output()).await.unwrap().unwrap();
-        input.await.unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        let mut demuxer = crate::avi::AviDemuxer::default();
-        let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
-        let packets: Vec<_> = demuxer.push(&output.stdout).unwrap().into_iter()
-            .flat_map(|frame| packetizer.push_frame(&frame)).collect();
-        assert_eq!(packets.len(), 13, "one encoded frame per five identical input frames");
-        let keyframes: Vec<_> = packets.iter().enumerate().filter(|(_, frame)| frame.is_idr)
-            .map(|(index, frame)| (index, frame.codec_config.is_some())).collect();
-        assert_eq!(keyframes, [(0, true), (6, true), (12, true)]);
+        for (preview, fps, frame_count, idrs) in [
+            (false, DESKTOP_FPS, 13, [0, 6, 12]),
+            (true, PREVIEW_FPS, 5, [0, 2, 4]),
+        ] {
+            let size = (64, 64);
+            let mut encoder = Command::new("ffmpeg")
+                .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "bgr0",
+                       "-video_size", "64x64", "-framerate", &fps.to_string(), "-i", "pipe:0"])
+                .args(desktop_output_args(size, preview, true))
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+                .kill_on_drop(true).spawn().unwrap();
+            let mut stdin = encoder.stdin.take().unwrap();
+            let raw = vec![32; size.0 as usize * size.1 as usize * 4];
+            let input = tokio::spawn(async move {
+                for _ in 0..(fps * 2 + 5) {
+                    stdin.write_all(&raw).await.unwrap();
+                }
+            });
+            let output = tokio::time::timeout(START_TIMEOUT, encoder.wait_with_output()).await.unwrap().unwrap();
+            input.await.unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let mut demuxer = crate::avi::AviDemuxer::default();
+            let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+            let packets: Vec<_> = demuxer.push(&output.stdout).unwrap().into_iter()
+                .flat_map(|frame| packetizer.push_frame(&frame)).collect();
+            assert_eq!(packets.len(), frame_count, "one encoded frame per five identical input frames");
+            let keyframes: Vec<_> = packets.iter().enumerate().filter(|(_, frame)| frame.is_idr)
+                .map(|(index, frame)| (index, frame.codec_config.is_some())).collect();
+            assert_eq!(keyframes, idrs.map(|index| (index, true)));
+        }
     }
 
     #[test]
