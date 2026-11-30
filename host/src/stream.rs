@@ -92,6 +92,7 @@ const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
 // On an idle display the encoder emits only keepalives, so waiting for the
 // next periodic IDR can take tens of seconds. A small complete GOP lets a
 // second reader join without restarting the encoder for its existing viewer.
+// This also covers a tablet reconnect while ADB still holds its old socket.
 const JOIN_REPLAY_BYTES: usize = 1024 * 1024;
 const JOIN_REPLAY_FRAMES: usize = 256;
 
@@ -100,7 +101,6 @@ const JOIN_REPLAY_FRAMES: usize = 256;
 #[derive(Default)]
 pub struct VideoSessions {
     state: Mutex<VideoSessionState>,
-    cache_for_joiners: bool,
     restart: Notify,
     #[cfg(not(feature = "inproc-encoder"))]
     viewer_joined: Notify,
@@ -196,10 +196,6 @@ impl Drop for VideoSession<'_> {
 }
 
 impl VideoSessions {
-    pub fn new(cache_for_joiners: bool) -> Self {
-        Self { cache_for_joiners, ..Self::default() }
-    }
-
     fn join(
         &self,
         video_rx: &broadcast::Receiver<VideoPacket>,
@@ -295,23 +291,17 @@ impl VideoSessions {
         let mut state = self.state.lock().unwrap();
         if packet.generation == state.generation {
             state.vaapi_ready = true;
-            if self.cache_for_joiners {
-                state.gop.push(&packet);
-            }
+            state.gop.push(&packet);
             let _ = tx.send(packet);
         }
     }
 
     pub fn publish_vaapi_packet(&self, tx: &broadcast::Sender<VideoPacket>, packet: VideoPacket) {
-        if self.cache_for_joiners {
-            // Publish and subscribe under the same lock so the replay ends
-            // exactly where the new reader's live subscription begins.
-            let mut state = self.state.lock().unwrap();
-            if packet.generation == state.generation {
-                state.gop.push(&packet);
-                let _ = tx.send(packet);
-            }
-        } else {
+        // Publish and subscribe under the same lock so the replay ends
+        // exactly where the new reader's live subscription begins.
+        let mut state = self.state.lock().unwrap();
+        if packet.generation == state.generation {
+            state.gop.push(&packet);
             let _ = tx.send(packet);
         }
     }
@@ -776,7 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn joining_viewer_gets_one_complete_gop_then_live_frames() {
-        let sessions = VideoSessions::new(true);
+        let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(8);
         let (_source, _) = sessions.join(&rx, Viewer::Tablet);
         let first = first_packet(0);
@@ -1015,7 +1005,7 @@ mod tests {
 
     #[tokio::test]
     async fn sole_mirror_starts_from_cached_video_without_restarting_the_source() {
-        let sessions = Arc::new(VideoSessions::new(true));
+        let sessions = Arc::new(VideoSessions::default());
         let (tx, rx) = broadcast::channel(8);
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
         let (mut client, server) = socket_pair().await;
@@ -1045,7 +1035,7 @@ mod tests {
     }
 
     async fn check_generation_change_before_replay_starts(overflow: bool) {
-        let sessions = VideoSessions::new(true);
+        let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
         sessions.publish_vaapi_packet(&tx, first_packet(0));
         let (session, reader) = sessions.join(&rx, Viewer::Mirror);
@@ -1110,7 +1100,7 @@ mod tests {
             (true, true, true),
             (false, false, false),
         ] {
-            let sessions = VideoSessions::new(true);
+            let sessions = VideoSessions::default();
             let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
             let publish = |seq, is_idr, generation, config| {
                 let mut packet = first_packet(generation);

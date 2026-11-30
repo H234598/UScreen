@@ -340,7 +340,6 @@ pub struct CaptureManager {
 impl CaptureManager {
     pub fn new(
         config: CaptureConfig,
-        cache_for_joiners: bool,
         assigned_tablets: watch::Receiver<Vec<u32>>,
     ) -> Self {
         let (mode_tx, mode_rx) = watch::channel(None);
@@ -352,7 +351,7 @@ impl CaptureManager {
             helper_child: None,
             encoder_child: None,
             fifo_size_link: None,
-            video_sessions: Arc::new(crate::stream::VideoSessions::new(cache_for_joiners)),
+            video_sessions: Arc::new(crate::stream::VideoSessions::default()),
             mode_tx,
             mode_rx,
             stream_tx,

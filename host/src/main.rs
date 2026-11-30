@@ -362,7 +362,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     });
 
     let (assigned_tablets, layout_assignments) = watch::channel(Vec::new());
-    let mut capture_mgr = capture::CaptureManager::new(cap_config, !mirrors.is_empty(), layout_assignments.clone());
+    let mut capture_mgr = capture::CaptureManager::new(cap_config, layout_assignments.clone());
     let layout_handle = x11::active().then(|| {
         tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
     });
@@ -1023,7 +1023,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
         requested_bitrate: Default::default(),
     });
     let settings_tx_keep = settings_tx.clone();
-    let mut cap = capture::CaptureManager::new(cfg.clone(), !t.mirror_controls.is_empty(), t.assigned_tablets.subscribe());
+    let mut cap = capture::CaptureManager::new(cfg.clone(), t.assigned_tablets.subscribe());
     let card_rx = cap.card_rx();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = cap.stream_size_rx();
