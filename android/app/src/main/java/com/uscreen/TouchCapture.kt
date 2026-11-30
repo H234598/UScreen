@@ -17,6 +17,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 
 internal enum class ExternalInputState { DISCONNECTED, UNSUPPORTED, IDLE, STARTING, READY, FAILED }
+internal data class HostControls(val mirror: Boolean = false, val switchMirror: Boolean = false, val text: Boolean = false)
 
 class TouchCapture {
     companion object {
@@ -43,6 +44,13 @@ class TouchCapture {
     private var externalInputSupported = false
     private var externalInputWanted = false
     private var externalInputRequest = 0
+    @Volatile internal var hostControls = HostControls()
+        private set
+    internal var onHostControlsChanged: ((HostControls) -> Unit)? = null
+    internal var onTextInputResult: ((Boolean) -> Unit)? = null
+    @Volatile private var mirrorInput = false
+    private val acceptsPointer get() = isConnected &&
+        (!hostControls.mirror || (hostControls.switchMirror && mirrorInput))
     private var reconnectJob: Job? = null
     private var surfaceView: SurfaceView? = null
 
@@ -156,6 +164,13 @@ class TouchCapture {
                             sendPendingMode(webSocket)
                             if (this@TouchCapture.webSocket !== webSocket) return
                             isConnected = true
+                            hostControls = HostControls(
+                                mirror = o.optBoolean("mirror") || (o.optBoolean("media_speaker") && !o.optBoolean("media")),
+                                switchMirror = o.optBoolean("mirror_control"),
+                                text = o.optBoolean("text_input"),
+                            )
+                            if (hostControls.switchMirror) sendMirrorInput(webSocket)
+                            onHostControlsChanged?.invoke(hostControls)
                             externalInputSupported = o.optBoolean("external_input")
                             updateExternalInput(webSocket)
                             if (this@TouchCapture.webSocket !== webSocket) return
@@ -169,6 +184,9 @@ class TouchCapture {
                             o.optInt("request") == externalInputRequest) {
                             setExternalInputState(if (o.optBoolean("ready")) ExternalInputState.READY else ExternalInputState.FAILED)
                         }
+                        return
+                    } else if (status == "text_input") {
+                        onTextInputResult?.invoke(o.optBoolean("ready"))
                         return
                     }
                 }
@@ -222,7 +240,7 @@ class TouchCapture {
         // Without this, the first touch always snaps the cursor to the pen
         // position and fires a click simultaneously (jarring).
         sv.setOnHoverListener { view, event ->
-            if (!isConnected) return@setOnHoverListener false
+            if (!acceptsPointer) return@setOnHoverListener false
             val vw = view.width.coerceAtLeast(1).toFloat()
             val vh = view.height.coerceAtLeast(1).toFloat()
             when (event.actionMasked) {
@@ -296,6 +314,31 @@ class TouchCapture {
     }
 
     @Synchronized
+    internal fun setMirrorInput(enabled: Boolean) {
+        if (mirrorInput == enabled) return
+        mirrorInput = enabled
+        if (isConnected && hostControls.switchMirror) webSocket?.let(::sendMirrorInput)
+    }
+
+    private fun sendMirrorInput(socket: WebSocket) = sendControlMessage(
+        socket, JSONObject().put("type", "mirror_input").put("enabled", mirrorInput)
+    )
+
+    @Synchronized
+    internal fun advanceMirror(): Boolean {
+        val socket = webSocket ?: return false
+        return isConnected && hostControls.switchMirror &&
+            sendControlMessage(socket, JSONObject().put("type", "mirror_next"))
+    }
+
+    @Synchronized
+    internal fun sendText(text: String): Boolean {
+        val socket = webSocket ?: return false
+        return acceptsPointer && hostControls.text && text.isNotBlank() &&
+            sendControlMessage(socket, JSONObject().put("type", "text_input").put("text", text))
+    }
+
+    @Synchronized
     internal fun requestExternalInput(wanted: Boolean) {
         if (externalInputWanted == wanted) return
         externalInputWanted = wanted
@@ -343,7 +386,7 @@ class TouchCapture {
      * activity might want to do with generic motion events is disturbed.
      */
     fun handleHoverEvent(event: MotionEvent, width: Int, height: Int): Boolean {
-        if (!isConnected) return false
+        if (!acceptsPointer) return false
         val vw = width.coerceAtLeast(1).toFloat()
         val vh = height.coerceAtLeast(1).toFloat()
         return when (event.actionMasked) {
@@ -369,7 +412,7 @@ class TouchCapture {
     }
 
     fun handleMotionEvent(event: MotionEvent, width: Int, height: Int): Boolean {
-        if (!isConnected) return false
+        if (!acceptsPointer) return false
 
         val vw = width.coerceAtLeast(1).toFloat()
         val vh = height.coerceAtLeast(1).toFloat()

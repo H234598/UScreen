@@ -1,10 +1,13 @@
 package com.uscreen
 
 import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.util.Log
 import android.view.KeyEvent
 import android.view.SurfaceView
@@ -13,6 +16,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
@@ -30,10 +34,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -53,6 +60,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var externalInput: ExternalInputCapture
     private var externalInputState by mutableStateOf(ExternalInputState.DISCONNECTED)
     private lateinit var prefs: Prefs
+    private var hostControls by mutableStateOf(HostControls())
+    private var mirrorScreen by mutableStateOf(true)
+    private var mirrorInput by mutableStateOf(false)
+    private var oledCare by mutableStateOf(false)
+    private var textDraft by mutableStateOf<String?>(null)
+    private val voiceInput = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            textDraft = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        }
+    }
     private val mediaUploads = mutableMapOf<TabletMediaKind, TabletMediaUpload>()
     private val mediaStatus = mutableStateMapOf<TabletMediaKind, MediaShareStatus>()
     private var frontMediaCamera by mutableStateOf(true)
@@ -81,6 +98,10 @@ class MainActivity : ComponentActivity() {
         requestHighestRefreshRate()
 
         prefs = Prefs(this)
+        mirrorScreen = prefs.mirrorScreen
+        mirrorInput = prefs.mirrorInput
+        oledCare = prefs.oledCare
+        applyOledCare()
         frontMediaCamera = prefs.frontMediaCamera
         applyOrientation()
         videoReceiver = VideoReceiver()
@@ -93,6 +114,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
             it.onMediaConnectionChanged = { runOnUiThread { refreshMedia() } }
+            it.onHostControlsChanged = { controls ->
+                runOnUiThread {
+                    hostControls = controls
+                    updateMirrorInput()
+                }
+            }
+            it.onTextInputResult = { accepted ->
+                runOnUiThread {
+                    if (accepted) textDraft = null
+                    else Toast.makeText(this, "The computer could not paste the text", Toast.LENGTH_SHORT).show()
+                }
+            }
+            it.setMirrorInput(mirrorScreen && mirrorInput)
             it.setTouchEnabled(prefs.touchEnabled)
             it.setTouchpadMode(prefs.touchpadMode)
             it.setTouchpadSpeed(prefs.touchpadSpeed)
@@ -131,7 +165,7 @@ class MainActivity : ComponentActivity() {
                     // restarts anything if the host switched codec while
                     // connected.
                     Log.i("UScreen", "Host is sending $codec — rebuilding the decoder")
-                    val wasRunning = !penOnlyMode
+                    val wasRunning = wantsVideo()
                     if (wasRunning) vr.stop()
                     vr.mimeType = mime
                     if (wasRunning) vr.start()
@@ -141,7 +175,7 @@ class MainActivity : ComponentActivity() {
         touchCapture?.onModeKnown = { penOnly ->
             runOnUiThread {
                 penOnlyMode = penOnly
-                if (penOnly) videoReceiver?.stop() else videoReceiver?.start()
+                updateVideo()
             }
         }
 
@@ -188,6 +222,35 @@ class MainActivity : ComponentActivity() {
                     onMediaToggle = ::toggleMedia,
                     externalInput = externalInput,
                     externalInputState = externalInputState,
+                    hostControls = hostControls,
+                    mirrorScreen = mirrorScreen,
+                    mirrorInput = mirrorInput,
+                    oledCare = oledCare,
+                    textDraft = textDraft,
+                    onMirrorScreen = { enabled ->
+                        mirrorScreen = enabled
+                        prefs.mirrorScreen = enabled
+                        if (!enabled) textDraft = null
+                        updateMirrorInput()
+                        updateVideo()
+                    },
+                    onMirrorInput = { enabled ->
+                        mirrorInput = enabled
+                        prefs.mirrorInput = enabled
+                        updateMirrorInput()
+                    },
+                    onOledCare = { enabled ->
+                        oledCare = enabled
+                        prefs.oledCare = enabled
+                        applyOledCare()
+                    },
+                    onInputButton = ::openTextInput,
+                    onTextDraft = { textDraft = it },
+                    onSubmitText = { text ->
+                        if (touchCapture?.sendText(text) != true) {
+                            Toast.makeText(this, "Text input is disconnected", Toast.LENGTH_SHORT).show()
+                        }
+                    },
                     onSurfaceReady = { surfaceView ->
                         videoReceiver?.setSurface(surfaceView)
                         externalInput.attach(surfaceView)
@@ -368,11 +431,15 @@ class MainActivity : ComponentActivity() {
 
     private fun applyToken(intent: android.content.Intent, restart: Boolean) {
         val fromIntent = intent.getStringExtra("token")
-        if (fromIntent != null) prefs.hostToken = fromIntent
+        if (fromIntent != null) {
+            prefs.hostToken = fromIntent
+            prefs.controlToken = intent.getStringExtra("control_token")
+        }
         val token = prefs.hostToken ?: return
+        val controlToken = prefs.controlToken ?: token
         val control = touchCapture
-        val changed = control?.token != token
-        control?.token = token
+        val changed = control?.token != controlToken || videoReceiver?.token != token
+        control?.token = controlToken
         videoReceiver?.token = token
         if (changed) stopMedia()
         // A corrected token can arrive while the old control socket still
@@ -382,11 +449,48 @@ class MainActivity : ComponentActivity() {
             Log.i("UScreen", "New session token — reconnecting")
             control.disconnect()
             control.connect()
-            if (!penOnlyMode) {
+            if (wantsVideo()) {
                 videoReceiver?.stop()
                 if (controlWasReady) videoReceiver?.start()
             }
         }
+    }
+
+    private fun wantsVideo() = !penOnlyMode && (!hostControls.mirror || mirrorScreen)
+
+    private fun updateVideo() {
+        if (wantsVideo()) videoReceiver?.start() else videoReceiver?.stop()
+    }
+
+    private fun updateMirrorInput() {
+        val enabled = mirrorScreen && mirrorInput
+        touchCapture?.setMirrorInput(enabled)
+        externalInput.allow(prefs.shareExternalInput && (!hostControls.mirror || (hostControls.switchMirror && enabled)))
+    }
+
+    private fun applyOledCare() {
+        val brightness = if (oledCare) {
+            val system = Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, 128)
+            (system.coerceIn(1, 255) / 255f * 0.7f).coerceAtMost(0.45f)
+        } else {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+        window.attributes = window.attributes.apply { screenBrightness = brightness }
+    }
+
+    private fun openTextInput(mode: Int) {
+        if (mode == Prefs.OSD_INPUT_VOICE) {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            try {
+                voiceInput.launch(intent)
+                return
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(this, "Android voice input is unavailable", Toast.LENGTH_SHORT).show()
+            }
+        }
+        textDraft = ""
     }
 
     private fun toggleMedia(kind: TabletMediaKind, enabled: Boolean) {
@@ -586,6 +690,17 @@ internal fun UScreenMain(
     onMediaToggle: (TabletMediaKind, Boolean) -> Unit = { _, _ -> },
     externalInput: ExternalInputCapture? = null,
     externalInputState: ExternalInputState = ExternalInputState.DISCONNECTED,
+    hostControls: HostControls = HostControls(),
+    mirrorScreen: Boolean = true,
+    mirrorInput: Boolean = false,
+    oledCare: Boolean = false,
+    textDraft: String? = null,
+    onMirrorScreen: (Boolean) -> Unit = {},
+    onMirrorInput: (Boolean) -> Unit = {},
+    onOledCare: (Boolean) -> Unit = {},
+    onInputButton: (Int) -> Unit = {},
+    onTextDraft: (String?) -> Unit = {},
+    onSubmitText: (String) -> Unit = {},
 ) {
     var isConnected by remember { mutableStateOf(false) }
     var fps by remember { mutableStateOf(0f) }
@@ -600,9 +715,20 @@ internal fun UScreenMain(
     var touchpadSpeedPct by remember { mutableStateOf(prefs?.touchpadSpeed ?: 100) }
     var blankInPenMode by remember { mutableStateOf(prefs?.blankPenOnly ?: true) }
     var orientationChoice by remember { mutableStateOf(prefs?.orientation ?: Prefs.ORIENTATION_AUTO) }
+    var osdInput by remember { mutableIntStateOf(prefs?.osdInput ?: Prefs.OSD_INPUT_KEYBOARD) }
+    var osdOffset by remember { mutableStateOf(0.dp) }
+    val showMirror = !hostControls.mirror || mirrorScreen
+    val mirrorCanInput = !hostControls.mirror || (hostControls.switchMirror && mirrorScreen && mirrorInput)
 
     val context = LocalContext.current
-    SideEffect { externalInput?.cover(showSettings || showThanks) }
+    SideEffect { externalInput?.cover(showSettings || showThanks || textDraft != null) }
+    LaunchedEffect(oledCare) {
+        osdOffset = 0.dp
+        if (oledCare) while (true) {
+            delay(60_000)
+            osdOffset = if (osdOffset == 0.dp) 8.dp else 0.dp
+        }
+    }
 
     LaunchedEffect(videoReceiver) {
         videoReceiver?.onConnected = {
@@ -637,7 +763,7 @@ internal fun UScreenMain(
             .background(Color.Black)
     ) {
         // Video surface — fills entire screen
-        AndroidView(
+        if (showMirror) AndroidView(
             factory = { ctx ->
                 object : SurfaceView(ctx) {
                     override fun onPointerCaptureChange(hasCapture: Boolean) {
@@ -680,7 +806,7 @@ internal fun UScreenMain(
 
         // Connection screen
         AnimatedVisibility(
-            visible = !isConnected && !penOnly,
+            visible = showMirror && !isConnected && !penOnly,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -689,13 +815,13 @@ internal fun UScreenMain(
         }
 
         // Stats chip (top-left, only while streaming)
-        if (isConnected && showStats) {
+        if (showMirror && isConnected && showStats) {
             Surface(
                 color = Color(0x99000000),
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(12.dp)
+                    .padding(12.dp + osdOffset)
             ) {
                 Text(
                     text = "%.0f fps   %.1f Mbps".format(fps, mbps),
@@ -718,7 +844,7 @@ internal fun UScreenMain(
             Surface(
                 color = Color(0xE620202C),
                 shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.align(Alignment.TopCenter).padding(12.dp).clickable { showSettings = true },
+                modifier = Modifier.align(Alignment.TopCenter).padding(12.dp + osdOffset).clickable { showSettings = true },
             ) {
                 Text(
                     text = "Sharing ${sharedDevices.joinToString(" and ")}",
@@ -730,20 +856,33 @@ internal fun UScreenMain(
 
         // Subtle settings handle (top-right). Sits above the video surface, so
         // taps here are NOT forwarded to the Linux host.
-        Box(
+        Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(10.dp)
-                .size(38.dp)
+                .padding(10.dp + osdOffset)
                 // Dimmer still while the screen is blanked: it is the one thing
                 // left lit on an OLED panel.
-                .alpha(if (penOnly && blankInPenMode) 0.18f else if (isConnected) 0.35f else 0.9f)
-                .clip(CircleShape)
-                .background(Color(0xAA20202C))
-                .clickable { showSettings = true },
-            contentAlignment = Alignment.Center
+                .alpha(if (penOnly && blankInPenMode) 0.18f else if (isConnected) 0.65f else 0.9f),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text("⚙", fontSize = 18.sp, color = Color.White)
+            if (hostControls.switchMirror && mirrorScreen) {
+                OsdButton("⇄", "Next monitor") {
+                    if (touchCapture?.advanceMirror() != true) {
+                        Toast.makeText(context, "Mirror controls are disconnected", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            if (hostControls.text && mirrorCanInput && osdInput != Prefs.OSD_INPUT_OFF) {
+                val voice = osdInput == Prefs.OSD_INPUT_VOICE
+                OsdButton(if (voice) "🎙" else "⌨", if (voice) "Voice input" else "Keyboard") {
+                    onInputButton(osdInput)
+                }
+            }
+            OsdButton("⚙", "Settings") { showSettings = true }
+        }
+
+        if (textDraft != null) {
+            TextInputDialog(textDraft, onTextDraft, onSubmitText)
         }
 
         // One-time note after the first successful picture. Dismissable, never
@@ -784,7 +923,7 @@ internal fun UScreenMain(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(top = 56.dp, end = 10.dp)
+                    .padding(top = 56.dp + osdOffset, end = 10.dp + osdOffset)
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color(0xCC20202C))
                     .clickable {
@@ -804,6 +943,30 @@ internal fun UScreenMain(
         if (showSettings) {
             SettingsSheet(
                 prefs = prefs,
+                mirror = hostControls.mirror,
+                localControls = {
+                    LocalSwitch("Mirror-Screen",
+                        "Show the selected UScreen display on this tablet.",
+                        mirrorScreen && hostControls.mirror, hostControls.mirror, onMirrorScreen)
+                    if (hostControls.mirror) {
+                        LocalSwitch("Allow input from this mirror",
+                            "Send touch, pen and enabled keyboard/mouse sharing as this tablet’s own devices.",
+                            mirrorInput, hostControls.switchMirror && mirrorScreen, onMirrorInput)
+                    }
+                    LocalSwitch("OLED protection",
+                        "Dim the tablet and periodically move the on-screen controls.",
+                        oledCare, true, onOledCare)
+                    Text("Input button", fontSize = 14.sp, color = Color.White)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("Off", "Keyboard", "Voice").forEachIndexed { mode, label ->
+                            FilterChip(selected = osdInput == mode, onClick = {
+                                osdInput = mode
+                                prefs?.osdInput = mode
+                            }, label = { Text(label) })
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                },
                 updateAvailable = updateAvailable,
                 onOpenUpdate = {
                     context.startActivity(
@@ -894,7 +1057,7 @@ internal fun UScreenMain(
                             onCheckedChange = {
                                 shareExternalInput = it
                                 prefs?.shareExternalInput = it
-                                externalInput?.allow(it)
+                                externalInput?.allow(it && mirrorCanInput)
                             },
                             modifier = Modifier.semantics { contentDescription = "Share keyboard and mouse" },
                         )
@@ -905,6 +1068,54 @@ internal fun UScreenMain(
             )
         }
     }
+}
+
+@Composable
+private fun OsdButton(symbol: String, description: String, action: () -> Unit) {
+    Box(
+        Modifier.size(38.dp).clip(CircleShape).background(Color(0xAA20202C))
+            .semantics { contentDescription = description }.clickable(onClick = action),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(symbol, fontSize = 18.sp, color = Color.White)
+    }
+}
+
+@Composable
+private fun LocalSwitch(title: String, detail: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 14.sp, color = Color.White)
+            Text(detail, fontSize = 11.sp, color = Color(0xFFB0B0C0))
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked, change, enabled = enabled, modifier = Modifier.semantics { contentDescription = title })
+    }
+}
+
+@Composable
+private fun TextInputDialog(text: String, onChange: (String?) -> Unit, onSubmit: (String) -> Unit) {
+    val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    AlertDialog(
+        onDismissRequest = { onChange(null) },
+        title = { Text("Paste text on the computer") },
+        text = {
+            OutlinedTextField(
+                text, { if (it.toByteArray().size <= 4096) onChange(it) },
+                Modifier.focusRequester(focus), singleLine = true,
+                label = { Text("Text") }
+            )
+            LaunchedEffect(Unit) {
+                focus.requestFocus()
+                keyboard?.show()
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSubmit(text) }, enabled = text.isNotBlank()) { Text("Paste") }
+        },
+        dismissButton = { TextButton(onClick = { onChange(null) }) { Text("Cancel") } }
+    )
 }
 
 @Composable
@@ -1026,6 +1237,8 @@ private fun ConnectionScreen() {
 @Composable
 private fun SettingsSheet(
     prefs: Prefs?,
+    mirror: Boolean,
+    localControls: @Composable () -> Unit,
     updateAvailable: String?,
     onOpenUpdate: () -> Unit,
     penOnly: Boolean,
@@ -1070,6 +1283,7 @@ private fun SettingsSheet(
                 color = Color.White
             )
             Spacer(Modifier.height(20.dp))
+            localControls()
 
             if (updateAvailable != null) {
                 Row(
@@ -1095,10 +1309,7 @@ private fun SettingsSheet(
 
             mediaControls()
 
-            // What the tablet is for, right now. Everything below only applies
-            // when it is a screen, so the stream controls fold away when it
-            // isn't.
-            Row(
+            if (!mirror) Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -1173,7 +1384,7 @@ private fun SettingsSheet(
             }
             Spacer(Modifier.height(20.dp))
 
-            if (!penOnly) {
+            if (!mirror && !penOnly) {
             Text(
                 "Bitrate: ${bitrateMbps.roundToInt()} Mbps",
                 fontSize = 14.sp,
@@ -1317,7 +1528,7 @@ private fun SettingsSheet(
             }
             Spacer(Modifier.height(24.dp))
 
-            if (!penOnly) {
+            if (!mirror && !penOnly) {
                 Button(
                     onClick = {
                         onApply((bitrateMbps * 1000).roundToInt(), fpsChoice)

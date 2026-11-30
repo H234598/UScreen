@@ -56,6 +56,9 @@ class Prefs(context: Context) {
         const val ORIENTATION_AUTO = 0
         const val ORIENTATION_CAMERA_UP = 1
         const val ORIENTATION_CAMERA_DOWN = 2
+        const val OSD_INPUT_OFF = 0
+        const val OSD_INPUT_KEYBOARD = 1
+        const val OSD_INPUT_VOICE = 2
     }
 
     var bitrateKbps: Int
@@ -120,6 +123,26 @@ class Prefs(context: Context) {
     var hostToken: String?
         get() = sp.getString("host_token", null)
         set(v) = sp.edit().putString("host_token", v).apply()
+
+    var controlToken: String?
+        get() = sp.getString("control_token", null)
+        set(value) = sp.edit().putString("control_token", value).apply()
+
+    var mirrorScreen: Boolean
+        get() = sp.getBoolean("mirror_screen", true)
+        set(value) = sp.edit().putBoolean("mirror_screen", value).apply()
+
+    var mirrorInput: Boolean
+        get() = sp.getBoolean("mirror_input", false)
+        set(value) = sp.edit().putBoolean("mirror_input", value).apply()
+
+    var oledCare: Boolean
+        get() = sp.getBoolean("oled_care", false)
+        set(value) = sp.edit().putBoolean("oled_care", value).apply()
+
+    var osdInput: Int
+        get() = sp.getInt("osd_input", OSD_INPUT_KEYBOARD)
+        set(value) = sp.edit().putInt("osd_input", value).apply()
 
     /** Shown once, after the first time video actually arrived. */
     var thankedOnce: Boolean
