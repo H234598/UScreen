@@ -2031,8 +2031,14 @@ async fn reconcile_mirror(
     if rebind {
         control.target.send_if_modified(|target| target.take().is_some());
     }
-    let Some(list) = adb_reverse_list(serial).await else { return previous };
+    let Some(list) = adb_reverse_list(serial).await else {
+        control.target.send_if_modified(|target| target.take().is_some());
+        return None;
+    };
     let repair = !reverse_present(&list, video_port, control_port);
+    if repair {
+        control.target.send_if_modified(|target| target.take().is_some());
+    }
     let warm_switch = previous.is_some_and(|old| {
         old.video_port != video_port && old.transport_id.is_some() && old.transport_id == transport_id
             && reverse_present(&list, old.video_port, control_port)
@@ -2043,7 +2049,9 @@ async fn reconcile_mirror(
         let existing = if rebind && !warm_switch { "" } else { &list };
         if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, existing).await {
             warn!(%serial, "Could not route tablet mirror: {error:#}");
-            return previous;
+            // The video port can already have changed while replacing the
+            // control port failed. Force the next poll to verify both again.
+            return None;
         }
     }
     if warm_switch && control.video_switch.restart().await {
@@ -2052,12 +2060,14 @@ async fn reconcile_mirror(
         return Some(next);
     }
     let package = config.app_package.as_str();
-    if rebind {
+    if rebind || repair {
         // ADB can redirect new connections while the old decoder socket
         // remains open. Restart only the mirror so it follows the new route.
         if !matches!(adb_shell_query(serial, &["am", "force-stop", package]).await, Some((0, _))) {
             warn!(%serial, "Could not restart tablet mirror after changing its route");
-            return previous;
+            // A new socket can reach the new source while the old app still
+            // displays its previous source. Keep its input target suspended.
+            return None;
         }
         info!(%serial, %source, video_port, "Tablet mirror routed to active display");
     }
