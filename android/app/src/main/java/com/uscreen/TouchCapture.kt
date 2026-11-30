@@ -1070,6 +1070,9 @@ class TouchCapture {
 
     fun isControlConnected(): Boolean = isConnected
 
+    @Synchronized
+    internal fun isConfirmedMirror(): Boolean = isConnected && hostControls.mirror && hostControls.switchMirror
+
     fun wantsControlConnection(): Boolean = wantConnection
 
     @Synchronized

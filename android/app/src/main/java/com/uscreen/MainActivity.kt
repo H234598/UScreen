@@ -116,7 +116,9 @@ class MainActivity : ComponentActivity() {
         applyOledCare()
         frontMediaCamera = prefs.frontMediaCamera
         applyOrientation()
-        videoReceiver = VideoReceiver().apply {
+        videoReceiver = VideoReceiver {
+            touchCapture?.isConfirmedMirror() == true
+        }.apply {
             setOledBlack(oledCare)
             onOledFilterUnavailable = {
                 runOnUiThread {

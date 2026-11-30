@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -22,7 +23,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-class VideoReceiver {
+class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     companion object {
         const val HOST = "127.0.0.1"
         const val PORT = 8890
@@ -345,9 +346,8 @@ class VideoReceiver {
             frameCallbackThread?.quitSafely()
             frameCallbackThread = null
             // Step down the same ladder a stalling decoder does, instead of
-            // asking for the refused configuration again forever — the video
-            // socket is only opened once a decoder exists, so that loop kept
-            // the app on "Waiting for the host" with nothing in the host log
+            // asking for the refused configuration again forever. Without
+            // this fallback the app stayed on "Waiting for the host"
             // (#10: a Tab S10 FE+ at 2880x1800, 90 fps, where the low-latency
             // hints ask for an operating rate of 180).
             if (decoderTier < 2) {
@@ -492,6 +492,7 @@ class VideoReceiver {
 
     private suspend fun connectAndReceive() {
         val owner = currentCoroutineContext()
+        var openMirrorAhead = true
         while (owner.isActive && isRunning && !mirrorPause.isPaused) {
             val window = pendingSurface.filterNotNull().first()
             val connection = Socket()
@@ -518,16 +519,39 @@ class VideoReceiver {
                         continue
                     }
                 } else window
+                fun outputIsCurrent() = socket === connection && !connection.isClosed &&
+                    pendingSurface.value === window && filtered == needsOledFilter && output.isValid
+
+                // A mirror can ask the host for its first keyframe while the
+                // decoder configures. A normal viewer can cause a VAAPI
+                // restart, so it and decoder fallback tiers wait for setup.
+                val mirrorToken = token?.takeIf { it.length == 64 && openMirrorAhead &&
+                    tierBeforeSetup == 0 && confirmedMirror() }
+                val openedAhead = if (mirrorToken != null && synchronized(this) {
+                        owner.isActive && isRunning && !mirrorPause.isPaused && outputIsCurrent()
+                    }) {
+                    try {
+                        openVideoConnection(connection, mirrorToken)
+                    } catch (error: IOException) {
+                        // The reverse listener may still be coming up. Try
+                        // the original ordering once, without the retry delay.
+                        openMirrorAhead = false
+                        if (owner.isActive && isRunning) Log.i(TAG, "Early mirror connection ended: ${error.message}")
+                        continue
+                    }
+                } else null
                 val codec = synchronized(this) {
                     if (!isRunning || !owner.isActive) return
-                    if (!connection.isClosed && pendingSurface.value === window &&
-                        filtered == needsOledFilter && output.isValid && setupCodec(output, timings, oled)
+                    if (!mirrorPause.isPaused && outputIsCurrent() && setupCodec(output, timings, oled)
                     ) mediaCodec else null
                 }
                 if (codec == null) {
                     // A rejected configuration can advance the decoder tier.
                     // Trying that different tier is bounded by the fallback ladder.
-                    if (filtered && window.isValid && decoderTier == tierBeforeSetup && !connection.isClosed) {
+                    val sameWindow = synchronized(this) {
+                        pendingSurface.value === window && filtered == needsOledFilter && !connection.isClosed
+                    }
+                    if (filtered && sameWindow && window.isValid && decoderTier == tierBeforeSetup) {
                         failOledFilter(connection, IllegalStateException("Decoder refused the OLED display surface"))
                     } else if (pendingSurface.value != null && decoderTier == tierBeforeSetup && !connection.isClosed) {
                         delay(RETRY_DELAY_MS)
@@ -535,23 +559,13 @@ class VideoReceiver {
                     continue
                 }
 
-                connection.tcpNoDelay = true
                 // With another viewer, VAAPI keeps running. Each idle frame
                 // takes 200 ms and an IDR can be two GOPs apart (12 s at 30).
                 val idleIdrMs = 2 * streamFps.coerceIn(1, 90) * 200
                 val startupTimeoutMs = STREAM_TIMEOUT_MS + if (mimeType == MIME_TYPE) idleIdrMs else 0
-                connection.receiveBufferSize = 128 * 1024
-                connection.connect(InetSocketAddress(HOST, PORT))
+                val connectedNanos = openedAhead ?: openVideoConnection(connection, token)
                 val inputStream = connection.getInputStream()
-                token?.let {
-                    connection.getOutputStream().apply {
-                        write(it.toByteArray(Charsets.US_ASCII))
-                        flush()
-                    }
-                }
-                val connectedNanos = System.nanoTime()
-                val startupDeadline = connectedNanos + startupTimeoutMs * 1_000_000L
-                Log.i(TAG, "Connected to video stream")
+                val startupDeadline = System.nanoTime() + startupTimeoutMs * 1_000_000L
 
                 val sizeHeader = ByteArray(4)
                 // Reused across frames to avoid 60 allocations/s of multi-MB arrays
@@ -649,6 +663,21 @@ class VideoReceiver {
                 if (!retryWithoutDelay) delay(RETRY_DELAY_MS)
             }
         }
+    }
+
+    private fun openVideoConnection(connection: Socket, credential: String?): Long {
+        connection.tcpNoDelay = true
+        connection.receiveBufferSize = 128 * 1024
+        connection.connect(InetSocketAddress(HOST, PORT))
+        credential?.let {
+            connection.getOutputStream().apply {
+                write(it.toByteArray(Charsets.US_ASCII))
+                flush()
+            }
+        }
+        val connectedNanos = System.nanoTime()
+        Log.i(TAG, "Connected to video stream")
+        return connectedNanos
     }
 
     @Synchronized
