@@ -1,6 +1,6 @@
 //! Use an existing Bluetooth PAN for Android's TCP debugging transport.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::process::Command;
@@ -110,18 +110,20 @@ pub async fn link_is_up(interface: &str) -> bool {
 pub async fn connect(endpoint: SocketAddr) -> Result<()> {
     let interface = pan_interface(endpoint).await?;
     let address = endpoint.to_string();
-    let status = command("adb", &["connect", &address]).await?;
-    let state = command("adb", &["-s", &address, "get-state"])
-        .await
-        .with_context(|| {
-            format!(
-                "ADB did not connect an authorized tablet at {address}: {}",
-                status.trim()
-            )
-        })?;
-    if state.trim() != "device" {
-        bail!("ADB did not authorize the tablet at {address}: {}", status.trim());
+    let mut status = command("adb", &["connect", &address]).await?;
+    let probe = ["-s", &address, "shell", "getprop", "ro.serialno"];
+    let mut reply = command("adb", &probe).await;
+    if reply.is_err() && status.trim_start().starts_with("already connected to ") {
+        // ADB may retain a dead socket after PAN disconnects. Refresh only
+        // this endpoint, and only if its route still uses Bluetooth.
+        ensure!(pan_interface(endpoint).await? == interface, "Bluetooth PAN route changed");
+        command("adb", &["disconnect", &address]).await?;
+        status = command("adb", &["connect", &address]).await?;
+        reply = command("adb", &probe).await;
     }
+    let serial = reply.with_context(|| format!("ADB tablet at {address} did not respond: {}", status.trim()))?;
+    ensure!(!serial.trim().is_empty(), "ADB did not return the hardware serial for {address}");
+    ensure!(pan_interface(endpoint).await? == interface, "Bluetooth PAN route changed");
     println!("ADB tablet {address} is connected over Bluetooth PAN ({interface}).");
     Ok(())
 }
