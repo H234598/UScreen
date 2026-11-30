@@ -593,12 +593,14 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let input_token = runtime::random_hex().context("create mirror input token")?;
             let (target, target_rx) = watch::channel(None);
             let selection = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let video_switch = Arc::new(input::MirrorVideoSwitch::default());
             mirror_controls.insert(hardware.clone(), MirrorControl {
                 port: listener.local_addr()?.port(),
                 speaker_token: speaker_token.clone(),
                 input_token: input_token.clone(),
                 selection: selection.clone(),
                 target,
+                video_switch: video_switch.clone(),
             });
             let codec = capture::Codec::from_encoder(&encoder).name().to_string();
             let shutdown = shutdown_tx.subscribe();
@@ -606,7 +608,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let wake = mirror_wake.clone();
             tokio::spawn(async move {
                 let config = input::MirrorInputConfig {
-                    token, input_token, codec, instance, speaker_token, target: target_rx, selection, wake,
+                    token, input_token, codec, instance, speaker_token, target: target_rx, selection, wake, video_switch,
                 };
                 if let Err(error) = input::serve_mirror(listener, config, shutdown).await {
                     error!("Mirror control server failed: {error:#}");
@@ -901,6 +903,7 @@ struct MirrorControl {
     input_token: String,
     selection: Arc<std::sync::atomic::AtomicBool>,
     target: watch::Sender<Option<u32>>,
+    video_switch: Arc<input::MirrorVideoSwitch>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2030,14 +2033,23 @@ async fn reconcile_mirror(
     }
     let Some(list) = adb_reverse_list(serial).await else { return previous };
     let repair = !reverse_present(&list, video_port, control_port);
+    let warm_switch = previous.is_some_and(|old| {
+        old.video_port != video_port && old.transport_id.is_some() && old.transport_id == transport_id
+            && reverse_present(&list, old.video_port, control_port)
+    }) && control.video_switch.available();
     if rebind || repair {
         // Android lists listeners from all transports using its own IDs.
         // Rebind on changes to the transport tracked by the host ADB server.
-        let existing = if rebind { "" } else { &list };
+        let existing = if rebind && !warm_switch { "" } else { &list };
         if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, existing).await {
             warn!(%serial, "Could not route tablet mirror: {error:#}");
             return previous;
         }
+    }
+    if warm_switch && control.video_switch.restart().await {
+        control.target.send_if_modified(|target| replace_if_different(target, card));
+        info!(%serial, %source, video_port, "Tablet mirror switched video source in place");
+        return Some(next);
     }
     let package = config.app_package.as_str();
     if rebind {

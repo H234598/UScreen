@@ -240,7 +240,13 @@ pub enum InputEvent {
     /// Must be the first message on the socket. Proves the client is the
     /// tablet this daemon launched, not some other process on the loopback.
     #[serde(rename = "auth")]
-    Auth { token: String },
+    Auth {
+        token: String,
+        #[serde(default)]
+        mirror_video_restart: bool,
+    },
+    #[serde(rename = "mirror_video_ready")]
+    MirrorVideoReady { request: u64, ready: bool },
     /// The tablet acknowledged the frame from its render callback. The host
     /// measures the round trip on one clock.
     #[serde(rename = "rendered")]
@@ -1642,6 +1648,50 @@ pub struct MirrorInputConfig {
     pub target: watch::Receiver<Option<u32>>,
     pub selection: Arc<std::sync::atomic::AtomicBool>,
     pub wake: Arc<tokio::sync::Notify>,
+    pub video_switch: Arc<MirrorVideoSwitch>,
+}
+
+struct MirrorVideoRequest {
+    id: u64,
+    reply: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// One restart request at a time for the latest authenticated connection.
+#[derive(Default)]
+pub struct MirrorVideoSwitch {
+    client: Mutex<Option<tokio::sync::mpsc::Sender<MirrorVideoRequest>>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl MirrorVideoSwitch {
+    fn attach(&self, supported: bool) -> Option<tokio::sync::mpsc::Receiver<MirrorVideoRequest>> {
+        let endpoints = supported.then(|| tokio::sync::mpsc::channel(1));
+        let mut client = self.client.lock().unwrap();
+        match endpoints {
+            Some((send, receive)) => {
+                *client = Some(send);
+                Some(receive)
+            }
+            None => {
+                *client = None;
+                None
+            }
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        self.client.lock().unwrap().as_ref().is_some_and(|client| !client.is_closed())
+    }
+
+    pub async fn restart(&self) -> bool {
+        let Some(client) = self.client.lock().unwrap().clone() else { return false };
+        let (reply, result) = tokio::sync::oneshot::channel();
+        let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+        if client.try_send(MirrorVideoRequest { id, reply }).is_err() {
+            return false;
+        }
+        matches!(tokio::time::timeout(std::time::Duration::from_secs(3), result).await, Ok(Ok(true)))
+    }
 }
 
 pub async fn serve_mirror(
@@ -1685,14 +1735,14 @@ pub async fn serve_mirror(
             if media.is_some() {
                 return Ok(());
             }
-            let Some(token) = receive_input_token(&mut ws).await else { return Ok(()) };
-            if crate::runtime::token_matches(&config.input_token, &token) {
+            let Some(auth) = receive_input_auth(&mut ws).await else { return Ok(()) };
+            if crate::runtime::token_matches(&config.input_token, &auth.token) {
                 ws.send(privileged_greeting).await?;
-                return handle_mirror_input(ws, config, devices).await;
+                return handle_mirror_input(ws, config, devices, auth.mirror_video_restart).await;
             }
             // An older Android client has the common video credential. It
             // can still start its decoder, with no access to mirror controls.
-            if crate::runtime::token_matches(&config.token, &token) {
+            if crate::runtime::token_matches(&config.token, &auth.token) {
                 ws.send(greeting).await?;
                 while let Some(message) = ws.next().await {
                     if message?.is_close() {
@@ -1709,8 +1759,11 @@ async fn handle_mirror_input(
     mut ws: WebSocketStream<tokio::net::TcpStream>,
     config: MirrorInputConfig,
     devices: Arc<Mutex<InjectDevices>>,
+    supports_video_restart: bool,
 ) -> Result<()> {
     let session = InputSession::claim(devices)?;
+    let mut restarts = config.video_switch.attach(supports_video_restart);
+    let mut pending_video: Option<MirrorVideoRequest> = None;
     let (mode, mode_rx) = watch::channel(false);
     let mut mapping = MappingUpdates { mode: mode_rx, card: config.target, require_all: true };
     let latency = crate::latency::LatencyTracker::new(config.instance);
@@ -1718,12 +1771,34 @@ async fn handle_mirror_input(
     ident.device_count = 2;
     let mut enabled = false;
     let mut mapped = false;
+    let mut external_request = None;
     loop {
         let message = tokio::select! {
             biased;
             result = mapping.card.changed() => {
                 result?;
                 mapped = configure_mirror_input(&session, &ident, &mut mapping, enabled).await?;
+                restore_mirror_external(&mut ws, &session, config.instance, external_request, mapped).await?;
+                continue;
+            }
+            request = async {
+                match restarts.as_mut() {
+                    Some(restarts) => restarts.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(request) = request else { return Ok(()) };
+                if request.reply.is_closed() {
+                    continue;
+                }
+                if session.lock_current().is_none() {
+                    return Ok(());
+                }
+                let message = Message::Text(serde_json::json!({
+                    "status": "mirror_video_restart", "request": request.id,
+                }).to_string());
+                tokio::time::timeout(std::time::Duration::from_secs(1), ws.send(message)).await??;
+                pending_video = Some(request);
                 continue;
             }
             message = ws.next() => message,
@@ -1746,17 +1821,20 @@ async fn handle_mirror_input(
             InputEvent::MirrorInput { enabled: next } => {
                 enabled = next;
                 mapped = configure_mirror_input(&session, &ident, &mut mapping, enabled).await?;
+                restore_mirror_external(&mut ws, &session, config.instance, external_request, mapped).await?;
             }
             InputEvent::ExternalControl { request, enabled: external_enabled } => {
-                if external_enabled && mapped {
-                    ensure_external_devices(session.devices.clone(), config.instance).await?;
-                }
-                let Some(ready) = session.lock_current().map(|mut state| {
+                external_request = external_enabled.then_some(request);
+                if external_enabled {
+                    restore_mirror_external(&mut ws, &session, config.instance, external_request, mapped).await?;
+                } else if let Some(mut state) = session.lock_current() {
                     state.external.disable();
-                    state.external.enabled = mapped && external_enabled && state.external.devices.is_some();
-                    state.external.enabled
-                }) else { return Ok(()) };
-                ws.send(external_status(request, ready)).await?;
+                }
+            }
+            InputEvent::MirrorVideoReady { request, ready } => {
+                if pending_video.as_ref().is_some_and(|pending| pending.id == request) {
+                    let _ = pending_video.take().unwrap().reply.send(ready);
+                }
             }
             InputEvent::TextInput { text } => {
                 let result = if mapped && !mapping.pending() {
@@ -1775,6 +1853,23 @@ async fn handle_mirror_input(
             _ => {}
         }
     }
+}
+
+async fn restore_mirror_external(
+    ws: &mut WebSocketStream<tokio::net::TcpStream>,
+    session: &InputSession,
+    instance: u32,
+    request: Option<i32>,
+    mapped: bool,
+) -> Result<()> {
+    let Some(request) = request.filter(|_| mapped) else { return Ok(()) };
+    ensure_external_devices(session.devices.clone(), instance).await?;
+    let Some(ready) = session.lock_current().map(|mut state| {
+        state.external.enabled = state.external.devices.is_some();
+        state.external.enabled
+    }) else { return Ok(()) };
+    tokio::time::timeout(std::time::Duration::from_secs(1), ws.send(external_status(request, ready))).await??;
+    Ok(())
 }
 
 async fn configure_mirror_input(
@@ -1806,17 +1901,22 @@ async fn authenticate_input(
     > + Unpin),
     expected: &str,
 ) -> bool {
-    receive_input_token(stream).await.is_some_and(|token| crate::runtime::token_matches(expected, &token))
+    receive_input_auth(stream).await.is_some_and(|auth| crate::runtime::token_matches(expected, &auth.token))
 }
 
-async fn receive_input_token(
+struct InputAuth {
+    token: String,
+    mirror_video_restart: bool,
+}
+
+async fn receive_input_auth(
     stream: &mut (impl futures_util::Stream<
         Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
     > + Unpin),
-) -> Option<String> {
+) -> Option<InputAuth> {
     match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str(&text).ok()? {
-            InputEvent::Auth { token } => Some(token),
+            InputEvent::Auth { token, mirror_video_restart } => Some(InputAuth { token, mirror_video_restart }),
             _ => None,
         },
         _ => None,
@@ -2384,7 +2484,8 @@ fn handle_event(
 
         // The connection handles authentication and asynchronous resolution reads.
         InputEvent::Auth { .. } | InputEvent::Resolution { .. } | InputEvent::ExternalControl { .. }
-        | InputEvent::MirrorInput { .. } | InputEvent::MirrorNext | InputEvent::TextInput { .. } => {}
+        | InputEvent::MirrorInput { .. } | InputEvent::MirrorNext | InputEvent::MirrorVideoReady { .. }
+        | InputEvent::TextInput { .. } => {}
 
         InputEvent::ExternalEvent { event } => {
             if let Err(error) = guard.external.handle(event) {
@@ -2463,6 +2564,7 @@ mod tests {
             target,
             selection: selection.clone(),
             wake: wake.clone(),
+            video_switch: Arc::default(),
         };
         let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
         for (token, privileged) in [(config.token.as_str(), false), (config.input_token.as_str(), true)] {
@@ -2483,6 +2585,63 @@ mod tests {
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified()).await.is_err());
                 assert!(!selection.load(std::sync::atomic::Ordering::Relaxed));
             }
+        }
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn warm_mirror_switch_requires_capability_and_a_matching_ready_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop, shutdown) = watch::channel(false);
+        let (_target_sender, target) = watch::channel(None);
+        let video_switch = Arc::new(MirrorVideoSwitch::default());
+        let config = MirrorInputConfig {
+            token: "a".repeat(64),
+            input_token: "b".repeat(64),
+            speaker_token: "c".repeat(64),
+            instance: 3,
+            codec: "h264".into(),
+            target,
+            selection: Arc::default(),
+            wake: Arc::default(),
+            video_switch: video_switch.clone(),
+        };
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
+        let (mut observer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        observer.send(Message::Text(serde_json::json!({
+            "type": "auth", "token": config.token, "mirror_video_restart": true,
+        }).to_string())).await.unwrap();
+        assert!(observer.next().await.unwrap().unwrap().is_text());
+        assert!(!video_switch.available());
+        drop(observer);
+        let (mut client, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        client.send(Message::Text(serde_json::json!({
+            "type": "auth", "token": config.input_token, "mirror_video_restart": true,
+        }).to_string())).await.unwrap();
+        assert!(client.next().await.unwrap().unwrap().is_text());
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !video_switch.available() {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+
+        for ready in [true, false] {
+            let switch = video_switch.clone();
+            let mut result = tokio::spawn(async move { switch.restart().await });
+            let message = client.next().await.unwrap().unwrap();
+            let request: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(request["status"], "mirror_video_restart");
+            let id = request["request"].as_u64().unwrap();
+            client.send(Message::Text(serde_json::json!({
+                "type": "mirror_video_ready", "request": id + 1, "ready": true,
+            }).to_string())).await.unwrap();
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), &mut result).await.is_err());
+            client.send(Message::Text(serde_json::json!({
+                "type": "mirror_video_ready", "request": id, "ready": ready,
+            }).to_string())).await.unwrap();
+            assert_eq!(result.await.unwrap(), ready);
         }
         stop.send(true).unwrap();
         server.await.unwrap().unwrap();
