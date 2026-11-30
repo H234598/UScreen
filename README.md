@@ -213,6 +213,18 @@ settings from the computer.
   over, remembers the address and reconnects to it by itself whenever the
   cable is out. `uscreen wifi --off` undoes it. The daemon prefers the cable
   when both are there, and the stutter is [quantified](docs/benchmarks.md).
+- **Bluetooth** — pair the tablet in Bluetooth settings and establish a
+  Bluetooth PAN using Android Bluetooth tethering and Linux network settings.
+  Use an Android tablet that makes its ADB wireless debugging service available
+  on the PAN. With the host already paired in Android's Wireless debugging
+  settings, run `uscreen bluetooth <tablet-PAN-IP>:<connection-port>`. Use the
+  connection port shown on the main Wireless debugging screen. UScreen checks
+  the route with `ip` and `ethtool`, then uses the existing ADB authorization.
+  Use the default `adb_transport = "auto"` for mixed connections. While the cable
+  is attached, UScreen prefers USB for the same tablet. Among network
+  connections for that tablet, it prefers a verified PAN connection.
+  If app autostart is disabled, reopen the app after switching between
+  two active transports so its sockets use the selected connection.
 - **Updates** — the app, the GUI and the tray tell you when a newer release
   exists; nothing installs itself. `check_updates = false` turns it off.
 

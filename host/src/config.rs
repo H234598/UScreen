@@ -165,10 +165,9 @@ pub struct FileConfig {
     /// reconnect to it by itself, so the tablet comes back as a screen
     /// without anyone typing an adb command. Empty disables that.
     pub wifi_address: String,
-    /// Which adb connection to drive a tablet over: `"auto"` (USB when the
-    /// cable is in, otherwise Wi-Fi), `"usb"` (never Wi-Fi) or `"wifi"`
-    /// (never USB). One tablet that is reachable both ways counts once
-    /// either way.
+    /// Which ADB connections to use: `"auto"` (prefer USB), `"usb"`
+    /// (USB only), or `"wifi"` (network ADB only, including Bluetooth PAN).
+    /// Each physical tablet counts once.
     pub adb_transport: String,
     /// The DRM render node VAAPI encodes on, e.g. `/dev/dri/renderD129`.
     /// Empty picks the first node that really encodes a frame: on a laptop

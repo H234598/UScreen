@@ -1,5 +1,6 @@
 #[cfg(not(feature = "inproc-encoder"))]
 mod avi;
+mod bluetooth;
 mod capture;
 mod config;
 #[path = "../../shared/config_store.rs"]
@@ -114,6 +115,11 @@ enum Commands {
         #[arg(long = "off")]
         off: bool,
     },
+    /// Connect an ADB tablet over an established Bluetooth PAN
+    Bluetooth {
+        /// The tablet's PAN address and current ADB connection port
+        endpoint: std::net::SocketAddr,
+    },
     /// Diagnose the whole setup and report what is wrong
     Doctor,
     /// Check that an encoder can encode a test frame, without starting the daemon
@@ -139,6 +145,7 @@ async fn main() -> Result<()> {
         Some(Commands::Status) => show_status().await?,
         Some(Commands::ListDisplays) => list_displays().await?,
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
+        Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,
         Some(Commands::Doctor) => doctor::run().await?,
         Some(Commands::CheckEncoder { encoder, vaapi_device }) => {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
@@ -1096,6 +1103,7 @@ async fn adb_monitor(
     let mut extras: std::collections::HashMap<String, ExtraSession> = std::collections::HashMap::new();
     let mut missing_since = std::collections::HashMap::new();
     let mut retry_forwarding = std::collections::HashSet::new();
+    let mut restart_after_pan_handoff = std::collections::HashSet::new();
     let mut mirror_routes = std::collections::HashMap::new();
     let mut display_slots: std::collections::HashMap<_, _> = config::FileConfig::load().tablets
         .into_iter().filter_map(|(serial, profile)| Some((serial, profile.display_slot?)))
@@ -1107,6 +1115,7 @@ async fn adb_monitor(
 
     // Hardware serial of each network device, asked once per address.
     let mut hardware_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut bluetooth_routes = std::collections::HashMap::new();
     let mut app_states = std::collections::HashMap::new();
     let mut last_app_scan = std::time::Instant::now();
     let app_package = extra.app_package.as_str();
@@ -1131,7 +1140,7 @@ async fn adb_monitor(
                 }
             }
         }
-        devices = select_devices(devices, &adb_transport, &mut hardware_ids, &extra.mirror_sources).await;
+        devices = select_devices(devices, &adb_transport, &mut hardware_ids, &mut bluetooth_routes, &extra.mirror_sources).await;
         app_states.retain(|serial, _| devices.contains(serial));
         let refresh = last_app_scan.elapsed() >= std::time::Duration::from_secs(10);
         if refresh {
@@ -1159,11 +1168,19 @@ async fn adb_monitor(
                 serial.as_str() != old && hardware_id(serial, &hardware_ids) == hardware
             }).cloned()
         };
+        let pan_handoff_with_live_source = |old: &str, new: &str| {
+            auto_launch && attached.iter().any(|serial| serial == old)
+                && (bluetooth_routes.get(old) == Some(&true)
+                    || bluetooth_routes.get(new) == Some(&true))
+        };
         let primary_hardware = serial_tx.borrow().clone();
         if let Some((old, hardware)) = current.as_ref().zip(primary_hardware.as_deref()) {
             if let Some(serial) = replacement(old, hardware) {
                 info!(%hardware, from = %old, to = %serial, "Changing ADB transport for tablet slot 1");
                 announce_transport(&serial);
+                if pan_handoff_with_live_source(old, &serial) {
+                    restart_after_pan_handoff.insert(serial.clone());
+                }
                 pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 current = Some(serial);
             }
@@ -1178,6 +1195,9 @@ async fn adb_monitor(
             let session = extras.remove(&old).expect("handoff owns an existing slot");
             info!(hardware = %session.hardware, from = %old, to = %serial,
                 "Changing ADB transport for tablet slot {}", session.instance + 1);
+            if pan_handoff_with_live_source(&old, &serial) {
+                restart_after_pan_handoff.insert(serial.clone());
+            }
             pending_attachments.push((
                 serial.clone(), session.video_port, session.input_port, session.tablet_tx.clone(),
             ));
@@ -1368,16 +1388,18 @@ async fn adb_monitor(
         let physical_attachments = pending_attachments.iter().filter(|(serial, ..)| !is_fake_serial(serial));
         let results = futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
             on_tablet_connected(serial, *video, *input, capture, auto_launch, token.as_deref(),
-                extra.media_token.as_deref(), app_package)
+                extra.media_token.as_deref(), app_package, restart_after_pan_handoff.contains(serial))
         })).await;
         for ((serial, ..), forwarded) in physical_attachments.clone().zip(results) {
             if forwarded {
                 retry_forwarding.remove(serial);
+                restart_after_pan_handoff.remove(serial);
             } else {
                 retry_forwarding.insert(serial.clone());
             }
         }
         retry_forwarding.retain(|serial| current.as_ref() == Some(serial) || extras.contains_key(serial));
+        restart_after_pan_handoff.retain(|serial| retry_forwarding.contains(serial));
 
         let mut learned_slots = Vec::new();
         for (serial, video, _, _) in physical_attachments {
@@ -1835,7 +1857,7 @@ async fn adb_shell_query(serial: &str, args: &[&str]) -> Option<(i32, String)> {
 /// "it works" and "it is pleasant to draw on" are not the same claim.
 fn announce_transport(serial: &str) {
     if transport_of(serial) == Transport::Network {
-        warn!("Running over Wi-Fi. Expect occasional stutter — the cable is much steadier.");
+        warn!("Running over network ADB. Wireless links can stutter under load.");
     }
 }
 
@@ -1892,6 +1914,7 @@ async fn reconcile_mirror(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn on_tablet_connected(
     serial: &str,
     video_port: u16,
@@ -1901,6 +1924,7 @@ async fn on_tablet_connected(
     token: Option<&str>,
     media_token: Option<&str>,
     app_package: &str,
+    restart_app: bool,
 ) -> bool {
     let forwarding = setup_adb_forwarding(serial, video_port, input_port, "").await;
     // The capture pipeline and Android's UI startup can now run together.
@@ -1912,6 +1936,16 @@ async fn on_tablet_connected(
     match forwarding {
         Ok(_) => {
             info!("ADB port forwarding set up ({}, {})", video_port, input_port);
+            // Rebinding ADB reverse changes future sockets only. When the
+            // old transport remains connected, restart this tablet's app
+            // so its existing video, input and media sockets use the new link.
+            if restart_app && !matches!(
+                adb_shell_query(serial, &["am", "force-stop", app_package]).await,
+                Some((0, _))
+            ) {
+                warn!(%serial, "Could not reopen tablet sessions after Bluetooth ADB handoff");
+                return false;
+            }
             deliver_app_session(serial, token, media_token, app_package, auto_launch).await;
             true
         }
@@ -1999,7 +2033,7 @@ impl Transport {
     fn label(self) -> &'static str {
         match self {
             Transport::Usb => "USB",
-            Transport::Network => "Wi-Fi",
+            Transport::Network => "Network",
         }
     }
 }
@@ -2092,6 +2126,7 @@ async fn select_devices(
     devices: Vec<String>,
     transport: &str,
     hardware_ids: &mut std::collections::HashMap<String, String>,
+    bluetooth_routes: &mut std::collections::HashMap<String, bool>,
     mirror_sources: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
     let mut devices = filter_by_transport(devices, transport);
@@ -2102,7 +2137,20 @@ async fn select_devices(
             let id = output.trim();
             (code == 0 && !id.is_empty()).then(|| (serial.clone(), id.to_owned()))
         });
-    let probed_ids = futures_util::future::join_all(probes).await;
+    // Check each numeric ADB endpoint once per connection, alongside the
+    // hardware ID probe. ADB may also auto-connect the same tablet over Wi-Fi.
+    bluetooth_routes.retain(|serial, _| devices.contains(serial));
+    let route_probes = devices.iter()
+        .filter(|serial| !bluetooth_routes.contains_key(*serial))
+        .filter_map(|serial| {
+            let endpoint = serial.parse::<std::net::SocketAddr>().ok()?;
+            Some(async move { (serial.clone(), bluetooth::is_pan(endpoint).await) })
+        });
+    let (probed_ids, routes) = tokio::join!(
+        futures_util::future::join_all(probes),
+        futures_util::future::join_all(route_probes),
+    );
+    bluetooth_routes.extend(routes);
     hardware_ids.extend(probed_ids.into_iter().flatten());
     hardware_ids.retain(|k, _| devices.contains(k));
     if !mirror_sources.is_empty() {
@@ -2112,7 +2160,7 @@ async fn select_devices(
         devices.sort_by_key(|serial| !hardware_ids.get(serial)
             .is_some_and(|id| mirror_sources.contains_key(id)));
     }
-    dedupe_by_hardware(devices, hardware_ids)
+    dedupe_by_hardware(devices, hardware_ids, bluetooth_routes)
 }
 
 fn filter_by_transport(devices: Vec<String>, transport: &str) -> Vec<String> {
@@ -2130,21 +2178,27 @@ fn hardware_id<'a>(serial: &'a str, ids: &'a std::collections::HashMap<String, S
     ids.get(serial).map_or(serial, String::as_str)
 }
 
-/// Keep the first entry of every physical tablet. A USB serial is its own
-/// hardware serial; a network entry is looked up in `hardware_ids` and, when
-/// the lookup has not worked, stays (better two entries than a lost tablet).
+/// Keep one entry per physical tablet. USB already comes first. A verified
+/// PAN endpoint can replace another network endpoint without changing the
+/// order of distinct tablets.
 fn dedupe_by_hardware(
     devices: Vec<String>,
     hardware_ids: &std::collections::HashMap<String, String>,
+    bluetooth_routes: &std::collections::HashMap<String, bool>,
 ) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    devices
-        .into_iter()
-        .filter(|d| {
-            let id = hardware_ids.get(d).cloned().unwrap_or_else(|| d.clone());
-            seen.insert(id)
-        })
-        .collect()
+    let is_pan = |serial: &str| bluetooth_routes.get(serial) == Some(&true);
+    let mut indices = std::collections::HashMap::new();
+    let mut selected: Vec<String> = Vec::new();
+    for serial in devices {
+        let id = hardware_id(&serial, hardware_ids).to_owned();
+        let index = *indices.entry(id).or_insert(selected.len());
+        if index == selected.len() {
+            selected.push(serial);
+        } else if is_pan(&serial) && is_network_serial(&selected[index]) && !is_pan(&selected[index]) {
+            selected[index] = serial;
+        }
+    }
+    selected
 }
 
 /// Every device in state "device", USB entries first.
@@ -2556,7 +2610,22 @@ mod tests {
             "192.168.1.20:5555".to_string(),
             "R52W10ABCDE".to_string(),
         )]);
-        assert_eq!(dedupe_by_hardware(devices, &ids), vec!["R52W10ABCDE".to_string()]);
+        assert_eq!(dedupe_by_hardware(devices, &ids, &Default::default()), vec!["R52W10ABCDE".to_string()]);
+    }
+
+    #[test]
+    fn pan_replaces_only_the_same_tablets_wifi_connection() {
+        let wifi = "adb-pad._adb-tls-connect._tcp";
+        let pan = "192.0.2.2:4242";
+        let ids = std::collections::HashMap::from([
+            (wifi.to_owned(), "pad".to_owned()),
+            (pan.to_owned(), "pad".to_owned()),
+        ]);
+        let routes = std::collections::HashMap::from([(pan.to_owned(), true)]);
+        let devices = [wifi, "other", pan].map(str::to_owned).into();
+        assert_eq!(dedupe_by_hardware(devices, &ids, &routes), [pan, "other"]);
+        let devices = ["pad", wifi, "other", pan].map(str::to_owned).into();
+        assert_eq!(dedupe_by_hardware(devices, &ids, &routes), ["pad", "other"]);
     }
 
     #[test]
@@ -2571,7 +2640,7 @@ mod tests {
             "192.168.1.20:5555".to_string(),
             "CCC".to_string(),
         )]);
-        assert_eq!(dedupe_by_hardware(devices.clone(), &ids), devices);
+        assert_eq!(dedupe_by_hardware(devices.clone(), &ids, &Default::default()), devices);
     }
 
     #[test]
