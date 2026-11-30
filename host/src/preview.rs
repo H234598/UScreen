@@ -235,7 +235,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, fifo_base: &std
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::io::ErrorKind;
     use tokio::io::AsyncWriteExt;
 
     #[test]
@@ -276,39 +276,48 @@ mod tests {
         let server_task = tokio::spawn(async move { serve(server, &base, &token, size_rx, stop_rx).await });
         client.write_all("a".repeat(64).as_bytes()).await.unwrap();
         let (release_writer, keep_fifo_open) = tokio::sync::oneshot::channel::<()>();
-        let writer = tokio::task::spawn_blocking(move || {
-            let until = std::time::Instant::now() + Duration::from_secs(5);
-            while !fifo.exists() && std::time::Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let mut raw = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
-            let frame = vec![0x80u8; 320 * 200 * 3 / 2];
-            raw.write_all(&frame).unwrap();
+        let writer = tokio::spawn(async move {
+            let raw = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut raw = loop {
+                    match tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo) {
+                        Ok(raw) => break raw,
+                        Err(err) if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENXIO) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                };
+                raw.write_all(&vec![0x80u8; 320 * 200 * 3 / 2]).await?;
+                Ok(raw)
+            }).await??;
             // The next raw frame may be delayed on a still desktop.
-            let _ = keep_fifo_open.blocking_recv();
+            let _ = keep_fifo_open.await;
+            drop(raw);
+            Ok::<_, anyhow::Error>(())
         });
         let got = tokio::time::timeout(Duration::from_secs(10), async {
             let mut saw_config = false;
             loop {
                 let mut size = [0u8; 4];
-                client.read_exact(&mut size).await.expect("preview closed before sending an IDR");
+                client.read_exact(&mut size).await?;
                 let size = u32::from_be_bytes(size) as usize;
-                assert!(size < 256 * 1024);
+                anyhow::ensure!((1..256 * 1024).contains(&size), "invalid frame size: {size}");
                 let mut packet = vec![0u8; size];
-                client.read_exact(&mut packet).await.unwrap();
+                client.read_exact(&mut packet).await?;
                 if packet[0] == 0 { saw_config = true; }
                 if packet[0] == 1 {
-                    assert!(saw_config);
-                    assert_eq!(&packet[1..5], &[0, 0, 0, 0]);
-                    break packet.len();
+                    anyhow::ensure!(saw_config, "preview frame is missing codec configuration");
+                    anyhow::ensure!(packet.get(1..5) == Some(&[0, 0, 0, 0]), "unexpected first preview sequence");
+                    break Ok::<_, anyhow::Error>(packet.len());
                 }
             }
         }).await;
         drop(release_writer);
-        writer.await.unwrap();
-        assert!(got.expect("preview must emit an IDR from the only raw frame") > 5);
         drop(client);
+        let writer_result = writer.await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap();
         assert!(!fifo_check.exists(), "preview FIFO must follow the reader lifetime");
+        writer_result.expect("write the first raw frame to the preview encoder");
+        assert!(got.expect("preview must emit an IDR from the only raw frame").expect("read the first preview IDR") > 5);
     }
 }
