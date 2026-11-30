@@ -1,7 +1,7 @@
 //! On-demand H.264 streams for EVDI previews and physical X11 outputs.
 //! An authenticated viewer owns its encoder child and any required FIFO.
 
-use crate::capture::{Codec, H264AnnexBPacketizer};
+use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
 use anyhow::{Context, Result};
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
@@ -10,11 +10,15 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::{watch, Semaphore};
-use tracing::{info, warn};
+use tokio::sync::{broadcast, watch, Semaphore};
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(8);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const PREVIEW_QUEUE: usize = 4;
+const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
 const PREVIEW_FPS: u32 = 8;
 // Offline 960x600/8 fps was 168.6 kbit/s with a 6,107-byte largest IDR.
 // Start with headroom for text changes but keep a short, closed 1-second GOP.
@@ -264,68 +268,101 @@ async fn serve_desktop<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, token: 
 
 type SizeWatch = (watch::Receiver<Option<(u32, u32)>>, (u32, u32));
 
-async fn stream_encoder<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, args: Vec<String>,
+async fn stream_encoder<S: AsyncRead + AsyncWrite + Unpin>(socket: S, args: Vec<String>,
     mut size_watch: Option<SizeWatch>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let mut child = Command::new("ffmpeg").args(args)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit())
         .kill_on_drop(true).spawn().context("start preview encoder")?;
-    let mut stdout = child.stdout.take().context("preview encoder stdout")?;
-    let result = async {
-        let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
-        let mut avi = crate::avi::AviDemuxer::default();
-        let mut buf = [0u8; 64 * 1024];
-        let mut peer_read = [0u8; 1];
-        let mut seq = 0u32;
-        let mut first = true;
-        let mut last_sent_config = None;
-        let startup = tokio::time::sleep(START_TIMEOUT);
-        tokio::pin!(startup);
-        let mut frame_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let read = tokio::select! {
-                _ = shutdown.wait_for(|stop| *stop) => break Ok(()),
-                source_changed = async {
-                    let Some((size_rx, raw_size)) = size_watch.as_mut() else { return std::future::pending().await };
-                    size_rx.changed().await.is_err() || *size_rx.borrow() != Some(*raw_size)
-                } => {
-                    if source_changed { break Ok(()); }
-                    continue;
-                }
-                _ = &mut startup, if first => break Err(anyhow::anyhow!("preview encoder produced no IDR")),
-                _ = tokio::time::sleep_until(frame_deadline), if !first => {
-                    break Err(anyhow::anyhow!("preview encoder stopped producing frames"));
-                }
-                peer = socket.read(&mut peer_read) => {
-                    peer?;
-                    break Ok(());
-                }
-                read = stdout.read(&mut buf) => read?,
-            };
-            if read == 0 { break Err(anyhow::anyhow!("preview encoder exited")); }
-            for frame in avi.push(&buf[..read])? {
-                for packet in packetizer.push_frame(&frame) {
-                    if first && (!packet.is_idr || packet.codec_config.is_none()) { continue; }
-                    first = false;
-                    // Every IDR already carries SPS/PPS. A separate copy is
-                    // only needed when initializing or changing the decoder.
-                    let config = packet.codec_config
-                        .filter(|config| last_sent_config.as_ref() != Some(config));
-                    tokio::time::timeout(Duration::from_secs(3),
-                        crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data,
-                            config.as_deref())).await
-                        .context("preview client held a frame for over 3 seconds")??;
-                    if config.is_some() {
-                        last_sent_config = config;
-                    }
-                    frame_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    seq = seq.wrapping_add(1);
-                }
-            }
-        }
-    }.await;
+    let stdout = child.stdout.take().context("preview encoder stdout")?;
+    let (mut read, write) = tokio::io::split(socket);
+    let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+    let mut peer_read = [0; 1];
+    let result = tokio::select! {
+        _ = shutdown.wait_for(|stop| *stop) => Ok(()),
+        _ = async {
+            let Some((size_rx, raw_size)) = size_watch.as_mut() else { return std::future::pending().await };
+            let _ = size_rx.wait_for(|size| *size != Some(*raw_size)).await;
+        } => Ok(()),
+        peer = read.read(&mut peer_read) => peer.map(|_| ()).map_err(Into::into),
+        result = async {
+            tokio::try_join!(read_encoded_frames(stdout, frames), send_preview_frames(write, pending))?;
+            Ok(())
+        } => result,
+    };
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
     result
+}
+
+#[derive(Clone)]
+struct EncodedFrame {
+    packet: VideoPacket,
+    encoded_at: Instant,
+}
+
+async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadcast::Sender<EncodedFrame>) -> Result<()> {
+    let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+    let mut avi = crate::avi::AviDemuxer::default();
+    let mut buf = [0; 64 * 1024];
+    let mut seq = 0u32;
+    loop {
+        let count = stdout.read(&mut buf).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        for frame in avi.push(&buf[..count])? {
+            for mut packet in packetizer.push_frame(&frame) {
+                packet.seq = seq;
+                seq = seq.wrapping_add(1);
+                if frames.send(EncodedFrame { packet, encoded_at: Instant::now() }).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<EncodedFrame>) -> Result<()> {
+    let mut need_idr = true;
+    let mut dropped = 0u64;
+    let mut last_sent_config = None;
+    let mut frame_deadline = Instant::now() + START_TIMEOUT;
+    loop {
+        let EncodedFrame { packet, encoded_at } = match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(broadcast::error::RecvError::Lagged(count))) => {
+                need_idr = true;
+                dropped += count;
+                continue;
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => anyhow::bail!("preview encoder exited"),
+            Err(_) if last_sent_config.is_none() => anyhow::bail!("preview encoder produced no IDR"),
+            Err(_) => anyhow::bail!("preview encoder produced no fresh decodable frame"),
+        };
+        // Once any packet is skipped, P-frames may refer to it. Do not send
+        // them until a fresh IDR supplies an independent reference picture.
+        let stale = encoded_at.elapsed() > MAX_PENDING_AGE;
+        if stale || (need_idr && (!packet.is_idr || packet.codec_config.is_none())) {
+            need_idr = true;
+            dropped += 1;
+            continue;
+        }
+        need_idr = false;
+        if dropped > 0 {
+            debug!(dropped, seq = packet.seq, "Resumed mirror at a fresh IDR");
+            dropped = 0;
+        }
+        // Every IDR already carries SPS/PPS. A separate copy is only needed
+        // when initializing or changing the decoder.
+        let config = packet.codec_config.filter(|config| last_sent_config.as_ref() != Some(config));
+        tokio::time::timeout(Duration::from_secs(3),
+            crate::stream::StreamServer::write_frame(&mut socket, packet.seq, &packet.data, config.as_deref())).await
+            .context("preview client held a frame for over 3 seconds")??;
+        if config.is_some() {
+            last_sent_config = config;
+        }
+        frame_deadline = Instant::now() + FRAME_TIMEOUT;
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +370,97 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
     use tokio::io::AsyncWriteExt;
+
+    async fn read_packet(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+        let size = reader.read_u32().await? as usize;
+        anyhow::ensure!((1..256 * 1024).contains(&size), "invalid frame size: {size}");
+        let mut packet = vec![0; size];
+        reader.read_exact(&mut packet).await?;
+        Ok(packet)
+    }
+
+    async fn open_preview_fifo(path: &std::path::Path) -> Result<tokio::net::unix::pipe::Sender> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match tokio::net::unix::pipe::OpenOptions::new().open_sender(path) {
+                    Ok(raw) => return Ok(raw),
+                    Err(err) if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENXIO) => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }).await?.map_err(Into::into)
+    }
+
+    #[tokio::test]
+    async fn stalled_mirror_finishes_its_packet_then_resumes_at_a_fresh_idr() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let (mut client, server) = tokio::io::duplex(16);
+            let writer = tokio::spawn(send_preview_frames(server, pending));
+            let publish = |seq, is_idr, encoded_at| {
+                let packet = VideoPacket {
+                    data: bytes::Bytes::from(vec![seq as u8; 128]),
+                    is_idr,
+                    generation: 0,
+                    codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                    seq,
+                };
+                assert!(frames.send(EncodedFrame { packet, encoded_at }).is_ok());
+            };
+
+            publish(0, true, Instant::now());
+            assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            // The first frame is larger than the socket buffer. Leave its
+            // payload unread while publishing more than one queue of frames.
+            assert_eq!(client.read_u32().await.unwrap(), 133);
+            for seq in 1..=8 {
+                publish(seq, seq == 4 || seq == 7, Instant::now());
+            }
+            let mut first = [0; 133];
+            client.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first[..5], b"\x01\0\0\0\0");
+            assert_eq!(first[5..], [0; 128]);
+            assert_eq!(&read_packet(&mut client).await.unwrap()[..5], b"\x01\0\0\0\x07");
+            assert_eq!(&read_packet(&mut client).await.unwrap()[..5], b"\x01\0\0\0\x08");
+
+            // An old packet can invalidate a reference chain even with room
+            // left in the queue. The next P-frame must then be suppressed.
+            publish(9, false, Instant::now() - MAX_PENDING_AGE - Duration::from_millis(1));
+            publish(10, false, Instant::now());
+            publish(11, true, Instant::now());
+            assert_eq!(&read_packet(&mut client).await.unwrap()[..5], b"\x01\0\0\0\x0b");
+            drop(frames);
+            assert!(writer.await.unwrap().is_err());
+        }).await.expect("the mirror writer must recover after the client resumes reading");
+    }
+
+    #[tokio::test]
+    async fn preview_size_change_cancels_a_blocked_writer_and_removes_the_fifo() {
+        if !std::process::Command::new("ffmpeg").arg("-version").output().is_ok() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("preview.fifo");
+        let fifo = sized_fifo(&base, (320, 200));
+        let (mut client, server) = tokio::io::duplex(16);
+        let (size_tx, size_rx) = watch::channel(Some((320, 200)));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let token = "b".repeat(64);
+        let presented = token.clone();
+        let task = tokio::spawn(async move { serve(server, &base, &token, size_rx, stop_rx).await });
+        client.write_all(presented.as_bytes()).await.unwrap();
+        let mut raw = open_preview_fifo(&fifo).await.unwrap();
+        raw.write_all(&vec![0x80; 320 * 200 * 3 / 2]).await.unwrap();
+        let size = tokio::time::timeout(START_TIMEOUT, client.read_u32()).await.unwrap().unwrap();
+        // The config payload alone exceeds the socket capacity. Keep the
+        // reader and raw producer open while changing the source size.
+        assert!(size > 16);
+        size_tx.send(Some((640, 400))).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+        assert!(!fifo.exists());
+    }
 
     #[test]
     fn desktop_profiles_crop_the_same_output_and_keep_pan_small() {
@@ -395,38 +523,25 @@ mod tests {
         let (_stop_tx, stop_rx) = watch::channel(false);
         let server_task = tokio::spawn(async move { serve(server, &base, &token, size_rx, stop_rx).await });
         client.write_all("a".repeat(64).as_bytes()).await.unwrap();
-        let (first_received, send_remaining) = tokio::sync::oneshot::channel::<()>();
+        let (frame_received, mut send_next) = tokio::sync::mpsc::channel::<()>(1);
         let writer = tokio::spawn(async move {
-            let mut raw = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    match tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo) {
-                        Ok(raw) => return Ok::<_, std::io::Error>(raw),
-                        Err(err) if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENXIO) => {
-                            tokio::time::sleep(Duration::from_millis(5)).await;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }).await??;
+            let mut raw = open_preview_fifo(&fifo).await?;
             let frame = vec![0x80u8; 320 * 200 * 3 / 2];
             raw.write_all(&frame).await?;
             // The next raw frame may be delayed on a still desktop.
-            if send_remaining.await.is_ok() {
-                for _ in 0..PREVIEW_FPS {
-                    raw.write_all(&frame).await?;
+            for _ in 0..PREVIEW_FPS {
+                if send_next.recv().await.is_none() {
+                    break;
                 }
+                raw.write_all(&frame).await?;
             }
             Ok::<_, anyhow::Error>(())
         });
         let got = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut first_received = Some(first_received);
             let mut config_count = 0;
             for seq in 0..=PREVIEW_FPS {
                 let frame = loop {
-                    let size = client.read_u32().await? as usize;
-                    anyhow::ensure!((1..256 * 1024).contains(&size), "invalid frame size: {size}");
-                    let mut packet = vec![0u8; size];
-                    client.read_exact(&mut packet).await?;
+                    let packet = read_packet(&mut client).await?;
                     if packet[0] == 0 {
                         config_count += 1;
                     } else {
@@ -442,12 +557,13 @@ mod tests {
                             "preview IDR {seq} is missing H.264 NAL type {nal}");
                     }
                 }
-                if let Some(ready) = first_received.take() {
-                    let _ = ready.send(());
+                if seq < PREVIEW_FPS {
+                    frame_received.send(()).await?;
                 }
             }
             Ok::<_, anyhow::Error>(())
         }).await;
+        drop(frame_received);
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap();
         let writer_result = writer.await.unwrap();
