@@ -66,6 +66,11 @@ impl MirrorViewers {
         self.0.is_empty()
     }
 
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&String, &MirrorViewer)> {
         self.0.iter()
     }

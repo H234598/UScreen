@@ -1571,7 +1571,6 @@ async fn adb_monitor(
             sources.extend(desktop_mirrors.active.iter().map(|(name, mirror)| (name.as_str(), mirror.number)));
             sources.sort_unstable_by_key(|&(_, number)| number);
             let available: Vec<_> = sources.iter().map(|&(_, number)| number).collect();
-            let mut preview_ports = std::collections::HashSet::new();
             let mut network_mirrors: Vec<_> = mirrors.iter().filter(|serial| is_network_serial(serial)).collect();
             network_mirrors.sort_unstable_by(|a, b| hardware_id(a, &hardware_ids).cmp(hardware_id(b, &hardware_ids)));
             for (hardware, control) in &extra.mirror_controls {
@@ -1608,10 +1607,7 @@ async fn adb_monitor(
                         extras.values().find(|session| session.video_port == full_port)
                             .map_or((None, None), |session| (session.preview_video_port, *session.card.borrow()))
                     };
-                    // The preview encoder currently owns one raw reader per
-                    // source. Additional mirrors keep the normal feed.
-                    let port = preview.filter(|port| on_pan && preview_ports.insert(*port))
-                        .unwrap_or(full_port);
+                    let port = preview.filter(|_| on_pan).unwrap_or(full_port);
                     (hardware, port, card.map(input::MirrorTarget::Card), port != full_port)
                 });
                 let reconcile = reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
