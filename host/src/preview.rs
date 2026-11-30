@@ -22,9 +22,9 @@ const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const PREVIEW_QUEUE: usize = 4;
 const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
 const PREVIEW_FPS: u32 = 8;
-// Offline 960x600/8 fps was 168.6 kbit/s with a 6,107-byte largest IDR.
-// Start with headroom for text changes but keep a short, closed 1-second GOP.
-const PREVIEW_RATE_K: u32 = 250;
+// Leave bandwidth for ADB control traffic without shrinking the buffer that
+// preserves small text in keyframes. Keep a closed GOP for quick recovery.
+const PREVIEW_RATE_K: u32 = 220;
 const PREVIEW_BUFFER_K: u32 = 64;
 
 pub async fn x264_available() -> bool {
@@ -479,7 +479,7 @@ mod tests {
     fn desktop_profiles_crop_the_same_output_and_keep_pan_small() {
         let region = crate::x11::DesktopRegion { x: 1079, y: 1200, width: 1920, height: 1080 };
         for (preview, fps, scale, rate, preset) in [
-            (true, "8", "960:540", "250k", "veryfast"),
+            (true, "8", "960:540", "220k", "veryfast"),
             (false, "30", "1920:1080", "8000k", "superfast"),
         ] {
             let args = desktop_encoder_args(region, preview, ":0");
@@ -515,9 +515,9 @@ mod tests {
     fn preview_encoder_starts_with_short_closed_gop_and_bounded_rate() {
         let args = encoder_args((960, 600), std::path::Path::new("/tmp/preview.fifo"));
         assert!(args.windows(2).any(|pair| pair == ["-g", "8"]));
-        assert!(args.windows(2).any(|pair| pair == ["-maxrate", "250k"]));
+        assert!(args.windows(2).any(|pair| pair == ["-maxrate", "220k"]));
         assert_eq!(PREVIEW_FPS, 8);
-        assert_eq!(PREVIEW_RATE_K, 250);
+        assert_eq!(PREVIEW_RATE_K, 220);
         assert_eq!(PREVIEW_BUFFER_K, 64);
     }
 
