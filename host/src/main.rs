@@ -1,5 +1,6 @@
 #[cfg(not(feature = "inproc-encoder"))]
 mod avi;
+mod adb_mdns;
 mod bluetooth;
 mod capture;
 mod config;
@@ -1187,6 +1188,7 @@ async fn adb_monitor(
 
     // Hardware serial of each network device, asked once per address.
     let mut hardware_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut mirror_reconnect = MirrorReconnect::default();
     let mut bluetooth_routes = std::collections::HashMap::new();
     let mut app_states = std::collections::HashMap::new();
     let mut last_app_scan = std::time::Instant::now();
@@ -1198,7 +1200,10 @@ async fn adb_monitor(
             Some(devices) => devices,
             None if fake_tablets.is_some() => Vec::new(),
             None => {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::select! {
+                    _ = mirror_reconnect.wait_for_job() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                }
                 continue;
             }
         };
@@ -1216,7 +1221,12 @@ async fn adb_monitor(
                 }
             }
         }
+        // An automatically opened but unconfirmed connection must never enter
+        // normal device selection, even when its identity names another profile.
+        mirror_reconnect.filter_attached(&mut devices, &attached);
         devices = select_devices(devices, &adb_transport, &mut hardware_ids, &mut bluetooth_routes, &extra.mirror_sources).await;
+        mirror_reconnect.observe_selected(&devices, &hardware_ids);
+        mirror_reconnect.start(&adb_transport, &extra.mirror_sources);
         app_states.retain(|serial, _| devices.contains(serial));
         let refresh = last_app_scan.elapsed() >= std::time::Duration::from_secs(10);
         if refresh {
@@ -1589,6 +1599,7 @@ async fn adb_monitor(
             futures_util::future::select_all(requests).await.0
         };
         tokio::select! {
+            _ = mirror_reconnect.wait_for_job() => {},
             _ = extra.mirror_wake.notified() => {},
             _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
                 polls_since_check += 1;
@@ -2291,6 +2302,175 @@ fn eligible_tablets(
         .collect()
 }
 
+#[derive(Default)]
+struct MirrorReconnect {
+    last_scan: Option<Instant>,
+    shared: Arc<std::sync::Mutex<MirrorReconnectState>>,
+    job: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct MirrorReconnectState {
+    last_offer: Option<adb_mdns::Offer>,
+    unconfirmed: std::collections::VecDeque<UnconfirmedMirror>,
+    attached: Vec<String>,
+    live: std::collections::HashSet<String>,
+}
+
+#[derive(Clone)]
+struct UnconfirmedMirror {
+    offer: adb_mdns::Offer,
+    // An explicit "already connected" reply means another owner may have
+    // opened it between enumeration and connect. Quarantine, but do not close it.
+    disconnect: bool,
+}
+
+impl MirrorReconnect {
+    #[cfg(test)]
+    fn quarantines(&self, serial: &str) -> bool {
+        self.shared.lock().unwrap().unconfirmed.iter()
+            .any(|pending| pending.offer.matches_serial(serial))
+    }
+
+    fn filter_attached(&self, devices: &mut Vec<String>, attached: &[String]) {
+        let mut shared = self.shared.lock().unwrap();
+        // Publish enumeration and apply quarantine under the same short lock.
+        // Either the worker sees this endpoint already attached, or selection
+        // sees the reservation made before connect. Neither can miss the other.
+        shared.attached = attached.to_vec();
+        devices.retain(|serial| !shared.unconfirmed.iter()
+            .any(|pending| pending.offer.matches_serial(serial)));
+    }
+
+    fn observe_selected(&self, selected: &[String], hardware_ids: &std::collections::HashMap<String, String>) {
+        let live = selected.iter().filter(|serial| is_network_serial(serial))
+            .filter_map(|serial| hardware_ids.get(serial).cloned()).collect();
+        self.shared.lock().unwrap().live = live;
+    }
+
+    fn scan_due(&mut self, transport: &str, has_mirrors: bool, now: Instant) -> bool {
+        if self.job.is_some() || transport == "usb" || !has_mirrors
+            || self.last_scan.is_some_and(|last| now.duration_since(last) < Duration::from_secs(10))
+        {
+            return false;
+        }
+        self.last_scan = Some(now);
+        true
+    }
+
+    fn start(&mut self, transport: &str, mirrors: &std::collections::HashMap<String, String>) {
+        if !self.scan_due(transport, !mirrors.is_empty(), Instant::now()) {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let mirrors = mirrors.clone();
+        self.job = Some(tokio::spawn(async move {
+            // Per-command ADB timeouts still apply. Cancellation leaves every
+            // outstanding reservation in shared quarantine for the next job.
+            if tokio::time::timeout(Duration::from_secs(15), reconnect_mirrors(shared, mirrors)).await.is_err() {
+                warn!("Mirror reconnect job timed out; unconfirmed connections remain quarantined");
+            }
+        }));
+    }
+
+    async fn wait_for_job(&mut self) {
+        let Some(job) = self.job.as_mut() else { return std::future::pending().await };
+        if let Err(error) = job.await {
+            warn!(%error, "Mirror reconnect job failed; unconfirmed connections remain quarantined");
+        }
+        self.job = None;
+    }
+}
+
+impl Drop for MirrorReconnect {
+    fn drop(&mut self) {
+        if let Some(job) = &self.job {
+            job.abort();
+        }
+    }
+}
+
+async fn adb_hardware_id(serial: &str) -> Option<String> {
+    let (code, output) = adb_shell_query(serial, &["getprop", "ro.serialno"]).await?;
+    let id = output.trim();
+    (code == 0 && !id.is_empty()).then(|| id.to_owned())
+}
+
+async fn disconnect_unconfirmed_mirror(offer: &adb_mdns::Offer) -> bool {
+    let endpoint = offer.endpoint.to_string();
+    adb_output(tokio::process::Command::new("adb").args(["disconnect", &endpoint]))
+        .await.is_ok_and(|out| out.status.success())
+}
+
+/// Recover missing mirrors inside the existing monitor. No pairing, no subnet
+/// scan, no persistent endpoint list, and no changes to a verified live route.
+async fn reconnect_mirrors(
+    state: Arc<std::sync::Mutex<MirrorReconnectState>>,
+    mirrors: std::collections::HashMap<String, String>,
+) {
+    // Retry one outstanding verification/cleanup per scan. Keep failed cleanup
+    // quarantined even while awaiting ADB. Never pop it before those awaits.
+    let pending = { state.lock().unwrap().unconfirmed.front().cloned() };
+    if let Some(pending) = pending {
+        let endpoint = pending.offer.endpoint.to_string();
+        let confirmed = adb_hardware_id(&endpoint).await.as_deref() == Some(pending.offer.hardware.as_str());
+        let keep_quarantined = if confirmed {
+            false
+        } else if pending.disconnect {
+            !disconnect_unconfirmed_mirror(&pending.offer).await
+        } else {
+            state.lock().unwrap().attached.iter().any(|serial| pending.offer.matches_serial(serial))
+        };
+        let mut shared = state.lock().unwrap();
+        if keep_quarantined {
+            shared.unconfirmed.rotate_left(1);
+        } else {
+            shared.unconfirmed.pop_front();
+        }
+    }
+    if mirrors.keys().all(|hardware| state.lock().unwrap().live.contains(hardware)) {
+        return;
+    }
+    let Ok(out) = adb_output(tokio::process::Command::new("adb").args(["mdns", "services"])).await else { return };
+    if !out.status.success() {
+        return;
+    }
+    let offers = adb_mdns::offers(&String::from_utf8_lossy(&out.stdout), &mirrors);
+    let offer = {
+        let mut shared = state.lock().unwrap();
+        let quarantined: Vec<_> = shared.unconfirmed.iter().map(|pending| pending.offer.clone()).collect();
+        let Some(offer) = adb_mdns::next_offer(&offers, &shared.attached, &shared.live, &quarantined,
+            shared.last_offer.as_ref()).cloned() else { return };
+        shared.last_offer = Some(offer.clone());
+        // Publish before the first connect await, not after a failed probe.
+        shared.unconfirmed.push_back(UnconfirmedMirror { offer: offer.clone(), disconnect: true });
+        offer
+    };
+    let endpoint = offer.endpoint.to_string();
+    let connected = adb_output(tokio::process::Command::new("adb").args(["connect", &endpoint])).await;
+    let disconnect = !connected.as_ref().is_ok_and(|out| out.status.success()
+        && String::from_utf8_lossy(&out.stdout).trim() == format!("already connected to {endpoint}"));
+    {
+        let mut shared = state.lock().unwrap();
+        let pending = shared.unconfirmed.iter_mut().find(|pending| pending.offer == offer)
+            .expect("automatic connection remains quarantined");
+        pending.disconnect = disconnect;
+    }
+    // Probe even after a timeout: adb may have opened the transport before its
+    // client stopped. Never infer hardware identity from connect's exit status.
+    if adb_hardware_id(&endpoint).await.as_deref() == Some(offer.hardware.as_str()) {
+        state.lock().unwrap().unconfirmed.retain(|pending| pending.offer != offer);
+        info!(hardware = %offer.hardware, %endpoint, "Reconnected configured tablet mirror");
+        // The next ordinary poll rechecks identity, transport and app state,
+        // then uses the existing mirror forwarding and token-delivery path.
+    } else {
+        warn!(hardware = %offer.hardware, %endpoint, "Mirror identity not confirmed; excluding automatic connection");
+        if disconnect && disconnect_unconfirmed_mirror(&offer).await {
+            state.lock().unwrap().unconfirmed.retain(|pending| pending.offer != offer);
+        }
+    }
+}
+
 /// Narrow adb's list to the devices to drive: honour `adb_transport`, then
 /// keep one entry per physical tablet.
 ///
@@ -2311,9 +2491,7 @@ async fn select_devices(
     let probes = devices.iter()
         .filter(|d| is_network_serial(d) && !is_fake_serial(d) && !hardware_ids.contains_key(*d))
         .map(|serial| async move {
-            let (code, output) = adb_shell_query(serial, &["getprop", "ro.serialno"]).await?;
-            let id = output.trim();
-            (code == 0 && !id.is_empty()).then(|| (serial.clone(), id.to_owned()))
+            Some((serial.clone(), adb_hardware_id(serial).await?))
         });
     // Check each numeric ADB endpoint once per connection, alongside the
     // hardware ID probe. ADB may also auto-connect the same tablet over Wi-Fi.
@@ -2341,13 +2519,21 @@ async fn select_devices(
         }
     }
     if !mirror_sources.is_empty() {
-        // A configured mirror stays a mirror if its USB cable is also present.
-        // Wait for network identities to resolve before assigning display slots.
-        devices.retain(|serial| !is_network_serial(serial) || is_fake_serial(serial) || hardware_ids.contains_key(serial));
-        devices.sort_by_key(|serial| !hardware_ids.get(serial)
-            .is_some_and(|id| mirror_sources.contains_key(id)));
+        prefer_configured_mirrors(&mut devices, hardware_ids, mirror_sources);
     }
     dedupe_by_hardware(devices, hardware_ids, bluetooth_routes)
+}
+
+fn prefer_configured_mirrors(
+    devices: &mut Vec<String>,
+    hardware_ids: &std::collections::HashMap<String, String>,
+    mirror_sources: &std::collections::HashMap<String, String>,
+) {
+    // A configured mirror stays a mirror if its USB cable is also present.
+    // Wait for network identities to resolve before assigning display slots.
+    devices.retain(|serial| !is_network_serial(serial) || is_fake_serial(serial) || hardware_ids.contains_key(serial));
+    devices.sort_by_key(|serial| !hardware_ids.get(serial)
+        .is_some_and(|id| mirror_sources.contains_key(id)));
 }
 
 fn filter_by_transport(devices: Vec<String>, transport: &str) -> Vec<String> {
@@ -2633,6 +2819,54 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_reconnect_is_disabled_for_usb_and_throttled_from_the_first_scan() {
+        let mut state = MirrorReconnect::default();
+        let now = Instant::now();
+        assert!(!state.scan_due("usb", true, now));
+        assert!(!state.scan_due("auto", false, now));
+        assert!(state.last_scan.is_none());
+        assert!(state.scan_due("auto", true, now));
+        assert!(!state.scan_due("wifi", true, now + Duration::from_secs(9)));
+        assert!(state.scan_due("wifi", true, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn unconfirmed_mirrors_are_quarantined_by_numeric_target_and_service_alias() {
+        let state = MirrorReconnect::default();
+        state.shared.lock().unwrap().unconfirmed.push_back(UnconfirmedMirror {
+            offer: adb_mdns::Offer {
+                hardware: "PAD".into(), service: "adb-PAD-token".into(),
+                endpoint: "192.0.2.1:1234".parse().unwrap(),
+            },
+            disconnect: true,
+        });
+        assert!(state.quarantines("192.0.2.1:1234"));
+        assert!(state.quarantines("adb-PAD-token._adb-tls-connect._tcp"));
+        assert!(!state.quarantines("192.0.2.2:1234"));
+        assert!(!state.quarantines("PAD"));
+    }
+
+    #[test]
+    fn configured_mirrors_keep_network_role_with_usb_present_and_pan_preferred() {
+        let wifi = "adb-PAD-token._adb-tls-connect._tcp";
+        let pan = "192.0.2.1:1234";
+        let mut devices = ["PAD", "source", wifi, pan].map(str::to_owned).to_vec();
+        let ids = [(wifi.to_owned(), "PAD".into()), (pan.to_owned(), "PAD".into())].into();
+        let mirrors = [("PAD".into(), "source".into())].into();
+        let routes = [(pan.to_owned(), Some("bnep0".into()))].into();
+        prefer_configured_mirrors(&mut devices, &ids, &mirrors);
+        assert_eq!(dedupe_by_hardware(devices, &ids, &routes), [pan, "source"]);
+    }
+
+    #[test]
+    fn unresolved_network_mirrors_cannot_take_a_display_slot() {
+        let mut devices = ["source", "192.0.2.1:1234"].map(str::to_owned).to_vec();
+        let mirrors = [("PAD".into(), "source".into())].into();
+        prefer_configured_mirrors(&mut devices, &Default::default(), &mirrors);
+        assert_eq!(devices, ["source"]);
+    }
 
     #[test]
     fn mirror_selection_cycles_and_falls_back_without_changing_the_configured_default() {
