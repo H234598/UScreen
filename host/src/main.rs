@@ -2710,6 +2710,19 @@ impl MirrorReconnectState {
         Some(pending.clone())
     }
 
+    fn begin_pending_pan_retry(&mut self, route: &MirrorReconnectTarget, now: Instant) -> bool {
+        if self.attached.iter().any(|serial| route.matches_serial(serial)) {
+            return false;
+        }
+        let Some(pan) = self.remembered_pan.get_mut(route.hardware())
+            .filter(|pan| pan.endpoint == route.endpoint()) else { return false };
+        let Some(pending) = self.unconfirmed.iter_mut().find(|pending| pending.route == *route) else { return false };
+        let retry_after = now + MIRROR_SCAN_INTERVAL;
+        pan.retry_after = Some(retry_after);
+        pending.check_after = Some(retry_after);
+        true
+    }
+
     fn reserve(&mut self, route: &MirrorReconnectTarget, check_after: Option<Instant>) -> bool {
         if self.attached.iter().any(|serial| route.matches_serial(serial))
             || self.unconfirmed.iter().any(|pending| pending.route.endpoint() == route.endpoint())
@@ -2889,13 +2902,10 @@ async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectStat
         return true;
     }
     if retry_pan && pending.route.pan_is_still_active().await {
-        if let Some(pan) = state.lock().unwrap().remembered_pan.get_mut(pending.route.hardware())
-            .filter(|pan| pan.endpoint == pending.route.endpoint())
-        {
-            pan.retry_after = Some(Instant::now() + MIRROR_SCAN_INTERVAL);
+        let retry_ready = state.lock().unwrap().begin_pending_pan_retry(&pending.route, Instant::now());
+        if retry_ready {
+            connect_reserved_mirror(state, pending.route, true).await;
         }
-        connect_reserved_mirror(state, pending.route, true).await;
-        return true;
     }
     false
 }
@@ -3468,8 +3478,13 @@ mod tests {
         let mut state = reconnect.shared.lock().unwrap();
         assert!(state.begin_pending_check(MirrorReconnectJob::Pan, now).is_none());
         assert!(state.begin_pending_check(MirrorReconnectJob::Discovery, retry_after).is_none());
-        assert!(state.begin_pending_check(MirrorReconnectJob::Pan, retry_after).is_some());
+        let pending = state.begin_pending_check(MirrorReconnectJob::Pan, retry_after).unwrap();
         assert!(state.begin_pending_check(MirrorReconnectJob::Pan, retry_after).is_none());
+        let retry_start = retry_after + Duration::from_secs(1);
+        assert!(state.begin_pending_pan_retry(&pending.route, retry_start));
+        assert!(state.ready_pending(MirrorReconnectJob::Pan, retry_after + MIRROR_SCAN_INTERVAL).is_none());
+        let retry_after = retry_start + MIRROR_SCAN_INTERVAL;
+        assert!(state.ready_pending(MirrorReconnectJob::Pan, retry_after).is_some());
         state.unconfirmed.pop_front();
         assert_eq!(state.next_pan(retry_after).unwrap().1, endpoint);
         drop(state);
