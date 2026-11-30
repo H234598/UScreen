@@ -46,7 +46,8 @@ pub fn list() -> Result<Vec<String>> {
 
 fn property(conn: &impl Connection, window: Window, atom: Atom, kind: AtomEnum) -> Option<Vec<u32>> {
     let reply = conn.get_property(false, window, atom, kind, 0, 4096).ok()?.reply().ok()?;
-    Some(reply.value32()?.collect())
+    let values = reply.value32()?;
+    Some(values.collect())
 }
 
 pub fn focus(monitor_name: &str) -> Result<Window> {
