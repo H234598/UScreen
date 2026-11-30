@@ -1254,7 +1254,8 @@ async fn adb_monitor(
         (available, desktop_mirror::DesktopMirrors::new(first_desktop, on_x11, deduplicate))
     };
 
-    if adb_output(adb_server::command().arg("version")).await.is_err() {
+    let managed_adb = adb_server::managed_default();
+    if !managed_adb && adb_output(adb_server::command().arg("version")).await.is_err() {
         warn!("Could not query the adb version. Check that adb is installed and responding.");
     }
 
@@ -1267,7 +1268,7 @@ async fn adb_monitor(
     let mut last_app_scan = std::time::Instant::now();
     let app_package = extra.app_package.as_str();
     let mut adb_unavailable = false;
-    let managed_adb = adb_server::managed_default();
+    let mut adb_server = adb_server::ServerGuard::default();
     let mut adb_events = adb_server::DeviceEvents::start();
     const DEVICE_POLL: Duration = Duration::from_secs(2);
     let mut device_poll = tokio::time::interval_at(tokio::time::Instant::now() + DEVICE_POLL, DEVICE_POLL);
@@ -1275,7 +1276,7 @@ async fn adb_monitor(
 
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
-        let devices = match adb_server::ensure().await {
+        let devices = match adb_server.ensure().await {
             Ok(()) => {
                 adb_unavailable = false;
                 adb_devices(managed_adb.then_some(&mut adb_events)).await

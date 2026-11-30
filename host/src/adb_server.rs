@@ -1,7 +1,12 @@
 use crate::adb_endpoint::{explicitly_configured, DEFAULT_ADDRESS};
 use anyhow::{Context, Result};
-use std::io::ErrorKind;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, Metadata};
+use std::io::{ErrorKind, Read};
 use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -12,6 +17,7 @@ use tokio::task::JoinHandle;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const TRACK_RETRY: Duration = Duration::from_secs(5);
+static MANAGED_EXECUTABLE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 pub fn managed_default() -> bool {
     std::env::var_os("USCREEN_MANAGE_ADB").as_deref() == Some("1".as_ref())
@@ -19,8 +25,10 @@ pub fn managed_default() -> bool {
 }
 
 pub fn command() -> Command {
-    let mut command = Command::new("adb");
-    if managed_default() {
+    let managed = managed_default();
+    let executable = managed.then(|| MANAGED_EXECUTABLE.lock().unwrap().clone()).flatten();
+    let mut command = Command::new(executable.as_deref().unwrap_or_else(|| Path::new("adb")));
+    if managed {
         // ADB treats numeric -H hosts as client-only endpoints. Even if the
         // server exits between the probe and this invocation, don't let this
         // client fork a replacement inside uscreen.service.
@@ -29,32 +37,164 @@ pub fn command() -> Command {
     command
 }
 
-pub async fn ensure() -> Result<()> {
-    if !managed_default() {
-        return Ok(());
-    }
-    let expected = client_protocol().await?;
-    if let Some(actual) = probe(DEFAULT_ADDRESS).await? {
-        return check_protocol(expected, actual);
+#[derive(Default)]
+pub struct ServerGuard {
+    client: Option<VerifiedClient>,
+}
+
+struct VerifiedClient {
+    candidate: ClientBinary,
+    executable: PathBuf,
+    protocol: u32,
+}
+
+impl ServerGuard {
+    pub async fn ensure(&mut self) -> Result<()> {
+        if !managed_default() {
+            return Ok(());
+        }
+        let expected = self.client_protocol().await?;
+        if let Some(actual) = probe(DEFAULT_ADDRESS).await? {
+            check_protocol(expected, actual)?;
+            self.use_verified_executable();
+            return Ok(());
+        }
+
+        // A fresh exec check is cheap on this path and catches a missing
+        // interpreter or library before opening a new server scope.
+        self.client = None;
+        let expected = self.client_protocol().await?;
+        let executable = self.client.as_ref().map(|client| client.executable.as_os_str())
+            .unwrap_or_else(|| OsStr::new("adb"));
+        // Start the listener itself, so an external server winning the bind
+        // race is left intact. The scope inherits ADB's environment and survives
+        // the launcher and the UScreen service's control-group shutdown.
+        tokio::time::timeout(START_TIMEOUT, async {
+            let output = Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet", "--", "sh", "-c",
+                       "\"$1\" server nodaemon </dev/null >/dev/null 2>&1 &", "uscreen-adb"])
+                .arg(executable)
+                .kill_on_drop(true).output().await?;
+            anyhow::ensure!(output.status.success(), "could not start ADB in a separate user scope: {}",
+                           String::from_utf8_lossy(&output.stderr).trim());
+            loop {
+                if let Some(actual) = probe(DEFAULT_ADDRESS).await? {
+                    return check_protocol(expected, actual);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.context("starting ADB in a separate user scope timed out")??;
+        self.use_verified_executable();
+        Ok(())
     }
 
-    // Start the listener itself, so an external server winning the bind
-    // race is left intact. The scope inherits ADB's environment and survives
-    // the launcher and the UScreen service's control-group shutdown.
-    tokio::time::timeout(START_TIMEOUT, async {
-        let output = Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "--", "sh", "-c",
-                   "adb server nodaemon </dev/null >/dev/null 2>&1 &"])
-            .kill_on_drop(true).output().await?;
-        anyhow::ensure!(output.status.success(), "could not start ADB in a separate user scope: {}",
-                       String::from_utf8_lossy(&output.stderr).trim());
-        loop {
-            if let Some(actual) = probe(DEFAULT_ADDRESS).await? {
-                return check_protocol(expected, actual);
+    fn use_verified_executable(&self) {
+        // Do not let a later exec failure silently fall through to a
+        // different ADB somewhere else in PATH.
+        *MANAGED_EXECUTABLE.lock().unwrap() = self.client.as_ref().map(|client| client.executable.clone());
+    }
+
+    async fn client_protocol(&mut self) -> Result<u32> {
+        let executable = self.client.as_ref().map(|client| client.executable.clone());
+        let (before, executable_identity) = tokio::task::spawn_blocking(move || {
+            (client_binary(), executable.as_deref().and_then(file_identity))
+        }).await?;
+        if let Some(client) = &self.client {
+            if before.as_ref() == Some(&client.candidate)
+                && executable_identity.as_ref() == Some(&client.candidate.identity)
+            {
+                return Ok(client.protocol);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    }).await.context("starting ADB in a separate user scope timed out")?
+        self.client = None;
+        let (version, installed) = query_client_version().await?;
+        self.client = tokio::task::spawn_blocking(move || {
+            let after = client_binary();
+            anyhow::ensure!(before == after, "the ADB client changed while querying its version");
+            Ok::<_, anyhow::Error>(after.zip(installed).and_then(|(candidate, executable)| {
+                candidate.is_reported_executable(&executable)
+                    .then_some(VerifiedClient { candidate, executable, protocol: version })
+            }))
+        }).await??;
+        Ok(version)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ClientBinary {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    mode: u32,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<&Metadata> for FileIdentity {
+    fn from(metadata: &Metadata) -> Self {
+        Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            mode: metadata.mode(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+impl ClientBinary {
+    fn is_reported_executable(&self, installed: &Path) -> bool {
+        if !installed.is_absolute()
+            || file_identity(installed).as_ref() != Some(&self.identity)
+        {
+            return false;
+        }
+        // Inspect the inode before opening it for reading, even if a PATH
+        // entry was replaced with a FIFO or a device in the meantime.
+        let Ok(handle) = File::options().read(true).custom_flags(libc::O_PATH).open(&self.path)
+            else { return false };
+        if !handle.metadata().is_ok_and(|metadata| self.identity == FileIdentity::from(&metadata)) {
+            return false;
+        }
+        let Ok(mut file) = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd())) else { return false };
+        let mut magic = [0; 4];
+        file.read_exact(&mut magic).is_ok() && &magic == b"\x7fELF"
+    }
+}
+
+fn file_identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = fs::metadata(path).ok()?;
+    metadata.is_file().then(|| FileIdentity::from(&metadata))
+}
+
+fn client_binary() -> Option<ClientBinary> {
+    path_candidate(&std::env::var_os("PATH")?)
+}
+
+fn path_candidate(path: &OsStr) -> Option<ClientBinary> {
+    for directory in std::env::split_paths(path) {
+        let path = directory.join("adb");
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            // Leave ambiguous PATH entries to the usual command lookup.
+            _ => return None,
+        };
+        let name = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // The C string is valid for the duration of the read-only access check.
+        if unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) } != 0 {
+            return None;
+        }
+        return Some(ClientBinary { path, identity: FileIdentity::from(&metadata) });
+    }
+    None
 }
 
 fn check_protocol(expected: u32, actual: u32) -> Result<()> {
@@ -63,13 +203,15 @@ fn check_protocol(expected: u32, actual: u32) -> Result<()> {
     Ok(())
 }
 
-async fn client_protocol() -> Result<u32> {
+async fn query_client_version() -> Result<(u32, Option<PathBuf>)> {
     let output = tokio::time::timeout(Duration::from_secs(2), Command::new("adb").arg("version")
         .kill_on_drop(true).output()).await.context("querying the ADB client version timed out")??;
     anyhow::ensure!(output.status.success(), "could not query the ADB client version");
     let text = std::str::from_utf8(&output.stdout)?;
-    text.lines().find_map(|line| line.strip_prefix("Android Debug Bridge version 1.0.")?.trim().parse().ok())
-        .context("could not read the protocol version from adb version")
+    let version = text.lines().find_map(|line| line.strip_prefix("Android Debug Bridge version 1.0.")?.trim().parse().ok())
+        .context("could not read the protocol version from adb version")?;
+    let installed = text.lines().find_map(|line| line.strip_prefix("Installed as ").map(PathBuf::from));
+    Ok((version, installed))
 }
 
 pub async fn device_listing() -> Result<Vec<u8>> {
@@ -199,8 +341,43 @@ async fn read_frame(socket: &mut TcpStream) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn client_identity_follows_sdk_symlinks_and_changes_at_path_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let sdk = dir.path().join("sdk");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&sdk).unwrap();
+        let write_executable = |path: &Path, contents: &[u8]| {
+            fs::write(path, contents).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let original = dir.path().join("platform-tools-a");
+        let updated = dir.path().join("platform-tools-b");
+        write_executable(&original, b"\x7fELF41");
+        write_executable(&updated, b"\x7fELF42");
+        let command = sdk.join("adb");
+        symlink(&original, &command).unwrap();
+        let search = std::env::join_paths([&first, &sdk]).unwrap();
+        let before = path_candidate(&search).unwrap();
+        assert!(before.is_reported_executable(&original));
+        assert!(!before.is_reported_executable(&updated));
+
+        let replacement = sdk.join("adb.new");
+        symlink(&updated, &replacement).unwrap();
+        fs::rename(&replacement, &command).unwrap();
+        let after = path_candidate(&search).unwrap();
+        assert!(before != after);
+        assert!(after.is_reported_executable(&updated));
+        write_executable(&first.join("adb"), b"#!/bin/sh\n");
+        let shadowed = path_candidate(&search).unwrap();
+        assert!(after != shadowed);
+        assert!(!shadowed.is_reported_executable(&first.join("adb")));
+    }
 
     #[tokio::test]
     async fn tracker_does_not_wake_for_the_already_read_listing() {
