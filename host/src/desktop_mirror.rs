@@ -15,11 +15,12 @@ pub struct DesktopMirror {
 }
 
 impl DesktopMirror {
-    fn start(number: u16, region: DesktopRegion, mirrors: &MirrorViewers, viewers: usize) -> Result<Self> {
+    fn start(number: u16, region: DesktopRegion, deduplicate: watch::Receiver<bool>, mirrors: &MirrorViewers,
+        viewers: usize) -> Result<Self> {
         let (lifetime, shutdown) = watch::channel(false);
         let (full, _) =
-            PreviewServer::start_desktop(region, false, mirrors, viewers, shutdown.clone())?;
-        let (preview, _) = PreviewServer::start_desktop(region, true, mirrors, viewers, shutdown)?;
+            PreviewServer::start_desktop(region, false, deduplicate.clone(), mirrors, viewers, shutdown.clone())?;
+        let (preview, _) = PreviewServer::start_desktop(region, true, deduplicate, mirrors, viewers, shutdown)?;
         Ok(Self {
             number,
             region,
@@ -43,16 +44,18 @@ pub struct DesktopMirrors {
     numbers: HashMap<String, u16>,
     next_number: Option<u16>,
     changes: Option<watch::Receiver<()>>,
+    deduplicate: watch::Receiver<bool>,
     dirty: bool,
 }
 
 impl DesktopMirrors {
-    pub fn new(first_number: Option<u16>, enabled: bool) -> Self {
+    pub fn new(first_number: Option<u16>, enabled: bool, deduplicate: watch::Receiver<bool>) -> Self {
         Self {
             active: HashMap::new(),
             numbers: HashMap::new(),
             next_number: first_number,
             changes: enabled.then(crate::x11::output_changes).flatten(),
+            deduplicate,
             dirty: true,
         }
     }
@@ -95,7 +98,7 @@ impl DesktopMirrors {
                     number
                 }
             };
-            match DesktopMirror::start(number, region, mirrors, viewers) {
+            match DesktopMirror::start(number, region, self.deduplicate.clone(), mirrors, viewers) {
                 Ok(mirror) => {
                     tracing::info!(
                         monitor = %name,

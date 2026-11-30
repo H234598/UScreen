@@ -1185,19 +1185,28 @@ async fn adb_monitor(
         .into_iter().filter_map(|(serial, profile)| Some((serial, profile.display_slot?)))
         .collect();
     #[cfg(not(feature = "inproc-encoder"))]
-    let (preview_available, mut desktop_mirrors) = {
+    let (mut preview_available, mut desktop_mirrors) = {
         let (result, available) = watch::channel((false, false));
+        let (dedup_result, deduplicate) = watch::channel(false);
         let on_x11 = !extra.mirrors.is_empty() && x11::active();
         if !extra.mirrors.is_empty() && extra.codec == capture::Codec::H264.name() {
             tokio::spawn(async move {
-                let (x264, x11grab) = tokio::join!(preview::x264_available(), async {
-                    on_x11 && preview::x11grab_available().await
-                });
+                let (x264, x11grab) = tokio::join!(
+                    preview::x264_available(),
+                    async { on_x11 && preview::x11grab_available().await }
+                );
                 let _ = result.send((x264, x264 && x11grab));
             });
+            if on_x11 {
+                // The optional optimisation must not block a PAN route or
+                // replace an already running desktop encoder.
+                tokio::spawn(async move {
+                    let _ = dedup_result.send(preview::desktop_deduplication_available().await);
+                });
+            }
         }
         let first_desktop = u16::try_from(extra.slot_count.max(1)).ok().and_then(|number| number.checked_add(1));
-        (available, desktop_mirror::DesktopMirrors::new(first_desktop, on_x11))
+        (available, desktop_mirror::DesktopMirrors::new(first_desktop, on_x11, deduplicate))
     };
 
     if adb_output(adb_server::command().arg("version")).await.is_err() {
@@ -1555,11 +1564,10 @@ async fn adb_monitor(
         if !extra.mirror_controls.is_empty() {
             mirror_routes.retain(|serial, _| mirrors.contains(serial));
             #[cfg(not(feature = "inproc-encoder"))]
-            {
-                let can_capture_desktop = preview_available.borrow().1;
-                if can_capture_desktop {
-                    desktop_mirrors.refresh(&extra.mirrors, extra.mirror_controls.len(), refresh).await;
-                }
+            let (can_preview, can_capture_desktop) = *preview_available.borrow_and_update();
+            #[cfg(not(feature = "inproc-encoder"))]
+            if can_capture_desktop {
+                desktop_mirrors.refresh(&extra.mirrors, extra.mirror_controls.len(), refresh).await;
             }
             let display_mode = !*extra.mode_tx.borrow();
             let primary_hardware = serial_tx.borrow().clone();
@@ -1591,7 +1599,7 @@ async fn adb_monitor(
                     }).flatten();
                 let monitor = source.map(|(_, number)| number);
                 #[cfg(not(feature = "inproc-encoder"))]
-                let on_pan = preview_available.borrow().0
+                let on_pan = can_preview
                     && bluetooth_routes.get(serial).is_some_and(Option::is_some);
                 #[cfg(feature = "inproc-encoder")]
                 let on_pan = false;
@@ -1660,7 +1668,17 @@ async fn adb_monitor(
             futures_util::future::select_all(requests).await.0
         };
         #[cfg(not(feature = "inproc-encoder"))]
-        let desktop_changed = desktop_mirrors.wait_for_change();
+        let desktop_changed = async {
+            let encoder_probe_completed = async {
+                if preview_available.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = desktop_mirrors.wait_for_change() => {},
+                _ = encoder_probe_completed => {},
+            }
+        };
         #[cfg(feature = "inproc-encoder")]
         let desktop_changed = std::future::pending::<()>();
         tokio::select! {

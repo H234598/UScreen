@@ -29,6 +29,11 @@ const PREVIEW_FPS: u32 = 8;
 // preserves small text in keyframes. Keep a closed GOP for quick recovery.
 const PREVIEW_RATE_K: u32 = 220;
 const PREVIEW_BUFFER_K: u32 = 64;
+const DESKTOP_FPS: u32 = 30;
+// mpdecimate scans overlapping 8x8 blocks and skips edge pixels. Put every
+// visible RGB pixel inside an inspected block, then remove the temporary pad.
+const DESKTOP_DEDUP_FILTER: &str =
+    "format=gbrp,pad=iw+32:ih+32:16:16,mpdecimate=hi=0:lo=0:frac=0:max=4,crop=iw-32:ih-32:16:16";
 
 // A listener forced to stop can still be dropping its lease when a replacement
 // listener opens the same slot. Serialize pathname changes between both tasks.
@@ -58,6 +63,19 @@ pub async fn x11grab_available() -> bool {
                 .any(|line| line.split_whitespace().nth(1) == Some("x11grab")))
 }
 
+pub async fn desktop_deduplication_available() -> bool {
+    // Exercise the full filter graph and output options, which older or
+    // differently configured FFmpeg builds may only partially support.
+    let probe = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+               "color=s=16x16:r=30,format=bgr0", "-t", "1.2"])
+        .args(desktop_output_args((16, 16), false, true))
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(tokio::time::timeout(Duration::from_secs(3), probe).await, Ok(Ok(status)) if status.success())
+}
+
 enum Source {
     Evdi {
         size: watch::Receiver<Option<(u32, u32)>>,
@@ -66,6 +84,7 @@ enum Source {
     Desktop {
         region: crate::x11::DesktopRegion,
         preview: bool,
+        deduplicate: watch::Receiver<bool>,
     },
 }
 
@@ -181,9 +200,10 @@ impl PreviewServer {
         Some((port, handle))
     }
 
-    pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, mirrors: &MirrorViewers, readers: usize,
+    pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, deduplicate: watch::Receiver<bool>,
+        mirrors: &MirrorViewers, readers: usize,
         shutdown: watch::Receiver<bool>) -> Result<(u16, tokio::task::JoinHandle<()>)> {
-        Self::spawn(Source::Desktop { region, preview }, mirrors, readers, shutdown)
+        Self::spawn(Source::Desktop { region, preview, deduplicate }, mirrors, readers, shutdown)
     }
 
     fn spawn(source: Source, mirrors: &MirrorViewers, readers: usize, shutdown: watch::Receiver<bool>)
@@ -315,33 +335,59 @@ async fn authenticate(socket: &mut (impl AsyncRead + Unpin), mirrors: &MirrorVie
     Ok(viewer.latency.begin_mirror_video())
 }
 
-fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, display: &str) -> Vec<String> {
+fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, deduplicate: bool,
+    display: &str) -> Vec<String> {
+    let fps = if preview { PREVIEW_FPS } else { DESKTOP_FPS };
+    let geometry = format!("{}x{}", region.width, region.height);
+    let mut args: Vec<_> = [
+        "-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer", "-nofind_stream_info",
+        "-f", "x11grab", "-video_size", &geometry, "-framerate", &fps.to_string(),
+        "-grab_x", &region.x.to_string(), "-grab_y", &region.y.to_string(), "-i", display,
+    ].into_iter().map(str::to_owned).collect();
+    args.extend(desktop_output_args((region.width, region.height), preview, deduplicate));
+    args
+}
+
+fn desktop_output_args(region: (u32, u32), preview: bool, deduplicate: bool) -> Vec<String> {
+    let deduplicate = deduplicate && !preview;
     let (fps, rate, buffer, crf, limit, preset) = if preview {
         (PREVIEW_FPS, PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30, (960, 600), "veryfast")
     } else {
-        (30, 8000, 1000, 23, (1920, 1200), "superfast")
+        (DESKTOP_FPS, 8000, 1000, 23, (1920, 1200), "superfast")
     };
-    let size = fit_dimensions((region.width, region.height), limit);
-    let geometry = format!("{}x{}", region.width, region.height);
+    let size = fit_dimensions(region, limit);
     let fps = fps.to_string();
     // x11grab timestamps start at the wall clock. Base the AVI timestamps on
     // the first captured frame so the muxer does not see billions of gaps.
-    let filter = format!(
+    let mut filter = format!(
         "scale={}:{}:flags=fast_bilinear:out_color_matrix=bt709,setpts=PTS-STARTPTS",
         size.0, size.1,
     );
-    vec![
-        "-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer", "-nofind_stream_info",
-        "-f", "x11grab", "-video_size", &geometry, "-framerate", &fps,
-        "-grab_x", &region.x.to_string(), "-grab_y", &region.y.to_string(), "-i", display,
-        // Set the encoder rate explicitly. The X11 clock's microsecond time
-        // base otherwise produces an out-of-spec H.264 macroblock rate.
-        "-an", "-vf", &filter, "-r", &fps, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv",
+    if deduplicate {
+        filter = format!("{DESKTOP_DEDUP_FILTER},{filter}");
+    }
+    let mut args: Vec<_> = ["-an", "-vf", &filter].into_iter().map(str::to_owned).collect();
+    // A codec clock in 30 Hz ticks avoids x11grab's microsecond macroblock
+    // rate. VFR also stops FFmpeg from reinserting the duplicates we removed.
+    let encoder_clock = format!("1:{fps}");
+    if deduplicate {
+        args.extend(["-fps_mode", "vfr", "-enc_time_base", &encoder_clock,
+                      "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+1))"]
+            .into_iter().map(str::to_owned));
+    } else {
+        args.extend(["-r", &fps].into_iter().map(str::to_owned));
+    }
+    // A frame-count GOP can stretch on static content. The VFR path above
+    // also requests an IDR every second of media time for joining viewers.
+    let min_gop = if deduplicate { "1" } else { &fps };
+    args.extend([
+        "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv",
         "-c:v", "libx264", "-threads", "2", "-preset", preset, "-tune", "zerolatency",
         "-crf", &crf.to_string(), "-maxrate", &format!("{rate}k"), "-bufsize", &format!("{buffer}k"),
-        "-bf", "0", "-g", &fps, "-keyint_min", &fps,
+        "-bf", "0", "-g", &fps, "-keyint_min", min_gop,
         "-x264-params", "scenecut=0:repeat-headers=1", "-flush_packets", "1", "-f", "avi", "pipe:1",
-    ].into_iter().map(str::to_owned).collect()
+    ].into_iter().map(str::to_owned));
+    args
 }
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
@@ -390,9 +436,12 @@ async fn encode(source: &Source, frames: broadcast::Sender<EncodedFrame>, mut id
             let _fifo_lease = FifoLease::create(fifo)?;
             run_encoder(args, Some((size, raw_size)), idle, frames, ready).await
         }
-        Source::Desktop { region, preview } => {
+        Source::Desktop { region, preview, deduplicate } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
-            run_encoder(desktop_encoder_args(*region, *preview, &display), None, idle, frames, ready).await
+            let deduplicate = !preview && *deduplicate.borrow();
+            debug!(deduplicate, preview, "Starting physical mirror encoder");
+            let args = desktop_encoder_args(*region, *preview, deduplicate, &display);
+            run_encoder(args, None, idle, frames, ready).await
         }
     }
 }
@@ -614,7 +663,7 @@ mod tests {
             (true, "8", "960:540", "220k", "veryfast"),
             (false, "30", "1920:1080", "8000k", "superfast"),
         ] {
-            let args = desktop_encoder_args(region, preview, ":0");
+            let args = desktop_encoder_args(region, preview, false, ":0");
             let value = |key| args.windows(2).find(|pair| pair[0] == key).unwrap()[1].as_str();
             assert_eq!(value("-grab_x"), "1079");
             assert_eq!(value("-grab_y"), "1200");
@@ -629,6 +678,38 @@ mod tests {
             assert!(value("-vf").starts_with(&format!("scale={scale}:")));
             assert!(value("-vf").ends_with(",setpts=PTS-STARTPTS"));
         }
+    }
+
+    #[tokio::test]
+    async fn desktop_duplicates_are_removed_without_delaying_periodic_idrs() {
+        if !desktop_deduplication_available().await {
+            return;
+        }
+        let size = (64, 64);
+        let mut encoder = Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo", "-pixel_format", "bgr0",
+                   "-video_size", "64x64", "-framerate", "30", "-i", "pipe:0"])
+            .args(desktop_output_args(size, false, true))
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        let mut stdin = encoder.stdin.take().unwrap();
+        let raw = vec![32; size.0 as usize * size.1 as usize * 4];
+        let input = tokio::spawn(async move {
+            for _ in 0..(DESKTOP_FPS * 2 + 5) {
+                stdin.write_all(&raw).await.unwrap();
+            }
+        });
+        let output = tokio::time::timeout(START_TIMEOUT, encoder.wait_with_output()).await.unwrap().unwrap();
+        input.await.unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut demuxer = crate::avi::AviDemuxer::default();
+        let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+        let packets: Vec<_> = demuxer.push(&output.stdout).unwrap().into_iter()
+            .flat_map(|frame| packetizer.push_frame(&frame)).collect();
+        assert_eq!(packets.len(), 13, "one encoded frame per five identical input frames");
+        let keyframes: Vec<_> = packets.iter().enumerate().filter(|(_, frame)| frame.is_idr)
+            .map(|(index, frame)| (index, frame.codec_config.is_some())).collect();
+        assert_eq!(keyframes, [(0, true), (6, true), (12, true)]);
     }
 
     #[test]
