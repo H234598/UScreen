@@ -2981,8 +2981,15 @@ impl MirrorReconnect {
         tokio::spawn(async move {
             // Per-command ADB timeouts still apply. Cancellation leaves every
             // outstanding reservation in shared quarantine for the next job.
-            let reconnect = reconnect_mirrors(shared, mirrors, job);
+            let reconnect = reconnect_mirrors(Arc::clone(&shared), mirrors, job);
             if tokio::time::timeout(Duration::from_secs(15), reconnect).await.is_err() {
+                if job == MirrorReconnectJob::Pan {
+                    for pan in shared.lock().unwrap().remembered_pan.values() {
+                        if matches!(*pan.verification.borrow(), PanVerification::InProgress(_)) {
+                            pan.verification.send_replace(PanVerification::Idle);
+                        }
+                    }
+                }
                 warn!(?job, "Mirror reconnect job timed out; unconfirmed connections remain quarantined");
             }
         })
@@ -3062,9 +3069,9 @@ async fn preferred_pan_ready(
     let Some(mut updates) = verification else { return false };
     let current = *updates.borrow_and_update();
     let confirmed = |verification| matches!(verification, PanVerification::Confirmed(at) if at >= listing_started);
-    if wait && matches!(current, PanVerification::InProgress(at) if at >= listing_started) {
-        // Only a PAN connection already checking its identity gets a short
-        // grace period. A missing link must not hold up the WLAN fallback.
+    if wait && matches!(current, PanVerification::InProgress(at) if at.elapsed() <= PAN_VERIFICATION_GRACE) {
+        // A live PAN can already be opening its ADB transport when this
+        // listing starts. Give it a short chance to confirm its identity.
         return matches!(tokio::time::timeout(PAN_VERIFICATION_GRACE, updates.wait_for(|verification| {
             !matches!(verification, PanVerification::InProgress(_))
         })).await, Ok(Ok(result)) if confirmed(*result));
@@ -3198,6 +3205,10 @@ async fn connect_reserved_mirror(
     retry_uncertain_pan: bool,
 ) {
     let endpoint = route.endpoint().to_string();
+    if route.is_pan() {
+        // Both PAN callers checked the route and carrier before reserving it.
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(Instant::now()));
+    }
     let connected = adb_output(adb_server::command().args(["connect", &endpoint])).await;
     let disconnect = connected.as_ref().is_ok_and(|out| out.status.success()
         && out.stderr.is_empty()
@@ -3208,9 +3219,8 @@ async fn connect_reserved_mirror(
             .expect("automatic connection remains quarantined");
         pending.disconnect = disconnect;
         pending.uncertain_pan &= !disconnect && (retry_uncertain_pan || connected.is_err());
-        if disconnect {
-            shared.update_pan_verification(&route, PanVerification::InProgress(Instant::now()));
-        }
+        let verification = if disconnect { PanVerification::InProgress(Instant::now()) } else { PanVerification::Idle };
+        shared.update_pan_verification(&route, verification);
     }
     // Probe even after a timeout: adb may have opened the transport before its
     // client stopped. Never infer hardware identity from connect's exit status.
@@ -4096,7 +4106,9 @@ esac
     }
 
     #[tokio::test]
-    async fn wlan_waits_briefly_for_a_pan_identity_check_from_its_own_listing() {
+    async fn wlan_waits_briefly_for_a_recent_pan_connection_attempt() {
+        use futures_util::FutureExt;
+
         let route = MirrorReconnectTarget::Pan {
             hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(),
         };
@@ -4105,19 +4117,33 @@ esac
         state.lock().unwrap().remembered_pan.insert("PAD".into(), RememberedPan::new(route.endpoint()));
         let listing = Instant::now();
         assert!(!preferred_pan_ready(&state, "PAD", wlan, listing, true).await);
-        state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(listing));
+        let stale = listing - PAN_VERIFICATION_GRACE - Duration::from_millis(1);
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(stale));
+        assert_eq!(preferred_pan_ready(&state, "PAD", wlan, listing, true).now_or_never(), Some(false));
+
+        let reconnecting = listing - Duration::from_millis(1);
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(reconnecting));
         assert!(!preferred_pan_ready(&state, "PAD", wlan, listing, false).await);
         assert!(!preferred_pan_ready(&state, "PAD", wlan, listing, true).await);
 
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(Instant::now()));
+        let failed_connect = preferred_pan_ready(&state, "PAD", wlan, listing, true);
+        tokio::pin!(failed_connect);
+        assert!(futures_util::poll!(&mut failed_connect).is_pending());
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::Idle);
+        assert_eq!(failed_connect.now_or_never(), Some(false));
+
+        let fresh_listing = Instant::now();
+        state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(fresh_listing - Duration::from_millis(1)));
         let publish = async {
             tokio::task::yield_now().await;
-            state.lock().unwrap().update_pan_verification(&route, PanVerification::Confirmed(listing));
+            state.lock().unwrap().update_pan_verification(&route, PanVerification::Confirmed(fresh_listing));
         };
-        let (ready, ()) = tokio::join!(preferred_pan_ready(&state, "PAD", wlan, listing, true), publish);
+        let (ready, ()) = tokio::join!(preferred_pan_ready(&state, "PAD", wlan, fresh_listing, true), publish);
         assert!(ready);
         assert!(!preferred_pan_ready(&state, "OTHER", wlan, listing, true).await);
         assert!(!preferred_pan_ready(&state, "PAD", "192.0.2.1:1234", listing, true).await);
-        assert!(!preferred_pan_ready(&state, "PAD", wlan, listing + Duration::from_millis(1), true).await);
+        assert!(!preferred_pan_ready(&state, "PAD", wlan, fresh_listing + Duration::from_millis(1), true).await);
     }
 
     #[tokio::test]
