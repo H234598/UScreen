@@ -1186,8 +1186,9 @@ async fn adb_monitor(
         warn!("Could not query the adb version. Check that adb is installed and responding.");
     }
 
-    // Hardware serial of each network device, asked once per address.
+    // Cache network identity for the lifetime of its ADB transport.
     let mut hardware_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut network_transports = std::collections::HashMap::new();
     let mut mirror_reconnect = MirrorReconnect::default();
     let mut bluetooth_routes = std::collections::HashMap::new();
     let mut app_states = std::collections::HashMap::new();
@@ -1224,6 +1225,16 @@ async fn adb_monitor(
         // An automatically opened but unconfirmed connection must never enter
         // normal device selection, even when its identity names another profile.
         mirror_reconnect.filter_attached(&mut devices, &attached);
+        network_transports.retain(|serial, _| devices.contains(serial));
+        for serial in devices.iter().filter(|serial| is_network_serial(serial)) {
+            if let Some(&id) = transport_ids.get(serial.as_str()) {
+                if network_transports.insert(serial.clone(), id).is_some_and(|old| old != id) {
+                    hardware_ids.remove(serial);
+                    bluetooth_routes.remove(serial);
+                    app_states.remove(serial);
+                }
+            }
+        }
         devices = select_devices(devices, &adb_transport, &mut hardware_ids, &mut bluetooth_routes, &extra.mirror_sources).await;
         mirror_reconnect.observe_selected(&devices, &hardware_ids);
         mirror_reconnect.start(&adb_transport, &extra.mirror_sources);
@@ -2359,7 +2370,13 @@ impl MirrorReconnect {
     }
 
     fn start(&mut self, transport: &str, mirrors: &std::collections::HashMap<String, String>) {
-        if !self.scan_due(transport, !mirrors.is_empty(), Instant::now()) {
+        // Skip even the background job when all configured mirrors are live.
+        // Its completion would otherwise trigger another full ADB enumeration.
+        let needs_reconnect = {
+            let shared = self.shared.lock().unwrap();
+            !shared.unconfirmed.is_empty() || mirrors.keys().any(|id| !shared.live.contains(id))
+        };
+        if !self.scan_due(transport, needs_reconnect, Instant::now()) {
             return;
         }
         let shared = Arc::clone(&self.shared);
@@ -2399,7 +2416,7 @@ async fn adb_hardware_id(serial: &str) -> Option<String> {
 async fn disconnect_unconfirmed_mirror(offer: &adb_mdns::Offer) -> bool {
     let endpoint = offer.endpoint.to_string();
     adb_output(tokio::process::Command::new("adb").args(["disconnect", &endpoint]))
-        .await.is_ok_and(|out| out.status.success())
+        .await.is_ok_and(|out| out.status.success() && out.stderr.is_empty())
 }
 
 /// Recover missing mirrors inside the existing monitor. No pairing, no subnet
@@ -2830,6 +2847,18 @@ mod tests {
         assert!(state.scan_due("auto", true, now));
         assert!(!state.scan_due("wifi", true, now + Duration::from_secs(9)));
         assert!(state.scan_due("wifi", true, now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn live_mirrors_do_not_start_a_reconnect_job() {
+        let serial = "192.0.2.1:1234".to_owned();
+        let identity = "PAD".to_owned();
+        let mut state = MirrorReconnect::default();
+        let hardware_ids = [(serial.clone(), identity.clone())].into();
+        state.observe_selected(&[serial], &hardware_ids);
+        state.start("auto", &[(identity, "source".into())].into());
+        assert!(state.job.is_none());
+        assert!(state.last_scan.is_none());
     }
 
     #[test]
