@@ -1,4 +1,5 @@
 use crate::preview::PreviewServer;
+use crate::stream::MirrorViewers;
 use crate::x11::DesktopRegion;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -14,11 +15,11 @@ pub struct DesktopMirror {
 }
 
 impl DesktopMirror {
-    fn start(number: u16, region: DesktopRegion, token: &str, viewers: usize) -> Result<Self> {
+    fn start(number: u16, region: DesktopRegion, mirrors: &MirrorViewers, viewers: usize) -> Result<Self> {
         let (lifetime, shutdown) = watch::channel(false);
         let (full, _) =
-            PreviewServer::start_desktop(region, false, token, viewers, shutdown.clone())?;
-        let (preview, _) = PreviewServer::start_desktop(region, true, token, viewers, shutdown)?;
+            PreviewServer::start_desktop(region, false, mirrors, viewers, shutdown.clone())?;
+        let (preview, _) = PreviewServer::start_desktop(region, true, mirrors, viewers, shutdown)?;
         Ok(Self {
             number,
             region,
@@ -66,7 +67,7 @@ impl DesktopMirrors {
         self.dirty = true;
     }
 
-    pub async fn refresh(&mut self, token: &str, viewers: usize, periodic: bool) {
+    pub async fn refresh(&mut self, mirrors: &MirrorViewers, viewers: usize, periodic: bool) {
         if !(self.dirty || self.changes.is_none() && periodic) {
             return;
         }
@@ -94,7 +95,7 @@ impl DesktopMirrors {
                     number
                 }
             };
-            match DesktopMirror::start(number, region, token, viewers) {
+            match DesktopMirror::start(number, region, mirrors, viewers) {
                 Ok(mirror) => {
                     tracing::info!(
                         monitor = %name,

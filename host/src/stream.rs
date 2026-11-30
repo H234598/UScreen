@@ -1,5 +1,5 @@
 use crate::capture::VideoPacket;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -31,12 +31,47 @@ pub struct StreamConfig {
     pub video_port: u16,
     /// This run's session token; `None` disables the check.
     pub token: Option<String>,
-    pub mirror_token: Option<String>,
+    pub mirrors: MirrorViewers,
 }
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { video_port: 8890, token: None, mirror_token: None }
+        Self { video_port: 8890, token: None, mirrors: MirrorViewers::default() }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct MirrorViewers(Arc<HashMap<String, MirrorViewer>>);
+
+pub struct MirrorViewer {
+    pub instance: u32,
+    pub token: String,
+    pub latency: crate::latency::LatencyTracker,
+}
+
+impl MirrorViewers {
+    pub fn new(hardware: impl Iterator<Item = String>, first_instance: u32) -> Result<Self> {
+        let mut viewers = HashMap::new();
+        for (index, hardware) in hardware.enumerate() {
+            let instance = first_instance + u32::try_from(index)?;
+            let token = crate::runtime::random_hex().context("create read-only mirror token")?;
+            viewers.insert(hardware, MirrorViewer {
+                instance, token, latency: crate::latency::LatencyTracker::for_mirror(instance),
+            });
+        }
+        Ok(Self(Arc::new(viewers)))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &MirrorViewer)> {
+        self.0.iter()
+    }
+
+    pub fn authenticate(&self, token: &str) -> Option<&MirrorViewer> {
+        self.0.values().find(|viewer| crate::runtime::token_matches(&viewer.token, token))
     }
 }
 
@@ -126,6 +161,7 @@ struct VideoSession<'a> {
     id: u64,
     joined: Instant,
     can_restart: bool,
+    mirror: Option<crate::latency::MirrorVideoTiming>,
 }
 
 impl VideoSession<'_> {
@@ -186,6 +222,7 @@ impl VideoSessions {
                 id,
                 joined,
                 can_restart,
+                mirror: None,
             },
             VideoReader { live, replay },
         )
@@ -377,26 +414,25 @@ impl StreamServer {
         // Nothing leaves this socket until the client has proved it is the
         // tablet we launched. The first 64 bytes are the session token in
         // hex; anything else, or silence, and the connection is dropped.
-        let viewer = if let Some(expected) = config.token.as_deref() {
+        let (viewer, mirror) = if let Some(expected) = config.token.as_deref() {
             let mut buf = [0u8; 64];
             let read = tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut buf)).await;
             let presented = matches!(read, Ok(Ok(_))).then(|| std::str::from_utf8(&buf).ok()).flatten();
             if presented.is_some_and(|token| crate::runtime::token_matches(expected, token)) {
-                Viewer::Tablet
-            } else if config.mirror_token.as_deref().zip(presented)
-                .is_some_and(|(expected, token)| crate::runtime::token_matches(expected, token))
-            {
-                Viewer::Mirror
+                (Viewer::Tablet, None)
+            } else if let Some(mirror) = presented.and_then(|token| config.mirrors.authenticate(token)) {
+                (Viewer::Mirror, Some(mirror.latency.begin_mirror_video()))
             } else {
                 warn!("Video client did not present a valid session token — dropped. \
                        An app older than 1.1.0 cannot authenticate: update it.");
                 return Ok(());
             }
         } else {
-            Viewer::Legacy
+            (Viewer::Legacy, None)
         };
 
-        let (session, rx) = sessions.join(&rx, viewer);
+        let (mut session, rx) = sessions.join(&rx, viewer);
+        session.mirror = mirror;
         // The in-process encoder handles its own keyframe requests.
         if viewer != Viewer::Mirror {
             idr_wanted.store(true, Ordering::SeqCst);
@@ -581,7 +617,11 @@ impl StreamServer {
             }
             // Once a config write starts, finish its paired IDR even if the
             // encoder changes generation before the write resumes.
-            Self::write_frame(socket, packet.seq, &packet.data, config.as_deref()).await?;
+            // The shared stream has no per-mirror encoder timestamp. It still
+            // uses that mirror's wire sequence, so delayed ACKs cannot match
+            // a later on-demand stream after a source change.
+            let seq = session.mirror.as_ref().map_or(packet.seq, |mirror| mirror.frame_sequence(None));
+            Self::write_frame(socket, seq, &packet.data, config.as_deref()).await?;
             if config.is_some() {
                 last_sent_config = config;
             }
@@ -606,7 +646,7 @@ impl StreamServer {
                 first_idr_sent = true;
                 info!(
                     generation = packet.generation,
-                    seq = packet.seq,
+                    seq,
                     elapsed_ms = session.joined.elapsed().as_millis() as u64,
                     "First IDR sent after opening video session"
                 );
@@ -974,21 +1014,25 @@ mod tests {
         let (tx, rx) = broadcast::channel(8);
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
         let (mut client, server) = socket_pair().await;
-        let token = "b".repeat(64);
+        let mirrors = MirrorViewers::new(["test".to_owned()].into_iter(), 1).unwrap();
+        let viewer = mirrors.iter().next().unwrap().1;
+        let earlier_preview = viewer.latency.begin_mirror_video();
+        assert_eq!(earlier_preview.frame_sequence(Some(Instant::now())), 0);
+        let token = &viewer.token;
         let request_idr = Arc::new(AtomicBool::new(false));
         client.write_all(token.as_bytes()).await.unwrap();
         let task = tokio::spawn(StreamServer::handle_client(
             server, rx, sessions.clone(),
             StreamConfig {
                 token: Some("a".repeat(64)),
-                mirror_token: Some(token),
+                mirrors,
                 ..Default::default()
             },
             request_idr.clone(),
         ));
         let mut frame = [0; 23];
         tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut frame)).await.unwrap().unwrap();
-        assert_eq!(&frame, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr");
+        assert_eq!(&frame, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x01idr");
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
         assert!(!request_idr.load(Ordering::SeqCst));
         drop(tx);

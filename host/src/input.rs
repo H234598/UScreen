@@ -1742,6 +1742,7 @@ pub struct MirrorInputConfig {
     pub monitors: watch::Receiver<MirrorMonitors>,
     pub wake: Arc<tokio::sync::Notify>,
     pub video_switch: Arc<MirrorVideoSwitch>,
+    pub latency: crate::latency::LatencyTracker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1866,7 +1867,7 @@ pub async fn serve_mirror(
                 ws.send(privileged_greeting).await?;
                 return handle_mirror_input(ws, config, devices, auth.mirror_video_restart).await;
             }
-            // An older Android client has the common video credential. It
+            // An older Android client uses its video credential here. It
             // can still start its decoder, with no access to mirror controls.
             if crate::runtime::token_matches(&config.token, &auth.token) {
                 ws.send(greeting).await?;
@@ -1892,7 +1893,7 @@ async fn handle_mirror_input(
     let mut pending_video: Option<MirrorVideoRequest> = None;
     let (mode, mode_rx) = watch::channel(false);
     let mut mapping = MappingUpdates { mode: mode_rx, target: MappingTarget::Mirror(config.target), require_all: true };
-    let latency = crate::latency::LatencyTracker::new(config.instance);
+    let latency = config.latency;
     let mut ident = DeviceIdentity::for_instance(config.instance);
     ident.device_count = 2;
     let mut enabled = false;
@@ -1982,6 +1983,9 @@ async fn handle_mirror_input(
                 if pending_video.as_ref().is_some_and(|pending| pending.id == request) {
                     let _ = pending_video.take().unwrap().reply.send(ready);
                 }
+            }
+            InputEvent::Rendered { seq, decode_us, surface_us } => {
+                latency.on_rendered(seq, decode_us, surface_us);
             }
             InputEvent::TextMonitors => {
                 let selected = config.monitors.borrow().text_override(text_override.as_ref());
@@ -2854,6 +2858,7 @@ mod tests {
             monitors,
             wake: wake.clone(),
             video_switch: Arc::default(),
+            latency: crate::latency::LatencyTracker::for_mirror(3),
         };
         let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
         for (token, privileged) in [(config.token.as_str(), false), (config.input_token.as_str(), true)] {
@@ -2916,6 +2921,7 @@ mod tests {
             monitors: watch::channel(MirrorMonitors::default()).1,
             wake: Arc::default(),
             video_switch: video_switch.clone(),
+            latency: crate::latency::LatencyTracker::for_mirror(3),
         };
         let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
         let (mut observer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();

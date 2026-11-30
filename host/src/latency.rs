@@ -27,12 +27,20 @@ const MAX_TRACKED: usize = 256;
 /// Samples kept for the percentile report. One report covers ~5s.
 const MAX_SAMPLES: usize = 1024;
 
+struct PendingFrame {
+    seq: u32,
+    encoded_at: Instant,
+    queue_us: Option<u32>,
+    stream: Option<u64>,
+}
+
 #[derive(Default)]
 struct Inner {
     /// The wire sequence belongs to the display, including encoder restarts.
     next_seq: u32,
-    /// (seq, time the access unit left the encoder), oldest first.
-    sent: VecDeque<(u32, Instant)>,
+    /// Access units awaiting acknowledgement, oldest first.
+    sent: VecDeque<PendingFrame>,
+    video_generation: u64,
     /// Round-trip latencies in microseconds, for the current report window.
     samples: Vec<u32>,
     /// Paired tablet and remainder samples, calculated from the same ACK.
@@ -40,12 +48,28 @@ struct Inner {
     remainder_samples: Vec<u32>,
     surface_estimates: Vec<u32>,
     callback_delays: Vec<u32>,
+    queue_samples: Vec<u32>,
     /// Frames aged out before an acknowledgement arrived.
     lost: u64,
     last_report: Option<Instant>,
 }
 
 impl Inner {
+    fn next_sequence(&mut self) -> u32 {
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        seq
+    }
+
+    fn track(&mut self, frame: PendingFrame) {
+        self.last_report.get_or_insert_with(Instant::now);
+        self.sent.push_back(frame);
+        while self.sent.len() > MAX_TRACKED {
+            self.sent.pop_front();
+            self.lost += 1;
+        }
+    }
+
     fn record_sample(&mut self, total_us: u32, decode_us: i64, surface_us: Option<i64>) {
         if self.samples.len() == MAX_SAMPLES {
             return;
@@ -70,30 +94,34 @@ impl Inner {
 #[derive(Clone)]
 pub struct LatencyTracker {
     inner: Arc<Mutex<Inner>>,
-    slot: u32,
+    slot: Option<u32>,
+    mirror: Option<u32>,
 }
 
 impl LatencyTracker {
     pub fn new(instance: u32) -> Self {
         Self {
             inner: Arc::default(),
-            slot: instance + 1,
+            slot: Some(instance + 1),
+            mirror: None,
         }
+    }
+
+    pub fn for_mirror(instance: u32) -> Self {
+        Self { inner: Arc::default(), slot: None, mirror: Some(instance + 1) }
+    }
+
+    pub fn begin_mirror_video(&self) -> MirrorVideoTiming {
+        let mut g = self.inner.lock().unwrap();
+        g.video_generation = g.video_generation.wrapping_add(1);
+        MirrorVideoTiming { tracker: self.clone(), generation: g.video_generation }
     }
 
     /// An access unit just left the encoder.
     pub fn on_encoded(&self) -> u32 {
         let mut g = self.inner.lock().unwrap();
-        let seq = g.next_seq;
-        g.next_seq = seq.wrapping_add(1);
-        if g.last_report.is_none() {
-            g.last_report = Some(Instant::now());
-        }
-        g.sent.push_back((seq, Instant::now()));
-        while g.sent.len() > MAX_TRACKED {
-            g.sent.pop_front();
-            g.lost += 1;
-        }
+        let seq = g.next_sequence();
+        g.track(PendingFrame { seq, encoded_at: Instant::now(), queue_us: None, stream: None });
         seq
     }
 
@@ -102,20 +130,37 @@ impl LatencyTracker {
         let Ok(mut g) = self.inner.lock() else { return };
         // Everything queued before this frame is now known to be behind it;
         // drop it so the deque tracks only genuinely in-flight frames.
-        let Some(pos) = g.sent.iter().position(|(s, _)| *s == seq) else {
+        let Some(pos) = g.sent.iter().position(|frame| frame.seq == seq) else {
             return;
         };
-        let (_, at) = g.sent[pos];
-        let micros = at.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        g.sent.drain(..=pos);
+        let frame = &g.sent[pos];
+        let micros = elapsed_us(frame.encoded_at);
+        let queue_us = frame.queue_us;
+        if let Some(stream) = frame.stream {
+            let mut index = 0;
+            g.sent.retain(|frame| {
+                let keep = index > pos || frame.stream != Some(stream);
+                index += 1;
+                keep
+            });
+        } else {
+            g.sent.drain(..=pos);
+        }
+        if g.samples.len() < MAX_SAMPLES {
+            g.queue_samples.extend(queue_us);
+        }
         g.record_sample(micros, decode_us, surface_us);
     }
 
     /// Log percentiles if the report window has elapsed. Cheap to call often.
     pub fn maybe_report(&self) {
+        self.report(false);
+    }
+
+    fn report(&self, flush: bool) {
         let Ok(mut g) = self.inner.lock() else { return };
         let Some(last) = g.last_report else { return };
-        if last.elapsed().as_secs() < 5 {
+        if !flush && last.elapsed().as_secs() < 5 {
             return;
         }
         g.last_report = Some(Instant::now());
@@ -123,9 +168,14 @@ impl LatencyTracker {
         if g.samples.is_empty() {
             // Silence here means the tablet never acknowledged anything, which
             // is itself worth saying out loud.
-            if g.lost > 0 {
+            if self.mirror.is_some() && (g.lost > 0 || !g.sent.is_empty()) {
+                info!(mirror = self.mirror, pending = g.sent.len(), aged_out = g.lost,
+                    "Mirror latency: no frames acknowledged by the tablet");
+                g.lost = 0;
+            } else if g.lost > 0 {
                 info!(
                     slot = self.slot,
+                    mirror = self.mirror,
                     "Latency: no frames acknowledged by the tablet ({} aged out)",
                     g.lost
                 );
@@ -139,6 +189,7 @@ impl LatencyTracker {
         let mut remainder = std::mem::take(&mut g.remainder_samples);
         let mut surface = std::mem::take(&mut g.surface_estimates);
         let mut callback_delays = std::mem::take(&mut g.callback_delays);
+        let mut queue = std::mem::take(&mut g.queue_samples);
         let lost = std::mem::take(&mut g.lost);
         let inflight = g.sent.len();
         drop(g);
@@ -146,6 +197,7 @@ impl LatencyTracker {
         s.sort_unstable();
         info!(
             slot = self.slot,
+            mirror = self.mirror,
             "Latency encode→render ACK: p50 {:.1}ms  p95 {:.1}ms  max {:.1}ms  ({} samples, {} in flight, {} aged out)",
             percentile_ms(&s, 50),
             percentile_ms(&s, 95),
@@ -155,11 +207,18 @@ impl LatencyTracker {
             lost
         );
 
+        if !queue.is_empty() {
+            queue.sort_unstable();
+            info!(mirror = self.mirror,
+                "Mirror encoder output→write: p50 {:.1}ms  p95 {:.1}ms  ({} acknowledged frames)",
+                percentile_ms(&queue, 50), percentile_ms(&queue, 95), queue.len());
+        }
         if !tablet.is_empty() {
             tablet.sort_unstable();
             remainder.sort_unstable();
             info!(
                 slot = self.slot,
+                mirror = self.mirror,
                 "  of which tablet arrival→callback p50 {:.1}ms  p95 {:.1}ms  remaining p50 {:.1}ms  p95 {:.1}ms  ({} paired samples)",
                 percentile_ms(&tablet, 50),
                 percentile_ms(&tablet, 95),
@@ -173,6 +232,7 @@ impl LatencyTracker {
             callback_delays.sort_unstable();
             info!(
                 slot = self.slot,
+                mirror = self.mirror,
                 "Latency encode→surface estimate (includes ACK transit): p50 {:.1}ms  p95 {:.1}ms  callback delay p50 {:.1}ms  p95 {:.1}ms  ({} timed samples)",
                 percentile_ms(&surface, 50),
                 percentile_ms(&surface, 95),
@@ -184,6 +244,46 @@ impl LatencyTracker {
     }
 }
 
+/// Owns a single authenticated mirror video connection. Wire sequences are
+/// shared across that tablet's routes. Each connection owns its pending
+/// frames, so opening or closing a socket does not clear another's history.
+pub struct MirrorVideoTiming {
+    tracker: LatencyTracker,
+    generation: u64,
+}
+
+impl MirrorVideoTiming {
+    pub fn frame_sequence(&self, encoded_at: Option<Instant>) -> u32 {
+        let mut g = self.tracker.inner.lock().unwrap();
+        let seq = g.next_sequence();
+        if let Some(encoded_at) = encoded_at {
+            g.track(PendingFrame {
+                seq, encoded_at, queue_us: Some(elapsed_us(encoded_at)), stream: Some(self.generation),
+            });
+        }
+        seq
+    }
+
+    pub fn maybe_report(&self) {
+        self.tracker.maybe_report();
+    }
+}
+
+impl Drop for MirrorVideoTiming {
+    fn drop(&mut self) {
+        let mut g = self.tracker.inner.lock().unwrap();
+        let before = g.sent.len();
+        g.sent.retain(|frame| frame.stream != Some(self.generation));
+        g.lost += (before - g.sent.len()) as u64;
+        drop(g);
+        self.tracker.report(true);
+    }
+}
+
+fn elapsed_us(at: Instant) -> u32 {
+    at.elapsed().as_micros().min(u32::MAX as u128) as u32
+}
+
 fn percentile_ms(sorted: &[u32], percent: usize) -> f64 {
     sorted[((sorted.len() - 1) * percent + 50) / 100] as f64 / 1000.0
 }
@@ -191,6 +291,44 @@ fn percentile_ms(sorted: &[u32], percent: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_timings_isolate_viewers_and_retire_closed_video_connections() {
+        let first = LatencyTracker::for_mirror(3);
+        let second = LatencyTracker::for_mirror(4);
+        let old = first.begin_mirror_video();
+        let other = second.begin_mirror_video();
+        let old_seq = old.frame_sequence(Some(Instant::now()));
+        let other_seq = other.frame_sequence(Some(Instant::now()));
+        assert_eq!(old_seq, other_seq);
+        first.on_rendered(old_seq, -1, None);
+        assert_eq!(first.inner.lock().unwrap().samples.len(), 1);
+        assert!(second.inner.lock().unwrap().samples.is_empty());
+
+        let shared = first.begin_mirror_video();
+        let overlapping = old.frame_sequence(Some(Instant::now()));
+        let shared_seq = shared.frame_sequence(None);
+        first.on_rendered(overlapping, -1, None);
+        assert_eq!(first.inner.lock().unwrap().samples.len(), 2);
+
+        let stale_seq = old.frame_sequence(Some(Instant::now()));
+        let current = first.begin_mirror_video();
+        let current_seq = current.frame_sequence(Some(Instant::now()));
+        drop(old);
+        drop(shared);
+        for seq in [stale_seq, shared_seq] {
+            assert_ne!(seq, current_seq);
+            first.on_rendered(seq, -1, None);
+        }
+        assert!(first.inner.lock().unwrap().samples.is_empty());
+        first.on_rendered(current_seq, -1, None);
+        assert_eq!(first.inner.lock().unwrap().queue_samples.len(), 1);
+
+        let abandoned = current.frame_sequence(Some(Instant::now()));
+        drop(current);
+        first.on_rendered(abandoned, -1, None);
+        assert!(first.inner.lock().unwrap().samples.is_empty());
+    }
 
     #[test]
     fn latency_breakdown_pairs_samples_and_keeps_unpaired_totals() {

@@ -2,6 +2,8 @@
 //! An authenticated viewer owns its encoder child and any required FIFO.
 
 use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
+use crate::latency::MirrorVideoTiming;
+use crate::stream::MirrorViewers;
 use anyhow::{Context, Result};
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
@@ -63,7 +65,7 @@ enum Source {
 
 pub struct PreviewServer {
     listener: TcpListener,
-    token: String,
+    mirrors: MirrorViewers,
     source: Source,
     readers: usize,
 }
@@ -89,17 +91,19 @@ fn fit_dimensions((sw, sh): (u32, u32), (max_width, max_height): (u32, u32)) -> 
 impl PreviewServer {
     pub fn start(
         instance: u32,
-        token: Option<&str>,
+        mirrors: &MirrorViewers,
         codec: &str,
         source_size: watch::Receiver<Option<(u32, u32)>>,
         shutdown: watch::Receiver<bool>,
     ) -> Option<(u16, tokio::task::JoinHandle<()>)> {
         // Mirrors with an HEVC greeting keep their normal video port.
-        let token = token.filter(|_| codec == Codec::H264.name())?;
+        if mirrors.is_empty() || codec != Codec::H264.name() {
+            return None;
+        }
         let source = Source::Evdi {
             size: source_size, fifo_base: crate::runtime::preview_fifo_path_for(instance),
         };
-        let (port, handle) = match Self::spawn(source, token, 1, shutdown) {
+        let (port, handle) = match Self::spawn(source, mirrors, 1, shutdown) {
             Ok(result) => result,
             Err(error) => { warn!(instance, "Could not bind preview listener: {error:#}"); return None; }
         };
@@ -107,17 +111,17 @@ impl PreviewServer {
         Some((port, handle))
     }
 
-    pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, token: &str, readers: usize,
+    pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, mirrors: &MirrorViewers, readers: usize,
         shutdown: watch::Receiver<bool>) -> Result<(u16, tokio::task::JoinHandle<()>)> {
-        Self::spawn(Source::Desktop { region, preview }, token, readers, shutdown)
+        Self::spawn(Source::Desktop { region, preview }, mirrors, readers, shutdown)
     }
 
-    fn spawn(source: Source, token: &str, readers: usize, shutdown: watch::Receiver<bool>)
+    fn spawn(source: Source, mirrors: &MirrorViewers, readers: usize, shutdown: watch::Receiver<bool>)
         -> Result<(u16, tokio::task::JoinHandle<()>)> {
         let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         tcp.set_nonblocking(true)?;
         let port = tcp.local_addr()?.port();
-        let server = Self { listener: TcpListener::from_std(tcp)?, token: token.to_owned(), source, readers };
+        let server = Self { listener: TcpListener::from_std(tcp)?, mirrors: mirrors.clone(), source, readers };
         let handle = tokio::spawn(async move {
             if let Err(error) = server.run(shutdown).await {
                 warn!(port, "Mirror video listener failed: {error:#}");
@@ -142,14 +146,14 @@ impl PreviewServer {
             socket.set_nodelay(true)?;
             crate::stream::StreamServer::set_send_buffer(&socket, 16 * 1024);
             let Ok(permit) = readers.clone().try_acquire_owned() else { continue };
-            let token = self.token.clone();
+            let mirrors = self.mirrors.clone();
             let stop = shutdown.clone();
             let source = self.source.clone();
             clients.spawn(async move {
                 let _permit = permit;
                 let result = match source {
-                    Source::Evdi { size, fifo_base } => serve(socket, &fifo_base, &token, size, stop).await,
-                    Source::Desktop { region, preview } => serve_desktop(socket, &token, region, preview, stop).await,
+                    Source::Evdi { size, fifo_base } => serve(socket, &fifo_base, &mirrors, size, stop).await,
+                    Source::Desktop { region, preview } => serve_desktop(socket, &mirrors, region, preview, stop).await,
                 };
                 if let Err(error) = result {
                     warn!(%peer, "Mirror video session ended: {error:#}");
@@ -207,10 +211,10 @@ fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
     ].into_iter().map(str::to_owned).collect()
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, fifo_base: &std::path::Path, token: &str,
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, fifo_base: &std::path::Path, mirrors: &MirrorViewers,
                mut size_rx: watch::Receiver<Option<(u32, u32)>>,
                shutdown: watch::Receiver<bool>) -> Result<()> {
-    authenticate(&mut socket, token).await?;
+    let timing = authenticate(&mut socket, mirrors).await?;
     let raw_size = {
         let source = tokio::time::timeout(START_TIMEOUT, size_rx.wait_for(Option::is_some)).await??;
         (*source).context("preview source unavailable")?
@@ -219,15 +223,15 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, fifo_base: &std
     let fifo = sized_fifo(fifo_base, size);
     create_fifo(&fifo)?;
     let _fifo_lease = FifoLease(fifo.clone());
-    stream_encoder(socket, encoder_args(size, &fifo), Some((size_rx, raw_size)), shutdown).await
+    stream_encoder(socket, encoder_args(size, &fifo), Some((size_rx, raw_size)), shutdown, timing).await
 }
 
-async fn authenticate(socket: &mut (impl AsyncRead + Unpin), token: &str) -> Result<()> {
+async fn authenticate(socket: &mut (impl AsyncRead + Unpin), mirrors: &MirrorViewers) -> Result<MirrorVideoTiming> {
     let mut presented = [0u8; 64];
     tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut presented)).await??;
     let claimed = std::str::from_utf8(&presented).unwrap_or("");
-    anyhow::ensure!(crate::runtime::token_matches(token, claimed), "invalid mirror video credential");
-    Ok(())
+    let viewer = mirrors.authenticate(claimed).context("invalid mirror video credential")?;
+    Ok(viewer.latency.begin_mirror_video())
 }
 
 fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, display: &str) -> Vec<String> {
@@ -259,17 +263,17 @@ fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, displa
     ].into_iter().map(str::to_owned).collect()
 }
 
-async fn serve_desktop<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, token: &str,
+async fn serve_desktop<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, mirrors: &MirrorViewers,
     region: crate::x11::DesktopRegion, preview: bool, shutdown: watch::Receiver<bool>) -> Result<()> {
-    authenticate(&mut socket, token).await?;
+    let timing = authenticate(&mut socket, mirrors).await?;
     let display = std::env::var("DISPLAY").context("Missing X11 display")?;
-    stream_encoder(socket, desktop_encoder_args(region, preview, &display), None, shutdown).await
+    stream_encoder(socket, desktop_encoder_args(region, preview, &display), None, shutdown, timing).await
 }
 
 type SizeWatch = (watch::Receiver<Option<(u32, u32)>>, (u32, u32));
 
 async fn stream_encoder<S: AsyncRead + AsyncWrite + Unpin>(socket: S, args: Vec<String>,
-    mut size_watch: Option<SizeWatch>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    mut size_watch: Option<SizeWatch>, mut shutdown: watch::Receiver<bool>, timing: MirrorVideoTiming) -> Result<()> {
     let mut child = Command::new("ffmpeg").args(args)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit())
         .kill_on_drop(true).spawn().context("start preview encoder")?;
@@ -285,7 +289,7 @@ async fn stream_encoder<S: AsyncRead + AsyncWrite + Unpin>(socket: S, args: Vec<
         } => Ok(()),
         peer = read.read(&mut peer_read) => peer.map(|_| ()).map_err(Into::into),
         result = async {
-            tokio::try_join!(read_encoded_frames(stdout, frames), send_preview_frames(write, pending))?;
+            tokio::try_join!(read_encoded_frames(stdout, frames), send_preview_frames(write, pending, timing))?;
             Ok(())
         } => result,
     };
@@ -322,7 +326,8 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadca
     }
 }
 
-async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<EncodedFrame>) -> Result<()> {
+async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<EncodedFrame>,
+    timing: MirrorVideoTiming) -> Result<()> {
     let mut need_idr = true;
     let mut dropped = 0u64;
     let mut last_sent_config = None;
@@ -355,9 +360,11 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // Every IDR already carries SPS/PPS. A separate copy is only needed
         // when initializing or changing the decoder.
         let config = packet.codec_config.filter(|config| last_sent_config.as_ref() != Some(config));
+        let seq = timing.frame_sequence(Some(encoded_at.into_std()));
         tokio::time::timeout(Duration::from_secs(3),
-            crate::stream::StreamServer::write_frame(&mut socket, packet.seq, &packet.data, config.as_deref())).await
+            crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data, config.as_deref())).await
             .context("preview client held a frame for over 3 seconds")??;
+        timing.maybe_report();
         if config.is_some() {
             last_sent_config = config;
         }
@@ -398,7 +405,8 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16);
-            let writer = tokio::spawn(send_preview_frames(server, pending));
+            let timing = crate::latency::LatencyTracker::for_mirror(3).begin_mirror_video();
+            let writer = tokio::spawn(send_preview_frames(server, pending, timing));
             let publish = |seq, is_idr, encoded_at| {
                 let packet = VideoPacket {
                     data: bytes::Bytes::from(vec![seq as u8; 128]),
@@ -422,15 +430,20 @@ mod tests {
             client.read_exact(&mut first).await.unwrap();
             assert_eq!(&first[..5], b"\x01\0\0\0\0");
             assert_eq!(first[5..], [0; 128]);
-            assert_eq!(&read_packet(&mut client).await.unwrap()[..5], b"\x01\0\0\0\x07");
-            assert_eq!(&read_packet(&mut client).await.unwrap()[..5], b"\x01\0\0\0\x08");
+            for (wire_seq, encoded_seq) in [(1, 7), (2, 8)] {
+                let frame = read_packet(&mut client).await.unwrap();
+                assert_eq!(&frame[..5], &[1, 0, 0, 0, wire_seq]);
+                assert_eq!(frame[5..], [encoded_seq; 128]);
+            }
 
             // An old packet can invalidate a reference chain even with room
             // left in the queue. The next P-frame must then be suppressed.
             publish(9, false, Instant::now() - MAX_PENDING_AGE - Duration::from_millis(1));
             publish(10, false, Instant::now());
             publish(11, true, Instant::now());
-            assert_eq!(&read_packet(&mut client).await.unwrap()[..5], b"\x01\0\0\0\x0b");
+            let frame = read_packet(&mut client).await.unwrap();
+            assert_eq!(&frame[..5], b"\x01\0\0\0\x03");
+            assert_eq!(frame[5..], [11; 128]);
             drop(frames);
             assert!(writer.await.unwrap().is_err());
         }).await.expect("the mirror writer must recover after the client resumes reading");
@@ -447,9 +460,9 @@ mod tests {
         let (mut client, server) = tokio::io::duplex(16);
         let (size_tx, size_rx) = watch::channel(Some((320, 200)));
         let (_stop_tx, stop_rx) = watch::channel(false);
-        let token = "b".repeat(64);
-        let presented = token.clone();
-        let task = tokio::spawn(async move { serve(server, &base, &token, size_rx, stop_rx).await });
+        let mirrors = MirrorViewers::new(["resize".to_owned()].into_iter(), 3).unwrap();
+        let presented = mirrors.iter().next().unwrap().1.token.clone();
+        let task = tokio::spawn(async move { serve(server, &base, &mirrors, size_rx, stop_rx).await });
         client.write_all(presented.as_bytes()).await.unwrap();
         let mut raw = open_preview_fifo(&fifo).await.unwrap();
         raw.write_all(&vec![0x80; 320 * 200 * 3 / 2]).await.unwrap();
@@ -518,11 +531,12 @@ mod tests {
         let fifo = sized_fifo(&base, (320, 200));
         let fifo_check = fifo.clone();
         let (mut client, server) = tokio::io::duplex(1 << 20);
-        let token = "a".repeat(64);
+        let mirrors = MirrorViewers::new(["fifo".to_owned()].into_iter(), 3).unwrap();
+        let presented = mirrors.iter().next().unwrap().1.token.clone();
         let (_size_tx, size_rx) = watch::channel(Some((320, 200)));
         let (_stop_tx, stop_rx) = watch::channel(false);
-        let server_task = tokio::spawn(async move { serve(server, &base, &token, size_rx, stop_rx).await });
-        client.write_all("a".repeat(64).as_bytes()).await.unwrap();
+        let server_task = tokio::spawn(async move { serve(server, &base, &mirrors, size_rx, stop_rx).await });
+        client.write_all(presented.as_bytes()).await.unwrap();
         let (frame_received, mut send_next) = tokio::sync::mpsc::channel::<()>(1);
         let writer = tokio::spawn(async move {
             let mut raw = open_preview_fifo(&fifo).await?;

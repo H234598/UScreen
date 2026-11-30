@@ -315,12 +315,14 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let mirror_sources: std::collections::HashMap<_, _> = file_cfg.tablets.iter()
         .filter_map(|(tablet, profile)| Some((tablet.clone(), profile.mirror_source.clone()?)))
         .collect();
-    let mirror_token = if token.is_some() && !mirror_sources.is_empty() {
-        Some(runtime::random_hex().context("create read-only mirror token")?)
+    let mirrors = if token.is_some() {
+        let mut hardware: Vec<_> = mirror_sources.keys().cloned().collect();
+        hardware.sort_unstable();
+        stream::MirrorViewers::new(hardware.into_iter(), slot_count.max(1))?
     } else {
-        None
+        stream::MirrorViewers::default()
     };
-    let stream_config = stream::StreamConfig { video_port, token: token.clone(), mirror_token: mirror_token.clone() };
+    let stream_config = stream::StreamConfig { video_port, token: token.clone(), mirrors: mirrors.clone() };
 
     let input_config = input::InputConfig {
         port: input_port,
@@ -355,7 +357,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     });
 
     let (assigned_tablets, layout_assignments) = watch::channel(Vec::new());
-    let mut capture_mgr = capture::CaptureManager::new(cap_config, mirror_token.is_some(), layout_assignments.clone());
+    let mut capture_mgr = capture::CaptureManager::new(cap_config, !mirrors.is_empty(), layout_assignments.clone());
     let layout_handle = x11::active().then(|| {
         tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
     });
@@ -465,7 +467,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
 
     #[cfg(not(feature = "inproc-encoder"))]
     let preview = preview::PreviewServer::start(
-        0, mirror_token.as_deref(), capture::Codec::from_encoder(&encoder).name(),
+        0, &mirrors, capture::Codec::from_encoder(&encoder).name(),
         preview_size_rx, shutdown_tx.subscribe(),
     );
     #[cfg(not(feature = "inproc-encoder"))]
@@ -575,10 +577,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let adb_token = token.clone();
     let mut mirror_controls = std::collections::HashMap::new();
     let mirror_wake = Arc::new(tokio::sync::Notify::new());
-    if let Some(token) = &mirror_token {
-        let mut mirrors: Vec<_> = mirror_sources.keys().collect();
-        mirrors.sort_unstable();
-        for (index, hardware) in mirrors.into_iter().enumerate() {
+    if !mirrors.is_empty() {
+        for (hardware, viewer) in mirrors.iter() {
             let listener = loop {
                 let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
                 let port = listener.local_addr()?.port();
@@ -591,7 +591,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             };
             // Reserve separate audio identities beyond the display slots.
             // A mirror cannot use its speaker credential against any other port.
-            let instance = slot_count.max(1) + u32::try_from(index)?;
+            let instance = viewer.instance;
+            info!(%hardware, mirror = instance + 1, "Mirror timing identity");
             let speaker_token = runtime::random_hex().context("create mirror speaker token")?;
             let input_token = runtime::random_hex().context("create mirror input token")?;
             let (target, target_rx) = watch::channel(None);
@@ -600,6 +601,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let video_switch = Arc::new(input::MirrorVideoSwitch::default());
             mirror_controls.insert(hardware.clone(), MirrorControl {
                 port: listener.local_addr()?.port(),
+                video_token: viewer.token.clone(),
                 speaker_token: speaker_token.clone(),
                 input_token: input_token.clone(),
                 selection: selection.clone(),
@@ -609,12 +611,13 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             });
             let codec = capture::Codec::from_encoder(&encoder).name().to_string();
             let shutdown = shutdown_tx.subscribe();
-            let token = token.clone();
+            let token = viewer.token.clone();
+            let latency = viewer.latency.clone();
             let wake = mirror_wake.clone();
             tokio::spawn(async move {
                 let config = input::MirrorInputConfig {
                     token, input_token, codec, instance, speaker_token, target: target_rx, selection,
-                    monitors: monitors_rx, wake, video_switch,
+                    monitors: monitors_rx, wake, video_switch, latency,
                 };
                 if let Err(error) = input::serve_mirror(listener, config, shutdown).await {
                     error!("Mirror control server failed: {error:#}");
@@ -634,7 +637,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         mirror_controls,
         mirror_wake,
         primary_card: card_rx,
-        mirror_token,
+        mirrors,
         preview_video_port,
         cli_rates: CliRates {
             fps: cli.fps,
@@ -889,7 +892,7 @@ struct ExtraSessionTemplate {
     mirror_controls: std::collections::HashMap<String, MirrorControl>,
     mirror_wake: Arc<tokio::sync::Notify>,
     primary_card: watch::Receiver<Option<u32>>,
-    mirror_token: Option<String>,
+    mirrors: stream::MirrorViewers,
     preview_video_port: Option<u16>,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
@@ -905,6 +908,7 @@ struct ExtraSessionTemplate {
 
 struct MirrorControl {
     port: u16,
+    video_token: String,
     speaker_token: String,
     input_token: String,
     selection: Arc<std::sync::Mutex<Option<input::MirrorSelection>>>,
@@ -985,7 +989,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
     let stream_srv = stream::StreamServer::new(
-        stream::StreamConfig { video_port, token: t.token.clone(), mirror_token: t.mirror_token.clone() },
+        stream::StreamConfig { video_port, token: t.token.clone(), mirrors: t.mirrors.clone() },
         cap.video_sessions(),
         cap.idr_request_flag(),
     );
@@ -1015,7 +1019,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
     let mut tasks = Vec::new();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview::PreviewServer::start(
-        instance, t.mirror_token.as_deref(), &t.codec, preview_size_rx, stop_rx.clone(),
+        instance, &t.mirrors, &t.codec, preview_size_rx, stop_rx.clone(),
     ).map(|(port, task)| {
         tasks.push(task);
         port
@@ -1180,8 +1184,8 @@ async fn adb_monitor(
     #[cfg(not(feature = "inproc-encoder"))]
     let (preview_available, mut desktop_mirrors) = {
         let (result, available) = watch::channel((false, false));
-        let on_x11 = extra.mirror_token.is_some() && x11::active();
-        if extra.mirror_token.is_some() && extra.codec == capture::Codec::H264.name() {
+        let on_x11 = !extra.mirrors.is_empty() && x11::active();
+        if !extra.mirrors.is_empty() && extra.codec == capture::Codec::H264.name() {
             tokio::spawn(async move {
                 let (x264, x11grab) = tokio::join!(preview::x264_available(), async {
                     on_x11 && preview::x11grab_available().await
@@ -1536,8 +1540,8 @@ async fn adb_monitor(
             #[cfg(not(feature = "inproc-encoder"))]
             {
                 let can_capture_desktop = preview_available.borrow().1;
-                if let Some(token) = extra.mirror_token.as_deref().filter(|_| can_capture_desktop) {
-                    desktop_mirrors.refresh(token, extra.mirror_controls.len(), refresh).await;
+                if can_capture_desktop {
+                    desktop_mirrors.refresh(&extra.mirrors, extra.mirror_controls.len(), refresh).await;
                 }
             }
             let display_mode = !*extra.mode_tx.borrow();
@@ -2148,7 +2152,7 @@ async fn reconcile_mirror(
         info!(%serial, %source, video_port, "Tablet mirror routed to active display");
     }
     if rebind || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
-        deliver_app_session(serial, config.mirror_token.as_deref(), Some(&control.speaker_token),
+        deliver_app_session(serial, Some(&control.video_token), Some(&control.speaker_token),
             Some(&control.input_token), package, true).await;
     }
     control.target.send_if_modified(|current| replace_if_different(current, target));
