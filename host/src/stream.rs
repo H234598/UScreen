@@ -31,12 +31,12 @@ pub struct StreamConfig {
     pub video_port: u16,
     /// This run's session token; `None` disables the check.
     pub token: Option<String>,
-    pub mirrors: Vec<Arc<crate::mirror::Mirror>>,
+    pub mirror_token: Option<String>,
 }
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { video_port: 8890, token: None, mirrors: Vec::new() }
+        Self { video_port: 8890, token: None, mirror_token: None }
     }
 }
 
@@ -112,20 +112,6 @@ impl JoinReplay {
 struct VideoReader {
     live: broadcast::Receiver<VideoPacket>,
     replay: VecDeque<VideoPacket>,
-}
-
-// Live packets received during a credit wait stay separate from the bounded
-// replay tail. Losing live references invalidates only the subsequent live
-// chain; a still-complete replay can finish in order after its ACK.
-fn bound_live_pending(pending: &mut VecDeque<VideoPacket>) -> bool {
-    let bytes: usize = pending.iter().map(|packet| {
-        9 + packet.data.len() + packet.codec_config.as_ref().map_or(0, |config| 5 + config.len())
-    }).sum();
-    let single_idr = pending.len() == 1 && pending[0].is_idr;
-    if pending.len() > VIDEO_QUEUE_CAPACITY || (bytes > JOIN_REPLAY_BYTES && !single_idr) {
-        pending.clear();
-        true
-    } else { false }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -391,18 +377,15 @@ impl StreamServer {
         // Nothing leaves this socket until the client has proved it is the
         // tablet we launched. The first 64 bytes are the session token in
         // hex; anything else, or silence, and the connection is dropped.
-        let mut mirror = None;
         let viewer = if let Some(expected) = config.token.as_deref() {
             let mut buf = [0u8; 64];
             let read = tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut buf)).await;
             let presented = matches!(read, Ok(Ok(_))).then(|| std::str::from_utf8(&buf).ok()).flatten();
             if presented.is_some_and(|token| crate::runtime::token_matches(expected, token)) {
                 Viewer::Tablet
-            } else if let Some(matched) = config.mirrors.iter().find(|mirror| {
-                presented.is_some_and(|token| crate::runtime::token_matches(&mirror.token, token))
-            })
+            } else if config.mirror_token.as_deref().zip(presented)
+                .is_some_and(|(expected, token)| crate::runtime::token_matches(expected, token))
             {
-                mirror = Some(matched.video_at(config.video_port)?);
                 Viewer::Mirror
             } else {
                 warn!("Video client did not present a valid session token — dropped. \
@@ -435,20 +418,10 @@ impl StreamServer {
                 error = socket.async_io(Interest::ERROR, || {
                     socket.take_error()?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
                 }) => Err(error?.into()),
-                result = async {
-                    if let Some(credit) = &mirror {
-                        tokio::select! {
-                            result = credit.retired() => result,
-                            result = Self::send_video_with_credit(&mut writer, rx, &session, Some(credit)) => result,
-                        }
-                    } else {
-                        Self::send_video(&mut writer, rx, &session).await
-                    }
-                } => result,
+                result = Self::send_video(&mut writer, rx, &session) => result,
             }
         };
-        if (result.is_err() && mirror.as_ref().is_some_and(|credit| credit.limited()))
-            || result.as_ref().is_err_and(|error| {
+        if result.as_ref().is_err_and(|error| {
             error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|error| error.kind() == io::ErrorKind::TimedOut)
@@ -467,16 +440,6 @@ impl StreamServer {
         reader: VideoReader,
         session: &VideoSession<'_>,
     ) -> Result<()> {
-        Self::send_video_with_credit(socket, reader, session, None).await
-    }
-
-    async fn send_video_with_credit(
-        socket: &mut (impl AsyncWrite + Unpin),
-        reader: VideoReader,
-        session: &VideoSession<'_>,
-        credit: Option<&crate::mirror::VideoCredit>,
-    ) -> Result<()> {
-        let credit = credit.filter(|credit| credit.limited());
         let VideoReader { live: mut rx, mut replay } = reader;
         if !replay.is_empty() {
             info!(frames = replay.len(), "New viewer starting from cached keyframe");
@@ -492,38 +455,8 @@ impl StreamServer {
         let mut resync_requested = false;
         let mut healthy_delivery = None;
 
-        let mut pending: VecDeque<VideoPacket> = VecDeque::new();
-        let mut credit_wait = false;
-        let mut last_committed = None;
-        let mut held: Option<VideoPacket> = None;
-        let mut live_gap = false;
-        let mut live_closed = false;
+        let mut pending = VecDeque::new();
         loop {
-            // A credit wait must not force replay of an obsolete private GOP.
-            // Use the same publication lock/cache as join recovery, preserving
-            // every dependent frame after the newer complete entry point.
-            if credit_wait {
-                let state = session.sessions.state.lock().unwrap();
-                let frontier = held.as_ref().or_else(|| pending.front())
-                    .map(|packet| (packet.generation, packet.seq)).or(last_committed);
-                if let (Some(start), Some((generation, seq))) = (state.gop.packets.front(), frontier) {
-                    let distance = start.seq.wrapping_sub(seq);
-                    if start.is_idr && start.codec_config.is_some()
-                        && start.generation == state.generation
-                        && (start.generation != generation || (distance > 0 && distance < (1 << 31)))
-                    {
-                        pending.clear();
-                        held = None;
-                        replay = state.gop.packets.clone();
-                        rx = rx.resubscribe();
-                        live_gap = false;
-                        live_closed = false;
-                        replay_origin = None;
-                        wait_for_idr = true;
-                        healthy_delivery = None;
-                    }
-                }
-            }
             if let Some(origin) = replay_origin {
                 // Reconsider before selecting a packet, including before the
                 // first write. The shared cache retains the whole newer GOP even
@@ -551,72 +484,61 @@ impl StreamServer {
                     replay_origin = None;
                 }
             }
-            let retry = held.take();
-            if retry.is_none() {
-                if let Some(packet) = replay.pop_front() {
-                    pending.push_front(packet);
-                } else {
-                    if live_gap {
-                        wait_for_idr = true;
-                        live_gap = false;
-                    }
-                    if pending.is_empty() {
-                        if live_closed { break; }
-                        match rx.recv().await {
-                            Ok(packet) => pending.push_back(packet),
-                            Err(broadcast::error::RecvError::Lagged(n)) => {
-                                warn!("Client lagged {} frames, resuming at next IDR", n);
-                                wait_for_idr = true;
-                                dropped += n;
-                                continue;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
+            if let Some(packet) = replay.pop_front() {
+                pending.push_back(packet);
+            } else {
+                if pending.is_empty() {
+                    match rx.recv().await {
+                        Ok(packet) => pending.push_back(packet),
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("Client lagged {} frames, resuming at next IDR", n);
+                            wait_for_idr = true;
+                            dropped += n;
+                            continue;
                         }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
+                }
 
-                    // Backpressure can keep a single write pending long enough for a
-                    // newer IDR to arrive. Check again before committing another frame.
-                    for _ in 0..VIDEO_QUEUE_CAPACITY {
-                        match rx.try_recv() {
-                            Ok(packet) => pending.push_back(packet),
-                            Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                                warn!("Client lagged {} frames, resuming at next IDR", n);
-                                wait_for_idr = true;
-                                dropped += n + pending.len() as u64;
-                                pending.clear();
-                            }
-                            Err(_) => break,
+                // Backpressure can keep a single write pending long enough for a
+                // newer IDR to arrive. Check again before committing another frame.
+                for _ in 0..VIDEO_QUEUE_CAPACITY {
+                    match rx.try_recv() {
+                        Ok(packet) => pending.push_back(packet),
+                        Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                            warn!("Client lagged {} frames, resuming at next IDR", n);
+                            wait_for_idr = true;
+                            dropped += n + pending.len() as u64;
+                            pending.clear();
                         }
+                        Err(_) => break,
                     }
+                }
 
-                    let generation = session.sessions.allowed_generation(session.id);
-                    pending.retain(|packet| Some(packet.generation) == generation);
-                    if pending.len() > MAX_BACKLOG {
-                        if let Some(pos) = pending
-                            .iter()
-                            .rposition(|packet| packet.is_idr)
-                            .filter(|&pos| pos > 0)
-                        {
-                            dropped += pos as u64;
-                            pending.drain(..pos);
-                            healthy_delivery = None;
-                        }
+                let generation = session.sessions.allowed_generation(session.id);
+                pending.retain(|packet| Some(packet.generation) == generation);
+                if pending.len() > MAX_BACKLOG {
+                    if let Some(pos) = pending
+                        .iter()
+                        .rposition(|packet| packet.is_idr)
+                        .filter(|&pos| pos > 0)
+                    {
+                        dropped += pos as u64;
+                        pending.drain(..pos);
+                        healthy_delivery = None;
                     }
-                    // Keep the private queue as shallow as the broadcast ring. If
-                    // pictures must be discarded, wait for an independent entry point.
-                    if pending.len() > VIDEO_QUEUE_CAPACITY {
-                        let excess = pending.len() - VIDEO_QUEUE_CAPACITY;
-                        pending.drain(..excess);
-                        dropped += excess as u64;
-                        wait_for_idr = true;
-                    }
-                    if credit.is_some() && bound_live_pending(&mut pending) {
-                        wait_for_idr = true;
-                    }
+                }
+                // Keep the private queue as shallow as the broadcast ring. If
+                // pictures must be discarded, wait for an independent entry point.
+                if pending.len() > VIDEO_QUEUE_CAPACITY {
+                    let excess = pending.len() - VIDEO_QUEUE_CAPACITY;
+                    pending.drain(..excess);
+                    dropped += excess as u64;
+                    wait_for_idr = true;
                 }
             }
 
-            let Some(packet) = retry.or_else(|| pending.pop_front()) else {
+            let Some(packet) = pending.pop_front() else {
                 continue;
             };
             if session.sessions.allowed_generation(session.id) != Some(packet.generation) {
@@ -653,58 +575,13 @@ impl StreamServer {
             }
             let config = packet
                 .codec_config
-                .clone()
                 .filter(|config| last_sent_config.as_ref() != Some(config));
-            let wire_bytes = 9 + packet.data.len() + config.as_ref().map_or(0, |config| 5 + config.len());
-            // Reserve this packet, then release the lock before any I/O. Its
-            // deadline and early-ACK slot stay observable throughout the write.
-            if let Some(credit) = credit {
-                let changed = credit.mirror.changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
-                let reserved = credit.ledger.lock().await.reserve(packet.seq, wire_bytes, packet.is_idr);
-                if reserved { credit.mirror.changed.notify_waiters(); }
-                if !reserved {
-                    if wire_bytes > crate::mirror::WINDOW && !packet.is_idr {
-                        wait_for_idr = true;
-                        dropped += 1;
-                        continue;
-                    }
-                    held = Some(packet);
-                    credit_wait = true;
-                    tokio::select! {
-                        _ = changed => {},
-                        next = rx.recv(), if !live_closed => match next {
-                            Ok(packet) => {
-                                pending.push_back(packet);
-                                live_gap |= bound_live_pending(&mut pending);
-                            }
-                            Err(broadcast::error::RecvError::Lagged(n)) => {
-                                dropped += n + pending.len() as u64;
-                                pending.clear();
-                                live_gap = true;
-                            }
-                            Err(broadcast::error::RecvError::Closed) => live_closed = true,
-                        }
-                    }
-                    continue;
-                }
-            }
-            credit_wait = false;
             if let Some(config) = &config {
                 info!("Sending codec config to client ({} bytes)", config.len());
             }
             // Once a config write starts, finish its paired IDR even if the
             // encoder changes generation before the write resumes.
-            let written = Self::write_frame(socket, packet.seq, &packet.data, config.as_deref()).await;
-            if let Some(credit) = credit {
-                let mut ledger = credit.ledger.lock().await;
-                if written.is_ok() { ledger.commit(packet.seq); }
-                else { ledger.abort(); }
-                credit.mirror.changed.notify_waiters();
-            }
-            written?;
-            last_committed = Some((packet.generation, packet.seq));
+            Self::write_frame(socket, packet.seq, &packet.data, config.as_deref()).await?;
             if config.is_some() {
                 last_sent_config = config;
             }
@@ -827,105 +704,6 @@ mod tests {
         }
     }
 
-    async fn read_wire_frame(client: &mut (impl tokio::io::AsyncRead + Unpin)) -> (u32, usize) {
-        let mut bytes = 0;
-        loop {
-            let len = client.read_u32().await.unwrap() as usize;
-            let mut packet = vec![0; len];
-            client.read_exact(&mut packet).await.unwrap();
-            bytes += len + 4;
-            if packet[0] == PACKET_TYPE_FRAME {
-                return (u32::from_be_bytes(packet[1..5].try_into().unwrap()), bytes);
-            }
-            assert_eq!(packet[0], PACKET_TYPE_CONFIG);
-        }
-    }
-
-    async fn no_wire_bytes(client: &mut (impl tokio::io::AsyncRead + Unpin)) {
-        assert!(tokio::time::timeout(Duration::from_millis(40), client.read_u8()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn pan_render_credit_stops_wire_and_resumes_at_latest_complete_idr() {
-        let mirror = crate::mirror::Mirror::new("b".repeat(64));
-        mirror.set_pan(true);
-        let control = mirror.control();
-        let unrelated = crate::mirror::Mirror::new("c".repeat(64));
-        let unrelated_control = unrelated.control();
-        let sessions = Arc::new(VideoSessions::new(true));
-        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
-        let mut first = first_packet(0);
-        first.data = Bytes::from(vec![0; crate::mirror::WINDOW - 20]);
-        sessions.publish_first_vaapi_idr(&tx, first);
-        let (session, reader) = sessions.join(&rx, Viewer::Mirror);
-        let video = mirror.video().unwrap();
-        let (mut client, mut writer) = tokio::io::duplex(1024);
-        let receive = async {
-        assert_eq!(read_wire_frame(&mut client).await, (0, crate::mirror::WINDOW));
-        let delta = VideoPacket { seq: 1, is_idr: false, codec_config: None, ..first_packet(0) };
-        sessions.publish_vaapi_packet(&tx, delta.clone());
-        no_wire_bytes(&mut client).await;
-        control.rendered(99).await;
-        unrelated_control.rendered(0).await;
-        no_wire_bytes(&mut client).await;
-        sessions.publish_vaapi_packet(&tx, VideoPacket { seq: 2, ..first_packet(0) });
-        for seq in 3..=20 {
-            sessions.publish_vaapi_packet(&tx, VideoPacket { seq, ..delta.clone() });
-        }
-        no_wire_bytes(&mut client).await;
-        control.rendered(0).await;
-        tokio::time::timeout(Duration::from_secs(1), async {
-            assert_eq!(read_wire_frame(&mut client).await, (2, 12));
-            for seq in 3..=20 {
-                assert_eq!(read_wire_frame(&mut client).await, (seq, 12));
-            }
-        }).await.unwrap();
-        drop(tx);
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(StreamServer::send_video_with_credit(&mut writer, reader, &session, Some(&video)), receive)
-        }).await.unwrap();
-        result.unwrap();
-    }
-
-    #[tokio::test]
-    async fn one_large_idr_is_complete_and_only_pan_waits_for_its_ack() {
-        // PAN mirror, Wi-Fi/USB mirror, and ordinary tablet video path.
-        for path in 0..3 {
-            let mirror = crate::mirror::Mirror::new("b".repeat(64));
-            mirror.set_pan(path == 0);
-            let control = mirror.control();
-            let sessions = Arc::new(VideoSessions::new(true));
-            let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
-            let viewer = if path == 2 { Viewer::Tablet } else { Viewer::Mirror };
-            let (session, reader) = sessions.join(&rx, viewer);
-            let video = mirror.video().unwrap();
-            let (mut client, mut writer) = tokio::io::duplex(1024);
-            let receive = async {
-            let mut first = first_packet(0);
-            first.data = Bytes::from(vec![0; crate::mirror::WINDOW + 16 * 1024]);
-            sessions.publish_first_vaapi_idr(&tx, first);
-            assert_eq!(read_wire_frame(&mut client).await, (0, crate::mirror::WINDOW + 16 * 1024 + 20));
-            sessions.publish_vaapi_packet(&tx, VideoPacket {
-                seq: 1, is_idr: false, codec_config: None, ..first_packet(0)
-            });
-            if path == 0 {
-                no_wire_bytes(&mut client).await;
-                control.rendered(0).await;
-            }
-            tokio::time::timeout(Duration::from_secs(1), async {
-                assert_eq!(read_wire_frame(&mut client).await, (1, 12));
-            }).await.unwrap();
-            drop(tx);
-            };
-            let credit = (path != 2).then_some(&video);
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(StreamServer::send_video_with_credit(&mut writer, reader, &session, credit), receive)
-            }).await.unwrap();
-            result.unwrap();
-        }
-    }
-
     #[test]
     fn vaapi_rechecks_live_readers_and_invalidates_stale_packets_once() {
         let sessions = VideoSessions::default();
@@ -949,139 +727,6 @@ mod tests {
         assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
         assert_eq!(sessions.allowed_generation(other.id), Some(1));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
-    }
-
-    #[tokio::test]
-    async fn pan_credit_preserves_replay_tail_when_live_queue_overflows() {
-        let mirror = crate::mirror::Mirror::new("b".repeat(64));
-        mirror.set_pan(true);
-        let control = mirror.control();
-        let video = mirror.video().unwrap();
-        let sessions = VideoSessions::new(true);
-        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
-        let mut idr = first_packet(0);
-        idr.data = Bytes::from(vec![0; crate::mirror::WINDOW - 20]);
-        sessions.publish_first_vaapi_idr(&tx, idr);
-        let delta = |seq| VideoPacket { seq, is_idr: false, codec_config: None, ..first_packet(0) };
-        for seq in 1..=12 { sessions.publish_vaapi_packet(&tx, delta(seq)); }
-        let (session, reader) = sessions.join(&rx, Viewer::Mirror);
-        assert_eq!(reader.replay.len(), 13);
-        let (mut wire, mut writer) = tokio::io::duplex(1024);
-        let receive = async {
-            assert_eq!(read_wire_frame(&mut wire).await, (0, crate::mirror::WINDOW));
-            no_wire_bytes(&mut wire).await;
-            // Overflow the live ring and the shared GOP's frame-count budget
-            // while retaining the private, already complete replay tail.
-            for seq in 13..=512 { sessions.publish_vaapi_packet(&tx, delta(seq)); }
-            no_wire_bytes(&mut wire).await;
-            control.rendered(0).await;
-            for seq in 1..=12 { assert_eq!(read_wire_frame(&mut wire).await, (seq, 12)); }
-            no_wire_bytes(&mut wire).await; // lost live dependencies are not sent
-            sessions.publish_vaapi_packet(&tx, VideoPacket { seq: 600, ..first_packet(0) });
-            sessions.publish_vaapi_packet(&tx, delta(601));
-            assert_eq!(read_wire_frame(&mut wire).await, (600, 12));
-            assert_eq!(read_wire_frame(&mut wire).await, (601, 12));
-            drop(tx);
-        };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(StreamServer::send_video_with_credit(&mut writer, reader, &session, Some(&video)), receive)
-        }).await.unwrap();
-        result.unwrap();
-    }
-
-    #[test]
-    fn credit_wait_live_queue_is_bounded_by_count_and_bytes() {
-        let mut pending = VecDeque::new();
-        for seq in 1..=1000 {
-            pending.push_back(VideoPacket { seq, is_idr: false, ..first_packet(0) });
-            bound_live_pending(&mut pending);
-            assert!(pending.len() <= VIDEO_QUEUE_CAPACITY);
-        }
-        pending.clear();
-        pending.push_back(VideoPacket {
-            is_idr: false, data: Bytes::from(vec![0; JOIN_REPLAY_BYTES + 1]), ..first_packet(0)
-        });
-        assert!(bound_live_pending(&mut pending));
-        assert!(pending.is_empty());
-        // A single oversized independent packet remains the explicit exception.
-        pending.push_back(VideoPacket { data: Bytes::from(vec![0; JOIN_REPLAY_BYTES + 1]), ..first_packet(0) });
-        assert!(!bound_live_pending(&mut pending));
-        pending.push_back(first_packet(0));
-        assert!(bound_live_pending(&mut pending));
-    }
-
-    #[tokio::test]
-    async fn pan_progressing_write_does_not_block_previous_ack_or_retirement() {
-        let mirror = crate::mirror::Mirror::new("b".repeat(64));
-        mirror.set_pan(true);
-        let control = mirror.control();
-        let video = mirror.video().unwrap();
-        let sessions = VideoSessions::default();
-        let (tx, rx) = broadcast::channel(8);
-        let (session, reader) = sessions.join(&rx, Viewer::Mirror);
-        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
-        sessions.publish_vaapi_packet(&tx, VideoPacket {
-            seq: 1, is_idr: false, codec_config: None, data: Bytes::from(vec![0; 2048]), ..first_packet(0)
-        });
-        drop(tx);
-        let (mut wire, mut writer) = tokio::io::duplex(1);
-        let receive = async {
-            assert_eq!(read_wire_frame(&mut wire).await, (0, 23));
-            wire.read_u8().await.unwrap(); // second packet is in flight
-            tokio::time::timeout(Duration::from_millis(100), control.rendered(0)).await.unwrap();
-            assert!(!video.ledger.lock().await.allows(crate::mirror::WINDOW, false));
-            let mut progress = 0;
-            loop {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                if wire.read_u8().await.is_err() { break; }
-                progress += 1;
-            }
-            assert!(progress > 10); // continuous progress, not a stalled write
-        };
-        let send = async {
-            let result = tokio::select! {
-                result = video.retired() => result,
-                result = StreamServer::send_video_with_credit(&mut writer, reader, &session, Some(&video)) => result,
-            };
-            drop(writer); // never append another packet after this partial write
-            assert!(result.unwrap_err().to_string().contains("timed out"));
-        };
-        tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(send, receive); }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn pan_partial_frame_is_not_charged_and_early_ack_is_buffered() {
-        for fail in [false, true] {
-            let mirror = crate::mirror::Mirror::new("b".repeat(64));
-            mirror.set_pan(true);
-            let control = mirror.control();
-            let video = mirror.video().unwrap();
-            let sessions = VideoSessions::default();
-            let (tx, rx) = broadcast::channel(8);
-            let (session, reader) = sessions.join(&rx, Viewer::Mirror);
-            sessions.publish_first_vaapi_idr(&tx, first_packet(0));
-            drop(tx);
-            let (mut wire, mut writer) = tokio::io::duplex(1);
-            let receive = async {
-                assert_eq!(wire.read_u8().await.unwrap(), 0);
-                assert!(video.ledger.try_lock().is_ok());
-                // An actual render callback may arrive before write_frame's
-                // final await has returned on another runtime worker.
-                tokio::time::timeout(Duration::from_millis(100), control.rendered(0)).await.unwrap();
-                assert!(!video.ledger.lock().await.allows(1, false));
-                if fail {
-                    drop(wire);
-                } else {
-                    let mut tail = [0; 22];
-                    wire.read_exact(&mut tail).await.unwrap();
-                }
-            };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(1), async {
-                tokio::join!(StreamServer::send_video_with_credit(&mut writer, reader, &session, Some(&video)), receive)
-            }).await.unwrap();
-            assert_eq!(result.is_err(), fail);
-            assert!(video.ledger.lock().await.allows(crate::mirror::WINDOW, false));
-        }
     }
 
     #[tokio::test]
@@ -1324,39 +969,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mirror_video_token_cannot_select_another_source_port() {
-        let mirror = crate::mirror::Mirror::new("b".repeat(64));
-        mirror.set_source(Some(8892));
-        let sessions = Arc::new(VideoSessions::new(true));
-        let (_tx, rx) = broadcast::channel(8);
-        let (mut client, server) = socket_pair().await;
-        client.write_all(mirror.token.as_bytes()).await.unwrap();
-        let result = StreamServer::handle_client(server, rx, sessions.clone(),
-            StreamConfig { token: Some("a".repeat(64)), mirrors: vec![mirror], ..Default::default() },
-            Arc::new(AtomicBool::new(false))).await;
-        assert!(result.unwrap_err().to_string().contains("source"));
-        assert!(sessions.state.lock().unwrap().peers.is_empty());
-        let mut wire = Vec::new();
-        client.read_to_end(&mut wire).await.unwrap();
-        assert!(wire.is_empty());
-    }
-
-    #[tokio::test]
     async fn sole_mirror_starts_from_cached_video_without_restarting_the_source() {
         let sessions = Arc::new(VideoSessions::new(true));
         let (tx, rx) = broadcast::channel(8);
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
         let (mut client, server) = socket_pair().await;
         let token = "b".repeat(64);
-        let mirror = crate::mirror::Mirror::new(token.clone());
-        mirror.set_source(Some(8890));
         let request_idr = Arc::new(AtomicBool::new(false));
         client.write_all(token.as_bytes()).await.unwrap();
         let task = tokio::spawn(StreamServer::handle_client(
             server, rx, sessions.clone(),
             StreamConfig {
                 token: Some("a".repeat(64)),
-                mirrors: vec![mirror],
+                mirror_token: Some(token),
                 ..Default::default()
             },
             request_idr.clone(),

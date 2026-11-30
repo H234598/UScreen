@@ -1628,7 +1628,7 @@ async fn accept_connection(
 /// captured media or change any host input or display state.
 pub async fn serve_mirror(
     listener: TcpListener,
-    mirror: Arc<crate::mirror::Mirror>,
+    token: String,
     codec: String,
     instance: u32,
     speaker_token: String,
@@ -1650,7 +1650,7 @@ pub async fn serve_mirror(
             _ = clients.join_next(), if !clients.is_empty() => continue,
             result = listener.accept() => result?,
         };
-        let mirror = mirror.clone();
+        let token = token.clone();
         let greeting = greeting.clone();
         let speakers = speakers.clone();
         let speaker_token = speaker_token.clone();
@@ -1659,43 +1659,17 @@ pub async fn serve_mirror(
             if media == Some(MediaKind::Speaker) {
                 return speakers.serve(ws, MediaKind::Speaker, instance, Some(&speaker_token)).await;
             }
-            if media.is_none() {
-                handle_mirror_control(&mut ws, &mirror, greeting).await?;
+            if media.is_none() && authenticate_input(&mut ws, &token).await {
+                ws.send(greeting).await?;
+                while let Some(message) = ws.next().await {
+                    if message?.is_close() {
+                        break;
+                    }
+                }
             }
             Ok::<(), anyhow::Error>(())
         });
     }
-}
-
-async fn handle_mirror_control<S>(
-    ws: &mut WebSocketStream<S>,
-    mirror: &Arc<crate::mirror::Mirror>,
-    greeting: Message,
-) -> Result<()>
-where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
-    if !authenticate_input(ws, &mirror.token).await { return Ok(()); }
-    let control = mirror.control();
-    ws.send(greeting).await?;
-    loop {
-        let message = tokio::select! {
-            _ = control.closed() => {
-                let _ = ws.close(None).await;
-                break;
-            }
-            message = ws.next() => message,
-        };
-        let Some(message) = message else { break };
-        match message? {
-            Message::Close(_) => break,
-            Message::Text(text) => {
-                if let Ok(InputEvent::Rendered { seq, .. }) = serde_json::from_str(&text) {
-                    control.rendered(seq).await;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 async fn authenticate_input(
@@ -2300,57 +2274,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("uscreen-{}-{}", name, std::process::id()));
         let file = OpenOptions::new().create(true).truncate(true).write(true).open(&path).unwrap();
         (UInputDevice { file }, path)
-    }
-
-    #[tokio::test]
-    async fn mirror_render_ack_requires_its_own_control_authentication() {
-        use serde_json::json;
-        use std::time::Duration;
-        let mirror = crate::mirror::Mirror::new("b".repeat(64));
-        mirror.set_pan(true);
-        let speaker_token = "s".repeat(64);
-        async fn connect(mirror: Arc<crate::mirror::Mirror>) -> (
-            WebSocketStream<tokio::io::DuplexStream>, tokio::task::JoinHandle<Result<()>>
-        ) {
-            use tokio_tungstenite::tungstenite::protocol::Role;
-            let (client, server) = tokio::io::duplex(4096);
-            let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
-            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-            let handler = tokio::spawn(async move {
-                handle_mirror_control(&mut server, &mirror, Message::Text("connected".into())).await
-            });
-            (client, handler)
-        }
-        let (mut good, task) = connect(mirror.clone()).await;
-        good.send(Message::Text(json!({"type":"auth", "token":mirror.token}).to_string())).await.unwrap();
-        let greeting = good.next().await.unwrap().unwrap();
-        assert!(greeting.to_text().unwrap().contains("connected"));
-        let video = mirror.video().unwrap();
-        video.ledger.lock().await.sent(7, crate::mirror::WINDOW);
-
-        // Speaker, another mirror, and unauthenticated peers cannot ACK this video.
-        for token in [speaker_token, "c".repeat(64), String::new()] {
-            let (mut bad, bad_handler) = connect(mirror.clone()).await;
-            if !token.is_empty() {
-                bad.send(Message::Text(json!({"type":"auth", "token":token}).to_string())).await.unwrap();
-            }
-            let _ = bad.send(Message::Text(json!({"type":"rendered", "seq":7}).to_string())).await;
-            let closed = tokio::time::timeout(Duration::from_secs(1), bad.next()).await.unwrap();
-            assert!(!matches!(closed, Some(Ok(Message::Text(_)))));
-            bad_handler.await.unwrap().unwrap();
-            assert!(!video.ledger.lock().await.allows(1, false));
-        }
-        for seq in [999, 7] {
-            good.send(Message::Text(json!({"type":"rendered", "seq":seq}).to_string())).await.unwrap();
-            good.send(Message::Ping(vec![1])).await.unwrap();
-            assert_eq!(good.next().await.unwrap().unwrap(), Message::Pong(vec![1]));
-            assert_eq!(video.ledger.lock().await.allows(1, false), seq == 7);
-        }
-        // Retiring PAN video also retires control, so late callbacks cannot be
-        // credited to the next connection's replay of the same sequence.
-        drop(video);
-        assert!(good.next().await.unwrap().unwrap().is_close());
-        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
