@@ -227,10 +227,10 @@ async fn authenticate(socket: &mut (impl AsyncRead + Unpin), token: &str) -> Res
 }
 
 fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, display: &str) -> Vec<String> {
-    let (fps, rate, buffer, crf, limit) = if preview {
-        (PREVIEW_FPS, PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30, (960, 600))
+    let (fps, rate, buffer, crf, limit, preset) = if preview {
+        (PREVIEW_FPS, PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30, (960, 600), "veryfast")
     } else {
-        (30, 8000, 1000, 23, (1920, 1200))
+        (30, 8000, 1000, 23, (1920, 1200), "superfast")
     };
     let size = fit_dimensions((region.width, region.height), limit);
     let geometry = format!("{}x{}", region.width, region.height);
@@ -248,7 +248,7 @@ fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, displa
         // Set the encoder rate explicitly. The X11 clock's microsecond time
         // base otherwise produces an out-of-spec H.264 macroblock rate.
         "-an", "-vf", &filter, "-r", &fps, "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_range", "tv",
-        "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-tune", "zerolatency",
+        "-c:v", "libx264", "-threads", "2", "-preset", preset, "-tune", "zerolatency",
         "-crf", &crf.to_string(), "-maxrate", &format!("{rate}k"), "-bufsize", &format!("{buffer}k"),
         "-bf", "0", "-g", &fps, "-keyint_min", &fps,
         "-x264-params", "scenecut=0:repeat-headers=1", "-flush_packets", "1", "-f", "avi", "pipe:1",
@@ -277,6 +277,7 @@ async fn stream_encoder<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, args: 
         let mut peer_read = [0u8; 1];
         let mut seq = 0u32;
         let mut first = true;
+        let mut last_sent_config = None;
         let startup = tokio::time::sleep(START_TIMEOUT);
         tokio::pin!(startup);
         let mut frame_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -305,10 +306,17 @@ async fn stream_encoder<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, args: 
                 for packet in packetizer.push_frame(&frame) {
                     if first && (!packet.is_idr || packet.codec_config.is_none()) { continue; }
                     first = false;
+                    // Every IDR already carries SPS/PPS. A separate copy is
+                    // only needed when initializing or changing the decoder.
+                    let config = packet.codec_config
+                        .filter(|config| last_sent_config.as_ref() != Some(config));
                     tokio::time::timeout(Duration::from_secs(3),
                         crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data,
-                            packet.codec_config.as_deref())).await
+                            config.as_deref())).await
                         .context("preview client held a frame for over 3 seconds")??;
+                    if config.is_some() {
+                        last_sent_config = config;
+                    }
                     frame_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                     seq = seq.wrapping_add(1);
                 }
@@ -329,9 +337,9 @@ mod tests {
     #[test]
     fn desktop_profiles_crop_the_same_output_and_keep_pan_small() {
         let region = crate::x11::DesktopRegion { x: 1079, y: 1200, width: 1920, height: 1080 };
-        for (preview, fps, scale, rate) in [
-            (true, "8", "960:540", "250k"),
-            (false, "30", "1920:1080", "8000k"),
+        for (preview, fps, scale, rate, preset) in [
+            (true, "8", "960:540", "250k", "veryfast"),
+            (false, "30", "1920:1080", "8000k", "superfast"),
         ] {
             let args = desktop_encoder_args(region, preview, ":0");
             let value = |key| args.windows(2).find(|pair| pair[0] == key).unwrap()[1].as_str();
@@ -344,6 +352,7 @@ mod tests {
             assert!(output_rate > input);
             assert_eq!(value("-r"), fps);
             assert_eq!(value("-maxrate"), rate);
+            assert_eq!(value("-preset"), preset);
             assert!(value("-vf").starts_with(&format!("scale={scale}:")));
             assert!(value("-vf").ends_with(",setpts=PTS-STARTPTS"));
         }
@@ -372,7 +381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn separate_fifo_encoder_sends_idr_from_the_first_raw_frame() {
+    async fn separate_fifo_encoder_sends_first_idr_and_deduplicates_config() {
         if !std::process::Command::new("ffmpeg").arg("-version").output().is_ok() {
             return; // Optional external encoder is absent on this build host.
         }
@@ -386,49 +395,64 @@ mod tests {
         let (_stop_tx, stop_rx) = watch::channel(false);
         let server_task = tokio::spawn(async move { serve(server, &base, &token, size_rx, stop_rx).await });
         client.write_all("a".repeat(64).as_bytes()).await.unwrap();
-        let (release_writer, keep_fifo_open) = tokio::sync::oneshot::channel::<()>();
+        let (first_received, send_remaining) = tokio::sync::oneshot::channel::<()>();
         let writer = tokio::spawn(async move {
-            let raw = tokio::time::timeout(Duration::from_secs(5), async {
-                let mut raw = loop {
+            let mut raw = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
                     match tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo) {
-                        Ok(raw) => break raw,
+                        Ok(raw) => return Ok::<_, std::io::Error>(raw),
                         Err(err) if err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENXIO) => {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
                         Err(err) => return Err(err),
                     }
-                };
-                raw.write_all(&vec![0x80u8; 320 * 200 * 3 / 2]).await?;
-                Ok(raw)
+                }
             }).await??;
+            let frame = vec![0x80u8; 320 * 200 * 3 / 2];
+            raw.write_all(&frame).await?;
             // The next raw frame may be delayed on a still desktop.
-            let _ = keep_fifo_open.await;
-            drop(raw);
+            if send_remaining.await.is_ok() {
+                for _ in 0..PREVIEW_FPS {
+                    raw.write_all(&frame).await?;
+                }
+            }
             Ok::<_, anyhow::Error>(())
         });
         let got = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut saw_config = false;
-            loop {
-                let mut size = [0u8; 4];
-                client.read_exact(&mut size).await?;
-                let size = u32::from_be_bytes(size) as usize;
-                anyhow::ensure!((1..256 * 1024).contains(&size), "invalid frame size: {size}");
-                let mut packet = vec![0u8; size];
-                client.read_exact(&mut packet).await?;
-                if packet[0] == 0 { saw_config = true; }
-                if packet[0] == 1 {
-                    anyhow::ensure!(saw_config, "preview frame is missing codec configuration");
-                    anyhow::ensure!(packet.get(1..5) == Some(&[0, 0, 0, 0]), "unexpected first preview sequence");
-                    break Ok::<_, anyhow::Error>(packet.len());
+            let mut first_received = Some(first_received);
+            let mut config_count = 0;
+            for seq in 0..=PREVIEW_FPS {
+                let frame = loop {
+                    let size = client.read_u32().await? as usize;
+                    anyhow::ensure!((1..256 * 1024).contains(&size), "invalid frame size: {size}");
+                    let mut packet = vec![0u8; size];
+                    client.read_exact(&mut packet).await?;
+                    if packet[0] == 0 {
+                        config_count += 1;
+                    } else {
+                        break packet;
+                    }
+                };
+                anyhow::ensure!(frame[0] == 1 && frame.get(1..5) == Some(&seq.to_be_bytes()),
+                    "unexpected preview frame sequence {seq}");
+                anyhow::ensure!(config_count == 1, "expected exactly one standalone decoder config");
+                if seq == 0 || seq == PREVIEW_FPS {
+                    for nal in [7, 8, 5] {
+                        anyhow::ensure!(frame[5..].windows(4).any(|data| data[..3] == [0, 0, 1] && data[3] & 0x1f == nal),
+                            "preview IDR {seq} is missing H.264 NAL type {nal}");
+                    }
+                }
+                if let Some(ready) = first_received.take() {
+                    let _ = ready.send(());
                 }
             }
+            Ok::<_, anyhow::Error>(())
         }).await;
-        drop(release_writer);
         drop(client);
-        let writer_result = writer.await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await.unwrap();
+        let writer_result = writer.await.unwrap();
         assert!(!fifo_check.exists(), "preview FIFO must follow the reader lifetime");
         writer_result.expect("write the first raw frame to the preview encoder");
-        assert!(got.expect("preview must emit an IDR from the only raw frame").expect("read the first preview IDR") > 5);
+        got.expect("preview must emit an IDR from the only raw frame").expect("read both preview IDRs");
     }
 }
