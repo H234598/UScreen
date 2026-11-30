@@ -1,24 +1,14 @@
 package com.uscreen
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 
 @Composable
 internal fun TabletMediaControls(
+    mirror: Boolean,
     status: Map<TabletMediaKind, MediaShareStatus>,
     frontCamera: Boolean,
     onCameraFacing: (Boolean) -> Unit,
@@ -26,47 +16,42 @@ internal fun TabletMediaControls(
     showIndicator: Boolean,
     onShowIndicator: (Boolean) -> Unit,
 ) {
-    Text("Share with computer", style = MaterialTheme.typography.titleSmall)
-    Text("Allowed devices start automatically when UScreen connects.",
-        style = MaterialTheme.typography.bodySmall)
-    for (kind in TabletMediaKind.values()) {
-        val state = status[kind] ?: MediaShareStatus()
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(kind.title)
-                state.message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    SettingsGroup(stringResource(R.string.settings_camera_audio)) {
+        SettingDetail(stringResource(R.string.settings_media_auto), Modifier.padding(top = 8.dp))
+        if (mirror) {
+            SettingDetail(stringResource(R.string.settings_media_mirror), Modifier.padding(top = 4.dp))
+        }
+        for (kind in TabletMediaKind.entries) {
+            val state = status[kind] ?: MediaShareStatus()
+            val available = !mirror || kind == TabletMediaKind.SPEAKER
+            if (!available && !state.enabled) continue
+            val (title, detail) = when (kind) {
+                TabletMediaKind.MICROPHONE -> R.string.settings_microphone to R.string.settings_microphone_detail
+                TabletMediaKind.CAMERA -> R.string.settings_webcam to R.string.settings_webcam_detail
+                TabletMediaKind.SPEAKER -> R.string.settings_speaker to R.string.settings_speaker_detail
             }
-            Switch(
+            SettingSwitch(
+                title = stringResource(title),
+                detail = state.message ?: stringResource(detail),
                 checked = state.enabled,
-                onCheckedChange = { onToggle(kind, it) },
-                modifier = Modifier.semantics { contentDescription = "Share ${kind.title.lowercase()}" },
-            )
-        }
-        if (kind == TabletMediaKind.CAMERA) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val enabled = !state.enabled
-                FilterChip(selected = frontCamera, onClick = { onCameraFacing(true) },
-                    enabled = enabled, label = { Text("Front camera") })
-                FilterChip(selected = !frontCamera, onClick = { onCameraFacing(false) },
-                    enabled = enabled, label = { Text("Rear camera") })
+            ) { onToggle(kind, it) }
+            if (kind == TabletMediaKind.CAMERA && available) {
+                SettingChoices(
+                    selected = frontCamera,
+                    options = listOf(
+                        true to stringResource(R.string.settings_front_camera),
+                        false to stringResource(R.string.settings_rear_camera),
+                    ),
+                    enabled = !state.enabled,
+                    onChange = onCameraFacing,
+                )
             }
         }
-    }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("Show sharing indicator", modifier = Modifier.weight(1f))
-        Switch(
-            checked = showIndicator,
-            onCheckedChange = onShowIndicator,
-            modifier = Modifier.semantics { contentDescription = "Show sharing indicator" },
+        SettingSwitch(
+            stringResource(R.string.settings_sharing_indicator),
+            stringResource(R.string.settings_sharing_indicator_detail),
+            showIndicator,
+            onChange = onShowIndicator,
         )
     }
-    Spacer(Modifier.height(16.dp))
 }

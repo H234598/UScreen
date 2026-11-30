@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -590,7 +591,7 @@ class MainActivity : ComponentActivity() {
     private fun onMediaPermission(kind: TabletMediaKind, granted: Boolean) {
         prefs.setMediaAllowed(kind, granted)
         if (granted) refreshMedia()
-        else mediaStatus[kind] = MediaShareStatus(message = "${kind.title} permission denied")
+        else mediaStatus[kind] = MediaShareStatus(message = getString(R.string.settings_permission_denied))
     }
 
     private fun refreshMedia() {
@@ -607,8 +608,8 @@ class MainActivity : ComponentActivity() {
             val speaker = kind == TabletMediaKind.SPEAKER
             if (!(if (speaker) control.mediaSpeakerAvailable else control.mediaAvailable)) {
                 mediaUploads.remove(kind)?.stop()
-                val message = if (speaker) "Update the UScreen host to share the speaker"
-                              else "${kind.title} sharing is unavailable in mirror mode"
+                val message = getString(if (speaker) R.string.settings_media_speaker_unsupported
+                    else R.string.settings_media_mirror_unavailable)
                 mediaStatus[kind] = MediaShareStatus(true, message)
                 continue
             }
@@ -616,7 +617,7 @@ class MainActivity : ComponentActivity() {
             val permission = kind.permission
             if (permission != null && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
                 prefs.setMediaAllowed(kind, false)
-                mediaStatus[kind] = MediaShareStatus(message = "Android permission is required")
+                mediaStatus[kind] = MediaShareStatus(message = getString(R.string.settings_permission_required))
             } else {
                 startMedia(kind, secret)
             }
@@ -626,7 +627,7 @@ class MainActivity : ComponentActivity() {
     private fun startMedia(kind: TabletMediaKind, secret: String) {
         val upload = TabletMediaUpload(this, kind, secret, frontMediaCamera)
         mediaUploads[kind] = upload
-        mediaStatus[kind] = MediaShareStatus(true, "Connecting…")
+        mediaStatus[kind] = MediaShareStatus(true, getString(R.string.settings_media_connecting))
         upload.start(
             onActive = { device ->
                 runOnUiThread {
@@ -648,7 +649,7 @@ class MainActivity : ComponentActivity() {
         mediaUploads.values.forEach { it.stop() }
         mediaUploads.clear()
         for (kind in TabletMediaKind.values()) {
-            if (prefs.mediaAllowed(kind)) mediaStatus[kind] = MediaShareStatus(true, "Waiting for UScreen")
+            if (prefs.mediaAllowed(kind)) mediaStatus[kind] = MediaShareStatus(true, getString(R.string.settings_media_waiting))
         }
     }
 
@@ -1000,7 +1001,7 @@ internal fun UScreenMain(
                     onInputButton(osdInput)
                 }
             }
-            OsdButton("⚙", "Settings", oledCare, osdAlpha) { showSettings = true }
+            OsdButton("⚙", stringResource(R.string.settings_title), oledCare, osdAlpha) { showSettings = true }
         }
 
         if (textDraft != null) {
@@ -1085,97 +1086,102 @@ internal fun UScreenMain(
 
         if (showSettings) {
             SettingsSheet(
-                prefs = prefs,
-                mirror = hostControls.mirror,
-                containerColor = if (oledCare) Color.Black else Color(0xFF16161F),
-                localControls = {
-                    LocalSwitch("Mirror-Screen",
-                        "Show the selected UScreen display on this tablet.",
-                        mirrorScreen && hostControls.mirror, hostControls.mirror, onMirrorScreen)
-                    if (hostControls.mirror) {
-                        LocalSwitch("Allow input from this mirror",
-                            "Send touch, pen and enabled keyboard/mouse sharing as this tablet’s own devices.",
-                            mirrorInput, hostControls.switchMirror && mirrorScreen, onMirrorInput)
-                    }
-                    LocalSwitch("OLED protection",
-                        "Dim the tablet and periodically move the on-screen controls.",
-                        oledCare, true, onOledCare)
-                    if (oledCare) {
-                        TextButton(onClick = {
-                            showSettings = false
-                            onOledStandby(true)
-                        }) { Text("Black standby") }
-                    }
-                    Text("Input button", fontSize = 14.sp, color = Color.White)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("Off", "Keyboard", "Voice").forEachIndexed { mode, label ->
-                            FilterChip(selected = osdInput == mode, onClick = {
-                                osdInput = mode
-                                prefs?.osdInput = mode
-                            }, label = { Text(label) })
-                        }
-                    }
-                    Spacer(Modifier.height(16.dp))
+                oledCare = oledCare,
+                mode = when {
+                    hostControls.mirror -> R.string.settings_mode_mirror
+                    penOnly -> R.string.settings_mode_graphics
+                    else -> R.string.settings_mode_extended
                 },
                 updateAvailable = updateAvailable,
                 onOpenUpdate = {
-                    context.startActivity(
-                        android.content.Intent(
-                            android.content.Intent.ACTION_VIEW,
-                            android.net.Uri.parse(UpdateCheck.RELEASES_PAGE)
-                        )
+                    context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(UpdateCheck.RELEASES_PAGE)))
+                },
+                onDismiss = { showSettings = false },
+                display = {
+                    DisplaySettings(
+                        mirror = hostControls.mirror,
+                        mirrorScreen = mirrorScreen,
+                        onMirrorScreen = onMirrorScreen,
+                        penOnly = penOnly,
+                        onPenOnlyChange = { wantPenOnly ->
+                            // The host's reply determines which mode the UI shows.
+                            touchCapture?.sendMode(wantPenOnly)
+                            showSettings = false
+                        },
+                        orientation = orientationChoice,
+                        onOrientationChange = {
+                            orientationChoice = it
+                            onOrientationChange(it)
+                        },
+                        oledCare = oledCare,
+                        onOledCare = onOledCare,
+                        onBlackStandby = {
+                            showSettings = false
+                            onOledStandby(true)
+                        },
+                        blankPenOnly = blankInPenMode,
+                        onBlankPenOnlyChange = {
+                            blankInPenMode = it
+                            prefs?.blankPenOnly = it
+                        },
                     )
                 },
-                penOnly = penOnly,
-                onPenOnlyChange = { wantPenOnly ->
-                    // Fire and forget: the host answers with the mode it
-                    // actually switched to, and that answer is what moves the
-                    // UI. Flipping it here as well would show the new mode
-                    // even when the host never got the message.
-                    touchCapture?.sendMode(wantPenOnly)
-                    showSettings = false
+                input = {
+                    InputSettings(
+                        mirror = hostControls.mirror,
+                        mirrorInput = mirrorInput,
+                        mirrorInputAvailable = hostControls.switchMirror && mirrorScreen,
+                        onMirrorInput = onMirrorInput,
+                        touchEnabled = touchOn,
+                        onTouchEnabled = {
+                            touchOn = it
+                            prefs?.touchEnabled = it
+                            touchCapture?.setTouchEnabled(it)
+                        },
+                        touchpadMode = touchpadOn,
+                        onTouchpadMode = {
+                            touchpadOn = it
+                            prefs?.touchpadMode = it
+                            touchCapture?.setTouchpadMode(it)
+                        },
+                        touchpadSpeed = touchpadSpeedPct,
+                        onTouchpadSpeed = {
+                            touchpadSpeedPct = it
+                            prefs?.touchpadSpeed = it
+                            touchCapture?.setTouchpadSpeed(it)
+                        },
+                        osdInput = osdInput,
+                        onOsdInput = {
+                            osdInput = it
+                            prefs?.osdInput = it
+                        },
+                    )
                 },
-                showStats = showStats,
-                onShowStatsChange = {
-                    showStats = it
-                    prefs?.showStats = it
-                },
-                blankPenOnly = blankInPenMode,
-                onBlankPenOnlyChange = {
-                    blankInPenMode = it
-                    prefs?.blankPenOnly = it
-                },
-                touchEnabled = touchOn,
-                touchpadMode = touchpadOn,
-                touchpadSpeed = touchpadSpeedPct,
-                onTouchpadSpeedChange = {
-                    touchpadSpeedPct = it
-                    prefs?.touchpadSpeed = it
-                    touchCapture?.setTouchpadSpeed(it)
-                },
-                onTouchpadModeChange = {
-                    touchpadOn = it
-                    prefs?.touchpadMode = it
-                    touchCapture?.setTouchpadMode(it)
-                },
-                onTouchEnabledChange = {
-                    touchOn = it
-                    prefs?.touchEnabled = it
-                    touchCapture?.setTouchEnabled(it)
-                },
-                orientation = orientationChoice,
-                onOrientationChange = {
-                    orientationChoice = it
-                    onOrientationChange(it)
-                },
-                onApply = { bitrateKbps, newFps ->
-                    prefs?.bitrateKbps = bitrateKbps
-                    prefs?.fps = newFps
-                    // The one moment the tablet speaks: the user chose these.
-                    touchCapture?.sendConfig(bitrateKbps, newFps)
-                },
-                mediaControls = {
+                sharing = {
+                    val forwardingDetail = when {
+                        !mirrorCanInput -> R.string.settings_forwarding_mirror
+                        !shareExternalInput -> R.string.settings_forwarding_detail
+                        else -> when (externalInputState) {
+                            ExternalInputState.UNSUPPORTED -> R.string.settings_forwarding_unsupported
+                            ExternalInputState.DISCONNECTED, ExternalInputState.STARTING -> R.string.settings_forwarding_waiting
+                            ExternalInputState.FAILED -> R.string.settings_forwarding_failed
+                            ExternalInputState.IDLE, ExternalInputState.READY -> R.string.settings_forwarding_capture
+                        }
+                    }
+                    SettingsGroup(stringResource(R.string.settings_attached_devices)) {
+                        SettingSwitch(
+                            title = stringResource(R.string.settings_forward_keyboard),
+                            detail = stringResource(forwardingDetail),
+                            checked = shareExternalInput,
+                            enabled = mirrorCanInput || shareExternalInput,
+                        ) {
+                            shareExternalInput = it
+                            prefs?.shareExternalInput = it
+                            externalInput?.allow(it && mirrorCanInput)
+                        }
+                    }
                     TabletMediaControls(
+                        mirror = hostControls.mirror,
                         status = mediaStatus,
                         frontCamera = frontMediaCamera,
                         onCameraFacing = onMediaCameraFacing,
@@ -1186,35 +1192,26 @@ internal fun UScreenMain(
                             prefs?.showMediaIndicator = it
                         },
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Share keyboard and mouse")
-                            if (shareExternalInput) {
-                                val hint = when (externalInputState) {
-                                    ExternalInputState.UNSUPPORTED -> "Update the UScreen host to share input."
-                                    ExternalInputState.DISCONNECTED -> "Waiting for UScreen."
-                                    else -> "Click the display to capture the mouse. Tap Settings on the tablet or press Ctrl+Alt+Esc to release it."
-                                }
-                                Text(hint, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                        Switch(
-                            checked = shareExternalInput,
-                            onCheckedChange = {
-                                shareExternalInput = it
-                                prefs?.shareExternalInput = it
-                                externalInput?.allow(it && mirrorCanInput)
-                            },
-                            modifier = Modifier.semantics { contentDescription = "Share keyboard and mouse" },
-                        )
-                    }
-                    Spacer(Modifier.height(16.dp))
                 },
-                onDismiss = { showSettings = false }
+                video = {
+                    StreamSettings(
+                        prefs = prefs,
+                        mirror = hostControls.mirror,
+                        penOnly = penOnly,
+                        showStats = showStats,
+                        onShowStats = {
+                            showStats = it
+                            prefs?.showStats = it
+                        },
+                        onApply = { bitrateKbps, newFps ->
+                            prefs?.bitrateKbps = bitrateKbps
+                            prefs?.fps = newFps
+                            // Send the host configuration only after explicit Apply.
+                            touchCapture?.sendConfig(bitrateKbps, newFps)
+                            showSettings = false
+                        },
+                    )
+                },
             )
         }
     }
@@ -1276,18 +1273,6 @@ private fun MonitorPickerDialog(
         },
         confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
     )
-}
-
-@Composable
-private fun LocalSwitch(title: String, detail: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 14.sp, color = Color.White)
-            Text(detail, fontSize = 11.sp, color = Color(0xFFB0B0C0))
-        }
-        Spacer(Modifier.width(12.dp))
-        Switch(checked, change, enabled = enabled, modifier = Modifier.semantics { contentDescription = title })
-    }
 }
 
 @Composable
@@ -1426,327 +1411,6 @@ private fun ConnectionScreen() {
                     )
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SettingsSheet(
-    prefs: Prefs?,
-    mirror: Boolean,
-    containerColor: Color,
-    localControls: @Composable () -> Unit,
-    updateAvailable: String?,
-    onOpenUpdate: () -> Unit,
-    penOnly: Boolean,
-    onPenOnlyChange: (Boolean) -> Unit,
-    showStats: Boolean,
-    onShowStatsChange: (Boolean) -> Unit,
-    blankPenOnly: Boolean,
-    onBlankPenOnlyChange: (Boolean) -> Unit,
-    touchEnabled: Boolean,
-    touchpadMode: Boolean,
-    touchpadSpeed: Int,
-    onTouchpadSpeedChange: (Int) -> Unit,
-    onTouchpadModeChange: (Boolean) -> Unit,
-    onTouchEnabledChange: (Boolean) -> Unit,
-    orientation: Int,
-    onOrientationChange: (Int) -> Unit,
-    onApply: (bitrateKbps: Int, fps: Int) -> Unit,
-    mediaControls: @Composable () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    var bitrateMbps by remember {
-        mutableStateOf((prefs?.bitrateKbps ?: Prefs.DEFAULT_BITRATE_KBPS) / 1000f)
-    }
-    var fpsChoice by remember { mutableStateOf(prefs?.fps ?: Prefs.DEFAULT_FPS) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = containerColor
-    ) {
-        // Scrolls: on a landscape phone or a 600 px tablet the sheet is taller
-        // than the screen, and everything below the first few settings was
-        // unreachable (#27).
-        Column(
-            modifier = Modifier
-                .verticalScroll(androidx.compose.foundation.rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 8.dp)
-        ) {
-            Text(
-                "Settings",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
-            Spacer(Modifier.height(20.dp))
-            localControls()
-
-            if (updateAvailable != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0x3350507A))
-                        .clickable { onOpenUpdate() }
-                        .padding(12.dp)
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Update available: $updateAvailable", fontSize = 14.sp, color = Color.White)
-                        Text(
-                            "Tap to open the release page. Update the desktop side too — they ship together.",
-                            fontSize = 11.sp,
-                            color = Color(0xFF9A9AB0)
-                        )
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-            }
-
-            mediaControls()
-
-            if (!mirror) Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Graphics tablet", fontSize = 14.sp, color = Color(0xFFB0B0C0))
-                    Text(
-                        "Draw on the computer's own screen with the pen, " +
-                            "instead of showing a second screen here",
-                        fontSize = 11.sp,
-                        color = Color(0xFF6A6A7E)
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = penOnly,
-                    onCheckedChange = onPenOnlyChange,
-                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
-                )
-            }
-            Spacer(Modifier.height(20.dp))
-
-            // Which way round the tablet is held. Applies at once, in both
-            // modes, and needs no Apply: it is the tablet's own business, the
-            // host never sees it. Automatic uses the tilt sensor directly;
-            // with it off, the two pinned directions appear.
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Rotate automatically", fontSize = 14.sp, color = Color(0xFFB0B0C0))
-                    Text(
-                        "Follow the tilt sensor between the two landscape directions",
-                        fontSize = 11.sp,
-                        color = Color(0xFF6A6A7E)
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = orientation == Prefs.ORIENTATION_AUTO,
-                    onCheckedChange = { auto ->
-                        onOrientationChange(
-                            if (auto) Prefs.ORIENTATION_AUTO else Prefs.ORIENTATION_CAMERA_DOWN
-                        )
-                    },
-                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
-                )
-            }
-            if (orientation != Prefs.ORIENTATION_AUTO) {
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(
-                        Prefs.ORIENTATION_CAMERA_UP to "Camera up",
-                        Prefs.ORIENTATION_CAMERA_DOWN to "Camera down",
-                    ).forEach { (value, label) ->
-                        FilterChip(
-                            selected = orientation == value,
-                            onClick = { onOrientationChange(value) },
-                            label = { Text(label) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = Accent,
-                                selectedLabelColor = Color.White
-                            )
-                        )
-                    }
-                }
-                Text(
-                    "Camera down is the usual way to hold it for drawing.",
-                    fontSize = 11.sp,
-                    color = Color(0xFF6A6A7E)
-                )
-            }
-            Spacer(Modifier.height(20.dp))
-
-            if (!mirror && !penOnly) {
-            Text(
-                "Bitrate: ${bitrateMbps.roundToInt()} Mbps",
-                fontSize = 14.sp,
-                color = Color(0xFFB0B0C0)
-            )
-            Slider(
-                value = bitrateMbps,
-                onValueChange = { bitrateMbps = it },
-                valueRange = (Prefs.MIN_BITRATE_KBPS / 1000).toFloat()..
-                        (Prefs.MAX_BITRATE_KBPS / 1000).toFloat(),
-                steps = 10,
-                colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent)
-            )
-            Text(
-                "20 Mbps is plenty for text and UI. Going higher does not look sharper once " +
-                    "the USB link is saturated — it only adds delay.",
-                fontSize = 11.sp,
-                color = Color(0xFF6A6A7E)
-            )
-            Spacer(Modifier.height(20.dp))
-
-            Text("Frame rate", fontSize = 14.sp, color = Color(0xFFB0B0C0))
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                // 120 is not offered: the generated EDID caps the virtual mode
-                // at 90 Hz, so anything above would be duplicate frames.
-                listOf(30, 60, 90).forEach { f ->
-                    FilterChip(
-                        selected = fpsChoice == f,
-                        onClick = { fpsChoice = f },
-                        label = { Text("$f fps") },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Accent,
-                            selectedLabelColor = Color.White
-                        )
-                    )
-                }
-            }
-            Spacer(Modifier.height(20.dp))
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Show stats overlay", fontSize = 14.sp, color = Color(0xFFB0B0C0))
-                    Text(
-                        "FPS and bandwidth in the corner",
-                        fontSize = 11.sp,
-                        color = Color(0xFF6A6A7E)
-                    )
-                }
-                Switch(
-                    checked = showStats,
-                    onCheckedChange = onShowStatsChange,
-                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
-                )
-            }
-            Spacer(Modifier.height(20.dp))
-
-            // OLED care for graphics-tablet mode. Applies at once.
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Black screen in graphics tablet mode", fontSize = 14.sp, color = Color(0xFFB0B0C0))
-                    Text(
-                        "Nothing is streamed there, so the screen goes black a few seconds after " +
-                            "it starts instead of showing the same text for hours",
-                        fontSize = 11.sp,
-                        color = Color(0xFF6A6A7E)
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = blankPenOnly,
-                    onCheckedChange = onBlankPenOnlyChange,
-                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
-                )
-            }
-            Spacer(Modifier.height(20.dp))
-
-            // Fingers or pen only. Applies at once; the host never sees it.
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Touch input", fontSize = 14.sp, color = Color(0xFFB0B0C0))
-                    Text(
-                        "Off sends only the pen, which keeps a resting hand from doing anything",
-                        fontSize = 11.sp,
-                        color = Color(0xFF6A6A7E)
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = touchEnabled,
-                    onCheckedChange = onTouchEnabledChange,
-                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
-                )
-            }
-            Spacer(Modifier.height(20.dp))
-
-            // Fingers as a laptop touchpad. Applies at once, like touch input.
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Touchpad mode", fontSize = 14.sp, color = Color(0xFFB0B0C0))
-                    Text(
-                        "Fingers move the pointer like a laptop touchpad: tap to click, two fingers to scroll or right-click. The pen is unchanged. Turn on Graphics tablet as well to use the whole tablet as a touchpad with a dark screen",
-                        fontSize = 11.sp,
-                        color = Color(0xFF6A6A7E)
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(
-                    checked = touchpadMode,
-                    onCheckedChange = onTouchpadModeChange,
-                    enabled = touchEnabled,
-                    colors = SwitchDefaults.colors(checkedTrackColor = Accent)
-                )
-            }
-            if (touchpadMode) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Touchpad speed: $touchpadSpeed%",
-                    fontSize = 14.sp,
-                    color = Color(0xFFB0B0C0)
-                )
-                Slider(
-                    value = touchpadSpeed.toFloat(),
-                    onValueChange = { onTouchpadSpeedChange((it / 5f).roundToInt() * 5) },
-                    valueRange = 25f..300f,
-                    colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent)
-                )
-            }
-            Spacer(Modifier.height(24.dp))
-
-            if (!mirror && !penOnly) {
-                Button(
-                    onClick = {
-                        onApply((bitrateMbps * 1000).roundToInt(), fpsChoice)
-                        onDismiss()
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = Accent)
-                ) {
-                    Text("Apply", fontSize = 16.sp, modifier = Modifier.padding(vertical = 4.dp))
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "Applying restarts the stream for a moment.",
-                    fontSize = 11.sp,
-                    color = Color(0xFF6A6A7E),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            Spacer(Modifier.height(24.dp))
         }
     }
 }
