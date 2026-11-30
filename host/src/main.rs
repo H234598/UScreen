@@ -611,6 +611,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                 monitors,
                 target,
                 video_switch: video_switch.clone(),
+                restart_pending: std::sync::atomic::AtomicBool::new(false),
             });
             let codec = capture::Codec::from_encoder(&encoder).name().to_string();
             let shutdown = shutdown_tx.subscribe();
@@ -918,6 +919,35 @@ struct MirrorControl {
     monitors: watch::Sender<input::MirrorMonitors>,
     target: watch::Sender<Option<input::MirrorTarget>>,
     video_switch: Arc<input::MirrorVideoSwitch>,
+    // A failed ADB operation after force-stop must not strand a manually opened
+    // mirror. MirrorControl is keyed by hardware, including across handoffs.
+    restart_pending: std::sync::atomic::AtomicBool,
+}
+
+impl MirrorControl {
+    fn can_route(&self, app_available: bool) -> bool {
+        app_available || self.restart_pending.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn stop_for_rebind(&self, serial: &str, package: &str) -> bool {
+        // A failed or timed-out shell acknowledgement may follow a real stop.
+        self.restart_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Verify exit on the device in the same shell round trip. The decoder
+        // has to stop reconnecting before the host removes its old route.
+        let stop = format!(
+            "am force-stop {package} || exit $?; \
+             for attempt in 1 2 3 4 5; do \
+               if pidof {package} >/dev/null; then sleep 0.05; \
+               elif [ $? -eq 1 ]; then exit 0; else exit 1; fi; \
+             done; exit 1"
+        );
+        if matches!(adb_shell_query(serial, &[&stop]).await, Some((0, _))) {
+            true
+        } else {
+            warn!(%serial, "Could not stop tablet mirror for an ADB route change");
+            false
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1608,7 +1638,7 @@ async fn adb_monitor(
                 let preferred = &extra.mirror_sources[hardware];
                 let control = &extra.mirror_controls[hardware];
                 let selected = mirror_selections.entry(hardware.to_owned()).or_default();
-                let chosen = app_states.get(serial).is_some_and(|available| *available == Some(true))
+                let chosen = control.can_route(app_states.get(serial) == Some(&Some(true)))
                     .then(|| {
                         let command = control.selection.lock().unwrap().take();
                         let before = command.as_ref().map(|_| selected.clone());
@@ -1648,10 +1678,10 @@ async fn adb_monitor(
                 let requested = source.as_ref().map(|(_, port, _, _)| MirrorRoute { video_port: *port, transport_id });
                 let reconcile = reconcile_mirror(serial, transport_id,
                     source, control, mirror_routes.get(serial).copied(), refresh,
-                    auto_launch, &extra);
+                    auto_launch, app_package);
                 let available = sources.clone();
                 async move {
-                    let route = reconcile.await;
+                    let (route, app_started) = reconcile.await;
                     control.monitors.send_if_modified(|state| {
                         let displayed = if route == requested {
                             route.and(chosen)
@@ -1664,7 +1694,7 @@ async fn adb_monitor(
                         };
                         state.update(available.clone(), displayed)
                     });
-                    (serial, route)
+                    (serial, route, app_started)
                 }
             }).collect();
             let updates = pending_mirror_selections.clone();
@@ -1688,7 +1718,12 @@ async fn adb_monitor(
             } else {
                 pending_mirror_selections.clear();
             }
-            for (serial, route) in results {
+            for (serial, route, app_started) in results {
+                if app_started {
+                    // Our successful restart supersedes a visibility check
+                    // taken while the app was stopped for repair.
+                    app_states.insert(serial.clone(), Some(true));
+                }
                 if let Some(route) = route {
                     mirror_routes.insert(serial.clone(), route);
                 } else {
@@ -2171,23 +2206,24 @@ async fn reconcile_mirror(
     previous: Option<MirrorRoute>,
     refresh: bool,
     auto_launch: bool,
-    config: &ExtraSessionTemplate,
-) -> Option<MirrorRoute> {
+    package: &str,
+) -> (Option<MirrorRoute>, bool) {
     let control_port = control.port;
     let Some((source, video_port, target, on_demand)) = source else {
         control.target.send_if_modified(|target| target.take().is_some());
         if let Some(old) = previous {
             if !release_forwarding(serial, old.video_port, control_port).await {
-                return previous;
+                return (previous, false);
             }
         }
-        return None;
+        return (None, false);
     };
     let next = MirrorRoute { video_port, transport_id };
     let rebind = previous != Some(next);
-    if !rebind && !refresh {
+    let restart_pending = control.restart_pending.load(std::sync::atomic::Ordering::Relaxed);
+    if !rebind && !refresh && !restart_pending {
         control.target.send_if_modified(|current| replace_if_different(current, target));
-        return previous;
+        return (previous, false);
     }
 
     if rebind {
@@ -2197,7 +2233,7 @@ async fn reconcile_mirror(
         // A failed read cannot tell us whether the forwards still exist.
         // Forgetting a confirmed route here forces a rebind and app restart
         // on the next successful check, even when neither forward changed.
-        return previous.filter(|route| *route == next || route.same_transport(next));
+        return (previous.filter(|route| *route == next || route.same_transport(next)), false);
     };
     let repair = !reverse_present(&list, video_port, control_port);
     if repair {
@@ -2206,16 +2242,23 @@ async fn reconcile_mirror(
     let warm_switch = previous.is_some_and(|old| {
         old.video_port != video_port && old.same_transport(next)
             && reverse_present(&list, old.video_port, control_port)
-    }) && control.video_switch.available();
-    if rebind || repair {
+    }) && !restart_pending && control.video_switch.available();
+    let repair_route = rebind || repair;
+    if repair_route {
+        // ADB replaces its host allowlist before Android applies the reverse.
+        // Stop a cold client before replacing that pair so its old video or
+        // control sockets cannot race the update with their reconnect loop.
+        if !warm_switch && !control.stop_for_rebind(serial, package).await {
+            return (None, false);
+        }
         // Android lists listeners from all transports using its own IDs.
-        // Rebind on changes to the transport tracked by the host ADB server.
-        let existing = if rebind && !warm_switch { "" } else { &list };
+        // Reassert both forwards on the selected transport when repairing cold.
+        let existing = if warm_switch { &list } else { "" };
         if let Err(error) = setup_adb_forwarding(serial, video_port, control_port, existing).await {
             warn!(%serial, "Could not route tablet mirror: {error:#}");
             // The video port can already have changed while replacing the
             // control port failed. Force the next poll to verify both again.
-            return None;
+            return (None, false);
         }
     }
     // An on-demand encoder and a Bluetooth delivery may need more time for
@@ -2224,26 +2267,26 @@ async fn reconcile_mirror(
     if warm_switch && control.video_switch.restart(first_frame_timeout).await {
         control.target.send_if_modified(|current| replace_if_different(current, target));
         info!(%serial, %source, video_port, "Tablet mirror switched video source in place");
-        return Some(next);
+        return (Some(next), false);
     }
-    let package = config.app_package.as_str();
-    if rebind || repair {
-        // ADB can redirect new connections while the old decoder socket
-        // remains open. Restart only the mirror so it follows the new route.
-        if !matches!(adb_shell_query(serial, &["am", "force-stop", package]).await, Some((0, _))) {
-            warn!(%serial, "Could not restart tablet mirror after changing its route");
-            // A new socket can reach the new source while the old app still
-            // displays its previous source. Keep its input target suspended.
-            return None;
+    if warm_switch && !control.stop_for_rebind(serial, package).await {
+        return (None, false);
+    }
+    let start_app = repair_route || restart_pending
+        || (auto_launch && app_running(serial, package).await == Some(false));
+    if start_app {
+        if !deliver_app_session(serial, Some(&control.video_token), Some(&control.speaker_token),
+            Some(&control.input_token), package, true).await
+        {
+            return (None, false);
         }
-        info!(%serial, %source, video_port, "Tablet mirror routed to active display");
-    }
-    if rebind || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
-        deliver_app_session(serial, Some(&control.video_token), Some(&control.speaker_token),
-            Some(&control.input_token), package, true).await;
+        control.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        if repair_route {
+            info!(%serial, %source, video_port, "Tablet mirror routed to active display");
+        }
     }
     control.target.send_if_modified(|current| replace_if_different(current, target));
-    Some(next)
+    (Some(next), start_app)
 }
 
 fn replace_if_different<T: PartialEq>(value: &mut T, next: T) -> bool {
@@ -2306,10 +2349,10 @@ async fn on_tablet_connected(
 /// to exactly the attacker it exists to keep out — and a failed auth on the
 /// control socket can make the daemon spawn this on demand.
 async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Option<&str>,
-    control_token: Option<&str>, app_package: &str, launch: bool) {
+    control_token: Option<&str>, app_package: &str, launch: bool) -> bool {
     use tokio::io::AsyncWriteExt;
     if !launch && media_token.is_none() {
-        return;
+        return true;
     }
     let mut cmd = String::new();
     if let Some(secret) = media_token {
@@ -2344,18 +2387,26 @@ async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Opt
         Ok(c) => c,
         Err(e) => {
             warn!("Could not run adb: {}", e);
-            return;
+            return false;
         }
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cmd.as_bytes()).await;
-        let _ = stdin.shutdown().await;
+        if stdin.write_all(cmd.as_bytes()).await.is_err() || stdin.shutdown().await.is_err() {
+            warn!("Could not send the UScreen session to the tablet's adb shell");
+            return false;
+        }
+    } else {
+        return false;
     }
     match tokio::time::timeout(std::time::Duration::from_secs(15), child.wait()).await {
         Ok(Ok(st)) if st.success() => {
             if launch { info!("UScreen app launched on tablet"); }
+            true
         }
-        _ => warn!("Could not deliver the UScreen session to the tablet"),
+        _ => {
+            warn!("Could not deliver the UScreen session to the tablet");
+            false
+        }
     }
 }
 
@@ -3070,6 +3121,114 @@ mod tests {
         assert_eq!(selected.as_ref(), Some(&physical));
         assert_eq!(select_mirror_source("third", &fallback, &mut selected, Some(&third), Some(Source(third.clone()))), Some(&fallback[0]));
         assert_eq!(selected.as_ref(), Some(&third));
+    }
+
+    #[tokio::test]
+    async fn cold_mirror_rebind_stops_before_reverse_and_retries_in_manual_mode() {
+        const FIXTURE_DIR: &str = "USCREEN_MIRROR_REBIND_TEST_DIR";
+        let Some(dir) = std::env::var_os(FIXTURE_DIR) else {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let adb = dir.path().join("adb");
+            std::fs::write(&adb, r#"#!/bin/sh
+set -eu
+cd "$USCREEN_MIRROR_REBIND_TEST_DIR"
+test "$1" = "-s" && test "$2" = "fixture"
+shift 2
+case "$1" in
+  reverse)
+    case "$2" in
+      --list)
+        printf 'list\n' >> events
+        printf 'fixture tcp:8890 tcp:39697\nfixture tcp:8891 tcp:39800\n'
+        ;;
+      tcp:8890)
+        test -f stopped
+        printf 'video\n' >> events
+        ;;
+      tcp:8891)
+        test -f stopped
+        printf 'input\n' >> events
+        if test ! -f reverse_failed; then touch reverse_failed; exit 1; fi
+        ;;
+      *) exit 90 ;;
+    esac
+    ;;
+  shell)
+    case "${2:-}" in
+      'am force-stop com.uscreen.media || '*)
+        printf 'stop\n' >> events
+        if test ! -f stop_failed; then touch stop_failed; exit 1; fi
+        touch stopped
+        ;;
+      '')
+        test -f stopped
+        cat >/dev/null
+        printf 'start\n' >> events
+        if test ! -f start_failed; then touch start_failed; exit 1; fi
+        ;;
+      *) exit 91 ;;
+    esac
+    ;;
+  *) exit 92 ;;
+esac
+"#).unwrap();
+            std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = std::env::join_paths(std::iter::once(dir.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+            let test = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::cold_mirror_rebind_stops_before_reverse_and_retries_in_manual_mode"])
+                .env(FIXTURE_DIR, dir.path()).env("PATH", path)
+                .env_remove("USCREEN_MANAGE_ADB").output().unwrap();
+            assert!(test.status.success() && dir.path().join("events").exists(),
+                "{}{}", String::from_utf8_lossy(&test.stdout), String::from_utf8_lossy(&test.stderr));
+            return;
+        };
+
+        let (target, _) = watch::channel(None);
+        let (monitors, _) = watch::channel(input::MirrorMonitors::default());
+        let mirror = MirrorControl {
+            port: 39800,
+            video_token: "fixture".into(),
+            speaker_token: "fixture".into(),
+            input_token: "fixture".into(),
+            selection: Arc::default(),
+            monitors,
+            target,
+            video_switch: Arc::default(),
+            restart_pending: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mapped = input::MirrorTarget::Card(3);
+        assert!(!mirror.can_route(false));
+        let expected = MirrorRoute { video_port: 39801, transport_id: Some(1) };
+        for attempt in 0..5 {
+            let ready = mirror.can_route(attempt == 0 || attempt == 4);
+            assert!(ready, "a manually opened mirror must remain eligible during repair");
+            // The last pass repairs an incomplete pair with an unchanged
+            // route key. A matching control-port row is not transport proof.
+            let check_confirmed_route = attempt == 4;
+            let (route, app_started) = reconcile_mirror("fixture", Some(1),
+                Some(("source", 39801, Some(mapped.clone()), false)), &mirror,
+                check_confirmed_route.then_some(expected), check_confirmed_route, false, "com.uscreen.media").await;
+            if attempt < 3 {
+                assert!(route.is_none() && !app_started);
+                assert!(mirror.target.borrow().is_none());
+                assert!(mirror.can_route(false));
+            } else {
+                assert_eq!(route, Some(expected));
+                assert!(app_started);
+                assert_eq!(mirror.target.borrow().as_ref(), Some(&mapped));
+                assert!(!mirror.can_route(false));
+            }
+        }
+        let events = std::fs::read_to_string(std::path::PathBuf::from(dir).join("events")).unwrap();
+        assert_eq!(events.lines().collect::<Vec<_>>(), [
+            "list", "stop",
+            "list", "stop", "video", "input",
+            "list", "stop", "video", "input", "start",
+            "list", "stop", "video", "input", "start",
+            "list", "stop", "video", "input", "start",
+        ]);
     }
 
     #[tokio::test]
