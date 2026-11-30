@@ -1683,14 +1683,14 @@ impl MirrorVideoSwitch {
         self.client.lock().unwrap().as_ref().is_some_and(|client| !client.is_closed())
     }
 
-    pub async fn restart(&self) -> bool {
+    pub async fn restart(&self, first_frame_timeout: std::time::Duration) -> bool {
         let Some(client) = self.client.lock().unwrap().clone() else { return false };
         let (reply, result) = tokio::sync::oneshot::channel();
         let id = self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
         if client.try_send(MirrorVideoRequest { id, reply }).is_err() {
             return false;
         }
-        matches!(tokio::time::timeout(std::time::Duration::from_secs(3), result).await, Ok(Ok(true)))
+        matches!(tokio::time::timeout(first_frame_timeout, result).await, Ok(Ok(true)))
     }
 }
 
@@ -2629,7 +2629,7 @@ mod tests {
 
         for ready in [true, false] {
             let switch = video_switch.clone();
-            let mut result = tokio::spawn(async move { switch.restart().await });
+            let mut result = tokio::spawn(async move { switch.restart(std::time::Duration::from_secs(3)).await });
             let message = client.next().await.unwrap().unwrap();
             let request: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
             assert_eq!(request["status"], "mirror_video_restart");

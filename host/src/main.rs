@@ -1563,7 +1563,7 @@ async fn adb_monitor(
                     // source. Additional mirrors keep the normal feed.
                     let port = preview.filter(|port| on_pan && preview_ports.insert(*port))
                         .unwrap_or(full_port);
-                    (hardware, port, card)
+                    (hardware, port, card, port != full_port)
                 });
                 let reconcile = reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
                     source, control, mirror_routes.get(serial).copied(), refresh,
@@ -2026,7 +2026,7 @@ fn select_mirror_source<'a>(
 async fn reconcile_mirror(
     serial: &str,
     transport_id: Option<u64>,
-    source: Option<(&str, u16, Option<u32>)>,
+    source: Option<(&str, u16, Option<u32>, bool)>,
     control: &MirrorControl,
     previous: Option<MirrorRoute>,
     refresh: bool,
@@ -2034,7 +2034,7 @@ async fn reconcile_mirror(
     config: &ExtraSessionTemplate,
 ) -> Option<MirrorRoute> {
     let control_port = control.port;
-    let Some((source, video_port, card)) = source else {
+    let Some((source, video_port, card, preview)) = source else {
         control.target.send_if_modified(|target| target.take().is_some());
         if let Some(old) = previous {
             if !release_forwarding(serial, old.video_port, control_port).await {
@@ -2076,7 +2076,10 @@ async fn reconcile_mirror(
             return None;
         }
     }
-    if warm_switch && control.video_switch.restart().await {
+    // Starting a preview encoder and presenting its first frame can take
+    // longer over Bluetooth PAN than joining an already shared full stream.
+    let first_frame_timeout = Duration::from_secs(if preview { 5 } else { 3 });
+    if warm_switch && control.video_switch.restart(first_frame_timeout).await {
         control.target.send_if_modified(|target| replace_if_different(target, card));
         info!(%serial, %source, video_port, "Tablet mirror switched video source in place");
         return Some(next);
