@@ -548,32 +548,41 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // and launch the app whenever it's (re)connected.
     let auto_launch = file_cfg.auto_launch_app;
     let adb_token = token.clone();
-    let mirror_input_port = if mirror_sources.is_empty() {
-        None
-    } else if let Some(mirror_token) = mirror_token.clone() {
-        let listener = loop {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-            let port = listener.local_addr()?.port();
-            if !(0..slot_count.max(1)).any(|slot| {
-                let offset = 2 * slot as u16;
-                port == video_port + offset || port == input_port + offset
-            }) {
-                break listener;
-            }
-        };
-        let port = listener.local_addr()?.port();
-        let codec = capture::Codec::from_encoder(&encoder).name().to_string();
-        let shutdown = shutdown_tx.subscribe();
-        tokio::spawn(async move {
-            if let Err(error) = input::serve_mirror(listener, mirror_token, codec, shutdown).await {
-                error!("Mirror control server failed: {error:#}");
-            }
-        });
-        Some(port)
-    } else {
+    let mut mirror_controls = std::collections::HashMap::new();
+    if let Some(token) = &mirror_token {
+        let mut mirrors: Vec<_> = mirror_sources.keys().collect();
+        mirrors.sort_unstable();
+        for (index, hardware) in mirrors.into_iter().enumerate() {
+            let listener = loop {
+                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+                let port = listener.local_addr()?.port();
+                if !(0..slot_count.max(1)).any(|slot| {
+                    let offset = 2 * slot as u16;
+                    port == video_port + offset || port == input_port + offset
+                }) {
+                    break listener;
+                }
+            };
+            // Reserve separate audio identities beyond the display slots.
+            // A mirror cannot use its speaker credential against any other port.
+            let instance = slot_count.max(1) + u32::try_from(index)?;
+            let speaker_token = runtime::random_hex().context("create mirror speaker token")?;
+            mirror_controls.insert(hardware.clone(), MirrorControl {
+                port: listener.local_addr()?.port(),
+                speaker_token: speaker_token.clone(),
+            });
+            let codec = capture::Codec::from_encoder(&encoder).name().to_string();
+            let shutdown = shutdown_tx.subscribe();
+            let token = token.clone();
+            tokio::spawn(async move {
+                if let Err(error) = input::serve_mirror(listener, token, codec, instance, speaker_token, shutdown).await {
+                    error!("Mirror control server failed: {error:#}");
+                }
+            });
+        }
+    } else if !mirror_sources.is_empty() {
         warn!("Tablet mirroring requires session token authentication");
-        None
-    };
+    }
     let extra = ExtraSessionTemplate {
         slot_count,
         assigned_tablets,
@@ -581,7 +590,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
         input_slots: input_slots.clone(),
         pointer_handoff: file_cfg.pointer_handoff,
         mirror_sources,
-        mirror_input_port,
+        mirror_controls,
         mirror_token,
         cli_rates: CliRates {
             fps: cli.fps,
@@ -831,7 +840,7 @@ struct ExtraSessionTemplate {
     input_slots: Vec<input::InputDeviceSlot>,
     pointer_handoff: bool,
     mirror_sources: std::collections::HashMap<String, String>,
-    mirror_input_port: Option<u16>,
+    mirror_controls: std::collections::HashMap<String, MirrorControl>,
     mirror_token: Option<String>,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
@@ -843,6 +852,11 @@ struct ExtraSessionTemplate {
     app_package: String,
     mode_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+}
+
+struct MirrorControl {
+    port: u16,
+    speaker_token: String,
 }
 
 /// One extra tablet's running pipeline.
@@ -902,7 +916,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
         requested_bitrate: Default::default(),
     });
     let settings_tx_keep = settings_tx.clone();
-    let mut cap = capture::CaptureManager::new(cfg.clone(), t.mirror_input_port.is_some(), t.assigned_tablets.subscribe());
+    let mut cap = capture::CaptureManager::new(cfg.clone(), !t.mirror_controls.is_empty(), t.assigned_tablets.subscribe());
     let card_rx = cap.card_rx();
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
@@ -1387,7 +1401,7 @@ async fn adb_monitor(
             }
         }
 
-        if let Some(control_port) = extra.mirror_input_port {
+        if !extra.mirror_controls.is_empty() {
             mirror_routes.retain(|serial, _| attached.contains(serial));
             let display_mode = !*extra.mode_tx.borrow();
             let primary_hardware = serial_tx.borrow().clone();
@@ -1396,10 +1410,12 @@ async fn adb_monitor(
                     (session.hardware.as_str(), session.video_port)
                 })).filter(|_| display_mode).collect();
             for serial in mirrors.iter().filter(|serial| is_network_serial(serial)) {
-                let preferred = &extra.mirror_sources[hardware_id(serial, &hardware_ids)];
+                let hardware = hardware_id(serial, &hardware_ids);
+                let preferred = &extra.mirror_sources[hardware];
+                let control = &extra.mirror_controls[hardware];
                 let source = app_states.get(serial).is_some_and(|available| *available == Some(true))
                     .then(|| mirror_source(preferred, &sources)).flatten();
-                reconcile_mirror(serial, source, control_port, &mut mirror_routes, refresh,
+                reconcile_mirror(serial, source, control, &mut mirror_routes, refresh,
                     auto_launch, &extra).await;
             }
         }
@@ -1831,12 +1847,13 @@ fn mirror_source<'a>(preferred: &str, sources: &[(&'a str, u16)]) -> Option<(&'a
 async fn reconcile_mirror(
     serial: &str,
     source: Option<(&str, u16)>,
-    control_port: u16,
+    control: &MirrorControl,
     routes: &mut std::collections::HashMap<String, u16>,
     refresh: bool,
     auto_launch: bool,
     config: &ExtraSessionTemplate,
 ) {
+    let control_port = control.port;
     let previous = routes.get(serial).copied();
     let Some((source, video_port)) = source else {
         if let Some(old) = previous {
@@ -1871,7 +1888,7 @@ async fn reconcile_mirror(
         info!(%serial, %source, video_port, "Tablet mirror routed to active display");
     }
     if switched || repair || (auto_launch && app_running(serial, package).await == Some(false)) {
-        deliver_app_session(serial, config.mirror_token.as_deref(), None, package, true).await;
+        deliver_app_session(serial, config.mirror_token.as_deref(), Some(&control.speaker_token), package, true).await;
     }
 }
 

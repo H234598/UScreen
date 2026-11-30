@@ -416,16 +416,24 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshMedia() {
         val secret = mediaSecret
-        if (!mediaForeground || secret == null || touchCapture?.mediaAvailable != true) {
+        val control = touchCapture
+        if (!mediaForeground || secret == null || control == null ||
+            (!control.mediaAvailable && !control.mediaSpeakerAvailable)
+        ) {
             stopMedia()
             return
         }
         for (kind in TabletMediaKind.values()) {
-            if (!prefs.mediaAllowed(kind) || mediaUploads.containsKey(kind)) continue
-            if (kind == TabletMediaKind.SPEAKER && touchCapture?.mediaSpeakerAvailable != true) {
-                mediaStatus[kind] = MediaShareStatus(true, "Update the UScreen host to share the speaker")
+            if (!prefs.mediaAllowed(kind)) continue
+            val speaker = kind == TabletMediaKind.SPEAKER
+            if (!(if (speaker) control.mediaSpeakerAvailable else control.mediaAvailable)) {
+                mediaUploads.remove(kind)?.stop()
+                val message = if (speaker) "Update the UScreen host to share the speaker"
+                              else "${kind.title} sharing is unavailable in mirror mode"
+                mediaStatus[kind] = MediaShareStatus(true, message)
                 continue
             }
+            if (mediaUploads.containsKey(kind)) continue
             val permission = kind.permission
             if (permission != null && checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
                 prefs.setMediaAllowed(kind, false)

@@ -1624,18 +1624,24 @@ async fn accept_connection(
 }
 
 /// The Android app starts the decoder after its authenticated greeting.
-/// A mirror gets that greeting without access to input, settings or media.
+/// A mirror can receive audio using its own credential. It cannot publish
+/// captured media or change any host input or display state.
 pub async fn serve_mirror(
     listener: TcpListener,
     token: String,
     codec: String,
+    instance: u32,
+    speaker_token: String,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let greeting = Message::Text(serde_json::to_string(&serde_json::json!({
         "status": "connected",
         "codec": codec,
         "pen_only": false,
+        "media_speaker": true,
     }))?);
+    let speaker_token: Arc<str> = speaker_token.into();
+    let speakers = Arc::new(MediaSessions::default());
     let mut clients = JoinSet::new();
     loop {
         let (socket, _) = tokio::select! {
@@ -1646,8 +1652,13 @@ pub async fn serve_mirror(
         };
         let token = token.clone();
         let greeting = greeting.clone();
+        let speakers = speakers.clone();
+        let speaker_token = speaker_token.clone();
         clients.spawn(async move {
             let (mut ws, media) = accept_connection(socket).await?;
+            if media == Some(MediaKind::Speaker) {
+                return speakers.serve(ws, MediaKind::Speaker, instance, Some(&speaker_token)).await;
+            }
             if media.is_none() && authenticate_input(&mut ws, &token).await {
                 ws.send(greeting).await?;
                 while let Some(message) = ws.next().await {
