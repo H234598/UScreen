@@ -71,8 +71,13 @@ async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
         bail!("Use an IPv4 or unscoped IPv6 address for the tablet's Bluetooth PAN");
     }
     let address = endpoint.ip().to_string();
+    let port = endpoint.port().to_string();
     let family = if endpoint.is_ipv4() { "-4" } else { "-6" };
-    let data = command("ip", &[family, "-j", "route", "get", &address]).await?;
+    // Match ADB's TCP destination. Linux policy routing can select different
+    // interfaces for different ports, even on the same destination address.
+    let data = command("ip", &[
+        family, "-j", "route", "get", &address, "ipproto", "tcp", "dport", &port,
+    ]).await?;
     let routes: Vec<Route> = serde_json::from_str(&data).context("read Linux route lookup")?;
     let [route] = routes.as_slice() else {
         bail!("No unique route to {address}");
