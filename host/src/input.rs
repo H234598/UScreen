@@ -164,6 +164,12 @@ struct UinputSetup {
     ff_effects_max: u32,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub struct ScrollAnchor {
+    x: f64,
+    y: f64,
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(tag = "type")]
 pub enum InputEvent {
@@ -226,7 +232,13 @@ pub enum InputEvent {
     /// the wheel turning forward (the content moves down), positive `dx` the
     /// content moving right; the tablet picks the direction it wants.
     #[serde(rename = "scroll")]
-    Scroll { dx: f64, dy: f64 },
+    Scroll {
+        dx: f64,
+        dy: f64,
+        #[serde(default)]
+        start: bool,
+        anchor: Option<ScrollAnchor>,
+    },
     #[serde(rename = "external_control")]
     ExternalControl { request: i32, enabled: bool },
     #[serde(rename = "external_event")]
@@ -799,6 +811,8 @@ struct InjectDevices {
     mouse_buttons: u8,
     /// Scroll left over after whole notches were sent, per axis.
     scroll_rest: (i32, i32),
+    /// An anchored gesture whose output disappeared must not scroll the old cursor.
+    scroll_blocked: bool,
     /// Sub-pixel remainder of pointer movement.
     rel_rest: (f64, f64),
     last_pen_pos: (i32, i32),
@@ -864,6 +878,7 @@ impl InjectDevices {
             mouse_product: ident.product_touchpad,
             mouse_buttons: 0,
             scroll_rest: (0, 0),
+            scroll_blocked: false,
             rel_rest: (0.0, 0.0),
             last_pen_pos: (0, 0),
             active_slots: 0,
@@ -967,6 +982,20 @@ impl InjectDevices {
         self.mouse_buttons = 0;
         self.rel_rest = (0.0, 0.0);
         self.scroll_rest = (0, 0);
+        self.scroll_blocked = false;
+    }
+
+    fn scroll(&mut self, dx: f64, dy: f64) {
+        if self.scroll_blocked { return; }
+        let ux = (dx * SCROLL_UNITS_PER_PX) as i32;
+        let uy = (dy * SCROLL_UNITS_PER_PX) as i32;
+        let mut rest = self.scroll_rest;
+        if let Some(dev) = self.mouse() {
+            if let Err(error) = dev.scroll_by(ux, uy, &mut rest) {
+                warn!("Failed to scroll: {error}");
+            }
+        }
+        self.scroll_rest = rest;
     }
 
     /// The touchpad-mode mouse, created on first use. `None` when uinput is
@@ -1979,7 +2008,7 @@ async fn handle_mirror_input(
                 | InputEvent::Scroll { .. } | InputEvent::Button { .. } | InputEvent::ExternalEvent { .. })
                 if mapped && !mapping.pending() =>
             {
-                handle_event(event, &session, &None, &mode, &latency);
+                dispatch_event(event, &session, &None, &mode, &latency).await;
             }
             _ => {}
         }
@@ -2475,7 +2504,7 @@ async fn handle_connection(
                     });
                 }
                 Ok(event) => {
-                    handle_event(event, &input_session, &settings_tx, &mode_tx, &latency);
+                    dispatch_event(event, &input_session, &settings_tx, &mode_tx, &latency).await;
                 }
                 Err(e) => {
                     warn!("Invalid input: {} - {}", e, text);
@@ -2517,6 +2546,38 @@ fn note_pen_action(action: u8) {
             *c = [0; 8];
         }
     }
+}
+
+/// Only the first wheel message of an anchored gesture needs a native X11 call.
+/// Await it so later wheel samples cannot overtake it.
+async fn dispatch_event(
+    event: InputEvent,
+    session: &InputSession,
+    settings_tx: &Option<watch::Sender<EncoderSettings>>,
+    mode_tx: &watch::Sender<bool>,
+    latency: &crate::latency::LatencyTracker,
+) {
+    if let InputEvent::Scroll { dx, dy, start: true, anchor: Some(anchor) } = event {
+        if crate::x11::active() {
+            let devices = session.devices.clone();
+            let generation = session.generation;
+            let position = tokio::task::spawn_blocking(move || {
+                let Ok(mut state) = devices.lock() else { return };
+                if state.session_generation != generation { return; }
+                let result = state.mapped_output.as_deref()
+                    .context("No mapped display for scrolling")
+                    .and_then(|output| crate::x11::point_at_scroll_anchor(output, anchor.x, anchor.y));
+                state.scroll_blocked = result.is_err();
+                if let Err(error) = result {
+                    tracing::debug!("Could not position scroll on the tablet display: {error:#}");
+                }
+                state.scroll(dx, dy);
+            }).await;
+            if let Err(error) = position { warn!("Tablet scroll positioning failed: {error}"); }
+            return;
+        }
+    }
+    handle_event(event, session, settings_tx, mode_tx, latency);
 }
 
 fn handle_event(
@@ -2713,16 +2774,9 @@ fn handle_event(
                 }
             }
         }
-        InputEvent::Scroll { dx, dy } => {
-            let ux = (dx * SCROLL_UNITS_PER_PX) as i32;
-            let uy = (dy * SCROLL_UNITS_PER_PX) as i32;
-            let mut rest = guard.scroll_rest;
-            if let Some(dev) = guard.mouse() {
-                if let Err(e) = dev.scroll_by(ux, uy, &mut rest) {
-                    warn!("Failed to scroll: {}", e);
-                }
-            }
-            guard.scroll_rest = rest;
+        InputEvent::Scroll { dx, dy, start, .. } => {
+            if start { guard.scroll_blocked = false; }
+            guard.scroll(dx, dy);
         }
 
         InputEvent::Mode { pen_only } => {
@@ -3342,7 +3396,12 @@ mod tests {
         let b: InputEvent = serde_json::from_str(r#"{"type":"button","button":1,"down":true}"#).unwrap();
         assert!(matches!(b, InputEvent::Button { button: 1, down: true }));
         let sc: InputEvent = serde_json::from_str(r#"{"type":"scroll","dx":0,"dy":12}"#).unwrap();
-        assert!(matches!(sc, InputEvent::Scroll { dy, .. } if dy == 12.0));
+        assert!(matches!(sc, InputEvent::Scroll { dy, start: false, anchor: None, .. } if dy == 12.0));
+        let sc: InputEvent = serde_json::from_str(
+            r#"{"type":"scroll","dx":0,"dy":12,"start":true,"anchor":{"x":0.2,"y":0.8}}"#,
+        ).unwrap();
+        assert!(matches!(sc, InputEvent::Scroll { start: true, anchor: Some(ScrollAnchor { x, y }), .. }
+            if x == 0.2 && y == 0.8));
     }
 
     #[test]

@@ -576,16 +576,13 @@ fn coordinate_matrix(crtc: &GetCrtcInfoReply, width: u16, height: u16) -> Option
     Some([a * w, b * w, x + c * w, d * h, e * h, y + f * h, 0.0, 0.0, 1.0])
 }
 
-fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize> {
-    use x11rb::connection::Connection;
-    use x11rb::protocol::{randr, xinput, xproto::{self, PropMode}};
+fn active_crtc(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    output: &str,
+) -> anyhow::Result<GetCrtcInfoReply> {
+    use x11rb::protocol::randr;
     use randr::ConnectionExt as _;
-    use xinput::ConnectionExt as _;
-    use xproto::ConnectionExt as _;
-
-    let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let geometry = conn.get_geometry(root)?.reply()?;
     // The current RandR snapshot avoids probing every physical connector
     // for each device as xinput map-to-output does.
     let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
@@ -606,6 +603,45 @@ fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize>
         resources.config_timestamp,
     )?.reply()?;
     anyhow::ensure!(crtc.status == randr::SetConfig::SUCCESS, "RandR layout changed");
+    Ok(crtc)
+}
+
+fn scroll_pixel(crtc: &GetCrtcInfoReply, x: f64, y: f64) -> anyhow::Result<(i16, i16)> {
+    anyhow::ensure!(x.is_finite() && y.is_finite(), "Invalid scroll position");
+    anyhow::ensure!(crtc.width > 0 && crtc.height > 0, "Scroll output has no visible pixels");
+    let axis = |fraction: f64, origin: i16, size: u16| {
+        let offset = (fraction.clamp(0.0, 1.0) * f64::from(size - 1)).round() as i32;
+        i16::try_from(i32::from(origin) + offset)
+    };
+    // The anchor is a position on the picture the tablet displays. RandR's
+    // CRTC bounds already describe that picture after output rotation.
+    Ok((axis(x, crtc.x, crtc.width)?, axis(y, crtc.y, crtc.height)?))
+}
+
+/// Place the X11 seat cursor under the fingers before delivering the scroll.
+pub(crate) fn point_at_scroll_anchor(output: &str, x: f64, y: f64) -> anyhow::Result<()> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt;
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let (x, y) = scroll_pixel(&active_crtc(&conn, root, output)?, x, y)?;
+    // Wait for X11 to apply the warp before the wheel event reaches the seat
+    // through uinput. Input devices and the X socket have independent queues.
+    conn.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x, y)?.check()?;
+    Ok(())
+}
+
+fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::{xinput, xproto::{self, PropMode}};
+    use xinput::ConnectionExt as _;
+    use xproto::ConnectionExt as _;
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let geometry = conn.get_geometry(root)?.reply()?;
+    let crtc = active_crtc(&conn, root, output)?;
     let matrix = coordinate_matrix(&crtc, geometry.width, geometry.height)
         .ok_or_else(|| anyhow::anyhow!("Invalid RandR geometry"))?;
 
@@ -703,6 +739,18 @@ mod tests {
             assert_eq!(coordinate_matrix(&crtc, 1024, 512), Some(expected));
         }
         assert!(coordinate_matrix(&crtc, 0, 512).is_none());
+    }
+
+    #[test]
+    fn scroll_uses_visible_pixels_of_the_selected_output() {
+        let crtc = GetCrtcInfoReply {
+            x: 1079, y: 1200, width: 1920, height: 1080,
+            rotation: Rotation::ROTATE90, ..Default::default()
+        };
+        assert_eq!(scroll_pixel(&crtc, 0.0, 0.0).unwrap(), (1079, 1200));
+        assert_eq!(scroll_pixel(&crtc, 0.5, 0.5).unwrap(), (2039, 1740));
+        assert_eq!(scroll_pixel(&crtc, 1.0, 1.0).unwrap(), (2998, 2279));
+        assert!(scroll_pixel(&crtc, f64::NAN, 0.5).is_err());
     }
 
     fn hex_block(edid: &[u8]) -> String {

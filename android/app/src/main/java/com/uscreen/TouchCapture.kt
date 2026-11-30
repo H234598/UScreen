@@ -951,7 +951,23 @@ class TouchCapture {
 
     private val pad = TouchpadGestures(object : TouchpadGestures.Output {
         override fun move(dx: Float, dy: Float) = sendRel("rel", dx, dy)
-        override fun scroll(dx: Float, dy: Float) = sendRel("scroll", dx, dy)
+        override fun scroll(dx: Float, dy: Float, anchor: TouchpadGestures.ScrollAnchor?) {
+            webSocket?.send(JSONObject().apply {
+                put("type", "scroll")
+                put("dx", dx.toDouble())
+                put("dy", dy.toDouble())
+                if (anchor != null) {
+                    put("start", true)
+                    val view = surfaceView
+                    if (!isPenOnly && view != null && view.width > 0 && view.height > 0) {
+                        put("anchor", JSONObject().apply {
+                            put("x", (anchor.x / view.width).toDouble())
+                            put("y", (anchor.y / view.height).toDouble())
+                        })
+                    }
+                }
+            }.toString())
+        }
         override fun button(button: Int, down: Boolean) {
             webSocket?.send(JSONObject().apply {
                 put("type", "button")

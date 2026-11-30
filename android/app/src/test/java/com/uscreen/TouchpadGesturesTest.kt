@@ -6,10 +6,14 @@ import org.junit.Test
 
 class TouchpadGesturesTest {
     private val log = mutableListOf<String>()
+    private val scrollAnchors = mutableListOf<TouchpadGestures.ScrollAnchor?>()
     private val out = object : TouchpadGestures.Output {
         override fun move(dx: Float, dy: Float) { log += "move ${dx.toInt()},${dy.toInt()}" }
         override fun button(button: Int, down: Boolean) { log += "button $button ${if (down) "down" else "up"}" }
-        override fun scroll(dx: Float, dy: Float) { log += "scroll ${dx.toInt()},${dy.toInt()}" }
+        override fun scroll(dx: Float, dy: Float, anchor: TouchpadGestures.ScrollAnchor?) {
+            log += "scroll ${dx.toInt()},${dy.toInt()}"
+            scrollAnchors += anchor
+        }
     }
     private fun pad(gain: Float = 1f, natural: Boolean = true) =
         TouchpadGestures(out, gain, natural)
@@ -75,6 +79,22 @@ class TouchpadGesturesTest {
         g.move(0, 100f, 130f)
         g.move(1, 200f, 130f)
         assertEquals(listOf("scroll 0,15", "scroll 0,15"), log)
+        assertEquals(listOf(TouchpadGestures.ScrollAnchor(150f, 100f), null), scrollAnchors)
+    }
+
+    @Test fun aNewScrollUsesTheFingerPositionsWhenTheSecondFingerLands() {
+        val g = pad()
+        g.down(0, 120f, 80f, 0)
+        g.move(0, 140f, 100f)
+        g.down(1, 300f, 200f, 10)
+        g.move(1, 300f, 240f)
+        g.up(0, 30); g.up(1, 40)
+        g.down(1, 40f, 300f, 500); g.down(0, 20f, 100f, 510)
+        g.move(0, 20f, 130f)
+        assertEquals(
+            listOf(TouchpadGestures.ScrollAnchor(220f, 150f), TouchpadGestures.ScrollAnchor(30f, 200f)),
+            scrollAnchors,
+        )
     }
 
     @Test fun scrollDirectionCanBeInverted() {

@@ -30,8 +30,10 @@ internal class TouchpadGestures(
         fun move(dx: Float, dy: Float)
         /** 0 = left, 1 = right, 2 = middle. */
         fun button(button: Int, down: Boolean)
-        fun scroll(dx: Float, dy: Float)
+        fun scroll(dx: Float, dy: Float, anchor: ScrollAnchor?)
     }
+
+    data class ScrollAnchor(val x: Float, val y: Float)
 
     private enum class Mode { IDLE, TAP_OR_MOVE, MOVING, DRAGGING, SCROLLING, ABSORBING }
 
@@ -45,6 +47,7 @@ internal class TouchpadGestures(
     private var lastTapUp = -1L
     private var dragCandidate = false
     private var scrollStarted = false
+    private var scrollAnchor = ScrollAnchor(0f, 0f)
 
     fun down(id: Int, x: Float, y: Float, time: Long) {
         if (contacts.isEmpty()) {
@@ -65,6 +68,10 @@ internal class TouchpadGestures(
                 out.button(0, false)
                 mode = Mode.ABSORBING
             } else if (mode != Mode.ABSORBING) {
+                if (contacts.size == 2) {
+                    val first = contacts.values.first()
+                    scrollAnchor = ScrollAnchor((first.x + x) / 2f, (first.y + y) / 2f)
+                }
                 mode = Mode.SCROLLING
             }
         }
@@ -96,7 +103,8 @@ internal class TouchpadGestures(
             Mode.MOVING, Mode.DRAGGING -> out.move(dx * gain, dy * gain)
             Mode.SCROLLING -> {
                 if (contacts.size < 2) return
-                if (!scrollStarted) {
+                val starting = !scrollStarted
+                if (starting) {
                     val far = contacts.values.any { hypot(it.x - it.downX, it.y - it.downY) > SLOP_PX }
                     if (!far) return
                     scrollStarted = true
@@ -107,7 +115,7 @@ internal class TouchpadGestures(
                 val sx = dx / contacts.size
                 val sy = dy / contacts.size
                 val sign = if (naturalScroll) 1f else -1f
-                out.scroll(sx * sign, sy * sign)
+                out.scroll(sx * sign, sy * sign, if (starting) scrollAnchor else null)
             }
             else -> {}
         }
