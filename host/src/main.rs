@@ -1267,13 +1267,18 @@ async fn adb_monitor(
     let mut last_app_scan = std::time::Instant::now();
     let app_package = extra.app_package.as_str();
     let mut adb_unavailable = false;
+    let managed_adb = adb_server::managed_default();
+    let mut adb_events = adb_server::DeviceEvents::start();
+    const DEVICE_POLL: Duration = Duration::from_secs(2);
+    let mut device_poll = tokio::time::interval_at(tokio::time::Instant::now() + DEVICE_POLL, DEVICE_POLL);
+    device_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
         let devices = match adb_server::ensure().await {
             Ok(()) => {
                 adb_unavailable = false;
-                adb_devices().await
+                adb_devices(managed_adb.then_some(&mut adb_events)).await
             }
             Err(error) => {
                 if !adb_unavailable {
@@ -1289,7 +1294,8 @@ async fn adb_monitor(
             None => {
                 tokio::select! {
                     _ = mirror_reconnect.wait_for_job() => {},
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                    _ = adb_events.changed() => {},
+                    _ = tokio::time::sleep(DEVICE_POLL) => {},
                 }
                 continue;
             }
@@ -1748,7 +1754,8 @@ async fn adb_monitor(
             release_stale_forwarding(serial, video_port, input_port, extra.slot_count.max(1))
         })).await;
 
-        // Poll every two seconds, but wake at once if a client turned up
+        // Retain the periodic repair checks even when ADB events wake this
+        // loop between polls. Also wake at once if a client turned up
         // without the token: the app was started by hand, and launching it
         // again over adb is how it gets one. Rate-limited so a misbehaving
         // client cannot make us hammer adb.
@@ -1778,9 +1785,16 @@ async fn adb_monitor(
         let desktop_changed = std::future::pending::<()>();
         tokio::select! {
             _ = mirror_reconnect.wait_for_job() => {},
+            _ = adb_events.changed() => {},
             _ = extra.mirror_wake.notified() => {},
             _ = desktop_changed => {},
-            _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => {
+            _ = async {
+                if managed_adb {
+                    device_poll.tick().await;
+                } else {
+                    tokio::time::sleep(DEVICE_POLL).await;
+                }
+            } => {
                 polls_since_check += 1;
                 if polls_since_check < APP_CHECK_EVERY {
                     continue;
@@ -1908,7 +1922,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
         return Ok(());
     }
 
-    let Some(serial) = adb_devices().await.unwrap_or_default()
+    let Some(serial) = adb_devices(None).await.unwrap_or_default()
         .into_iter().map(|device| device.serial).find(|s| transport_of(s) == Transport::Usb)
     else {
         anyhow::bail!(
@@ -3109,17 +3123,17 @@ struct AdbDevice {
 }
 
 /// Every device in state "device", USB entries first.
-async fn adb_devices() -> Option<Vec<AdbDevice>> {
-    let text = if adb_server::managed_default() {
+async fn adb_devices(events: Option<&mut adb_server::DeviceEvents>) -> Option<Vec<AdbDevice>> {
+    let rows = if adb_server::managed_default() {
         adb_server::device_listing().await.ok()?
     } else {
         let out = adb_output(adb_server::command().args(["devices", "-l"])).await.ok()?;
         if !out.status.success() {
             return None;
         }
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        out.stdout
     };
-    let mut ready: Vec<_> = text
+    let mut ready: Vec<_> = String::from_utf8_lossy(&rows)
         .lines()
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
@@ -3132,6 +3146,9 @@ async fn adb_devices() -> Option<Vec<AdbDevice>> {
         })
         .collect();
     ready.sort_by_key(|device| transport_of(&device.serial) != Transport::Usb);
+    if let Some(events) = events {
+        events.record_listing(rows);
+    }
     Some(ready)
 }
 
