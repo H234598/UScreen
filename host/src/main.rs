@@ -2643,9 +2643,9 @@ enum MirrorReconnectJob {
 #[derive(Default)]
 struct MirrorReconnect {
     last_scan: Option<Instant>,
-    last_job: Option<MirrorReconnectJob>,
     shared: Arc<std::sync::Mutex<MirrorReconnectState>>,
-    job: Option<tokio::task::JoinHandle<()>>,
+    pan_job: Option<tokio::task::JoinHandle<()>>,
+    discovery_job: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -2806,12 +2806,24 @@ impl MirrorReconnectState {
 
     fn begin_pending_check(&mut self, job: MirrorReconnectJob, now: Instant) -> Option<UnconfirmedMirror> {
         let index = self.ready_pending(job, now)?;
-        self.unconfirmed.rotate_left(index);
-        let pending = self.unconfirmed.front_mut().expect("due reservation is at front");
+        let pending = &mut self.unconfirmed[index];
         if job == MirrorReconnectJob::Pan {
             pending.check_after = Some(now + MIRROR_SCAN_INTERVAL);
         }
         Some(pending.clone())
+    }
+
+    fn finish_pending_check(&mut self, route: &MirrorReconnectTarget, confirmed: bool, disconnected: bool) -> bool {
+        let index = self.unconfirmed.iter().position(|pending| pending.route == *route)
+            .expect("the route remains reserved throughout verification");
+        let pending = self.unconfirmed.remove(index).expect("pending reservation exists");
+        let attached = self.attached.iter().any(|serial| route.matches_serial(serial));
+        let retry = !confirmed && pending.uncertain_pan && !attached
+            && self.knows_pan(route.hardware(), route.endpoint());
+        if pending.must_quarantine(confirmed, disconnected, attached) {
+            self.unconfirmed.push_back(pending);
+        }
+        retry
     }
 
     fn begin_pending_pan_retry(&mut self, route: &MirrorReconnectTarget, now: Instant) -> bool {
@@ -2890,57 +2902,58 @@ impl MirrorReconnect {
         }
     }
 
-    fn choose_job(&mut self, transport: &str, pan: bool, discovery: bool, now: Instant) -> Option<MirrorReconnectJob> {
-        if self.job.is_some() || transport == "usb" {
-            return None;
-        }
-        let scan_due = discovery && self.last_scan.is_none_or(|last| now.duration_since(last) >= MIRROR_SCAN_INTERVAL);
-        // Alternate when both paths have work so neither can starve the other.
-        let job = if scan_due && (!pan || self.last_job == Some(MirrorReconnectJob::Pan)) {
-            self.last_scan = Some(now);
-            MirrorReconnectJob::Discovery
-        } else if pan {
-            MirrorReconnectJob::Pan
-        } else {
-            return None;
-        };
-        self.last_job = Some(job);
-        Some(job)
+    fn discovery_due(&self, now: Instant) -> bool {
+        self.discovery_job.is_none()
+            && self.last_scan.is_none_or(|last| now.duration_since(last) >= MIRROR_SCAN_INTERVAL)
     }
 
     fn start(&mut self, transport: &str, mirrors: &std::collections::HashMap<String, String>) {
-        // A verified WLAN fallback keeps video alive while the worker restores
-        // a missing preferred PAN route.
+        if transport == "usb" {
+            return;
+        }
         let now = Instant::now();
         let (pan, discovery) = {
             let shared = self.shared.lock().unwrap();
             (shared.next_pan(now).is_some() || shared.ready_pending(MirrorReconnectJob::Pan, now).is_some(),
              shared.ready_pending(MirrorReconnectJob::Discovery, now).is_some() || shared.needs_discovery(mirrors))
         };
-        let Some(job) = self.choose_job(transport, pan, discovery, now) else { return };
+        // A slow PAN connect or cleanup cannot block discovery of a WLAN
+        // fallback. Each worker can only act on its own reserved endpoint.
+        if pan && self.pan_job.is_none() {
+            self.pan_job = Some(self.spawn_job(MirrorReconnectJob::Pan, mirrors));
+        }
+        if discovery && self.discovery_due(now) {
+            self.last_scan = Some(now);
+            self.discovery_job = Some(self.spawn_job(MirrorReconnectJob::Discovery, mirrors));
+        }
+    }
+
+    fn spawn_job(&self, job: MirrorReconnectJob, mirrors: &HashMap<String, String>) -> tokio::task::JoinHandle<()> {
         let shared = Arc::clone(&self.shared);
         let mirrors = mirrors.clone();
-        self.job = Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             // Per-command ADB timeouts still apply. Cancellation leaves every
             // outstanding reservation in shared quarantine for the next job.
             let reconnect = reconnect_mirrors(shared, mirrors, job);
             if tokio::time::timeout(Duration::from_secs(15), reconnect).await.is_err() {
-                warn!("Mirror reconnect job timed out; unconfirmed connections remain quarantined");
+                warn!(?job, "Mirror reconnect job timed out; unconfirmed connections remain quarantined");
             }
-        }));
+        })
     }
 
     async fn wait_for_job(&mut self) {
-        let Some(job) = self.job.as_mut() else { return std::future::pending().await };
-        if let Err(error) = job.await {
-            warn!(%error, "Mirror reconnect job failed; unconfirmed connections remain quarantined");
+        tokio::select! {
+            _ = wait_for_reconnect_job(&mut self.pan_job) => {},
+            _ = wait_for_reconnect_job(&mut self.discovery_job) => {},
         }
-        self.job = None;
     }
 
     async fn forget_server(&mut self) {
-        if let Some(job) = self.job.take() {
+        let jobs = [self.pan_job.take(), self.discovery_job.take()];
+        for job in jobs.iter().flatten() {
             job.abort();
+        }
+        for job in jobs.into_iter().flatten() {
             let _ = job.await;
         }
         // Reservations still need verification. A connection opened on
@@ -2953,10 +2966,18 @@ impl MirrorReconnect {
 
 impl Drop for MirrorReconnect {
     fn drop(&mut self) {
-        if let Some(job) = &self.job {
+        for job in [&self.pan_job, &self.discovery_job].into_iter().flatten() {
             job.abort();
         }
     }
+}
+
+async fn wait_for_reconnect_job(slot: &mut Option<tokio::task::JoinHandle<()>>) {
+    let Some(job) = slot.as_mut() else { return std::future::pending().await };
+    if let Err(error) = job.await {
+        warn!(%error, "Mirror reconnect job failed; unconfirmed connections remain quarantined");
+    }
+    *slot = None;
 }
 
 async fn adb_hardware_id(serial: &str) -> Option<String> {
@@ -2983,8 +3004,7 @@ async fn reconnect_mirrors(
     mirrors: HashMap<String, String>,
     job: MirrorReconnectJob,
 ) {
-    // The single worker keeps outstanding verification/cleanup quarantined
-    // even while awaiting ADB. Never pop the reservation before those awaits.
+    // Keep outstanding verification and cleanup quarantined across ADB awaits.
     let pending = state.lock().unwrap().begin_pending_check(job, Instant::now());
     if let Some(pending) = pending {
         if resolve_unconfirmed_mirror(&state, pending).await && job == MirrorReconnectJob::Pan {
@@ -3001,17 +3021,7 @@ async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectStat
     let confirmed = pending.route.verify().await == MirrorProbe::Verified;
     let disconnected = !confirmed && pending.disconnect
         && disconnect_unconfirmed_mirror(&pending.route).await;
-    let retry_pan = {
-        let mut shared = state.lock().unwrap();
-        let attached = shared.attached.iter().any(|serial| pending.route.matches_serial(serial));
-        if pending.must_quarantine(confirmed, disconnected, attached) {
-            shared.unconfirmed.rotate_left(1);
-        } else {
-            shared.unconfirmed.pop_front();
-        }
-        !confirmed && pending.uncertain_pan && !attached
-            && shared.knows_pan(pending.route.hardware(), pending.route.endpoint())
-    };
+    let retry_pan = state.lock().unwrap().finish_pending_check(&pending.route, confirmed, disconnected);
     if confirmed {
         info!(hardware = %pending.route.hardware(), endpoint = %pending.route.endpoint(),
             "Reconnected configured tablet mirror");
@@ -3487,26 +3497,107 @@ mod tests {
     fn mirror_reconnect_is_disabled_for_usb_and_throttled_from_the_first_scan() {
         let mut state = MirrorReconnect::default();
         let now = Instant::now();
-        assert_eq!(state.choose_job("usb", true, true, now), None);
-        assert_eq!(state.choose_job("auto", false, false, now), None);
+        state.start("usb", &[("PAD".into(), "source".into())].into());
+        assert!(state.pan_job.is_none() && state.discovery_job.is_none());
         assert!(state.last_scan.is_none());
-        assert_eq!(state.choose_job("auto", false, true, now), Some(MirrorReconnectJob::Discovery));
-        assert_eq!(state.choose_job("wifi", false, true, now + Duration::from_secs(9)), None);
-        assert_eq!(state.choose_job("wifi", false, true, now + MIRROR_SCAN_INTERVAL), Some(MirrorReconnectJob::Discovery));
+        assert!(state.discovery_due(now));
+        state.last_scan = Some(now);
+        assert!(!state.discovery_due(now + Duration::from_secs(9)));
+        assert!(state.discovery_due(now + MIRROR_SCAN_INTERVAL));
     }
 
     #[test]
-    fn pan_and_discovery_keep_independent_retry_deadlines() {
-        let mut state = MirrorReconnect::default();
+    fn reconnect_workers_finish_only_their_own_reservations() {
+        let pan = MirrorReconnectTarget::Pan {
+            hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(),
+        };
+        let discovery = MirrorReconnectTarget::Discovery(adb_mdns::Offer {
+            hardware: "PAD".into(), service: "adb-PAD-token".into(),
+            endpoint: "192.0.2.2:1234".parse().unwrap(),
+        });
+        let mut state = MirrorReconnectState::default();
         let now = Instant::now();
-        assert_eq!(state.choose_job("auto", false, true, now), Some(MirrorReconnectJob::Discovery));
-        let just_before_scan = now + Duration::from_secs(9);
-        assert_eq!(state.choose_job("auto", true, true, just_before_scan), Some(MirrorReconnectJob::Pan));
-        assert_eq!(state.last_scan, Some(now));
-        let next_scan = now + MIRROR_SCAN_INTERVAL;
-        assert_eq!(state.choose_job("auto", true, true, next_scan), Some(MirrorReconnectJob::Discovery));
-        assert_eq!(state.last_scan, Some(next_scan));
-        assert_eq!(state.choose_job("auto", true, true, next_scan + Duration::from_secs(1)), Some(MirrorReconnectJob::Pan));
+        assert!(state.reserve(&pan, None));
+        assert!(state.reserve(&discovery, None));
+        let pan_probe = state.begin_pending_check(MirrorReconnectJob::Pan, now).unwrap();
+        let wifi_probe = state.begin_pending_check(MirrorReconnectJob::Discovery, now).unwrap();
+        assert!(pan_probe.route == pan && wifi_probe.route == discovery);
+        assert!(!state.finish_pending_check(&wifi_probe.route, true, false));
+        assert_eq!(state.unconfirmed.len(), 1);
+        assert!(state.unconfirmed[0].route == pan);
+        assert_eq!(state.unconfirmed[0].check_after, Some(now + MIRROR_SCAN_INTERVAL));
+        assert!(!state.finish_pending_check(&pan_probe.route, true, false));
+        assert!(state.unconfirmed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wlan_fallback_is_verified_while_pan_cleanup_is_still_waiting() {
+        const FIXTURE: &str = "USCREEN_PARALLEL_RECONNECT_FIXTURE";
+        let Some(dir) = std::env::var_os(FIXTURE) else {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            for (name, script) in [
+                ("ip", "#!/bin/sh\nprintf '%s\\n' '[{\"dev\":\"lo\"}]'\n"),
+                ("adb", r#"#!/bin/sh
+set -eu
+cd "$USCREEN_PARALLEL_RECONNECT_FIXTURE"
+case "$*" in
+    'disconnect 192.0.2.1:1234')
+        touch pan-waiting
+        while test ! -f release-pan; do sleep 0.02; done
+        touch pan-finished ;;
+    'mdns services')
+        while test ! -f pan-waiting; do sleep 0.02; done
+        printf '%s\n' 'adb-PAD-token _adb-tls-connect._tcp 192.0.2.2:1234' ;;
+    'connect 192.0.2.2:1234')
+        printf '%s\n' 'connected to 192.0.2.2:1234' ;;
+    '-s 192.0.2.2:1234 shell getprop ro.serialno')
+        touch wlan-identity
+        printf '%s\n' 'PAD' ;;
+    *) exit 1 ;;
+esac
+"#),
+            ] {
+                let path = dir.path().join(name);
+                std::fs::write(&path, script).unwrap();
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let path = std::env::join_paths(std::iter::once(dir.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+            let test = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::wlan_fallback_is_verified_while_pan_cleanup_is_still_waiting", "--nocapture"])
+                .env(FIXTURE, dir.path()).env("PATH", path)
+                .env_remove("USCREEN_MANAGE_ADB").output().unwrap();
+            assert!(test.status.success(), "{}{}", String::from_utf8_lossy(&test.stdout),
+                String::from_utf8_lossy(&test.stderr));
+            print!("{}", String::from_utf8_lossy(&test.stdout));
+            return;
+        };
+
+        let dir = std::path::PathBuf::from(dir);
+        let mut reconnect = MirrorReconnect::default();
+        reconnect.shared.lock().unwrap().unconfirmed.push_back(UnconfirmedMirror {
+            route: MirrorReconnectTarget::Pan {
+                hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(),
+            },
+            disconnect: true,
+            uncertain_pan: false,
+            check_after: None,
+        });
+        let mirrors = [("PAD".into(), "source".into())].into();
+        let start = Instant::now();
+        reconnect.start("auto", &mirrors);
+        tokio::time::timeout(Duration::from_secs(3), reconnect.wait_for_job()).await.unwrap();
+        assert!(dir.join("pan-waiting").is_file() && !dir.join("pan-finished").exists());
+        assert!(dir.join("wlan-identity").is_file());
+        assert!(reconnect.discovery_job.is_none() && reconnect.pan_job.is_some());
+        assert!(reconnect.quarantines("192.0.2.1:1234"));
+        assert!(!reconnect.quarantines("192.0.2.2:1234"));
+        println!("WLAN verified after {:.1} ms while PAN cleanup was still blocked", start.elapsed().as_secs_f64() * 1000.0);
+        std::fs::write(dir.join("release-pan"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), reconnect.wait_for_job()).await.unwrap();
+        assert!(dir.join("pan-finished").is_file());
+        assert!(!reconnect.quarantines("192.0.2.1:1234"));
     }
 
     #[test]
@@ -3518,7 +3609,7 @@ mod tests {
         let mirrors = [(identity, "source".into())].into();
         state.observe_selected(&[serial], &hardware_ids, &HashMap::new(), &mirrors);
         state.start("auto", &mirrors);
-        assert!(state.job.is_none());
+        assert!(state.pan_job.is_none() && state.discovery_job.is_none());
         assert!(state.last_scan.is_none());
     }
 
@@ -3715,9 +3806,10 @@ mod tests {
             uncertain_pan: false,
             check_after: None,
         });
-        reconnect.job = Some(tokio::spawn(std::future::pending()));
+        reconnect.pan_job = Some(tokio::spawn(std::future::pending()));
+        reconnect.discovery_job = Some(tokio::spawn(std::future::pending()));
         reconnect.forget_server().await;
-        assert!(reconnect.job.is_none());
+        assert!(reconnect.pan_job.is_none() && reconnect.discovery_job.is_none());
         assert!(reconnect.quarantines(endpoint));
         assert!(!reconnect.shared.lock().unwrap().unconfirmed[0].disconnect);
     }
