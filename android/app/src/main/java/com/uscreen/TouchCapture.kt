@@ -222,7 +222,7 @@ class TouchCapture {
                     } else if (status == "text_monitors") {
                         val monitors = o.optJSONArray("monitors") ?: return
                         val available = List(monitors.length()) { monitors.optString(it) }.filter { it.isNotBlank() }
-                        val selected = o.optString("selected").takeIf { it in available }
+                        val selected = if (o.isNull("selected")) null else o.optString("selected").ifBlank { null }
                         onTextMonitors?.invoke(TextMonitors(available, selected))
                         return
                     } else if (status == "mirror_video_restart") {
