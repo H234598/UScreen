@@ -1,4 +1,5 @@
 use crate::capture::EncoderSettings;
+use crate::config::MirrorSourceId;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -1745,30 +1746,39 @@ pub struct MirrorInputConfig {
     pub latency: crate::latency::LatencyTracker,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MirrorSelection {
     Next,
-    Monitor(u16),
+    Source(MirrorSourceId),
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct MirrorMonitors {
-    pub available: Vec<u16>,
+    available: Arc<[(MirrorSourceId, u16)]>,
     pub selected: Option<u16>,
-    last_source: Option<u16>,
+    last_source: Option<MirrorSourceId>,
     generation: u64,
 }
 
 impl MirrorMonitors {
-    pub fn update(&mut self, available: Vec<u16>, selected: Option<u16>) -> bool {
-        if self.available == available && self.selected == selected { return false; }
+    pub fn update(&mut self, available: Arc<[(MirrorSourceId, u16)]>,
+        selected: Option<&(MirrorSourceId, u16)>) -> bool {
+        let source_changed = selected.is_some_and(|(source, _)| self.last_source.as_ref() != Some(source));
+        let monitor = selected.map(|(_, number)| *number);
+        if self.available == available && self.selected == monitor && !source_changed {
+            return false;
+        }
         self.available = available;
-        self.selected = selected;
-        if let Some(monitor) = selected.filter(|&monitor| self.last_source != Some(monitor)) {
-            self.last_source = Some(monitor);
+        self.selected = monitor;
+        if let Some((source, _)) = selected.filter(|_| source_changed) {
+            self.last_source = Some(source.clone());
             self.generation = self.generation.wrapping_add(1);
         }
         true
+    }
+
+    pub fn active_source(&self) -> Option<&MirrorSourceId> {
+        self.selected.and(self.last_source.as_ref())
     }
 
     fn text_override(&self, selected: Option<&(u64, String)>) -> Option<String> {
@@ -1900,6 +1910,7 @@ async fn handle_mirror_input(
     let mut mapped = false;
     let mut external_request = None;
     let mut text_override: Option<(u64, String)> = None;
+    let mut offered_monitors = None;
     loop {
         let message = tokio::select! {
             biased;
@@ -1949,16 +1960,25 @@ async fn handle_mirror_input(
             InputEvent::MirrorMonitors => {
                 let reply = {
                     let monitors = config.monitors.borrow();
-                    serde_json::json!({"status": "mirror_monitors", "monitors": monitors.available,
+                    offered_monitors = Some(monitors.available.clone());
+                    let numbers: Vec<_> = monitors.available.iter().map(|(_, number)| *number).collect();
+                    serde_json::json!({"status": "mirror_monitors", "monitors": numbers,
                         "selected": monitors.selected})
                 };
                 tokio::time::timeout(std::time::Duration::from_secs(1),
                     ws.send(Message::Text(reply.to_string()))).await??;
             }
             InputEvent::MirrorSelect { monitor } => {
-                let available = config.monitors.borrow().available.contains(&monitor);
-                if available {
-                    *config.selection.lock().unwrap() = Some(MirrorSelection::Monitor(monitor));
+                let source = {
+                    let current = config.monitors.borrow();
+                    offered_monitors.as_ref().and_then(|offered| {
+                        offered.iter().find(|(_, number)| *number == monitor)
+                    })
+                        .filter(|(source, _)| current.available.iter().any(|(active, _)| active == source))
+                        .map(|(source, _)| source.clone())
+                };
+                if let Some(source) = source {
+                    *config.selection.lock().unwrap() = Some(MirrorSelection::Source(source));
                     config.wake.notify_one();
                 } else {
                     let reply = serde_json::json!({"status": "mirror_monitor_unavailable"});
@@ -2807,15 +2827,20 @@ mod tests {
     #[test]
     fn text_override_follows_one_confirmed_mirror_source_generation() {
         let mut monitors = MirrorMonitors::default();
-        assert!(monitors.update(vec![1, 2, 3], Some(3)));
+        let source = MirrorSourceId::Tablet("source".into());
+        let other = MirrorSourceId::X11Output("DP-3-2".into());
+        let outputs = [(source.clone(), 3), (other.clone(), 4)];
+        assert!(monitors.update(outputs.clone().into(), Some(&outputs[0])));
         let text_override = (monitors.generation, "DP-3-1".to_string());
         assert_eq!(monitors.text_override(Some(&text_override)).as_deref(), Some("DP-3-1"));
-        assert!(monitors.update(vec![1, 3], None));
-        assert!(monitors.update(vec![1, 3], Some(3)));
+        assert!(monitors.update(outputs.clone().into(), None));
+        let renumbered = [(source, 1), (other, 3)];
+        assert!(monitors.update(renumbered.clone().into(), Some(&renumbered[0])));
         assert_eq!(monitors.text_override(Some(&text_override)).as_deref(), Some("DP-3-1"));
-        assert!(monitors.update(vec![1, 3], Some(1)));
+        let replacement = [(MirrorSourceId::Tablet("replacement".into()), 1)];
+        assert!(monitors.update(replacement.clone().into(), Some(&replacement[0])));
         assert_eq!(monitors.text_override(Some(&text_override)), None);
-        assert!(monitors.update(vec![1, 3], Some(3)));
+        assert!(monitors.update(renumbered.clone().into(), Some(&renumbered[0])));
         assert_eq!(monitors.text_override(Some(&text_override)), None);
     }
 
@@ -2846,7 +2871,12 @@ mod tests {
         let (_target, target) = watch::channel(None);
         let wake = Arc::new(tokio::sync::Notify::new());
         let selection = Arc::new(Mutex::new(None));
-        let (_monitors, monitors) = watch::channel(MirrorMonitors { available: vec![1, 3], selected: Some(3), ..Default::default() });
+        let first = MirrorSourceId::Tablet("first".into());
+        let third = MirrorSourceId::X11Output("DP-3-1".into());
+        let original = [(first.clone(), 1), (third.clone(), 3)];
+        let mut initial = MirrorMonitors::default();
+        initial.update(original.clone().into(), Some(&original[1]));
+        let (monitor_state, monitors) = watch::channel(initial);
         let config = MirrorInputConfig {
             token: "a".repeat(64),
             input_token: "b".repeat(64),
@@ -2870,6 +2900,13 @@ mod tests {
             assert_eq!(hello["mirror"], true);
             assert_eq!(hello["mirror_control"].as_bool().unwrap_or(false), privileged);
             assert_eq!(hello["mirror_monitor_picker"].as_bool().unwrap_or(false), privileged);
+            if privileged {
+                ws.send(Message::Text(r#"{"type":"mirror_select","monitor":1}"#.into())).await.unwrap();
+                let message = ws.next().await.unwrap().unwrap();
+                let rejected: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(rejected["status"], "mirror_monitor_unavailable");
+                assert_eq!(*selection.lock().unwrap(), None);
+            }
             ws.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
             ws.send(Message::Text(r#"{"type":"mirror_select","monitor":2}"#.into())).await.unwrap();
             if privileged {
@@ -2880,13 +2917,19 @@ mod tests {
                 let rejected: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
                 assert_eq!(rejected["status"], "mirror_monitor_unavailable");
                 assert_eq!(*selection.lock().unwrap(), None);
+                ws.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+                let _ = ws.next().await.unwrap().unwrap();
+                let changed = [(third.clone(), 1), (first.clone(), 2)];
+                monitor_state.send_modify(|state| {
+                    state.update(changed.clone().into(), Some(&changed[0]));
+                });
             } else {
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(100), ws.next()).await.is_err());
             }
             ws.send(Message::Text(r#"{"type":"mirror_select","monitor":1}"#.into())).await.unwrap();
             if privileged {
                 tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified()).await.unwrap();
-                assert_eq!(selection.lock().unwrap().take(), Some(MirrorSelection::Monitor(1)));
+                assert_eq!(selection.lock().unwrap().take(), Some(MirrorSelection::Source(first.clone())));
             }
             ws.send(Message::Text(r#"{"type":"mirror_next"}"#.into())).await.unwrap();
             if privileged {

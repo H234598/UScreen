@@ -926,6 +926,12 @@ struct MirrorRoute {
     transport_id: Option<u64>,
 }
 
+impl MirrorRoute {
+    fn same_transport(self, other: Self) -> bool {
+        self.transport_id.is_some() && self.transport_id == other.transport_id
+    }
+}
+
 /// One extra tablet's running pipeline.
 struct ExtraSession {
     instance: u32,
@@ -1180,10 +1186,17 @@ async fn adb_monitor(
     let mut retry_forwarding = std::collections::HashSet::new();
     let mut restart_after_pan_handoff = std::collections::HashSet::new();
     let mut mirror_routes = std::collections::HashMap::new();
-    let mut mirror_selections = std::collections::HashMap::<String, u16>::new();
-    let mut display_slots: std::collections::HashMap<_, _> = config::FileConfig::load().tablets
-        .into_iter().filter_map(|(serial, profile)| Some((serial, profile.display_slot?)))
-        .collect();
+    let mut mirror_selections = std::collections::HashMap::new();
+    let mut pending_mirror_selections = std::collections::HashMap::new();
+    let mut display_slots = std::collections::HashMap::new();
+    for (serial, profile) in config::FileConfig::load().tablets {
+        if profile.mirror_source.is_some() {
+            mirror_selections.insert(serial.clone(), profile.mirror_selection);
+        }
+        if let Some(slot) = profile.display_slot {
+            display_slots.insert(serial, slot);
+        }
+    }
     #[cfg(not(feature = "inproc-encoder"))]
     let (mut preview_available, mut desktop_mirrors) = {
         let (result, available) = watch::channel((false, false));
@@ -1562,6 +1575,7 @@ async fn adb_monitor(
         }
 
         if !extra.mirror_controls.is_empty() {
+            use config::MirrorSourceId;
             mirror_routes.retain(|serial, _| mirrors.contains(serial));
             #[cfg(not(feature = "inproc-encoder"))]
             let (can_preview, can_capture_desktop) = *preview_available.borrow_and_update();
@@ -1571,42 +1585,54 @@ async fn adb_monitor(
             }
             let display_mode = !*extra.mode_tx.borrow();
             let primary_hardware = serial_tx.borrow().clone();
-            let mut sources: Vec<_> = primary_hardware.as_deref().map(|hardware| (hardware, 1))
+            let mut sources: Vec<_> = primary_hardware.map(|hardware| (MirrorSourceId::Tablet(hardware), 1))
                 .into_iter().chain(extras.values().map(|session| {
-                    (session.hardware.as_str(), mirror_monitor_number(video_port, session.video_port))
+                    (MirrorSourceId::Tablet(session.hardware.clone()), mirror_monitor_number(video_port, session.video_port))
                 })).filter(|_| display_mode).collect();
             #[cfg(not(feature = "inproc-encoder"))]
-            sources.extend(desktop_mirrors.active.iter().map(|(name, mirror)| (name.as_str(), mirror.number)));
-            sources.sort_unstable_by_key(|&(_, number)| number);
-            let available: Vec<_> = sources.iter().map(|&(_, number)| number).collect();
+            sources.extend(desktop_mirrors.active.iter().map(|(name, mirror)| {
+                (MirrorSourceId::X11Output(name.clone()), mirror.number)
+            }));
+            sources.sort_unstable_by_key(|(_, number)| *number);
+            let sources: std::sync::Arc<[_]> = sources.into();
             let mut network_mirrors: Vec<_> = mirrors.iter().filter(|serial| is_network_serial(serial)).collect();
             network_mirrors.sort_unstable_by(|a, b| hardware_id(a, &hardware_ids).cmp(hardware_id(b, &hardware_ids)));
             for (hardware, control) in &extra.mirror_controls {
                 if !network_mirrors.iter().any(|serial| hardware_id(serial, &hardware_ids) == hardware) {
                     control.target.send_if_modified(|target| target.take().is_some());
-                    control.monitors.send_if_modified(|state| state.update(available.clone(), None));
+                    control.monitors.send_if_modified(|state| state.update(sources.clone(), None));
                 }
             }
-            let reconciles = network_mirrors.into_iter().map(|serial| {
+            let reconciles: Vec<_> = network_mirrors.into_iter().map(|serial| {
                 let hardware = hardware_id(serial, &hardware_ids);
                 let preferred = &extra.mirror_sources[hardware];
                 let control = &extra.mirror_controls[hardware];
-                let selected = mirror_selections.entry(hardware.to_owned()).or_insert(0);
-                let source = app_states.get(serial).is_some_and(|available| *available == Some(true))
+                let selected = mirror_selections.entry(hardware.to_owned()).or_default();
+                let chosen = app_states.get(serial).is_some_and(|available| *available == Some(true))
                     .then(|| {
                         let command = control.selection.lock().unwrap().take();
-                        select_mirror_source(preferred, &sources, selected, command)
+                        let before = command.as_ref().map(|_| selected.clone());
+                        let active = control.monitors.borrow();
+                        let chosen = select_mirror_source(preferred, &sources, selected,
+                            active.active_source(), command);
+                        if before.is_some_and(|old| old != *selected) {
+                            if let Some(choice) = selected.clone() {
+                                pending_mirror_selections.insert(hardware.to_owned(), choice);
+                            }
+                        }
+                        chosen
                     }).flatten();
-                let monitor = source.map(|(_, number)| number);
                 #[cfg(not(feature = "inproc-encoder"))]
                 let on_pan = can_preview
                     && bluetooth_routes.get(serial).is_some_and(Option::is_some);
                 #[cfg(feature = "inproc-encoder")]
                 let on_pan = false;
-                let source = source.map(|(hardware, number)| {
+                let source = chosen.and_then(|(source, number)| {
                     #[cfg(not(feature = "inproc-encoder"))]
-                    if let Some(desktop) = desktop_mirrors.active.get(hardware).filter(|entry| entry.number == number) {
-                        return (hardware, desktop.port(on_pan), Some(input::MirrorTarget::X11Output(hardware.to_owned())), true);
+                    if let MirrorSourceId::X11Output(output) = source {
+                        return desktop_mirrors.active.get(output).map(|desktop| {
+                            (output.as_str(), desktop.port(on_pan), Some(input::MirrorTarget::X11Output(output.clone())), true)
+                        });
                     }
                     let full_port = video_port + (number - 1) * 2;
                     let (preview, card) = if full_port == video_port {
@@ -1616,21 +1642,53 @@ async fn adb_monitor(
                             .map_or((None, None), |session| (session.preview_video_port, *session.card.borrow()))
                     };
                     let port = preview.filter(|_| on_pan).unwrap_or(full_port);
-                    (hardware, port, card.map(input::MirrorTarget::Card), port != full_port)
+                    Some((source.name(), port, card.map(input::MirrorTarget::Card), port != full_port))
                 });
-                let reconcile = reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
+                let transport_id = transport_ids.get(serial.as_str()).copied();
+                let requested = source.as_ref().map(|(_, port, _, _)| MirrorRoute { video_port: *port, transport_id });
+                let reconcile = reconcile_mirror(serial, transport_id,
                     source, control, mirror_routes.get(serial).copied(), refresh,
                     auto_launch, &extra);
-                let available = available.clone();
+                let available = sources.clone();
                 async move {
                     let route = reconcile.await;
-                    control.monitors.send_if_modified(|state| state.update(available, route.and(monitor)));
+                    control.monitors.send_if_modified(|state| {
+                        let displayed = if route == requested {
+                            route.and(chosen)
+                        } else if route.is_some() && requested.is_some() {
+                            // The route probe failed before any forwarding
+                            // changes. Keep cycling from the display still shown.
+                            state.active_source().and_then(|id| available.iter().find(|(source, _)| source == id))
+                        } else {
+                            None
+                        };
+                        state.update(available.clone(), displayed)
+                    });
                     (serial, route)
                 }
-            });
+            }).collect();
+            let updates = pending_mirror_selections.clone();
+            let save_selections = async move {
+                if updates.is_empty() {
+                    return Ok(false);
+                }
+                config::FileConfig::update_async(move |cfg| {
+                    for (id, source) in updates {
+                        if let Some(profile) = cfg.tablets.get_mut(&id).filter(|profile| profile.mirror_source.is_some()) {
+                            profile.mirror_selection = Some(source);
+                        }
+                    }
+                }).await
+            };
             // Each mirror belongs to a different physical device. A timeout
             // on the slow Bluetooth link must not delay the Wi-Fi mirror.
-            for (serial, route) in futures_util::future::join_all(reconciles).await {
+            let (results, saved) = tokio::join!(futures_util::future::join_all(reconciles), save_selections);
+            if let Err(error) = saved {
+                warn!("Could not remember the requested tablet mirror source: {error:#}");
+            } else {
+                pending_mirror_selections.clear();
+            }
+            for (serial, route) in results {
                 if let Some(route) = route {
                     mirror_routes.insert(serial.clone(), route);
                 } else {
@@ -2081,29 +2139,27 @@ fn mirror_monitor_number(base_port: u16, port: u16) -> u16 {
 
 fn select_mirror_source<'a>(
     preferred: &str,
-    sources: &[(&'a str, u16)],
-    selected: &mut u16,
+    sources: &'a [(config::MirrorSourceId, u16)],
+    selected: &mut Option<config::MirrorSourceId>,
+    displayed: Option<&config::MirrorSourceId>,
     command: Option<input::MirrorSelection>,
-) -> Option<(&'a str, u16)> {
-    if let Some(input::MirrorSelection::Monitor(monitor)) = command {
-        if let Some(&source) = sources.iter().find(|&&(_, number)| number == monitor) {
-            *selected = source.1;
-            return Some(source);
-        }
-    }
+) -> Option<&'a (config::MirrorSourceId, u16)> {
     let next = command == Some(input::MirrorSelection::Next);
-    let current = sources.iter().position(|&(_, number)| number == *selected)
-        .or_else(|| sources.iter().position(|&(id, _)| id == preferred));
-    let index = match (current, next) {
-        (Some(index), true) => (index + 1) % sources.len(),
-        (Some(index), false) => index,
-        (None, _) => 0,
-    };
-    let source = *sources.get(index)?;
-    if next {
-        *selected = source.1;
+    if let Some(input::MirrorSelection::Source(source)) = command {
+        *selected = Some(source);
     }
-    Some(source)
+    let find_source = |source: &config::MirrorSourceId| {
+        sources.iter().position(|(id, _)| id == source)
+    };
+    let preferred = selected.as_ref().and_then(find_source)
+        .or_else(|| sources.iter().position(|(id, _)| id.name() == preferred));
+    if next && sources.len() > 1 {
+        let current = displayed.and_then(find_source).or(preferred);
+        let index = current.map_or(0, |index| (index + 1) % sources.len());
+        *selected = Some(sources[index].0.clone());
+        return Some(&sources[index]);
+    }
+    sources.get(preferred.unwrap_or(0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2141,14 +2197,14 @@ async fn reconcile_mirror(
         // A failed read cannot tell us whether the forwards still exist.
         // Forgetting a confirmed route here forces a rebind and app restart
         // on the next successful check, even when neither forward changed.
-        return previous.filter(|route| *route == next);
+        return previous.filter(|route| *route == next || route.same_transport(next));
     };
     let repair = !reverse_present(&list, video_port, control_port);
     if repair {
         control.target.send_if_modified(|target| target.take().is_some());
     }
     let warm_switch = previous.is_some_and(|old| {
-        old.video_port != video_port && old.transport_id.is_some() && old.transport_id == transport_id
+        old.video_port != video_port && old.same_transport(next)
             && reverse_present(&list, old.video_port, control_port)
     }) && control.video_switch.available();
     if rebind || repair {
@@ -2990,26 +3046,30 @@ mod tests {
     }
 
     #[test]
-    fn mirror_selection_cycles_and_falls_back_without_changing_the_configured_default() {
-        use input::MirrorSelection::{Monitor, Next};
-        let displays = [("first", 1), ("second", 2), ("third", 3), ("DP-3-1", 4)];
-        let mut selected = 0;
-        let select = |sources: &[(&'static str, u16)], choice: &mut u16, command| {
-            select_mirror_source("third", sources, choice, command)
-        };
-        assert_eq!(select(&displays, &mut selected, None), Some(displays[2]));
-        assert_eq!(select(&displays, &mut selected, Some(Next)), Some(displays[3]));
-        assert_eq!(select(&displays, &mut selected, Some(Next)), Some(displays[0]));
-        assert_eq!(select(&displays, &mut selected, Some(Next)), Some(displays[1]));
-        assert_eq!(select(&displays, &mut selected, Some(Monitor(4))), Some(displays[3]));
-        assert_eq!(select(&displays[..3], &mut selected, None), Some(displays[2]));
-        assert_eq!(select(&displays, &mut selected, None), Some(displays[3]));
-        assert_eq!(select(&displays, &mut selected, Some(Monitor(3))), Some(displays[2]));
-        assert_eq!(select(&displays, &mut selected, Some(Monitor(5))), Some(displays[2]));
-        assert_eq!(select(&displays[2..], &mut selected, Some(Monitor(1))), Some(displays[2]));
-        assert_eq!(select(&displays[..2], &mut selected, None), Some(displays[0]));
-        assert_eq!(selected, displays[2].1);
-        assert_eq!(select(&[], &mut selected, Some(Next)), None);
+    fn mirror_selection_follows_identity_and_does_not_save_a_temporary_fallback() {
+        use config::MirrorSourceId::{Tablet, X11Output};
+        use input::MirrorSelection::{Next, Source};
+        let first = Tablet("first".into());
+        let third = Tablet("third".into());
+        let physical = X11Output("DP-3-1".into());
+        let other = X11Output("DP-3-2".into());
+        let displays = [(first.clone(), 1), (third.clone(), 3), (physical.clone(), 4)];
+        let mut selected = None;
+        assert_eq!(select_mirror_source("third", &displays, &mut selected, None, None), Some(&displays[1]));
+        assert_eq!(select_mirror_source("third", &displays, &mut selected, Some(&third), Some(Next)), Some(&displays[2]));
+        assert_eq!(selected.as_ref(), Some(&physical));
+
+        let fallback = [(third.clone(), 3)];
+        assert_eq!(select_mirror_source("third", &fallback, &mut selected, Some(&third), Some(Next)), Some(&fallback[0]));
+        assert_eq!(selected.as_ref(), Some(&physical));
+        let renumbered = [(third.clone(), 3), (other, 4), (physical.clone(), 5)];
+        assert_eq!(select_mirror_source("third", &renumbered, &mut selected, None, None), Some(&renumbered[2]));
+        assert_eq!(select_mirror_source("third", &displays, &mut selected, Some(&first), Some(Next)), Some(&displays[1]));
+        assert_eq!(selected.as_ref(), Some(&third));
+        assert_eq!(select_mirror_source("third", &[], &mut selected, None, Some(Source(physical.clone()))), None);
+        assert_eq!(selected.as_ref(), Some(&physical));
+        assert_eq!(select_mirror_source("third", &fallback, &mut selected, Some(&third), Some(Source(third.clone()))), Some(&fallback[0]));
+        assert_eq!(selected.as_ref(), Some(&third));
     }
 
     #[tokio::test]

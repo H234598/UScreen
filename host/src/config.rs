@@ -33,6 +33,21 @@ pub const DEFAULT_QUALITY: u32 = 18;
 pub const MIN_QUALITY: u32 = 12;
 pub const MAX_QUALITY: u32 = 32;
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum MirrorSourceId {
+    Tablet(String),
+    X11Output(String),
+}
+
+impl MirrorSourceId {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Tablet(id) | Self::X11Output(id) => id,
+        }
+    }
+}
+
 /// What one tablet reported about itself, and anything set specifically for
 /// it, keyed in the config by its adb serial.
 ///
@@ -58,6 +73,9 @@ pub struct TabletProfile {
     /// display if the preferred source is absent. The mirror uses no slot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror_source: Option<String>,
+    /// Last explicit monitor choice, independent of its current display number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_selection: Option<MirrorSourceId>,
     /// Set only where this tablet should differ from the global settings.
     pub fps: Option<u32>,
     pub bitrate: Option<u32>,
@@ -359,6 +377,8 @@ future_option = "keep"
 [tablets.Pad200]
 height = 1200
 future_profile_option = 7
+[tablets.mirror]
+mirror_source = "Pad200"
 "#).unwrap();
 
         std::thread::scope(|scope| {
@@ -383,6 +403,8 @@ future_profile_option = 7
             let second = scope.spawn(|| {
                 FileConfig::update_at(path.clone(), |config| {
                     config.tablets.get_mut("Pad200").unwrap().width = 1920;
+                    config.tablets.get_mut("mirror").unwrap().mirror_selection =
+                        Some(MirrorSourceId::X11Output("DP-3-1".into()));
                 })
                 .unwrap()
             });
@@ -398,6 +420,9 @@ future_profile_option = 7
         assert_eq!(tablet["width"].as_integer(), Some(1920));
         assert_eq!(tablet["height"].as_integer(), Some(1200));
         assert_eq!(tablet["future_profile_option"].as_integer(), Some(7));
+        let cfg: FileConfig = disk.try_into().unwrap();
+        assert_eq!(cfg.tablets["mirror"].mirror_source.as_deref(), Some("Pad200"));
+        assert_eq!(cfg.tablets["mirror"].mirror_selection, Some(MirrorSourceId::X11Output("DP-3-1".into())));
     }
 
     #[test]
