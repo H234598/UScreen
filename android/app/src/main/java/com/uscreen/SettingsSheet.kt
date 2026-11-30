@@ -26,7 +26,7 @@ import kotlin.math.roundToInt
 private enum class SettingsPage(@StringRes val title: Int, @StringRes val summary: Int) {
     DISPLAY(R.string.settings_display, R.string.settings_display_summary),
     INPUT(R.string.settings_input, R.string.settings_input_summary),
-    SHARING(R.string.settings_sharing, R.string.settings_sharing_summary),
+    DEVICES(R.string.settings_devices, R.string.settings_devices_summary),
     VIDEO(R.string.settings_video, R.string.settings_video_summary),
 }
 
@@ -40,7 +40,7 @@ internal fun SettingsSheet(
     onDismiss: () -> Unit,
     display: @Composable () -> Unit,
     input: @Composable () -> Unit,
-    sharing: @Composable () -> Unit,
+    devices: @Composable () -> Unit,
     video: @Composable () -> Unit,
 ) {
     var page by remember { mutableStateOf<SettingsPage?>(null) }
@@ -84,7 +84,7 @@ internal fun SettingsSheet(
                     when (page) {
                         SettingsPage.DISPLAY -> display()
                         SettingsPage.INPUT -> input()
-                        SettingsPage.SHARING -> sharing()
+                        SettingsPage.DEVICES -> devices()
                         SettingsPage.VIDEO -> video()
                         null -> {
                             SettingsGroup {

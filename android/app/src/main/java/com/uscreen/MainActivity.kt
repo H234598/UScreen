@@ -598,6 +598,7 @@ class MainActivity : ComponentActivity() {
             mediaStatus.remove(kind)
             return
         }
+        if (hostControls.mirror && kind != TabletMediaKind.SPEAKER) return
         val permission = kind.permission
         if (permission == null || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) {
             onMediaPermission(kind, true)
@@ -1167,7 +1168,19 @@ internal fun UScreenMain(
                         },
                     )
                 },
-                sharing = {
+                devices = {
+                    TabletMediaControls(
+                        mirror = hostControls.mirror,
+                        status = mediaStatus,
+                        frontCamera = frontMediaCamera,
+                        onCameraFacing = onMediaCameraFacing,
+                        onToggle = onMediaToggle,
+                        showIndicator = showMediaIndicator,
+                        onShowIndicator = {
+                            showMediaIndicator = it
+                            prefs?.showMediaIndicator = it
+                        },
+                    )
                     val forwardingDetail = when {
                         !mirrorCanInput -> R.string.settings_forwarding_mirror
                         !shareExternalInput -> R.string.settings_forwarding_detail
@@ -1190,18 +1203,6 @@ internal fun UScreenMain(
                             externalInput?.allow(it && mirrorCanInput)
                         }
                     }
-                    TabletMediaControls(
-                        mirror = hostControls.mirror,
-                        status = mediaStatus,
-                        frontCamera = frontMediaCamera,
-                        onCameraFacing = onMediaCameraFacing,
-                        onToggle = onMediaToggle,
-                        showIndicator = showMediaIndicator,
-                        onShowIndicator = {
-                            showMediaIndicator = it
-                            prefs?.showMediaIndicator = it
-                        },
-                    )
                 },
                 video = {
                     StreamSettings(
