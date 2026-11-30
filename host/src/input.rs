@@ -604,7 +604,7 @@ impl UInputDevice {
         Ok(())
     }
 
-    fn inject_touch(&mut self, x: i32, y: i32, pressure: i32, action: u8, slot: u8) -> Result<()> {
+    fn inject_touch(&mut self, x: i32, y: i32, pressure: i32, action: u8, slot: u8, other_contacts: bool) -> Result<()> {
         match action {
             0 => {
                 // DOWN
@@ -613,8 +613,10 @@ impl UInputDevice {
                 self.emit(EV_ABS, ABS_MT_POSITION_X, x)?;
                 self.emit(EV_ABS, ABS_MT_POSITION_Y, y)?;
                 self.emit(EV_ABS, ABS_MT_PRESSURE, pressure)?;
-                self.emit(EV_KEY, BTN_TOUCH, 1)?;
-                self.emit(EV_KEY, BTN_TOOL_FINGER, 1)?;
+                if !other_contacts {
+                    self.emit(EV_KEY, BTN_TOUCH, 1)?;
+                    self.emit(EV_KEY, BTN_TOOL_FINGER, 1)?;
+                }
                 self.emit(EV_ABS, ABS_X, x)?;
                 self.emit(EV_ABS, ABS_Y, y)?;
                 self.emit(EV_ABS, ABS_PRESSURE, pressure)?;
@@ -624,9 +626,12 @@ impl UInputDevice {
                 // UP
                 self.emit(EV_ABS, ABS_MT_SLOT, slot as i32)?;
                 self.emit(EV_ABS, ABS_MT_TRACKING_ID, -1)?;
-                self.emit(EV_KEY, BTN_TOUCH, 0)?;
-                self.emit(EV_KEY, BTN_TOOL_FINGER, 0)?;
-                self.emit(EV_ABS, ABS_PRESSURE, 0)?;
+                // These report the state of the whole device, not this slot.
+                if !other_contacts {
+                    self.emit(EV_KEY, BTN_TOUCH, 0)?;
+                    self.emit(EV_KEY, BTN_TOOL_FINGER, 0)?;
+                    self.emit(EV_ABS, ABS_PRESSURE, 0)?;
+                }
                 self.syn()?;
             }
             2 => {
@@ -2347,9 +2352,12 @@ fn handle_event(
             let abs_x = (x * COORD_MAX as f64) as i32;
             let abs_y = (y * COORD_MAX as f64) as i32;
             let abs_pressure = (pressure * 4096.0) as i32;
+            let slot = slot.min(15);
+            let bit = 1u16 << slot;
+            let other_contacts = guard.active_slots & !bit != 0;
 
             let ok = if let Some(ref mut dev) = guard.touch {
-                match dev.inject_touch(abs_x, abs_y, abs_pressure, action, slot) {
+                match dev.inject_touch(abs_x, abs_y, abs_pressure, action, slot, other_contacts) {
                     Ok(_) => true,
                     Err(e) => { warn!("Failed to inject touch: {}", e); false }
                 }
@@ -2362,7 +2370,6 @@ fn handle_event(
                 false
             };
             if ok {
-                let bit = 1u16 << (slot.min(15) as u16);
                 match action {
                     0 => guard.active_slots |= bit,
                     1 => guard.active_slots &= !bit,
@@ -2896,9 +2903,30 @@ mod tests {
     }
 
     #[test]
+    fn lifting_one_finger_releases_only_its_touch_slot() {
+        let (touch, path) = device_over_file("multitouch-release");
+        let devices = Arc::new(Mutex::new(InjectDevices { touch: Some(touch), ..Default::default() }));
+        let session = InputSession::claim(devices.clone()).unwrap();
+        let (mode, _) = watch::channel(false);
+        let latency = crate::latency::LatencyTracker::new(0);
+        for (action, slot) in [(0, 1), (0, 5), (1, 1), (2, 5), (1, 5)] {
+            handle_event(InputEvent::Touch { x: 0.5, y: 0.5, pressure: 0.7, action, slot },
+                &session, &None, &mode, &latency);
+        }
+        let reports = frames(&path);
+        assert_eq!(devices.lock().unwrap().active_slots, 0);
+        std::fs::remove_file(path).unwrap();
+        assert!(reports[0].contains(&(EV_KEY, BTN_TOUCH, 1)));
+        assert_eq!(reports[2], [(EV_ABS, ABS_MT_SLOT, 1), (EV_ABS, ABS_MT_TRACKING_ID, -1)]);
+        assert!(!reports[1..4].iter().flatten().any(|event| event.0 == EV_KEY));
+        assert!(reports[4].contains(&(EV_KEY, BTN_TOUCH, 0)));
+        assert!(reports[4].contains(&(EV_KEY, BTN_TOOL_FINGER, 0)));
+    }
+
+    #[test]
     fn motion_reports_keep_all_axes_in_order() {
         let (mut dev, path) = device_over_file("motionframes");
-        dev.inject_touch(100, 200, 900, 2, 3).unwrap();
+        dev.inject_touch(100, 200, 900, 2, 3, false).unwrap();
         dev.inject_pen(110, 210, 0, 4, -5, 2, false).unwrap();
         dev.inject_pen(120, 220, 999, 7, -8, 3, true).unwrap();
         dev.move_by(3, -2).unwrap();
