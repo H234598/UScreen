@@ -2715,6 +2715,7 @@ fn eligible_tablets(
 
 const MIRROR_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 const PAN_VERIFICATION_GRACE: Duration = Duration::from_millis(250);
+const PAN_TRANSPORT_SETTLE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MirrorReconnectJob {
@@ -2743,6 +2744,7 @@ struct MirrorReconnectState {
 struct RememberedPan {
     endpoint: SocketAddr,
     retry_after: Option<Instant>,
+    allow_early_retry: bool,
     verification: watch::Sender<PanVerification>,
 }
 
@@ -2761,7 +2763,27 @@ impl PanVerification {
 
 impl RememberedPan {
     fn new(endpoint: SocketAddr) -> Self {
-        Self { endpoint, retry_after: None, verification: watch::channel(PanVerification::Idle).0 }
+        Self { endpoint, retry_after: None, allow_early_retry: false,
+            verification: watch::channel(PanVerification::Idle).0 }
+    }
+
+    fn cooldown_elapsed(&self, now: Instant) -> bool {
+        self.retry_after.is_none_or(|after| now >= after)
+    }
+
+    fn can_attempt(&self, now: Instant) -> bool {
+        self.cooldown_elapsed(now) || (self.allow_early_retry
+            && matches!(*self.verification.borrow(), PanVerification::Confirmed(_)))
+    }
+
+    fn begin_attempt(&mut self, now: Instant) -> Instant {
+        // A confirmed return gets one extra chance during the cooldown.
+        // Failures and repeated flaps must still wait for the full interval.
+        self.allow_early_retry = self.cooldown_elapsed(now);
+        let retry_after = now + MIRROR_SCAN_INTERVAL;
+        self.retry_after = Some(retry_after);
+        self.verification.send_replace(PanVerification::Idle);
+        retry_after
     }
 }
 
@@ -2863,7 +2885,7 @@ impl UnconfirmedMirror {
 impl MirrorReconnectState {
     fn next_pan(&self, now: Instant) -> Option<(&String, SocketAddr)> {
         let eligible = || self.remembered_pan.iter().filter(|(_, pan)| {
-            pan.retry_after.is_none_or(|after| now >= after)
+            pan.can_attempt(now)
                 && !self.attached.iter().any(|serial| serial.parse::<SocketAddr>().ok() == Some(pan.endpoint))
                 && !self.unconfirmed.iter().any(|pending| pending.route.endpoint() == pan.endpoint)
         });
@@ -2875,9 +2897,8 @@ impl MirrorReconnectState {
     fn begin_pan_attempt(&mut self, now: Instant) -> Option<(String, SocketAddr, Instant)> {
         let (hardware, endpoint) = self.next_pan(now)?;
         let hardware = hardware.clone();
-        let retry_after = now + MIRROR_SCAN_INTERVAL;
         let pan = self.remembered_pan.get_mut(&hardware).expect("candidate has a remembered route");
-        pan.retry_after = Some(retry_after);
+        let retry_after = pan.begin_attempt(now);
         self.last_pan = Some(hardware.clone());
         Some((hardware, endpoint, retry_after))
     }
@@ -2942,9 +2963,7 @@ impl MirrorReconnectState {
         let Some(pan) = self.remembered_pan.get_mut(route.hardware())
             .filter(|pan| pan.endpoint == route.endpoint()) else { return false };
         let Some(pending) = self.unconfirmed.iter_mut().find(|pending| pending.route == *route) else { return false };
-        let retry_after = now + MIRROR_SCAN_INTERVAL;
-        pan.retry_after = Some(retry_after);
-        pending.check_after = Some(retry_after);
+        pending.check_after = Some(pan.begin_attempt(now));
         true
     }
 
@@ -3289,14 +3308,7 @@ async fn connect_reserved_mirror(
         let verification = if disconnect { PanVerification::InProgress(Instant::now()) } else { PanVerification::Idle };
         shared.update_pan_verification(&route, verification);
     }
-    // Probe even after a timeout: adb may have opened the transport before its
-    // client stopped. Never infer hardware identity from connect's exit status.
-    let mut probe = route.verify().await;
-    // ADB can acknowledge connect while the wireless transport is still
-    // initializing. Keep this exact endpoint reserved as it settles.
-    if disconnect && route.retry_verification(probe) {
-        probe = route.verify().await;
-    }
+    let probe = verify_connected_mirror(state, &route, disconnect, || route.verify()).await;
     if probe == MirrorProbe::Verified {
         {
             let mut state = state.lock().unwrap();
@@ -3308,11 +3320,36 @@ async fn connect_reserved_mirror(
         // then uses the existing mirror forwarding and token-delivery path.
     } else {
         state.lock().unwrap().update_pan_verification(&route, PanVerification::Idle);
-        warn!(hardware = %route.hardware(), %endpoint, reason = ?probe, "Mirror route not verified; excluding automatic connection");
+        warn!(hardware = %route.hardware(), %endpoint, reason = ?probe, adb_connect_acknowledged = disconnect,
+            "Mirror route not verified; excluding automatic connection");
         if disconnect && !route.retry_verification(probe) && disconnect_unconfirmed_mirror(&route).await {
             state.lock().unwrap().unconfirmed.retain(|pending| pending.route != route);
         }
     }
+}
+
+async fn verify_connected_mirror<F: std::future::Future<Output = MirrorProbe>>(
+    state: &std::sync::Mutex<MirrorReconnectState>, route: &MirrorReconnectTarget,
+    acknowledged: bool, mut verify: impl FnMut() -> F,
+) -> MirrorProbe {
+    // A timed-out client can still have opened a transport. Always verify
+    // once, but only a positively acknowledged PAN connect can settle early.
+    let mut probe = verify().await;
+    if acknowledged && route.retry_verification(probe) {
+        probe = verify().await;
+        if route.retry_verification(probe) {
+            // Keep the reservation and its deadline. WLAN can proceed while
+            // this new transport finishes initializing.
+            state.lock().unwrap().update_pan_verification(route, PanVerification::Idle);
+            tokio::time::sleep(PAN_TRANSPORT_SETTLE).await;
+            // Only a successful delayed check changes the decision. A
+            // negative result must not close a transport by its old alias.
+            if verify().await == MirrorProbe::Verified {
+                probe = MirrorProbe::Verified;
+            }
+        }
+    }
+    probe
 }
 
 /// Narrow adb's list to the devices to drive: honour `adb_transport`, then
@@ -3922,6 +3959,71 @@ esac
         let state = reconnect.shared.lock().unwrap();
         assert!(state.next_pan(now).is_none());
         assert_eq!(state.next_pan(retry_after), Some((&hardware, endpoint)));
+    }
+
+    #[test]
+    fn a_verified_pan_return_allows_only_one_early_retry() {
+        let hardware = String::from("PAD");
+        let endpoint = "192.0.2.1:1234".parse().unwrap();
+        let route = MirrorReconnectTarget::Pan { hardware: hardware.clone(), endpoint };
+        let mut state = MirrorReconnectState::default();
+        state.remembered_pan.insert(hardware.clone(), RememberedPan::new(endpoint));
+
+        let now = Instant::now();
+        assert_eq!(state.begin_pan_attempt(now), Some((hardware.clone(), endpoint, now + MIRROR_SCAN_INTERVAL)));
+        let early = now + Duration::from_secs(3);
+        assert!(state.begin_pan_attempt(early).is_none());
+
+        state.update_pan_verification(&route, PanVerification::Confirmed(now));
+        state.attached.push(endpoint.to_string());
+        assert!(state.begin_pan_attempt(early).is_none());
+        state.attached.clear();
+        let retry_after = early + MIRROR_SCAN_INTERVAL;
+        assert_eq!(state.begin_pan_attempt(early), Some((hardware.clone(), endpoint, retry_after)));
+        assert!(matches!(*state.remembered_pan[&hardware].verification.borrow(), PanVerification::Idle));
+
+        state.update_pan_verification(&route, PanVerification::Confirmed(early));
+        assert!(state.begin_pan_attempt(early + Duration::from_secs(1)).is_none());
+        assert!(state.next_pan(retry_after).is_some());
+    }
+
+    #[tokio::test]
+    async fn acknowledged_pan_can_settle_without_changing_quarantine_or_holding_wlan() {
+        use MirrorProbe::{Unavailable, Verified, WrongHardware};
+
+        let route = MirrorReconnectTarget::Pan {
+            hardware: "PAD".into(), endpoint: "192.0.2.1:1234".parse().unwrap(),
+        };
+        let now = Instant::now();
+        let deadline = now + MIRROR_SCAN_INTERVAL;
+        let state = std::sync::Mutex::new(MirrorReconnectState::default());
+        {
+            let mut state = state.lock().unwrap();
+            state.remembered_pan.insert("PAD".into(), RememberedPan::new(route.endpoint()));
+            assert!(state.reserve(&route, Some(deadline)));
+        }
+        for (acknowledged, sequence, expected) in [
+            (true, &[Unavailable, Unavailable, Verified][..], Verified),
+            (true, &[Unavailable, Unavailable, Unavailable][..], Unavailable),
+            (true, &[Unavailable, Unavailable, WrongHardware][..], Unavailable),
+            (false, &[Unavailable][..], Unavailable),
+            (true, &[WrongHardware][..], WrongHardware),
+        ] {
+            state.lock().unwrap().update_pan_verification(&route, PanVerification::InProgress(now));
+            let mut probes = sequence.iter().copied().enumerate();
+            let result = verify_connected_mirror(&state, &route, acknowledged, || {
+                let (index, result) = probes.next().expect("unexpected additional identity check");
+                if index == 2 {
+                    let state = state.lock().unwrap();
+                    assert!(matches!(*state.remembered_pan["PAD"].verification.borrow(), PanVerification::Idle));
+                    assert_eq!(state.unconfirmed[0].check_after, Some(deadline));
+                }
+                std::future::ready(result)
+            }).await;
+            assert_eq!(result, expected);
+            assert!(probes.next().is_none());
+            assert_eq!(state.lock().unwrap().unconfirmed[0].check_after, Some(deadline));
+        }
     }
 
     #[test]
