@@ -326,22 +326,16 @@ pub async fn enable_output(
                 return;
             }
             let coordinates = format!("{x}x{y}");
-            // The snapshot already identified this connector. Keep xrandr
-            // from probing every physical output again before applying it.
             let mut args = vec!["--current", "--output", mine.name.as_str()];
             if mine.geometry.is_none() {
                 args.push("--auto");
             }
             args.extend(["--pos", &coordinates]);
-            match run("xrandr", &args).await {
-                Some((true, _)) => {
-                    // Cinnamon can change the origin while xrandr is starting.
-                    // Verify the resulting position against the fresh layout.
-                    restoring = true;
-                    continue;
-                }
-                Some((false, text)) => warn!("Could not restore {}: {}", mine.name, text.trim()),
-                None => warn!("xrandr could not be run"),
+            if apply_saved_xrandr(args).await {
+                // Verify the position against the fresh layout after any
+                // RandR origin shift.
+                restoring = true;
+                continue;
             }
             // RandR may have applied part of a failed change. Read its state
             // again before deciding whether to use the usual placement.
@@ -368,6 +362,42 @@ pub async fn enable_output(
     }
 }
 
+fn root_resize_has_valid_mm() -> Option<bool> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::ConnectionExt;
+
+    let (connection, index) = x11rb::connect(None).ok()?;
+    let root = connection.setup().roots.get(index)?;
+    let range = connection.randr_get_screen_size_range(root.root).ok()?.reply().ok()?;
+    Some(resize_has_valid_mm(root.height_in_pixels,
+        (root.width_in_millimeters, root.height_in_millimeters),
+        (range.min_width, range.min_height)))
+}
+
+fn resize_has_valid_mm(height_px: u16, (width_mm, height_mm): (u16, u16), minimum_px: (u16, u16)) -> bool {
+    // xrandr preserves vertical DPI and truncates the resulting millimeters.
+    // The RandR minimum bounds both dimensions even with transforms or panning.
+    height_px > 0 && width_mm > 0 && height_mm > 0
+        && u32::from(minimum_px.0.min(minimum_px.1)) * u32::from(height_mm) > u32::from(height_px)
+}
+
+async fn apply_saved_xrandr(mut args: Vec<&str>) -> bool {
+    let valid = tokio::task::spawn_blocking(root_resize_has_valid_mm).await.ok().flatten();
+    if valid != Some(true) {
+        // A zero-millimeter request aborts xrandr after it may already have
+        // changed CRTCs. Use the Xorg default DPI when the current size is unsafe.
+        args.extend(["--dpi", "96"]);
+    }
+    match run("xrandr", &args).await {
+        Some((true, _)) => true,
+        Some((false, text)) => {
+            warn!("Could not restore saved Cinnamon tablet layout: {}", text.trim());
+            false
+        }
+        None => false,
+    }
+}
+
 async fn apply_tablet_positions(positions: &[(&Output, cinnamon::Geometry)]) -> bool {
     let mut args = vec!["--current".to_owned()];
     for (output, geometry @ (_, _, x, y)) in positions {
@@ -383,15 +413,7 @@ async fn apply_tablet_positions(positions: &[(&Output, cinnamon::Geometry)]) -> 
     if args.len() == 1 {
         return true;
     }
-    let args: Vec<_> = args.iter().map(String::as_str).collect();
-    match run("xrandr", &args).await {
-        Some((true, _)) => true,
-        Some((false, text)) => {
-            warn!("Could not restore saved Cinnamon tablet layout: {}", text.trim());
-            false
-        }
-        None => false,
-    }
+    apply_saved_xrandr(args.iter().map(String::as_str).collect()).await
 }
 
 /// A removal may leave an exact saved arrangement for the surviving outputs.
@@ -839,6 +861,16 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         assert_eq!(o[3].name, "DVI-I-1-1");
         assert!(o[3].connected && o[3].geometry.is_none());
         assert_eq!(o[3].edid, ours);
+    }
+
+    #[test]
+    fn saved_layout_keeps_normal_dpi_and_guards_against_zero_millimeters() {
+        assert!(resize_has_valid_mm(2280, (1524, 603), (320, 200)));
+        assert!(resize_has_valid_mm(3000, (1016, 793), (64, 64)));
+        assert!(!resize_has_valid_mm(3000, (1, 1), (64, 64)));
+        assert!(!resize_has_valid_mm(2280, (1524, 0), (320, 200)));
+        assert!(!resize_has_valid_mm(2280, (0, 603), (320, 200)));
+        assert!(!resize_has_valid_mm(2000, (10, 10), (320, 200)));
     }
 
     #[test]
