@@ -18,17 +18,22 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,7 +70,10 @@ class MainActivity : ComponentActivity() {
     private var hostControls by mutableStateOf(HostControls())
     private var mirrorScreen by mutableStateOf(true)
     private var mirrorInput by mutableStateOf(false)
+    private var mirrorMonitors by mutableStateOf<MirrorMonitors?>(null)
+    private var textMonitors by mutableStateOf<TextMonitors?>(null)
     private var oledCare by mutableStateOf(false)
+    private var oledStandby by mutableStateOf(false)
     private var textDraft by mutableStateOf<String?>(null)
     private val voiceInput = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK) {
@@ -121,6 +129,11 @@ class MainActivity : ComponentActivity() {
                     hostControls = controls
                     updateMirrorInput()
                 }
+            }
+            it.onMirrorMonitors = { monitors -> runOnUiThread { mirrorMonitors = monitors } }
+            it.onTextMonitors = { monitors -> runOnUiThread { textMonitors = monitors } }
+            it.onMirrorMonitorUnavailable = {
+                runOnUiThread { Toast.makeText(this, "Monitor is no longer available", Toast.LENGTH_SHORT).show() }
             }
             it.onTextInputResult = { accepted ->
                 runOnUiThread {
@@ -237,7 +250,10 @@ class MainActivity : ComponentActivity() {
                     hostControls = hostControls,
                     mirrorScreen = mirrorScreen,
                     mirrorInput = mirrorInput,
+                    mirrorMonitors = mirrorMonitors,
+                    textMonitors = textMonitors,
                     oledCare = oledCare,
+                    oledStandby = oledStandby,
                     textDraft = textDraft,
                     onMirrorScreen = { enabled ->
                         mirrorScreen = enabled
@@ -251,10 +267,22 @@ class MainActivity : ComponentActivity() {
                         prefs.mirrorInput = enabled
                         updateMirrorInput()
                     },
+                    onLoadMirrorMonitors = {
+                        mirrorMonitors = null
+                        touchCapture?.requestMirrorMonitors() == true
+                    },
+                    onLoadTextMonitors = {
+                        textMonitors = null
+                        touchCapture?.requestTextMonitors() == true
+                    },
                     onOledCare = { enabled ->
                         oledCare = enabled
                         prefs.oledCare = enabled
                         applyOledCare()
+                    },
+                    onOledStandby = { standby ->
+                        oledStandby = standby
+                        updateVideo()
                     },
                     onInputButton = ::openTextInput,
                     onTextDraft = { textDraft = it },
@@ -475,7 +503,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun wantsVideo() = !penOnlyMode && (!hostControls.mirror || mirrorScreen)
+    private fun wantsVideo() = !oledStandby && !penOnlyMode && (!hostControls.mirror || mirrorScreen)
 
     /** Called on the UI thread; audio, SurfaceView, input and WS keep their owners. */
     private fun restartMirrorVideo(ticket: Long) {
@@ -487,7 +515,7 @@ class MainActivity : ComponentActivity() {
             control.sendMirrorVideoReady(ticket, false)
             return
         }
-        if (!mirrorScreen) {
+        if (!mirrorScreen || oledStandby) {
             // Compose may not have removed the SurfaceView yet. A hidden
             // mirror is ready immediately only after its surface is gone.
             receiver.stop()
@@ -707,6 +735,9 @@ private val AccentSoft = Color(0xFF8B85FF)
 private val Ok = Color(0xFF4CAF50)
 private val Warn = Color(0xFFFF9800)
 
+private enum class MonitorPicker { Mirror, Text }
+private data class MonitorOption(val id: String?, val label: String)
+
 @Composable
 fun UScreenTheme(content: @Composable () -> Unit) {
     MaterialTheme(
@@ -744,11 +775,17 @@ internal fun UScreenMain(
     hostControls: HostControls = HostControls(),
     mirrorScreen: Boolean = true,
     mirrorInput: Boolean = false,
+    mirrorMonitors: MirrorMonitors? = null,
+    textMonitors: TextMonitors? = null,
     oledCare: Boolean = false,
+    oledStandby: Boolean = false,
     textDraft: String? = null,
     onMirrorScreen: (Boolean) -> Unit = {},
     onMirrorInput: (Boolean) -> Unit = {},
+    onLoadMirrorMonitors: () -> Boolean = { false },
+    onLoadTextMonitors: () -> Boolean = { false },
     onOledCare: (Boolean) -> Unit = {},
+    onOledStandby: (Boolean) -> Unit = {},
     onInputButton: (Int) -> Unit = {},
     onTextDraft: (String?) -> Unit = {},
     onSubmitText: (String) -> Unit = {},
@@ -758,6 +795,8 @@ internal fun UScreenMain(
     var mbps by remember { mutableStateOf(0f) }
     var showOverlay by remember { mutableStateOf(true) }
     var showSettings by remember { mutableStateOf(false) }
+    var monitorPicker by remember { mutableStateOf<MonitorPicker?>(null) }
+    var monitorListTimedOut by remember { mutableStateOf(false) }
     var showStats by remember { mutableStateOf(prefs?.showStats ?: false) }
     var showMediaIndicator by remember { mutableStateOf(prefs?.showMediaIndicator ?: true) }
     var shareExternalInput by remember { mutableStateOf(prefs?.shareExternalInput ?: false) }
@@ -770,9 +809,38 @@ internal fun UScreenMain(
     var osdOffset by remember { mutableStateOf(0.dp) }
     val showMirror = !hostControls.mirror || mirrorScreen
     val mirrorCanInput = !hostControls.mirror || (hostControls.switchMirror && mirrorScreen && mirrorInput)
+    val canChooseMirror = hostControls.mirrorPicker && hostControls.switchMirror && mirrorScreen
+    val canChooseText = hostControls.textMonitorPicker && hostControls.text && mirrorCanInput
 
     val context = LocalContext.current
-    SideEffect { externalInput?.cover(showSettings || showThanks || textDraft != null) }
+    fun openMonitorPicker(picker: MonitorPicker, load: () -> Boolean) {
+        if (load()) {
+            monitorListTimedOut = false
+            monitorPicker = picker
+        } else {
+            Toast.makeText(context, "Monitor selection is disconnected", Toast.LENGTH_SHORT).show()
+        }
+    }
+    val openMirrorPicker: (() -> Unit)? = if (canChooseMirror) ({ openMonitorPicker(MonitorPicker.Mirror, onLoadMirrorMonitors) }) else null
+    val openTextPicker: (() -> Unit)? = if (canChooseText) ({ openMonitorPicker(MonitorPicker.Text, onLoadTextMonitors) }) else null
+    SideEffect { externalInput?.cover(oledStandby || showSettings || monitorPicker != null || showThanks || textDraft != null) }
+    if (oledStandby) {
+        BackHandler { onOledStandby(false) }
+        Box(Modifier.fillMaxSize().background(Color.Black)
+            .clickable(onClickLabel = "Resume display") { onOledStandby(false) })
+        return
+    }
+    LaunchedEffect(canChooseMirror, canChooseText) {
+        if ((!canChooseMirror && monitorPicker == MonitorPicker.Mirror) ||
+            (!canChooseText && monitorPicker == MonitorPicker.Text)) monitorPicker = null
+    }
+    LaunchedEffect(monitorPicker, mirrorMonitors, textMonitors) {
+        if ((monitorPicker == MonitorPicker.Mirror && mirrorMonitors == null) ||
+            (monitorPicker == MonitorPicker.Text && textMonitors == null)) {
+            delay(4000)
+            monitorListTimedOut = true
+        }
+    }
     LaunchedEffect(oledCare) {
         osdOffset = 0.dp
         if (oledCare) while (true) {
@@ -907,17 +975,18 @@ internal fun UScreenMain(
 
         // Subtle settings handle (top-right). Sits above the video surface, so
         // taps here are NOT forwarded to the Linux host.
+        val osdAlpha = if (penOnly && blankInPenMode) 0.18f else if (isConnected) 0.65f else 0.9f
         Row(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(10.dp + osdOffset)
                 // Dimmer still while the screen is blanked: it is the one thing
                 // left lit on an OLED panel.
-                .alpha(if (penOnly && blankInPenMode) 0.18f else if (isConnected) 0.65f else 0.9f),
+                .alpha(if (oledCare) 1f else osdAlpha),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (hostControls.switchMirror && mirrorScreen) {
-                OsdButton("⇄", "Next monitor") {
+                OsdButton("⇄", "Next monitor", oledCare, osdAlpha, openMirrorPicker, "Select mirror monitor") {
                     if (touchCapture?.advanceMirror() != true) {
                         Toast.makeText(context, "Mirror controls are disconnected", Toast.LENGTH_SHORT).show()
                     }
@@ -925,15 +994,37 @@ internal fun UScreenMain(
             }
             if (hostControls.text && mirrorCanInput && osdInput != Prefs.OSD_INPUT_OFF) {
                 val voice = osdInput == Prefs.OSD_INPUT_VOICE
-                OsdButton(if (voice) "🎙" else "⌨", if (voice) "Voice input" else "Keyboard") {
+                OsdButton(if (voice) "🎙" else "⌨", if (voice) "Voice input" else "Keyboard",
+                    oledCare, osdAlpha, openTextPicker, "Select input monitor") {
                     onInputButton(osdInput)
                 }
             }
-            OsdButton("⚙", "Settings") { showSettings = true }
+            OsdButton("⚙", "Settings", oledCare, osdAlpha) { showSettings = true }
         }
 
         if (textDraft != null) {
             TextInputDialog(textDraft, onTextDraft, onSubmitText)
+        }
+        val picker = monitorPicker
+        if (picker != null) {
+            val mirror = picker == MonitorPicker.Mirror
+            val options = if (mirror) {
+                mirrorMonitors?.available?.map { MonitorOption(it.toString(), "Monitor $it") }
+            } else {
+                textMonitors?.available?.mapIndexed { index, name -> MonitorOption(name, "Monitor ${index + 1} · $name") }
+                    ?.let { listOf(MonitorOption(null, "Follow displayed monitor")) + it }
+            }
+            val selected = if (mirror) mirrorMonitors?.selected?.toString() else textMonitors?.selected
+            MonitorPickerDialog(if (mirror) "Select mirror monitor" else "Select input monitor", options, selected,
+                monitorListTimedOut, onClose = { monitorPicker = null }) { monitor ->
+                val sent = if (mirror) {
+                    monitor == selected || monitor?.toIntOrNull()?.let { touchCapture?.selectMirrorMonitor(it) } == true
+                } else {
+                    touchCapture?.selectTextMonitor(monitor) == true
+                }
+                if (!sent) Toast.makeText(context, "Monitor selection is disconnected", Toast.LENGTH_SHORT).show()
+                monitorPicker = null
+            }
         }
 
         // One-time note after the first successful picture. Dismissable, never
@@ -995,6 +1086,7 @@ internal fun UScreenMain(
             SettingsSheet(
                 prefs = prefs,
                 mirror = hostControls.mirror,
+                containerColor = if (oledCare) Color.Black else Color(0xFF16161F),
                 localControls = {
                     LocalSwitch("Mirror-Screen",
                         "Show the selected UScreen display on this tablet.",
@@ -1007,6 +1099,12 @@ internal fun UScreenMain(
                     LocalSwitch("OLED protection",
                         "Dim the tablet and periodically move the on-screen controls.",
                         oledCare, true, onOledCare)
+                    if (oledCare) {
+                        TextButton(onClick = {
+                            showSettings = false
+                            onOledStandby(true)
+                        }) { Text("Black standby") }
+                    }
                     Text("Input button", fontSize = 14.sp, color = Color.White)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("Off", "Keyboard", "Voice").forEachIndexed { mode, label ->
@@ -1122,14 +1220,61 @@ internal fun UScreenMain(
 }
 
 @Composable
-private fun OsdButton(symbol: String, description: String, action: () -> Unit) {
+@OptIn(ExperimentalFoundationApi::class)
+private fun OsdButton(
+    symbol: String,
+    description: String,
+    oledCare: Boolean,
+    osdAlpha: Float,
+    onLongClick: (() -> Unit)? = null,
+    longClickLabel: String? = null,
+    action: () -> Unit,
+) {
     Box(
-        Modifier.size(38.dp).clip(CircleShape).background(Color(0xAA20202C))
-            .semantics { contentDescription = description }.clickable(onClick = action),
+        Modifier.size(38.dp).clip(CircleShape).background(if (oledCare) Color.Black else Color(0xAA20202C))
+            .semantics { contentDescription = description }
+            .combinedClickable(onClick = action, onLongClick = onLongClick, onLongClickLabel = longClickLabel),
         contentAlignment = Alignment.Center
     ) {
-        Text(symbol, fontSize = 18.sp, color = Color.White)
+        Text(symbol, fontSize = 18.sp, color = Color.White.copy(alpha = if (oledCare) osdAlpha else 1f))
     }
+}
+
+@Composable
+private fun MonitorPickerDialog(
+    title: String,
+    monitors: List<MonitorOption>?,
+    selectedId: String?,
+    timedOut: Boolean,
+    onClose: () -> Unit,
+    onSelect: (String?) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text(title) },
+        text = {
+            when {
+                monitors == null -> Text(if (timedOut) "Could not load monitors" else "Loading monitors…")
+                monitors.isEmpty() -> Text("No active UScreen monitors")
+                else -> Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
+                    for (monitor in monitors) {
+                        val selected = selectedId == monitor.id
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .selectable(selected, role = Role.RadioButton, onClick = { onSelect(monitor.id) })
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected, onClick = null)
+                            Spacer(Modifier.width(12.dp))
+                            Text(monitor.label)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
+    )
 }
 
 @Composable
@@ -1289,6 +1434,7 @@ private fun ConnectionScreen() {
 private fun SettingsSheet(
     prefs: Prefs?,
     mirror: Boolean,
+    containerColor: Color,
     localControls: @Composable () -> Unit,
     updateAvailable: String?,
     onOpenUpdate: () -> Unit,
@@ -1317,7 +1463,7 @@ private fun SettingsSheet(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF16161F)
+        containerColor = containerColor
     ) {
         // Scrolls: on a landscape phone or a 600 px tablet the sheet is taller
         // than the screen, and everything below the first few settings was

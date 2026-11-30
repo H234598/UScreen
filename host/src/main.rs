@@ -593,13 +593,15 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let speaker_token = runtime::random_hex().context("create mirror speaker token")?;
             let input_token = runtime::random_hex().context("create mirror input token")?;
             let (target, target_rx) = watch::channel(None);
-            let selection = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let selection = Arc::new(std::sync::Mutex::new(None));
+            let (monitors, monitors_rx) = watch::channel(input::MirrorMonitors::default());
             let video_switch = Arc::new(input::MirrorVideoSwitch::default());
             mirror_controls.insert(hardware.clone(), MirrorControl {
                 port: listener.local_addr()?.port(),
                 speaker_token: speaker_token.clone(),
                 input_token: input_token.clone(),
                 selection: selection.clone(),
+                monitors,
                 target,
                 video_switch: video_switch.clone(),
             });
@@ -609,7 +611,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let wake = mirror_wake.clone();
             tokio::spawn(async move {
                 let config = input::MirrorInputConfig {
-                    token, input_token, codec, instance, speaker_token, target: target_rx, selection, wake, video_switch,
+                    token, input_token, codec, instance, speaker_token, target: target_rx, selection,
+                    monitors: monitors_rx, wake, video_switch,
                 };
                 if let Err(error) = input::serve_mirror(listener, config, shutdown).await {
                     error!("Mirror control server failed: {error:#}");
@@ -902,7 +905,8 @@ struct MirrorControl {
     port: u16,
     speaker_token: String,
     input_token: String,
-    selection: Arc<std::sync::atomic::AtomicBool>,
+    selection: Arc<std::sync::Mutex<Option<input::MirrorSelection>>>,
+    monitors: watch::Sender<input::MirrorMonitors>,
     target: watch::Sender<Option<u32>>,
     video_switch: Arc<input::MirrorVideoSwitch>,
 }
@@ -1529,12 +1533,14 @@ async fn adb_monitor(
                     (session.hardware.as_str(), session.video_port)
                 })).filter(|_| display_mode).collect();
             sources.sort_unstable_by_key(|&(_, port)| port);
+            let available: Vec<_> = sources.iter().map(|&(_, port)| mirror_monitor_number(video_port, port)).collect();
             let mut preview_ports = std::collections::HashSet::new();
             let mut network_mirrors: Vec<_> = mirrors.iter().filter(|serial| is_network_serial(serial)).collect();
             network_mirrors.sort_unstable_by(|a, b| hardware_id(a, &hardware_ids).cmp(hardware_id(b, &hardware_ids)));
             for (hardware, control) in &extra.mirror_controls {
                 if !network_mirrors.iter().any(|serial| hardware_id(serial, &hardware_ids) == hardware) {
                     control.target.send_if_modified(|target| target.take().is_some());
+                    control.monitors.send_if_modified(|state| state.update(available.clone(), None));
                 }
             }
             let reconciles = network_mirrors.into_iter().map(|serial| {
@@ -1544,9 +1550,10 @@ async fn adb_monitor(
                 let selected = mirror_selections.entry(hardware.to_owned()).or_insert(0);
                 let source = app_states.get(serial).is_some_and(|available| *available == Some(true))
                     .then(|| {
-                        let next = control.selection.swap(false, std::sync::atomic::Ordering::Relaxed);
-                        select_mirror_source(preferred, &sources, selected, next)
+                        let command = control.selection.lock().unwrap().take();
+                        select_mirror_source(preferred, &sources, selected, command, video_port)
                     }).flatten();
+                let monitor = source.map(|(_, port)| mirror_monitor_number(video_port, port));
                 #[cfg(not(feature = "inproc-encoder"))]
                 let on_pan = *preview_available.borrow()
                     && bluetooth_routes.get(serial).is_some_and(Option::is_some);
@@ -1568,7 +1575,12 @@ async fn adb_monitor(
                 let reconcile = reconcile_mirror(serial, transport_ids.get(serial.as_str()).copied(),
                     source, control, mirror_routes.get(serial).copied(), refresh,
                     auto_launch, &extra);
-                async move { (serial, reconcile.await) }
+                let available = available.clone();
+                async move {
+                    let route = reconcile.await;
+                    control.monitors.send_if_modified(|state| state.update(available, route.and(monitor)));
+                    (serial, route)
+                }
             });
             // Each mirror belongs to a different physical device. A timeout
             // on the slow Bluetooth link must not delay the Wi-Fi mirror.
@@ -2002,12 +2014,24 @@ fn announce_transport(serial: &str) {
     }
 }
 
+fn mirror_monitor_number(base_port: u16, port: u16) -> u16 {
+    (port - base_port) / 2 + 1
+}
+
 fn select_mirror_source<'a>(
     preferred: &str,
     sources: &[(&'a str, u16)],
     selected: &mut u16,
-    next: bool,
+    command: Option<input::MirrorSelection>,
+    base_port: u16,
 ) -> Option<(&'a str, u16)> {
+    if let Some(input::MirrorSelection::Monitor(monitor)) = command {
+        if let Some(&source) = sources.iter().find(|&&(_, port)| mirror_monitor_number(base_port, port) == monitor) {
+            *selected = source.1;
+            return Some(source);
+        }
+    }
+    let next = command == Some(input::MirrorSelection::Next);
     let current = sources.iter().position(|&(_, port)| port == *selected)
         .or_else(|| sources.iter().position(|&(id, _)| id == preferred));
     let index = match (current, next) {
@@ -2902,13 +2926,21 @@ mod tests {
 
     #[test]
     fn mirror_selection_cycles_and_falls_back_without_changing_the_configured_default() {
+        use input::MirrorSelection::{Monitor, Next};
         let displays = [("first", 8890), ("second", 8892), ("third", 8894)];
         let mut selected = 0;
-        assert_eq!(select_mirror_source("third", &displays, &mut selected, false), Some(displays[2]));
-        assert_eq!(select_mirror_source("third", &displays, &mut selected, true), Some(displays[0]));
-        assert_eq!(select_mirror_source("third", &displays, &mut selected, true), Some(displays[1]));
-        assert_eq!(select_mirror_source("third", &displays[2..], &mut selected, false), Some(displays[2]));
-        assert_eq!(select_mirror_source("third", &[], &mut selected, true), None);
+        let select = |sources: &[(&'static str, u16)], choice: &mut u16, command| {
+            select_mirror_source("third", sources, choice, command, 8890)
+        };
+        assert_eq!(select(&displays, &mut selected, None), Some(displays[2]));
+        assert_eq!(select(&displays, &mut selected, Some(Next)), Some(displays[0]));
+        assert_eq!(select(&displays, &mut selected, Some(Next)), Some(displays[1]));
+        assert_eq!(select(&displays, &mut selected, Some(Monitor(3))), Some(displays[2]));
+        assert_eq!(select(&displays, &mut selected, Some(Monitor(4))), Some(displays[2]));
+        assert_eq!(select(&displays[2..], &mut selected, Some(Monitor(1))), Some(displays[2]));
+        assert_eq!(select(&displays[..2], &mut selected, None), Some(displays[0]));
+        assert_eq!(selected, displays[2].1);
+        assert_eq!(select(&[], &mut selected, Some(Next)), None);
     }
 
     #[tokio::test]

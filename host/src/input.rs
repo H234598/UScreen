@@ -235,8 +235,16 @@ pub enum InputEvent {
     MirrorInput { enabled: bool },
     #[serde(rename = "mirror_next")]
     MirrorNext,
+    #[serde(rename = "mirror_monitors")]
+    MirrorMonitors,
+    #[serde(rename = "mirror_select")]
+    MirrorSelect { monitor: u16 },
     #[serde(rename = "text_input")]
     TextInput { text: String },
+    #[serde(rename = "text_monitors")]
+    TextMonitors,
+    #[serde(rename = "text_monitor_select")]
+    TextMonitorSelect { monitor: Option<String> },
     /// Must be the first message on the socket. Proves the client is the
     /// tablet this daemon launched, not some other process on the loopback.
     #[serde(rename = "auth")]
@@ -278,6 +286,7 @@ pub struct InputResponse {
     pub media_speaker: bool,
     pub external_input: bool,
     pub text_input: bool,
+    pub text_monitor_picker: bool,
     /// The computer's current stream settings. The tablet shows these and
     /// sends settings back only when the user presses Apply; until it knew
     /// them it re-sent its own remembered copy on every connect, which
@@ -803,6 +812,7 @@ struct InjectDevices {
     /// somewhere else entirely, further left and lower the larger the rest
     /// of the desktop was (#18). Converting here puts it where the pen was.
     pointer_area: Option<(f64, f64, f64, f64)>,
+    mapped_output: Option<String>,
     /// Bitmask of MT slots that currently have an active tracking ID
     /// (DOWN received, no matching UP yet). Bit N → slot N, up to slot 15.
     active_slots: u16,
@@ -860,6 +870,7 @@ impl InjectDevices {
             pen_proximity: false,
             pen_button: false,
             pointer_area: None,
+            mapped_output: None,
         }
     }
 
@@ -1312,6 +1323,7 @@ async fn map_and_note_area(
     }
     if let Ok(mut guard) = devices.lock() {
         guard.pointer_area = area;
+        guard.mapped_output = output;
     }
     if let Some((x, y, w, h)) = area {
         info!(
@@ -1518,6 +1530,7 @@ impl InputServer {
             devices.replace_session();
             devices.last_pen_pos = (0, 0);
             devices.pointer_area = None;
+            devices.mapped_output = None;
         }
         let mut tasks = JoinSet::new();
 
@@ -1542,6 +1555,7 @@ impl InputServer {
                     if !first {
                         if let Ok(mut guard) = devices.lock() {
                             guard.release_all();
+                            guard.mapped_output = None;
                         }
                         info!(
                             "Mode is now {} — remapping input devices{}",
@@ -1651,9 +1665,41 @@ pub struct MirrorInputConfig {
     pub instance: u32,
     pub speaker_token: String,
     pub target: watch::Receiver<Option<u32>>,
-    pub selection: Arc<std::sync::atomic::AtomicBool>,
+    pub selection: Arc<Mutex<Option<MirrorSelection>>>,
+    pub monitors: watch::Receiver<MirrorMonitors>,
     pub wake: Arc<tokio::sync::Notify>,
     pub video_switch: Arc<MirrorVideoSwitch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorSelection {
+    Next,
+    Monitor(u16),
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MirrorMonitors {
+    pub available: Vec<u16>,
+    pub selected: Option<u16>,
+    last_source: Option<u16>,
+    generation: u64,
+}
+
+impl MirrorMonitors {
+    pub fn update(&mut self, available: Vec<u16>, selected: Option<u16>) -> bool {
+        if self.available == available && self.selected == selected { return false; }
+        self.available = available;
+        self.selected = selected;
+        if let Some(monitor) = selected.filter(|&monitor| self.last_source != Some(monitor)) {
+            self.last_source = Some(monitor);
+            self.generation = self.generation.wrapping_add(1);
+        }
+        true
+    }
+
+    fn text_override(&self, selected: Option<&(u64, String)>) -> Option<String> {
+        selected.filter(|(generation, _)| *generation == self.generation).map(|(_, monitor)| monitor.clone())
+    }
 }
 
 struct MirrorVideoRequest {
@@ -1715,8 +1761,10 @@ pub async fn serve_mirror(
     }))?);
     let mut privileged_greeting: serde_json::Value = serde_json::from_str(greeting.to_text()?)?;
     privileged_greeting["mirror_control"] = true.into();
+    privileged_greeting["mirror_monitor_picker"] = true.into();
     privileged_greeting["external_input"] = true.into();
     privileged_greeting["text_input"] = true.into();
+    privileged_greeting["text_monitor_picker"] = crate::x11::text_input::supported().into();
     let privileged_greeting = Message::Text(privileged_greeting.to_string());
     let speakers = Arc::new(MediaSessions::default());
     let mut clients = JoinSet::new();
@@ -1777,6 +1825,7 @@ async fn handle_mirror_input(
     let mut enabled = false;
     let mut mapped = false;
     let mut external_request = None;
+    let mut text_override: Option<(u64, String)> = None;
     loop {
         let message = tokio::select! {
             biased;
@@ -1820,8 +1869,28 @@ async fn handle_mirror_input(
         }
         match event {
             InputEvent::MirrorNext => {
-                config.selection.store(true, std::sync::atomic::Ordering::Relaxed);
+                *config.selection.lock().unwrap() = Some(MirrorSelection::Next);
                 config.wake.notify_one();
+            }
+            InputEvent::MirrorMonitors => {
+                let reply = {
+                    let monitors = config.monitors.borrow();
+                    serde_json::json!({"status": "mirror_monitors", "monitors": monitors.available,
+                        "selected": monitors.selected})
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(1),
+                    ws.send(Message::Text(reply.to_string()))).await??;
+            }
+            InputEvent::MirrorSelect { monitor } => {
+                let available = config.monitors.borrow().available.contains(&monitor);
+                if available {
+                    *config.selection.lock().unwrap() = Some(MirrorSelection::Monitor(monitor));
+                    config.wake.notify_one();
+                } else {
+                    let reply = serde_json::json!({"status": "mirror_monitor_unavailable"});
+                    tokio::time::timeout(std::time::Duration::from_secs(1),
+                        ws.send(Message::Text(reply.to_string()))).await??;
+                }
             }
             InputEvent::MirrorInput { enabled: next } => {
                 enabled = next;
@@ -1841,9 +1910,22 @@ async fn handle_mirror_input(
                     let _ = pending_video.take().unwrap().reply.send(ready);
                 }
             }
+            InputEvent::TextMonitors => {
+                let selected = config.monitors.borrow().text_override(text_override.as_ref());
+                tokio::time::timeout(std::time::Duration::from_secs(1), ws.send(text_monitors_message(selected).await)).await??;
+            }
+            InputEvent::TextMonitorSelect { monitor } if crate::x11::text_input::supported() => {
+                let generation = config.monitors.borrow().generation;
+                if text_monitor_is_available(monitor.as_deref()).await {
+                    text_override = monitor.map(|name| (generation, name));
+                } else {
+                    ws.send(text_monitor_unavailable()).await?;
+                }
+            }
             InputEvent::TextInput { text } => {
+                let selected = config.monitors.borrow().text_override(text_override.as_ref());
                 let result = if mapped && !mapping.pending() {
-                    paste_text(&session, config.instance, text).await
+                    paste_text(&session, config.instance, text, selected).await
                 } else {
                     Err(anyhow::anyhow!("Mirror input is not active"))
                 };
@@ -1888,6 +1970,7 @@ async fn configure_mirror_input(
         let Some(mut state) = session.lock_current() else { return Ok(false) };
         state.external.disable();
         state.release_all();
+        state.mapped_output = None;
     }
     let Some(card) = card.filter(|_| enabled) else { return Ok(false) };
     let devices = session.devices.clone();
@@ -1897,7 +1980,13 @@ async fn configure_mirror_input(
         state.ensure_devices(&ident_owned, false);
         Ok::<_, anyhow::Error>(())
     }).await??;
-    Ok(map_devices_to_output(false, ident, Some(card), mapping).await.is_some() && !mapping.pending())
+    let output = map_devices_to_output(false, ident, Some(card), mapping).await;
+    if mapping.pending() { return Ok(false); }
+    let ready = output.is_some();
+    if let Some(mut state) = session.lock_current() {
+        state.mapped_output = output;
+    }
+    Ok(ready)
 }
 
 async fn authenticate_input(
@@ -1949,17 +2038,46 @@ async fn ensure_external_devices(devices: Arc<Mutex<InjectDevices>>, instance: u
     }).await.context("create uinput keyboard and mouse")?
 }
 
-async fn paste_text(session: &InputSession, instance: u32, text: String) -> Result<()> {
+async fn text_monitors_message(selected: Option<String>) -> Message {
+    let monitors = tokio::task::spawn_blocking(crate::x11::text_input::list).await;
+    let list = match monitors {
+        Ok(Ok(list)) => list,
+        other => {
+            tracing::debug!(?other, "Could not list monitors for text input");
+            Vec::new()
+        }
+    };
+    Message::Text(serde_json::json!({ "status": "text_monitors", "monitors": list, "selected": selected }).to_string())
+}
+
+async fn text_monitor_is_available(monitor: Option<&str>) -> bool {
+    let Some(monitor) = monitor.map(str::to_owned) else { return true };
+    tokio::task::spawn_blocking(move || crate::x11::text_input::list().is_ok_and(|list| list.contains(&monitor)))
+        .await.unwrap_or(false)
+}
+
+fn text_monitor_unavailable() -> Message {
+    Message::Text(serde_json::json!({ "status": "text_monitor_unavailable" }).to_string())
+}
+
+async fn paste_text(session: &InputSession, instance: u32, text: String, monitor: Option<String>) -> Result<()> {
     anyhow::ensure!(!text.is_empty() && text.len() <= 4096 && !text.contains(['\0', '\n', '\r']), "Invalid clipboard text");
     let _lease = CLIPBOARD_PASTE.lock().await;
     ensure_external_devices(session.devices.clone(), instance).await?;
-    anyhow::ensure!(session.lock_current().is_some(), "Input session ended");
-    let shortcut = set_desktop_clipboard(text).await?;
+    let target = {
+        let state = session.lock_current().context("Input session ended")?;
+        if crate::x11::text_input::supported() {
+            Some(monitor.or_else(|| state.mapped_output.clone()).context("No displayed input monitor")?)
+        } else {
+            monitor
+        }
+    };
+    let shortcut = set_desktop_clipboard(text, target).await?;
     let mut state = session.lock_current().context("Input session ended")?;
     state.external.paste(shortcut)
 }
 
-async fn set_desktop_clipboard(text: String) -> Result<external::PasteShortcut> {
+async fn set_desktop_clipboard(text: String, monitor: Option<String>) -> Result<external::PasteShortcut> {
     use tokio::io::AsyncWriteExt;
 
     if std::env::var_os("WAYLAND_DISPLAY").is_none()
@@ -1970,14 +2088,19 @@ async fn set_desktop_clipboard(text: String) -> Result<external::PasteShortcut> 
             if owner.is_none() {
                 *owner = Some(arboard::Clipboard::new().context("Open the desktop clipboard")?);
             }
+            let target = monitor.as_deref().map(crate::x11::text_input::focus).transpose()?;
             owner.as_mut().unwrap().set_text(text).context("Set the desktop clipboard")?;
-            Ok(if crate::x11::focused_ghostty() {
+            let focused = crate::x11::focused_paste_window();
+            anyhow::ensure!(target.is_none() || target == focused.map(|(window, _)| window),
+                "The text input window lost focus");
+            Ok(if focused.is_some_and(|(_, ghostty)| ghostty) {
                 external::PasteShortcut::Terminal
             } else {
                 external::PasteShortcut::Standard
             })
         }).await?;
     }
+    anyhow::ensure!(monitor.is_none(), "Monitor targeting requires an X11 desktop");
     let mut child = tokio::process::Command::new("wl-copy")
         .args(["--type", "text/plain;charset=utf-8"])
         .stdin(std::process::Stdio::piped())
@@ -2091,6 +2214,8 @@ async fn handle_connection(
     }
 
     let supports_external = config.token.is_some();
+    let supports_text_monitor = supports_external && crate::x11::text_input::supported();
+    let mut text_override = None;
     let resp = InputResponse {
         status: "connected".to_string(),
         width: config.virtual_width,
@@ -2101,6 +2226,7 @@ async fn handle_connection(
         media_speaker: config.media_token.is_some(),
         external_input: supports_external,
         text_input: supports_external,
+        text_monitor_picker: supports_text_monitor,
         fps: last_sent.map(|(f, _)| f),
         bitrate_kbps: last_sent.map(|(_, b)| b),
     };
@@ -2182,6 +2308,7 @@ async fn handle_connection(
                     media_speaker: config.media_token.is_some(),
                     external_input: supports_external,
                     text_input: supports_external,
+                    text_monitor_picker: supports_text_monitor,
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -2224,6 +2351,7 @@ async fn handle_connection(
                     media_speaker: config.media_token.is_some(),
                     external_input: supports_external,
                     text_input: supports_external,
+                    text_monitor_picker: supports_text_monitor,
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -2240,8 +2368,19 @@ async fn handle_connection(
 
         match msg {
             Ok(Message::Text(text)) => match serde_json::from_str::<InputEvent>(&text) {
+                Ok(InputEvent::TextMonitors) if supports_text_monitor => {
+                    let response = text_monitors_message(text_override.clone()).await;
+                    tokio::time::timeout(std::time::Duration::from_secs(1), ws_sender.send(response)).await??;
+                }
+                Ok(InputEvent::TextMonitorSelect { monitor }) if supports_text_monitor => {
+                    if text_monitor_is_available(monitor.as_deref()).await {
+                        text_override = monitor;
+                    } else {
+                        tokio::time::timeout(std::time::Duration::from_secs(1), ws_sender.send(text_monitor_unavailable())).await??;
+                    }
+                }
                 Ok(InputEvent::TextInput { text }) if supports_external => {
-                    let response = text_status(paste_text(&input_session, config.instance, text).await);
+                    let response = text_status(paste_text(&input_session, config.instance, text, text_override.clone()).await);
                     tokio::time::timeout(std::time::Duration::from_secs(1), ws_sender.send(response)).await??;
                 }
                 Ok(InputEvent::ExternalControl { request, enabled }) if supports_external => {
@@ -2496,8 +2635,9 @@ fn handle_event(
 
         // The connection handles authentication and asynchronous resolution reads.
         InputEvent::Auth { .. } | InputEvent::Resolution { .. } | InputEvent::ExternalControl { .. }
-        | InputEvent::MirrorInput { .. } | InputEvent::MirrorNext | InputEvent::MirrorVideoReady { .. }
-        | InputEvent::TextInput { .. } => {}
+        | InputEvent::MirrorInput { .. } | InputEvent::MirrorNext | InputEvent::MirrorMonitors
+        | InputEvent::MirrorSelect { .. } | InputEvent::MirrorVideoReady { .. }
+        | InputEvent::TextInput { .. } | InputEvent::TextMonitors | InputEvent::TextMonitorSelect { .. } => {}
 
         InputEvent::ExternalEvent { event } => {
             if let Err(error) = guard.external.handle(event) {
@@ -2560,6 +2700,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_override_follows_one_confirmed_mirror_source_generation() {
+        let mut monitors = MirrorMonitors::default();
+        assert!(monitors.update(vec![1, 2, 3], Some(3)));
+        let text_override = (monitors.generation, "DP-3-1".to_string());
+        assert_eq!(monitors.text_override(Some(&text_override)).as_deref(), Some("DP-3-1"));
+        assert!(monitors.update(vec![1, 3], None));
+        assert!(monitors.update(vec![1, 3], Some(3)));
+        assert_eq!(monitors.text_override(Some(&text_override)).as_deref(), Some("DP-3-1"));
+        assert!(monitors.update(vec![1, 3], Some(1)));
+        assert_eq!(monitors.text_override(Some(&text_override)), None);
+        assert!(monitors.update(vec![1, 3], Some(3)));
+        assert_eq!(monitors.text_override(Some(&text_override)), None);
+    }
+
+    #[test]
     fn paste_emits_and_releases_the_desktop_shortcut() {
         use external::PasteShortcut;
         let (keyboard, keyboard_path) = device_over_file("paste-keyboard");
@@ -2585,7 +2740,8 @@ mod tests {
         let (stop, shutdown) = watch::channel(false);
         let (_target, target) = watch::channel(None);
         let wake = Arc::new(tokio::sync::Notify::new());
-        let selection = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let selection = Arc::new(Mutex::new(None));
+        let (_monitors, monitors) = watch::channel(MirrorMonitors { available: vec![1, 3], selected: Some(3), ..Default::default() });
         let config = MirrorInputConfig {
             token: "a".repeat(64),
             input_token: "b".repeat(64),
@@ -2594,6 +2750,7 @@ mod tests {
             speaker_token: "c".repeat(64),
             target,
             selection: selection.clone(),
+            monitors,
             wake: wake.clone(),
             video_switch: Arc::default(),
         };
@@ -2606,15 +2763,34 @@ mod tests {
             let hello: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
             assert_eq!(hello["mirror"], true);
             assert_eq!(hello["mirror_control"].as_bool().unwrap_or(false), privileged);
+            assert_eq!(hello["mirror_monitor_picker"].as_bool().unwrap_or(false), privileged);
+            ws.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+            ws.send(Message::Text(r#"{"type":"mirror_select","monitor":2}"#.into())).await.unwrap();
+            if privileged {
+                let message = ws.next().await.unwrap().unwrap();
+                let listed: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(listed, serde_json::json!({"status":"mirror_monitors","monitors":[1,3],"selected":3}));
+                let message = ws.next().await.unwrap().unwrap();
+                let rejected: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(rejected["status"], "mirror_monitor_unavailable");
+                assert_eq!(*selection.lock().unwrap(), None);
+            } else {
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(100), ws.next()).await.is_err());
+            }
+            ws.send(Message::Text(r#"{"type":"mirror_select","monitor":1}"#.into())).await.unwrap();
+            if privileged {
+                tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified()).await.unwrap();
+                assert_eq!(selection.lock().unwrap().take(), Some(MirrorSelection::Monitor(1)));
+            }
             ws.send(Message::Text(r#"{"type":"mirror_next"}"#.into())).await.unwrap();
             if privileged {
                 tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified()).await.unwrap();
-                assert!(selection.load(std::sync::atomic::Ordering::Relaxed));
+                assert_eq!(selection.lock().unwrap().take(), Some(MirrorSelection::Next));
             }
             ws.close(None).await.unwrap();
             if !privileged {
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified()).await.is_err());
-                assert!(!selection.load(std::sync::atomic::Ordering::Relaxed));
+                assert_eq!(*selection.lock().unwrap(), None);
             }
         }
         stop.send(true).unwrap();
@@ -2636,6 +2812,7 @@ mod tests {
             codec: "h264".into(),
             target,
             selection: Arc::default(),
+            monitors: watch::channel(MirrorMonitors::default()).1,
             wake: Arc::default(),
             video_switch: video_switch.clone(),
         };
@@ -2981,6 +3158,7 @@ mod tests {
             media_speaker: true,
             external_input: true,
             text_input: true,
+            text_monitor_picker: true,
             fps: Some(90),
             bitrate_kbps: Some(30000),
         };

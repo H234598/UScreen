@@ -17,7 +17,16 @@ import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 
 internal enum class ExternalInputState { DISCONNECTED, UNSUPPORTED, IDLE, STARTING, READY, FAILED }
-internal data class HostControls(val mirror: Boolean = false, val switchMirror: Boolean = false, val text: Boolean = false)
+internal data class HostControls(
+    val mirror: Boolean = false,
+    val switchMirror: Boolean = false,
+    val text: Boolean = false,
+    val mirrorPicker: Boolean = false,
+    val textMonitorPicker: Boolean = false,
+)
+
+internal data class MirrorMonitors(val available: List<Int>, val selected: Int?)
+internal data class TextMonitors(val available: List<String>, val selected: String?)
 
 class TouchCapture {
     companion object {
@@ -47,6 +56,9 @@ class TouchCapture {
     @Volatile internal var hostControls = HostControls()
         private set
     internal var onHostControlsChanged: ((HostControls) -> Unit)? = null
+    internal var onMirrorMonitors: ((MirrorMonitors) -> Unit)? = null
+    internal var onMirrorMonitorUnavailable: (() -> Unit)? = null
+    internal var onTextMonitors: ((TextMonitors) -> Unit)? = null
     internal var onTextInputResult: ((Boolean) -> Unit)? = null
     @Volatile private var mirrorInput = false
     private val acceptsPointer get() = isConnected &&
@@ -176,6 +188,8 @@ class TouchCapture {
                                 mirror = o.optBoolean("mirror") || (o.optBoolean("media_speaker") && !o.optBoolean("media")),
                                 switchMirror = o.optBoolean("mirror_control"),
                                 text = o.optBoolean("text_input"),
+                                mirrorPicker = o.optBoolean("mirror_monitor_picker"),
+                                textMonitorPicker = o.optBoolean("text_monitor_picker"),
                             )
                             if (hostControls.switchMirror) sendMirrorInput(webSocket)
                             onHostControlsChanged?.invoke(hostControls)
@@ -195,6 +209,21 @@ class TouchCapture {
                         return
                     } else if (status == "text_input") {
                         onTextInputResult?.invoke(o.optBoolean("ready"))
+                        return
+                    } else if (status == "mirror_monitors") {
+                        val monitors = o.optJSONArray("monitors") ?: return
+                        val available = List(monitors.length()) { monitors.optInt(it) }.filter { it > 0 }
+                        val selected = o.optInt("selected").takeIf { it in available }
+                        onMirrorMonitors?.invoke(MirrorMonitors(available, selected))
+                        return
+                    } else if (status == "mirror_monitor_unavailable" || status == "text_monitor_unavailable") {
+                        onMirrorMonitorUnavailable?.invoke()
+                        return
+                    } else if (status == "text_monitors") {
+                        val monitors = o.optJSONArray("monitors") ?: return
+                        val available = List(monitors.length()) { monitors.optString(it) }.filter { it.isNotBlank() }
+                        val selected = o.optString("selected").takeIf { it in available }
+                        onTextMonitors?.invoke(TextMonitors(available, selected))
                         return
                     } else if (status == "mirror_video_restart") {
                         val request = o.opt("request")
@@ -387,6 +416,35 @@ class TouchCapture {
         val socket = webSocket ?: return false
         return isConnected && hostControls.switchMirror &&
             sendControlMessage(socket, JSONObject().put("type", "mirror_next"))
+    }
+
+    @Synchronized
+    internal fun requestMirrorMonitors(): Boolean {
+        val socket = webSocket ?: return false
+        return isConnected && hostControls.mirrorPicker &&
+            sendControlMessage(socket, JSONObject().put("type", "mirror_monitors"))
+    }
+
+    @Synchronized
+    internal fun selectMirrorMonitor(monitor: Int): Boolean {
+        val socket = webSocket ?: return false
+        return isConnected && hostControls.mirrorPicker && monitor > 0 &&
+            sendControlMessage(socket, JSONObject().put("type", "mirror_select").put("monitor", monitor))
+    }
+
+    @Synchronized
+    internal fun requestTextMonitors(): Boolean {
+        val socket = webSocket ?: return false
+        return isConnected && hostControls.textMonitorPicker &&
+            sendControlMessage(socket, JSONObject().put("type", "text_monitors"))
+    }
+
+    @Synchronized
+    internal fun selectTextMonitor(monitor: String?): Boolean {
+        val socket = webSocket ?: return false
+        return isConnected && hostControls.textMonitorPicker &&
+            sendControlMessage(socket, JSONObject().put("type", "text_monitor_select")
+                .put("monitor", monitor ?: JSONObject.NULL))
     }
 
     @Synchronized

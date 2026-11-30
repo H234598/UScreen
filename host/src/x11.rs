@@ -14,6 +14,7 @@ use tracing::{info, warn};
 use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
 mod cinnamon;
+pub mod text_input;
 
 // All tablet sessions share one RandR screen, including its framebuffer.
 // Take a fresh snapshot under the same lock used to apply each change.
@@ -96,11 +97,7 @@ pub fn active() -> bool {
 }
 
 /// Ghostty handles Ctrl+Shift+V itself. Ctrl+V goes to the terminal child.
-pub fn focused_ghostty() -> bool {
-    focused_window_class().as_deref().is_some_and(is_ghostty_class)
-}
-
-fn focused_window_class() -> Option<Vec<u8>> {
+pub fn focused_paste_window() -> Option<(u32, bool)> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
 
@@ -120,7 +117,7 @@ fn focused_window_class() -> Option<Vec<u8>> {
     };
     let class = conn.get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)
         .ok()?.reply().ok()?;
-    Some(class.value)
+    Some((window, is_ghostty_class(&class.value)))
 }
 
 fn is_ghostty_class(property: &[u8]) -> bool {
