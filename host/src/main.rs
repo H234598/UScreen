@@ -2334,8 +2334,7 @@ struct MirrorReconnectState {
 #[derive(Clone)]
 struct UnconfirmedMirror {
     offer: adb_mdns::Offer,
-    // An explicit "already connected" reply means another owner may have
-    // opened it between enumeration and connect. Quarantine, but do not close it.
+    // Only a successful "connected to" reply proves we opened this route.
     disconnect: bool,
 }
 
@@ -2463,13 +2462,14 @@ async fn reconnect_mirrors(
             shared.last_offer.as_ref()).cloned() else { return };
         shared.last_offer = Some(offer.clone());
         // Publish before the first connect await, not after a failed probe.
-        shared.unconfirmed.push_back(UnconfirmedMirror { offer: offer.clone(), disconnect: true });
+        shared.unconfirmed.push_back(UnconfirmedMirror { offer: offer.clone(), disconnect: false });
         offer
     };
     let endpoint = offer.endpoint.to_string();
     let connected = adb_output(tokio::process::Command::new("adb").args(["connect", &endpoint])).await;
-    let disconnect = !connected.as_ref().is_ok_and(|out| out.status.success()
-        && String::from_utf8_lossy(&out.stdout).trim() == format!("already connected to {endpoint}"));
+    let disconnect = connected.as_ref().is_ok_and(|out| out.status.success()
+        && out.stderr.is_empty()
+        && String::from_utf8_lossy(&out.stdout).trim() == format!("connected to {endpoint}"));
     {
         let mut shared = state.lock().unwrap();
         let pending = shared.unconfirmed.iter_mut().find(|pending| pending.offer == offer)
