@@ -927,8 +927,12 @@ struct MirrorControl {
 }
 
 impl MirrorControl {
+    fn restart_pending(&self) -> bool {
+        self.restart_pending.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn can_route(&self, app_available: bool) -> bool {
-        app_available || self.restart_pending.load(std::sync::atomic::Ordering::Relaxed)
+        app_available || self.restart_pending()
     }
 
     async fn stop_for_rebind(&self, serial: &str, package: &str) -> bool {
@@ -1359,10 +1363,20 @@ async fn adb_monitor(
         if refresh {
             last_app_scan = std::time::Instant::now();
         }
-        let scanned = refresh || devices.iter().any(|serial| !app_states.contains_key(serial));
-        let probes = devices
+        let probe_targets: Vec<_> = devices
             .iter()
             .filter(|s| !is_fake_serial(s) && (refresh || !app_states.contains_key(*s)))
+            .filter(|serial| {
+                // A mirror already awaiting its own restart is eligible even
+                // without an app-status result. Keep the extra shell round
+                // trip out of the verified hardware's recovery path.
+                !is_network_serial(serial) || !hardware_ids.get(*serial)
+                    .and_then(|hardware| extra.mirror_controls.get(hardware))
+                    .is_some_and(MirrorControl::restart_pending)
+            })
+            .collect();
+        let scanned = refresh || !probe_targets.is_empty();
+        let probes = probe_targets.into_iter()
             .map(|serial| async move { (serial, app_available(serial, app_package, auto_launch).await) });
         for (serial, status) in futures_util::future::join_all(probes).await {
             let previous = app_states.entry(serial.clone()).or_default();
@@ -2321,7 +2335,7 @@ async fn reconcile_mirror(
     if rebind && defer_wlan(&mut wlan_fallback, false).await {
         return (previous, false);
     }
-    let restart_pending = control.restart_pending.load(std::sync::atomic::Ordering::Relaxed);
+    let restart_pending = control.restart_pending();
     if !rebind && !refresh && !restart_pending {
         control.target.send_if_modified(|current| replace_if_different(current, target));
         return (previous, false);
