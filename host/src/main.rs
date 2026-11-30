@@ -2532,8 +2532,8 @@ const MIRROR_SCAN_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MirrorReconnectJob {
-    PromptPan,
-    Scan,
+    Pan,
+    Discovery,
 }
 
 #[derive(Default)]
@@ -2549,7 +2549,6 @@ struct MirrorReconnectState {
     last_offer: Option<adb_mdns::Offer>,
     remembered_pan: BTreeMap<String, RememberedPan>,
     last_pan: Option<String>,
-    prefer_discovery: bool,
     unconfirmed: VecDeque<UnconfirmedMirror>,
     attached: Vec<String>,
     live: HashSet<String>,
@@ -2557,14 +2556,12 @@ struct MirrorReconnectState {
 
 struct RememberedPan {
     endpoint: SocketAddr,
-    was_ready: bool,
-    try_promptly: bool,
     retry_after: Option<Instant>,
 }
 
 impl RememberedPan {
     fn new(endpoint: SocketAddr) -> Self {
-        Self { endpoint, was_ready: true, try_promptly: false, retry_after: None }
+        Self { endpoint, retry_after: None }
     }
 }
 
@@ -2582,6 +2579,10 @@ enum MirrorProbe {
 }
 
 impl MirrorReconnectTarget {
+    fn is_pan(&self) -> bool {
+        matches!(self, Self::Pan { .. })
+    }
+
     fn endpoint(&self) -> SocketAddr {
         match self {
             Self::Discovery(offer) => offer.endpoint,
@@ -2637,7 +2638,7 @@ impl MirrorReconnectTarget {
     }
 
     fn retry_verification(&self, probe: MirrorProbe) -> bool {
-        matches!(self, Self::Pan { .. }) && probe == MirrorProbe::Unavailable
+        self.is_pan() && probe == MirrorProbe::Unavailable
     }
 }
 
@@ -2649,7 +2650,7 @@ struct UnconfirmedMirror {
     // Canceling an ADB client does not cancel its server's connect request.
     // Keep an uncertain PAN target reserved even while it is absent.
     uncertain_pan: bool,
-    // A scan due just after a prompt attempt must not cut short its grace period.
+    // PAN verification and cleanup have their own retry deadline.
     check_after: Option<Instant>,
 }
 
@@ -2660,10 +2661,9 @@ impl UnconfirmedMirror {
 }
 
 impl MirrorReconnectState {
-    fn next_pan(&self, prompt: bool, now: Instant) -> Option<(&String, SocketAddr)> {
+    fn next_pan(&self, now: Instant) -> Option<(&String, SocketAddr)> {
         let eligible = || self.remembered_pan.iter().filter(|(_, pan)| {
-            (!prompt || pan.try_promptly)
-                && pan.retry_after.is_none_or(|after| now >= after)
+            pan.retry_after.is_none_or(|after| now >= after)
                 && !self.attached.iter().any(|serial| serial.parse::<SocketAddr>().ok() == Some(pan.endpoint))
                 && !self.unconfirmed.iter().any(|pending| pending.route.endpoint() == pan.endpoint)
         });
@@ -2672,12 +2672,11 @@ impl MirrorReconnectState {
             .map(|(hardware, pan)| (hardware, pan.endpoint))
     }
 
-    fn begin_pan_attempt(&mut self, prompt: bool, now: Instant) -> Option<(String, SocketAddr, Instant)> {
-        let (hardware, endpoint) = self.next_pan(prompt, now)?;
+    fn begin_pan_attempt(&mut self, now: Instant) -> Option<(String, SocketAddr, Instant)> {
+        let (hardware, endpoint) = self.next_pan(now)?;
         let hardware = hardware.clone();
         let retry_after = now + MIRROR_SCAN_INTERVAL;
         let pan = self.remembered_pan.get_mut(&hardware).expect("candidate has a remembered route");
-        pan.try_promptly = false;
         pan.retry_after = Some(retry_after);
         self.last_pan = Some(hardware.clone());
         Some((hardware, endpoint, retry_after))
@@ -2690,12 +2689,25 @@ impl MirrorReconnectState {
     fn is_pan_endpoint(&self, endpoint: SocketAddr) -> bool {
         self.remembered_pan.values().any(|pan| pan.endpoint == endpoint)
             || self.unconfirmed.iter().any(|pending| {
-                matches!(pending.route, MirrorReconnectTarget::Pan { .. }) && pending.route.endpoint() == endpoint
+                pending.route.is_pan() && pending.route.endpoint() == endpoint
             })
     }
 
-    fn ready_pending(&self, now: Instant) -> Option<usize> {
-        self.unconfirmed.iter().position(|pending| pending.check_after.is_none_or(|after| now >= after))
+    fn ready_pending(&self, job: MirrorReconnectJob, now: Instant) -> Option<usize> {
+        self.unconfirmed.iter().position(|pending| {
+            pending.route.is_pan() == (job == MirrorReconnectJob::Pan)
+                && pending.check_after.is_none_or(|after| now >= after)
+        })
+    }
+
+    fn begin_pending_check(&mut self, job: MirrorReconnectJob, now: Instant) -> Option<UnconfirmedMirror> {
+        let index = self.ready_pending(job, now)?;
+        self.unconfirmed.rotate_left(index);
+        let pending = self.unconfirmed.front_mut().expect("due reservation is at front");
+        if job == MirrorReconnectJob::Pan {
+            pending.check_after = Some(now + MIRROR_SCAN_INTERVAL);
+        }
+        Some(pending.clone())
     }
 
     fn reserve(&mut self, route: &MirrorReconnectTarget, check_after: Option<Instant>) -> bool {
@@ -2707,7 +2719,7 @@ impl MirrorReconnectState {
         // Publish before the first connect await, even if connect times out.
         self.unconfirmed.push_back(UnconfirmedMirror {
             route: route.clone(), disconnect: false,
-            uncertain_pan: matches!(route, MirrorReconnectTarget::Pan { .. }),
+            uncertain_pan: route.is_pan(),
             check_after,
         });
         true
@@ -2731,12 +2743,6 @@ impl MirrorReconnect {
         // Either the worker sees this endpoint already attached, or selection
         // sees the reservation made before connect. Neither can miss the other.
         shared.attached = attached.to_vec();
-        for pan in shared.remembered_pan.values_mut() {
-            if pan.was_ready && !attached.iter().any(|serial| serial.parse::<SocketAddr>().ok() == Some(pan.endpoint)) {
-                pan.was_ready = false;
-                pan.try_promptly = true;
-            }
-        }
         devices.retain(|serial| !shared.unconfirmed.iter()
             .any(|pending| pending.route.matches_serial(serial)));
     }
@@ -2763,22 +2769,21 @@ impl MirrorReconnect {
                 if pan.endpoint != endpoint {
                     *pan = RememberedPan::new(endpoint);
                 }
-                pan.was_ready = true;
-                pan.try_promptly = false;
             }
         }
     }
 
-    fn choose_job(&mut self, transport: &str, prompt: bool, scan: bool, now: Instant) -> Option<MirrorReconnectJob> {
+    fn choose_job(&mut self, transport: &str, pan: bool, discovery: bool, now: Instant) -> Option<MirrorReconnectJob> {
         if self.job.is_some() || transport == "usb" {
             return None;
         }
-        let scan_due = scan && self.last_scan.is_none_or(|last| now.duration_since(last) >= MIRROR_SCAN_INTERVAL);
-        let job = if scan_due && (!prompt || self.last_job == Some(MirrorReconnectJob::PromptPan)) {
+        let scan_due = discovery && self.last_scan.is_none_or(|last| now.duration_since(last) >= MIRROR_SCAN_INTERVAL);
+        // Alternate when both paths have work so neither can starve the other.
+        let job = if scan_due && (!pan || self.last_job == Some(MirrorReconnectJob::Pan)) {
             self.last_scan = Some(now);
-            MirrorReconnectJob::Scan
-        } else if prompt {
-            MirrorReconnectJob::PromptPan
+            MirrorReconnectJob::Discovery
+        } else if pan {
+            MirrorReconnectJob::Pan
         } else {
             return None;
         };
@@ -2790,23 +2795,18 @@ impl MirrorReconnect {
         // A verified WLAN fallback keeps video alive while the worker restores
         // a missing preferred PAN route.
         let now = Instant::now();
-        let (prompt, scan) = {
+        let (pan, discovery) = {
             let shared = self.shared.lock().unwrap();
-            (shared.next_pan(true, now).is_some(),
-             shared.ready_pending(now).is_some() || shared.next_pan(false, now).is_some() || shared.needs_discovery(mirrors))
+            (shared.next_pan(now).is_some() || shared.ready_pending(MirrorReconnectJob::Pan, now).is_some(),
+             shared.ready_pending(MirrorReconnectJob::Discovery, now).is_some() || shared.needs_discovery(mirrors))
         };
-        let Some(job) = self.choose_job(transport, prompt, scan, now) else { return };
+        let Some(job) = self.choose_job(transport, pan, discovery, now) else { return };
         let shared = Arc::clone(&self.shared);
         let mirrors = mirrors.clone();
         self.job = Some(tokio::spawn(async move {
             // Per-command ADB timeouts still apply. Cancellation leaves every
             // outstanding reservation in shared quarantine for the next job.
-            let reconnect = async {
-                match job {
-                    MirrorReconnectJob::PromptPan => { reconnect_pan(&shared, true).await; }
-                    MirrorReconnectJob::Scan => reconnect_mirrors(shared, mirrors).await,
-                }
-            };
+            let reconnect = reconnect_mirrors(shared, mirrors, job);
             if tokio::time::timeout(Duration::from_secs(15), reconnect).await.is_err() {
                 warn!("Mirror reconnect job timed out; unconfirmed connections remain quarantined");
             }
@@ -2852,41 +2852,23 @@ async fn disconnect_unconfirmed_mirror(route: &MirrorReconnectTarget) -> bool {
 async fn reconnect_mirrors(
     state: Arc<std::sync::Mutex<MirrorReconnectState>>,
     mirrors: HashMap<String, String>,
+    job: MirrorReconnectJob,
 ) {
-    // Retry one outstanding verification/cleanup per scan. Keep failed cleanup
-    // quarantined even while awaiting ADB. Never pop it before those awaits.
-    let pending = {
-        let mut shared = state.lock().unwrap();
-        shared.ready_pending(Instant::now()).and_then(|index| {
-            shared.unconfirmed.rotate_left(index);
-            shared.unconfirmed.front().cloned()
-        })
-    };
+    // The single worker keeps outstanding verification/cleanup quarantined
+    // even while awaiting ADB. Never pop the reservation before those awaits.
+    let pending = state.lock().unwrap().begin_pending_check(job, Instant::now());
     if let Some(pending) = pending {
-        resolve_unconfirmed_mirror(&state, pending).await;
-    }
-    // Rotate new discovery and known PAN attempts when both need work so
-    // a dead link cannot delay the other path.
-    let pan_first = {
-        let mut shared = state.lock().unwrap();
-        let pan_first = !shared.prefer_discovery;
-        if shared.next_pan(false, Instant::now()).is_some() && shared.needs_discovery(&mirrors) {
-            shared.prefer_discovery = !shared.prefer_discovery;
+        if resolve_unconfirmed_mirror(&state, pending).await && job == MirrorReconnectJob::Pan {
+            return;
         }
-        pan_first
-    };
-    if pan_first && reconnect_pan(&state, false).await {
-        return;
     }
-    if reconnect_discovered_mirror(&state, &mirrors).await {
-        return;
-    }
-    if !pan_first {
-        reconnect_pan(&state, false).await;
+    match job {
+        MirrorReconnectJob::Pan => reconnect_pan(&state).await,
+        MirrorReconnectJob::Discovery => reconnect_discovered_mirror(&state, &mirrors).await,
     }
 }
 
-async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectState>, pending: UnconfirmedMirror) {
+async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectState>, pending: UnconfirmedMirror) -> bool {
     let confirmed = pending.route.verify().await == MirrorProbe::Verified;
     let disconnected = !confirmed && pending.disconnect
         && disconnect_unconfirmed_mirror(&pending.route).await;
@@ -2904,39 +2886,47 @@ async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectStat
     if confirmed {
         info!(hardware = %pending.route.hardware(), endpoint = %pending.route.endpoint(),
             "Reconnected configured tablet mirror");
+        return true;
     }
     if retry_pan && pending.route.pan_is_still_active().await {
+        if let Some(pan) = state.lock().unwrap().remembered_pan.get_mut(pending.route.hardware())
+            .filter(|pan| pan.endpoint == pending.route.endpoint())
+        {
+            pan.retry_after = Some(Instant::now() + MIRROR_SCAN_INTERVAL);
+        }
         connect_reserved_mirror(state, pending.route, true).await;
+        return true;
     }
+    false
 }
 
-async fn reconnect_pan(state: &std::sync::Mutex<MirrorReconnectState>, prompt: bool) -> bool {
-    let attempt = state.lock().unwrap().begin_pan_attempt(prompt, Instant::now());
-    let Some((hardware, endpoint, retry_after)) = attempt else { return false };
+async fn reconnect_pan(state: &std::sync::Mutex<MirrorReconnectState>) {
+    let attempt = state.lock().unwrap().begin_pan_attempt(Instant::now());
+    let Some((hardware, endpoint, retry_after)) = attempt else { return };
     if connected_pan_interface(endpoint).await.is_none() {
-        return false;
+        return;
     }
     let reserved = {
         let mut shared = state.lock().unwrap();
         let known = shared.knows_pan(&hardware, endpoint);
         let route = MirrorReconnectTarget::Pan { hardware, endpoint };
-        (known && shared.reserve(&route, prompt.then_some(retry_after))).then_some(route)
+        (known && shared.reserve(&route, Some(retry_after))).then_some(route)
     };
-    let Some(route) = reserved else { return false };
-    connect_reserved_mirror(state, route, false).await;
-    true
+    if let Some(route) = reserved {
+        connect_reserved_mirror(state, route, false).await;
+    }
 }
 
 async fn reconnect_discovered_mirror(
     state: &std::sync::Mutex<MirrorReconnectState>,
     mirrors: &HashMap<String, String>,
-) -> bool {
+) {
     if !state.lock().unwrap().needs_discovery(mirrors) {
-        return false;
+        return;
     }
-    let Ok(out) = adb_output(adb_server::command().args(["mdns", "services"])).await else { return false };
+    let Ok(out) = adb_output(adb_server::command().args(["mdns", "services"])).await else { return };
     if !out.status.success() {
-        return false;
+        return;
     }
     let mut offers = adb_mdns::offers(&String::from_utf8_lossy(&out.stdout), mirrors);
     let route = {
@@ -2951,16 +2941,15 @@ async fn reconnect_discovered_mirror(
             }
         }).collect();
         let Some(offer) = adb_mdns::next_offer(&offers, &shared.attached, &shared.live, &quarantined,
-            shared.last_offer.as_ref()).cloned() else { return false };
+            shared.last_offer.as_ref()).cloned() else { return };
         shared.last_offer = Some(offer.clone());
         let route = MirrorReconnectTarget::Discovery(offer);
         if !shared.reserve(&route, None) {
-            return false;
+            return;
         }
         route
     };
     connect_reserved_mirror(state, route, false).await;
-    true
 }
 
 async fn connect_reserved_mirror(
@@ -3360,22 +3349,23 @@ mod tests {
         assert_eq!(state.choose_job("usb", true, true, now), None);
         assert_eq!(state.choose_job("auto", false, false, now), None);
         assert!(state.last_scan.is_none());
-        assert_eq!(state.choose_job("auto", false, true, now), Some(MirrorReconnectJob::Scan));
+        assert_eq!(state.choose_job("auto", false, true, now), Some(MirrorReconnectJob::Discovery));
         assert_eq!(state.choose_job("wifi", false, true, now + Duration::from_secs(9)), None);
-        assert_eq!(state.choose_job("wifi", false, true, now + MIRROR_SCAN_INTERVAL), Some(MirrorReconnectJob::Scan));
+        assert_eq!(state.choose_job("wifi", false, true, now + MIRROR_SCAN_INTERVAL), Some(MirrorReconnectJob::Discovery));
     }
 
     #[test]
-    fn prompt_pan_attempts_leave_the_discovery_scan_deadline_intact() {
+    fn pan_and_discovery_keep_independent_retry_deadlines() {
         let mut state = MirrorReconnect::default();
         let now = Instant::now();
-        assert_eq!(state.choose_job("auto", false, true, now), Some(MirrorReconnectJob::Scan));
+        assert_eq!(state.choose_job("auto", false, true, now), Some(MirrorReconnectJob::Discovery));
         let just_before_scan = now + Duration::from_secs(9);
-        assert_eq!(state.choose_job("auto", true, true, just_before_scan), Some(MirrorReconnectJob::PromptPan));
+        assert_eq!(state.choose_job("auto", true, true, just_before_scan), Some(MirrorReconnectJob::Pan));
         assert_eq!(state.last_scan, Some(now));
         let next_scan = now + MIRROR_SCAN_INTERVAL;
-        assert_eq!(state.choose_job("auto", true, true, next_scan), Some(MirrorReconnectJob::Scan));
+        assert_eq!(state.choose_job("auto", true, true, next_scan), Some(MirrorReconnectJob::Discovery));
         assert_eq!(state.last_scan, Some(next_scan));
+        assert_eq!(state.choose_job("auto", true, true, next_scan + Duration::from_secs(1)), Some(MirrorReconnectJob::Pan));
     }
 
     #[test]
@@ -3403,21 +3393,21 @@ mod tests {
         let identities = [(pan.clone(), identity.clone()), (wifi.clone(), identity.clone())].into();
         let routes = [(pan.clone(), Some("pan0".into()))].into();
         reconnect.observe_selected(&[pan.clone()], &HashMap::new(), &routes, &mirrors);
-        assert!(reconnect.shared.lock().unwrap().next_pan(false, now).is_none());
+        assert!(reconnect.shared.lock().unwrap().next_pan(now).is_none());
         reconnect.observe_selected(&[pan.clone()], &identities, &routes, &mirrors);
         reconnect.filter_attached(&mut vec![], &[pan.clone(), wifi.clone()]);
-        assert!(reconnect.shared.lock().unwrap().next_pan(false, now).is_none());
+        assert!(reconnect.shared.lock().unwrap().next_pan(now).is_none());
 
         reconnect.filter_attached(&mut vec![], &[wifi.clone()]);
         reconnect.observe_selected(&[wifi.clone()], &identities, &routes, &mirrors);
         {
             let mut state = reconnect.shared.lock().unwrap();
             assert!(!state.needs_discovery(&mirrors));
-            assert_eq!(state.next_pan(true, now), Some((&identity, endpoint)));
+            assert_eq!(state.next_pan(now), Some((&identity, endpoint)));
             assert!(state.reserve(&MirrorReconnectTarget::Pan {
                 hardware: identity, endpoint,
             }, None));
-            assert!(state.next_pan(false, now).is_none());
+            assert!(state.next_pan(now).is_none());
         }
         let mut available = vec![pan.clone(), wifi.clone()];
         reconnect.filter_attached(&mut available, &[pan, wifi.clone()]);
@@ -3436,7 +3426,7 @@ mod tests {
         }), None));
         assert!(state.is_pan_endpoint(endpoint));
         assert!(!state.is_pan_endpoint("192.0.2.2:1234".parse().unwrap()));
-        assert_eq!(state.next_pan(false, Instant::now()), Some((&hardware, endpoint)));
+        assert_eq!(state.next_pan(Instant::now()), Some((&hardware, endpoint)));
     }
 
     #[test]
@@ -3453,7 +3443,7 @@ mod tests {
     }
 
     #[test]
-    fn pan_loss_gets_one_prompt_attempt_and_pending_verification_keeps_its_grace_period() {
+    fn pan_loss_and_pending_verification_follow_the_endpoint_deadline() {
         let reconnect = MirrorReconnect::default();
         let hardware = "PAD".to_owned();
         let serial = "192.0.2.1:1234".to_owned();
@@ -3463,27 +3453,28 @@ mod tests {
         drop(state);
         reconnect.filter_attached(&mut vec![], std::slice::from_ref(&serial));
         let now = Instant::now();
-        assert!(reconnect.shared.lock().unwrap().next_pan(true, now).is_none());
+        assert!(reconnect.shared.lock().unwrap().next_pan(now).is_none());
         reconnect.filter_attached(&mut vec![], &[]);
         let retry_after = now + MIRROR_SCAN_INTERVAL;
         {
             let mut state = reconnect.shared.lock().unwrap();
-            assert_eq!(state.begin_pan_attempt(true, now), Some((hardware.clone(), endpoint, retry_after)));
-            assert!(state.next_pan(false, now).is_none());
+            assert_eq!(state.begin_pan_attempt(now), Some((hardware.clone(), endpoint, retry_after)));
+            assert!(state.next_pan(now).is_none());
             assert!(state.reserve(&MirrorReconnectTarget::Pan { hardware: hardware.clone(), endpoint }, Some(retry_after)));
         }
-        // An unconfirmed appearance and disappearance must not rearm a prompt attempt.
+        // An unconfirmed appearance and disappearance must not allow a new attempt.
         reconnect.filter_attached(&mut vec![serial.clone()], std::slice::from_ref(&serial));
         reconnect.filter_attached(&mut vec![], &[]);
         let mut state = reconnect.shared.lock().unwrap();
-        assert!(state.ready_pending(now).is_none());
-        assert_eq!(state.ready_pending(retry_after), Some(0));
+        assert!(state.begin_pending_check(MirrorReconnectJob::Pan, now).is_none());
+        assert!(state.begin_pending_check(MirrorReconnectJob::Discovery, retry_after).is_none());
+        assert!(state.begin_pending_check(MirrorReconnectJob::Pan, retry_after).is_some());
+        assert!(state.begin_pending_check(MirrorReconnectJob::Pan, retry_after).is_none());
         state.unconfirmed.pop_front();
-        assert!(state.next_pan(true, retry_after).is_none());
-        assert_eq!(state.next_pan(false, retry_after).unwrap().1, endpoint);
+        assert_eq!(state.next_pan(retry_after).unwrap().1, endpoint);
         drop(state);
 
-        // A verified return rearms the edge, while rapid flaps retain the endpoint cooldown.
+        // A verified return retains the endpoint cooldown for rapid flaps.
         reconnect.filter_attached(&mut vec![], std::slice::from_ref(&serial));
         reconnect.observe_selected(
             std::slice::from_ref(&serial),
@@ -3493,8 +3484,8 @@ mod tests {
         );
         reconnect.filter_attached(&mut vec![], &[]);
         let state = reconnect.shared.lock().unwrap();
-        assert!(state.next_pan(true, now).is_none());
-        assert_eq!(state.next_pan(true, retry_after), Some((&hardware, endpoint)));
+        assert!(state.next_pan(now).is_none());
+        assert_eq!(state.next_pan(retry_after), Some((&hardware, endpoint)));
     }
 
     #[test]
@@ -3511,12 +3502,12 @@ mod tests {
         {
             let mut state = reconnect.shared.lock().unwrap();
             let now = Instant::now();
-            assert_eq!(state.next_pan(false, now).unwrap().0, &other);
+            assert_eq!(state.next_pan(now).unwrap().0, &other);
             state.last_pan = Some(other.clone());
-            assert_eq!(state.next_pan(false, now).unwrap().0, &pad);
+            assert_eq!(state.next_pan(now).unwrap().0, &pad);
         }
         reconnect.observe_selected(&[], &identities, &routes, &[(other.clone(), "source".into())].into());
-        assert_eq!(reconnect.shared.lock().unwrap().next_pan(false, Instant::now()), Some((&other, second.parse().unwrap())));
+        assert_eq!(reconnect.shared.lock().unwrap().next_pan(Instant::now()), Some((&other, second.parse().unwrap())));
     }
 
     #[test]
