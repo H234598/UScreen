@@ -63,6 +63,17 @@ pub(super) struct ExternalInput {
 }
 
 impl ExternalInput {
+    pub(super) fn paste(&mut self) -> Result<()> {
+        self.release();
+        let keyboard = &mut self.devices.as_mut()
+            .ok_or_else(|| anyhow::anyhow!("No keyboard for text input"))?.keyboard;
+        for (key, value) in [(29, 1), (47, 1), (47, 0), (29, 0)] {
+            keyboard.emit(EV_KEY, key, value)?;
+            keyboard.syn()?;
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(super) fn over_files(keyboard: UInputDevice, mouse: UInputDevice) -> Self {
         Self { devices: Some(Devices { keyboard, mouse }), ..Self::default() }

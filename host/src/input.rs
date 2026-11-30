@@ -231,6 +231,12 @@ pub enum InputEvent {
     ExternalControl { request: i32, enabled: bool },
     #[serde(rename = "external_event")]
     ExternalEvent { event: external::Event },
+    #[serde(rename = "mirror_input")]
+    MirrorInput { enabled: bool },
+    #[serde(rename = "mirror_next")]
+    MirrorNext,
+    #[serde(rename = "text_input")]
+    TextInput { text: String },
     /// Must be the first message on the socket. Proves the client is the
     /// tablet this daemon launched, not some other process on the loopback.
     #[serde(rename = "auth")]
@@ -265,6 +271,7 @@ pub struct InputResponse {
     pub media: bool,
     pub media_speaker: bool,
     pub external_input: bool,
+    pub text_input: bool,
     /// The computer's current stream settings. The tablet shows these and
     /// sends settings back only when the user presses Apply; until it knew
     /// them it re-sent its own remembered copy on every connect, which
@@ -1018,6 +1025,7 @@ async fn kwin_device_property(sysname: &str, property: &str) -> Option<String> {
 pub(crate) struct MappingUpdates {
     mode: watch::Receiver<bool>,
     card: watch::Receiver<Option<u32>>,
+    require_all: bool,
 }
 
 impl MappingUpdates {
@@ -1265,7 +1273,7 @@ async fn map_devices_on_x11(
         }
     }
     warn!("xinput did not list and accept every input device within 5s — mapping incomplete");
-    Some(output)
+    (!updates.require_all).then_some(output)
 }
 
 /// Map, then tell the pointer device where that output sits on the desktop.
@@ -1508,6 +1516,7 @@ impl InputServer {
         // would otherwise stay down on a screen that is no longer listening.
         {
             let mut updates = MappingUpdates {
+                require_all: false,
                 mode: self.mode_tx.subscribe(),
                 card: self.card_rx.clone(),
             };
@@ -1623,24 +1632,37 @@ async fn accept_connection(
     Ok((ws_stream, media_kind))
 }
 
-/// The Android app starts the decoder after its authenticated greeting.
-/// A mirror can receive audio using its own credential. It cannot publish
-/// captured media or change any host input or display state.
+#[derive(Clone)]
+pub struct MirrorInputConfig {
+    pub token: String,
+    pub input_token: String,
+    pub codec: String,
+    pub instance: u32,
+    pub speaker_token: String,
+    pub target: watch::Receiver<Option<u32>>,
+    pub selection: Arc<std::sync::atomic::AtomicBool>,
+    pub wake: Arc<tokio::sync::Notify>,
+}
+
 pub async fn serve_mirror(
     listener: TcpListener,
-    token: String,
-    codec: String,
-    instance: u32,
-    speaker_token: String,
+    config: MirrorInputConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    let ident = DeviceIdentity::for_instance(config.instance);
+    let devices = Arc::new(Mutex::new(InjectDevices::new(&ident)));
     let greeting = Message::Text(serde_json::to_string(&serde_json::json!({
         "status": "connected",
-        "codec": codec,
+        "codec": config.codec,
         "pen_only": false,
         "media_speaker": true,
+        "mirror": true,
     }))?);
-    let speaker_token: Arc<str> = speaker_token.into();
+    let mut privileged_greeting: serde_json::Value = serde_json::from_str(greeting.to_text()?)?;
+    privileged_greeting["mirror_control"] = true.into();
+    privileged_greeting["external_input"] = true.into();
+    privileged_greeting["text_input"] = true.into();
+    let privileged_greeting = Message::Text(privileged_greeting.to_string());
     let speakers = Arc::new(MediaSessions::default());
     let mut clients = JoinSet::new();
     loop {
@@ -1650,16 +1672,27 @@ pub async fn serve_mirror(
             _ = clients.join_next(), if !clients.is_empty() => continue,
             result = listener.accept() => result?,
         };
-        let token = token.clone();
+        let config = config.clone();
         let greeting = greeting.clone();
+        let privileged_greeting = privileged_greeting.clone();
         let speakers = speakers.clone();
-        let speaker_token = speaker_token.clone();
+        let devices = devices.clone();
         clients.spawn(async move {
             let (mut ws, media) = accept_connection(socket).await?;
             if media == Some(MediaKind::Speaker) {
-                return speakers.serve(ws, MediaKind::Speaker, instance, Some(&speaker_token)).await;
+                return speakers.serve(ws, MediaKind::Speaker, config.instance, Some(&config.speaker_token)).await;
             }
-            if media.is_none() && authenticate_input(&mut ws, &token).await {
+            if media.is_some() {
+                return Ok(());
+            }
+            let Some(token) = receive_input_token(&mut ws).await else { return Ok(()) };
+            if crate::runtime::token_matches(&config.input_token, &token) {
+                ws.send(privileged_greeting).await?;
+                return handle_mirror_input(ws, config, devices).await;
+            }
+            // An older Android client has the common video credential. It
+            // can still start its decoder, with no access to mirror controls.
+            if crate::runtime::token_matches(&config.token, &token) {
                 ws.send(greeting).await?;
                 while let Some(message) = ws.next().await {
                     if message?.is_close() {
@@ -1672,18 +1705,121 @@ pub async fn serve_mirror(
     }
 }
 
+async fn handle_mirror_input(
+    mut ws: WebSocketStream<tokio::net::TcpStream>,
+    config: MirrorInputConfig,
+    devices: Arc<Mutex<InjectDevices>>,
+) -> Result<()> {
+    let session = InputSession::claim(devices)?;
+    let (mode, mode_rx) = watch::channel(false);
+    let mut mapping = MappingUpdates { mode: mode_rx, card: config.target, require_all: true };
+    let latency = crate::latency::LatencyTracker::new(config.instance);
+    let mut ident = DeviceIdentity::for_instance(config.instance);
+    ident.device_count = 2;
+    let mut enabled = false;
+    let mut mapped = false;
+    loop {
+        let message = tokio::select! {
+            biased;
+            result = mapping.card.changed() => {
+                result?;
+                mapped = configure_mirror_input(&session, &ident, &mut mapping, enabled).await?;
+                continue;
+            }
+            message = ws.next() => message,
+        };
+        let Some(message) = message else { return Ok(()) };
+        let message = message?;
+        if message.is_close() {
+            return Ok(());
+        }
+        let Message::Text(text) = message else { continue };
+        let Ok(event) = serde_json::from_str(&text) else { continue };
+        if session.lock_current().is_none() {
+            return Ok(());
+        }
+        match event {
+            InputEvent::MirrorNext => {
+                config.selection.store(true, std::sync::atomic::Ordering::Relaxed);
+                config.wake.notify_one();
+            }
+            InputEvent::MirrorInput { enabled: next } => {
+                enabled = next;
+                mapped = configure_mirror_input(&session, &ident, &mut mapping, enabled).await?;
+            }
+            InputEvent::ExternalControl { request, enabled: external_enabled } => {
+                if external_enabled && mapped {
+                    ensure_external_devices(session.devices.clone(), config.instance).await?;
+                }
+                let Some(ready) = session.lock_current().map(|mut state| {
+                    state.external.disable();
+                    state.external.enabled = mapped && external_enabled && state.external.devices.is_some();
+                    state.external.enabled
+                }) else { return Ok(()) };
+                ws.send(external_status(request, ready)).await?;
+            }
+            InputEvent::TextInput { text } => {
+                let result = if mapped && !mapping.pending() {
+                    paste_text(&session, config.instance, text).await
+                } else {
+                    Err(anyhow::anyhow!("Mirror input is not active"))
+                };
+                ws.send(text_status(result)).await?;
+            }
+            event @ (InputEvent::Touch { .. } | InputEvent::Pen { .. } | InputEvent::Rel { .. }
+                | InputEvent::Scroll { .. } | InputEvent::Button { .. } | InputEvent::ExternalEvent { .. })
+                if mapped && !mapping.pending() =>
+            {
+                handle_event(event, &session, &None, &mode, &latency);
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn configure_mirror_input(
+    session: &InputSession,
+    ident: &DeviceIdentity,
+    mapping: &mut MappingUpdates,
+    enabled: bool,
+) -> Result<bool> {
+    let card = *mapping.card.borrow_and_update();
+    {
+        let Some(mut state) = session.lock_current() else { return Ok(false) };
+        state.external.disable();
+        state.release_all();
+    }
+    let Some(card) = card.filter(|_| enabled) else { return Ok(false) };
+    let devices = session.devices.clone();
+    let ident_owned = ident.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut state = devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
+        state.ensure_devices(&ident_owned, false);
+        Ok::<_, anyhow::Error>(())
+    }).await??;
+    Ok(map_devices_to_output(false, ident, Some(card), mapping).await.is_some() && !mapping.pending())
+}
+
 async fn authenticate_input(
     stream: &mut (impl futures_util::Stream<
         Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
     > + Unpin),
     expected: &str,
 ) -> bool {
+    receive_input_token(stream).await.is_some_and(|token| crate::runtime::token_matches(expected, &token))
+}
+
+async fn receive_input_token(
+    stream: &mut (impl futures_util::Stream<
+        Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
+    > + Unpin),
+) -> Option<String> {
     match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await {
-        Ok(Some(Ok(Message::Text(text)))) => matches!(
-            serde_json::from_str::<InputEvent>(&text),
-            Ok(InputEvent::Auth { token }) if crate::runtime::token_matches(expected, &token)
-        ),
-        _ => false,
+        Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str(&text).ok()? {
+            InputEvent::Auth { token } => Some(token),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1691,6 +1827,71 @@ async fn authenticate_input(
 // and tablet slots, since they all read the same host configuration.
 static AUTO_RESOLUTION_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 static EXTERNAL_DEVICE_SETUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static CLIPBOARD_PASTE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static X11_CLIPBOARD: Mutex<Option<arboard::Clipboard>> = Mutex::new(None);
+
+async fn ensure_external_devices(devices: Arc<Mutex<InjectDevices>>, instance: u32) -> Result<()> {
+    let permit = EXTERNAL_DEVICE_SETUP.acquire().await?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let lock = || devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"));
+        let initialized = lock()?.external.devices.is_some();
+        if !initialized {
+            let external = external::Devices::create(instance)?;
+            lock()?.external.devices = Some(external);
+        }
+        Ok(())
+    }).await.context("create uinput keyboard and mouse")?
+}
+
+async fn paste_text(session: &InputSession, instance: u32, text: String) -> Result<()> {
+    anyhow::ensure!(!text.is_empty() && text.len() <= 4096 && !text.contains(['\0', '\n', '\r']), "Invalid clipboard text");
+    let _lease = CLIPBOARD_PASTE.lock().await;
+    ensure_external_devices(session.devices.clone(), instance).await?;
+    anyhow::ensure!(session.lock_current().is_some(), "Input session ended");
+    set_desktop_clipboard(text).await?;
+    let mut state = session.lock_current().context("Input session ended")?;
+    state.external.paste()
+}
+
+async fn set_desktop_clipboard(text: String) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_none()
+        || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11")
+    {
+        return tokio::task::spawn_blocking(move || {
+            let mut owner = X11_CLIPBOARD.lock().map_err(|_| anyhow::anyhow!("Clipboard lock poisoned"))?;
+            if owner.is_none() {
+                *owner = Some(arboard::Clipboard::new().context("Open the desktop clipboard")?);
+            }
+            owner.as_mut().unwrap().set_text(text).context("Set the desktop clipboard")
+        }).await?;
+    }
+    let mut child = tokio::process::Command::new("wl-copy")
+        .args(["--type", "text/plain;charset=utf-8"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Start wl-copy for clipboard input")?;
+    let mut stdin = child.stdin.take().context("Open clipboard input")?;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        stdin.write_all(text.as_bytes()).await?;
+        drop(stdin);
+        child.wait().await
+    }).await?.context("Write text to the desktop clipboard")?;
+    anyhow::ensure!(status.success(), "Clipboard command failed: {status}");
+    Ok(())
+}
+
+fn text_status(result: Result<()>) -> Message {
+    if let Err(error) = &result {
+        warn!("Could not paste tablet text: {error:#}");
+    }
+    Message::Text(serde_json::json!({ "status": "text_input", "ready": result.is_ok() }).to_string())
+}
 
 fn external_status(request: i32, ready: bool) -> Message {
     Message::Text(serde_json::json!({
@@ -1789,6 +1990,7 @@ async fn handle_connection(
         media: config.media_token.is_some(),
         media_speaker: config.media_token.is_some(),
         external_input: supports_external,
+        text_input: supports_external,
         fps: last_sent.map(|(f, _)| f),
         bitrate_kbps: last_sent.map(|(_, b)| b),
     };
@@ -1869,6 +2071,7 @@ async fn handle_connection(
                     media: config.media_token.is_some(),
                     media_speaker: config.media_token.is_some(),
                     external_input: supports_external,
+                    text_input: supports_external,
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1910,6 +2113,7 @@ async fn handle_connection(
                     media: config.media_token.is_some(),
                     media_speaker: config.media_token.is_some(),
                     external_input: supports_external,
+                    text_input: supports_external,
                     fps: now.map(|(f, _)| f),
                     bitrate_kbps: now.map(|(_, b)| b),
                 };
@@ -1926,6 +2130,10 @@ async fn handle_connection(
 
         match msg {
             Ok(Message::Text(text)) => match serde_json::from_str::<InputEvent>(&text) {
+                Ok(InputEvent::TextInput { text }) if supports_external => {
+                    let response = text_status(paste_text(&input_session, config.instance, text).await);
+                    tokio::time::timeout(std::time::Duration::from_secs(1), ws_sender.send(response)).await??;
+                }
                 Ok(InputEvent::ExternalControl { request, enabled }) if supports_external => {
                     external_request = enabled.then_some(request);
                     let Some(ready) = input_session.lock_current().map(|mut state| {
@@ -1942,22 +2150,7 @@ async fn handle_connection(
                     } else if enabled && external_setup.is_empty() {
                         let instance = config.instance;
                         let devices = input_session.devices.clone();
-                        external_setup.spawn(async move {
-                            let permit = EXTERNAL_DEVICE_SETUP.acquire().await?;
-                            tokio::task::spawn_blocking(move || {
-                                let _permit = permit;
-                                // A blocking worker can outlive its connection. Store
-                                // the devices in the slot before returning so they are
-                                // retained even if no connection awaits the result.
-                                let lock = || devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"));
-                                let initialized = lock()?.external.devices.is_some();
-                                if !initialized {
-                                    let external = external::Devices::create(instance)?;
-                                    lock()?.external.devices = Some(external);
-                                }
-                                Ok(())
-                            }).await.context("create uinput keyboard and mouse")?
-                        });
+                        external_setup.spawn(ensure_external_devices(devices, instance));
                     }
                 }
                 Ok(InputEvent::Resolution { width, height, width_mm, height_mm }) => {
@@ -2190,7 +2383,8 @@ fn handle_event(
         }
 
         // The connection handles authentication and asynchronous resolution reads.
-        InputEvent::Auth { .. } | InputEvent::Resolution { .. } | InputEvent::ExternalControl { .. } => {}
+        InputEvent::Auth { .. } | InputEvent::Resolution { .. } | InputEvent::ExternalControl { .. }
+        | InputEvent::MirrorInput { .. } | InputEvent::MirrorNext | InputEvent::TextInput { .. } => {}
 
         InputEvent::ExternalEvent { event } => {
             if let Err(error) = guard.external.handle(event) {
@@ -2251,6 +2445,48 @@ fn handle_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_mirror_token_can_view_but_only_its_own_control_token_can_switch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop, shutdown) = watch::channel(false);
+        let (_target, target) = watch::channel(None);
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let selection = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let config = MirrorInputConfig {
+            token: "a".repeat(64),
+            input_token: "b".repeat(64),
+            codec: "h264".into(),
+            instance: 3,
+            speaker_token: "c".repeat(64),
+            target,
+            selection: selection.clone(),
+            wake: wake.clone(),
+        };
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
+        for (token, privileged) in [(config.token.as_str(), false), (config.input_token.as_str(), true)] {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            ws.send(Message::Text(serde_json::json!({"type": "auth", "token": token}).to_string()))
+                .await.unwrap();
+            let reply = ws.next().await.unwrap().unwrap();
+            let hello: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+            assert_eq!(hello["mirror"], true);
+            assert_eq!(hello["mirror_control"].as_bool().unwrap_or(false), privileged);
+            ws.send(Message::Text(r#"{"type":"mirror_next"}"#.into())).await.unwrap();
+            if privileged {
+                tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified()).await.unwrap();
+                assert!(selection.load(std::sync::atomic::Ordering::Relaxed));
+            }
+            ws.close(None).await.unwrap();
+            if !privileged {
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified()).await.is_err());
+                assert!(!selection.load(std::sync::atomic::Ordering::Relaxed));
+            }
+        }
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The event frames (split at SYN_REPORT) a device wrote into `path`.
@@ -2533,6 +2769,7 @@ mod tests {
             media: true,
             media_speaker: true,
             external_input: true,
+            text_input: true,
             fps: Some(90),
             bitrate_kbps: Some(30000),
         };
