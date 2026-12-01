@@ -74,28 +74,26 @@ static int g_dirty_bytes = 0;      /* size of one mask */
 static int g_chroma_rows = 0;      /* mode height / 2 */
 static int g_packed_size = 0;          /* NV12 frame: out_w*out_h*3/2 */
 
-/* Optional, independent preview: one replaceable NV12 frame plus the frame
-   currently owned by its writer. Neither mutex nor pipe is shared with the
-   main FIFO. No reader means no scaling or allocation. */
+/* Optional preview with its own FIFO and wakeup. No reader means no sampling
+   or scaling. */
 #define PREVIEW_MAX_W 960
 #define PREVIEW_MAX_H 600
 #define PREVIEW_PERIOD_MS 125
 #define PREVIEW_WRITE_STALL_MS 100
 static const char *g_preview_fifo_path = NULL;
 static int g_preview_fifo_fd = -1;
+static int g_preview_event = -1;
 static pthread_mutex_t g_preview_mutex = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_preview_cond = PTHREAD_COND_INITIALIZER;
-static unsigned char *g_preview_pending = NULL;
-static size_t g_preview_pending_size = 0;
-static unsigned int g_preview_pending_generation = 0;
 static atomic_uint g_preview_generation = 0;
 static atomic_int g_preview_reader = 0;
 static atomic_int g_preview_dirty = 0;
 static atomic_uint g_preview_stalls = 0;
 static atomic_llong g_preview_last_ms = 0;
 static int g_preview_w = 0, g_preview_h = 0;
-/* Protected by g_swap_mutex, even while the primary writer owns g_write. */
+/* Protected by g_swap_mutex. A frame remains read-only until the primary
+   writer relinquishes it, so preview may copy it during the FIFO write. */
 static int g_preview_source_ready = 0;
+static const unsigned char *g_preview_in_flight = NULL;
 
 /* Integer downscale applied on the way to the encoder. The desktop keeps its
    native mode — window layout and scaling are unaffected — while the stream
@@ -234,64 +232,89 @@ static void preview_scale_nv12(const unsigned char *src, int sw, int sh,
     }
 }
 
-static int preview_publish_nv12(const unsigned char *src, int sw, int sh,
-                                unsigned int generation) {
-    if (!g_preview_fifo_path || !atomic_load(&g_preview_reader)
-            || generation != atomic_load(&g_preview_generation)) return 0;
-    long long now = now_ms();
-    int w, h;
-    preview_dimensions(sw, sh, &w, &h);
-    size_t size = (size_t)w * h * 3 / 2;
-    unsigned char *frame = malloc(size);
-    if (!frame) return 0; /* Preview allocation failure never affects capture. */
-    preview_scale_nv12(src, sw, sh, frame, w, h);
-    pthread_mutex_lock(&g_preview_mutex);
-    if (generation == atomic_load(&g_preview_generation)
-            && atomic_load(&g_preview_reader)) {
-        free(g_preview_pending);
-        g_preview_pending = frame;
-        g_preview_pending_size = size;
-        g_preview_pending_generation = generation;
-        atomic_store(&g_preview_last_ms, now);
-        frame = NULL;
-        pthread_cond_signal(&g_preview_cond);
-    }
-    pthread_mutex_unlock(&g_preview_mutex);
-    int published = frame == NULL;
-    free(frame);
-    return published;
+static void notify_event(int fd) {
+    if (fd < 0) return;
+    while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
 }
 
-/* Sample after the pacing interval instead of discarding an early change.
- * Only the raw copy holds the capture lock. Scaling stays on this thread. */
-static void preview_sample_latest(unsigned int generation,
-                                  unsigned char **sample, size_t *capacity) {
-    if (!atomic_load(&g_preview_dirty)
-            || now_ms() - atomic_load(&g_preview_last_ms) < PREVIEW_PERIOD_MS)
-        return;
-    pthread_mutex_lock(&g_swap_mutex);
-    const unsigned char *current = g_latest_valid ? g_latest : g_write;
-    if (!g_buffers_ready || !g_preview_source_ready || !current
-            || generation != atomic_load(&g_preview_generation)) {
-        pthread_mutex_unlock(&g_swap_mutex);
-        return;
+/* Return a preview or set a finite deadline if pacing or memory pressure
+   deferred the sample. Capture events wake the writer while no frame exists. */
+static unsigned char *preview_sample_latest(unsigned int generation,
+        unsigned char **sample, size_t *capacity, size_t *frame_size, long long *retry_ms) {
+    if (!atomic_load(&g_preview_dirty)) return NULL;
+    long long now = now_ms();
+    long long due = atomic_load(&g_preview_last_ms) + PREVIEW_PERIOD_MS;
+    if (now < due) {
+        *retry_ms = due;
+        return NULL;
     }
-    int w = g_out_w, h = g_out_h;
-    size_t size = (size_t)g_packed_size;
-    if (*capacity < size) {
+
+    int w, h;
+    for (;;) {
+        pthread_mutex_lock(&g_swap_mutex);
+        const unsigned char *current = g_latest_valid ? g_latest : g_write;
+        if (!current) current = g_preview_in_flight;
+        if (!g_buffers_ready || !g_preview_source_ready || !current
+                || generation != atomic_load(&g_preview_generation)) {
+            pthread_mutex_unlock(&g_swap_mutex);
+            return NULL;
+        }
+        w = g_out_w;
+        h = g_out_h;
+        size_t size = (size_t)g_packed_size;
+        if (*capacity >= size) {
+            memcpy(*sample, current, size);
+            atomic_store(&g_preview_dirty, 0);
+            pthread_mutex_unlock(&g_swap_mutex);
+            break;
+        }
         pthread_mutex_unlock(&g_swap_mutex);
         unsigned char *resized = realloc(*sample, size);
-        if (resized) {
-            *sample = resized;
-            *capacity = size;
+        if (!resized) {
+            *retry_ms = now_ms() + 50;
+            return NULL;
         }
-        return;
+        *sample = resized;
+        *capacity = size;
     }
-    memcpy(*sample, current, size);
-    atomic_store(&g_preview_dirty, 0);
-    pthread_mutex_unlock(&g_swap_mutex);
-    if (!preview_publish_nv12(*sample, w, h, generation))
+
+    long long sampled_ms = now_ms();
+    int dw, dh;
+    preview_dimensions(w, h, &dw, &dh);
+    *frame_size = (size_t)dw * dh * 3 / 2;
+    unsigned char *frame = malloc(*frame_size);
+    if (!frame) {
         atomic_store(&g_preview_dirty, 1);
+        *retry_ms = now_ms() + 50;
+        return NULL;
+    }
+    preview_scale_nv12(*sample, w, h, frame, dw, dh);
+    pthread_mutex_lock(&g_preview_mutex);
+    int current_generation = generation == atomic_load(&g_preview_generation);
+    if (current_generation) atomic_store(&g_preview_last_ms, sampled_ms);
+    pthread_mutex_unlock(&g_preview_mutex);
+    if (!current_generation) {
+        free(frame);
+        return NULL;
+    }
+    return frame;
+}
+
+/* A buffered wake cannot be lost between sampling and sleeping. Keep the
+   FIFO in the wait set so a departing reader also wakes an idle writer. */
+static int preview_wait(long long deadline) {
+    struct pollfd fds[] = {
+        { .fd = g_preview_event, .events = POLLIN },
+        { .fd = g_preview_fifo_fd, .events = 0 },
+    };
+    long long delay = deadline < 0 ? -1 : deadline - now_ms();
+    int timeout = deadline < 0 ? -1 : delay > 0 ? (int)delay : 0;
+    int ready = poll(fds, 2, timeout);
+    if (ready > 0 && (fds[0].revents & POLLIN)) {
+        eventfd_t wake;
+        eventfd_read(g_preview_event, &wake);
+    }
+    return ready > 0 && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL));
 }
 
 static void *preview_writer_thread(void *arg) {
@@ -354,43 +377,28 @@ static void *preview_writer_thread(void *arg) {
             free(last_frame);
             last_frame = NULL;
             last_size = 0;
-            pthread_mutex_lock(&g_preview_mutex);
-            free(g_preview_pending);
-            g_preview_pending = NULL;
-            g_preview_pending_size = 0;
-            pthread_mutex_unlock(&g_preview_mutex);
             atomic_store(&g_preview_reader, 1);
             atomic_store(&g_preview_last_ms, 0);
             atomic_store(&g_preview_dirty, 1);
         }
-        preview_sample_latest(opened_generation, &sample, &sample_capacity);
-        pthread_mutex_lock(&g_preview_mutex);
-        unsigned char *frame = g_preview_pending;
-        size_t remaining = g_preview_pending_size;
-        unsigned int frame_generation = g_preview_pending_generation;
-        g_preview_pending = NULL;
-        g_preview_pending_size = 0;
-        pthread_mutex_unlock(&g_preview_mutex);
+        size_t remaining = 0;
+        long long retry_ms = -1;
+        unsigned int frame_generation = opened_generation;
+        unsigned char *frame = preview_sample_latest(frame_generation,
+                &sample, &sample_capacity, &remaining, &retry_ms);
         if (!frame) {
-            if (last_frame && now_ms() - last_write_ms >= IDLE_KEEPALIVE_MS) {
-                frame = last_frame;
-                remaining = last_size;
-                frame_generation = opened_generation;
+            if (last_frame) {
+                long long keepalive_ms = last_write_ms + IDLE_KEEPALIVE_MS;
+                if (now_ms() >= keepalive_ms) {
+                    frame = last_frame;
+                    remaining = last_size;
+                } else if (retry_ms < 0 || keepalive_ms < retry_ms) {
+                    retry_ms = keepalive_ms;
+                }
             }
         }
         if (!frame) {
-            pthread_mutex_lock(&g_preview_mutex);
-            if (!g_preview_pending && g_running) {
-                struct timespec until;
-                clock_gettime(CLOCK_REALTIME, &until);
-                until.tv_nsec += 50000000L;
-                if (until.tv_nsec >= 1000000000L) { until.tv_sec++; until.tv_nsec -= 1000000000L; }
-                pthread_cond_timedwait(&g_preview_cond, &g_preview_mutex, &until);
-            }
-            pthread_mutex_unlock(&g_preview_mutex);
-            struct pollfd pfd = { .fd = g_preview_fifo_fd, .events = POLLOUT };
-            int ready = poll(&pfd, 1, 0);
-            if (ready > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            if (preview_wait(retry_ms)) {
                 close(g_preview_fifo_fd);
                 g_preview_fifo_fd = -1;
                 atomic_store(&g_preview_reader, 0);
@@ -866,8 +874,7 @@ static int framebuffer_changed(void) {
 }
 
 static void notify_writer(void) {
-    if (g_writer_event < 0) return;
-    while (eventfd_write(g_writer_event, 1) < 0 && errno == EINTR) {}
+    notify_event(g_writer_event);
 }
 
 /* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer and
@@ -895,7 +902,7 @@ static void publish_frame(void) {
     g_preview_source_ready = 1;
     if (g_preview_fifo_path && atomic_load(&g_preview_reader)) {
         atomic_store(&g_preview_dirty, 1);
-        pthread_cond_signal(&g_preview_cond);
+        notify_event(g_preview_event);
     }
     if (!g_latest_valid) {
         g_latest_valid = 1;
@@ -953,6 +960,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     pthread_mutex_lock(&g_swap_mutex);
     g_latest_valid = 0;
     g_preview_source_ready = 0;
+    g_preview_in_flight = NULL;
     g_buffers_ready = 0;
     g_mode_generation++;
     pthread_mutex_unlock(&g_swap_mutex);
@@ -1002,10 +1010,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     g_preview_w = preview_w;
     g_preview_h = preview_h;
     atomic_fetch_add(&g_preview_generation, 1);
-    free(g_preview_pending);
-    g_preview_pending = NULL;
-    g_preview_pending_size = 0;
-    pthread_cond_signal(&g_preview_cond);
+    notify_event(g_preview_event);
     pthread_mutex_unlock(&g_preview_mutex);
     free(g_fill);   g_fill = malloc(g_packed_size);
     free(g_latest); g_latest = malloc(g_packed_size);
@@ -1288,6 +1293,7 @@ static void *writer_thread(void *arg) {
         size_t remaining = (size_t)g_packed_size;
         unsigned char *frame = g_write;
         g_write = NULL;
+        g_preview_in_flight = frame;
         const unsigned char *ptr = frame;
         pthread_mutex_unlock(&g_swap_mutex);
 
@@ -1328,6 +1334,7 @@ static void *writer_thread(void *arg) {
         /* Keepalive replays don't contribute to capture latency. */
         long long latency_us = fresh && remaining == 0 && grab_us > 0 ? now_us() - grab_us : -1;
         pthread_mutex_lock(&g_swap_mutex);
+        g_preview_in_flight = NULL;
         /* Give the buffer back only if the grabber still uses its
            generation. Its dirty mask was tracked until the mode changed. */
         if (frame_generation == g_mode_generation) {
@@ -1602,6 +1609,13 @@ int main(int argc, char *argv[]) {
             perror("[evdi-helper] Create writer event");
             return 1;
         }
+        if (preview_fifo_path) {
+            g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (g_preview_event < 0) {
+                perror("[evdi-helper] Create preview event");
+                preview_fifo_path = NULL;
+            }
+        }
     }
 
     struct sigaction sa;
@@ -1728,18 +1742,16 @@ int main(int argc, char *argv[]) {
     notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
     if (writer) pthread_join(writer, NULL);
-    pthread_mutex_lock(&g_preview_mutex);
-    pthread_cond_signal(&g_preview_cond);
-    pthread_mutex_unlock(&g_preview_mutex);
+    notify_event(g_preview_event);
     if (preview_writer) pthread_join(preview_writer, NULL);
     if (g_writer_event >= 0) close(g_writer_event);
+    if (g_preview_event >= 0) close(g_preview_event);
     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
     free(g_framebuffer);
     free(g_reference_frame);
     free(g_fill);
     free(g_latest);
     free(g_write);
-    free(g_preview_pending);
     free(g_dirty_fill);
     free(g_dirty_latest);
     free(g_dirty_write);

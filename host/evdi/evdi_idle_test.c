@@ -659,9 +659,7 @@ static void blocked_preview_never_stalls_main_fifo(void) {
     pthread_mutex_lock(&g_swap_mutex);
     notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
-    pthread_mutex_lock(&g_preview_mutex);
-    pthread_cond_signal(&g_preview_cond);
-    pthread_mutex_unlock(&g_preview_mutex);
+    notify_event(g_preview_event);
     pthread_join(preview, NULL);
     pthread_join(main_writer, NULL);
     close(main_pipe[0]); close(main_pipe[1]); close(blocked);
@@ -705,15 +703,85 @@ static void preview_only_reader_gets_static_frame(void) {
         red = read_test_frame(reader) == 63;
     }
     assert(red && "the final change must survive preview pacing");
+    close(reader);
+    deadline = now_ms() + 1000;
+    while (atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
+    assert(!atomic_load(&g_preview_reader) && "the idle writer must notice reader departure");
+    reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0);
+    assert(read_test_frame(reader) == 63 && "reopened preview must replay the current image");
+
     g_running = 0;
-    pthread_mutex_lock(&g_preview_mutex);
-    pthread_cond_signal(&g_preview_cond);
-    pthread_mutex_unlock(&g_preview_mutex);
+    notify_event(g_preview_event);
     pthread_join(preview, NULL);
     close(reader);
     g_preview_fifo_fd = -1;
     g_preview_fifo_path = NULL;
     unlink(path); rmdir(dir);
+}
+
+static int main_writer_holds_frame(void) {
+    pthread_mutex_lock(&g_swap_mutex);
+    int busy = g_preview_in_flight != NULL && !g_latest_valid;
+    pthread_mutex_unlock(&g_swap_mutex);
+    return busy;
+}
+
+static void preview_can_read_an_inflight_primary_frame(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/uscreen-preview-main-blocked.XXXXXX", tmp ? tmp : "/tmp");
+    assert(mkdtemp(dir));
+    snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    snprintf(path, sizeof(path), "%s.4x4", base);
+    assert(mkfifo(path, 0600) == 0);
+    int preview_reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(preview_reader >= 0);
+    int main_pipe[2];
+    assert(pipe2(main_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
+    unsigned char junk[4096] = {0};
+    while (write(main_pipe[1], junk, sizeof(junk)) > 0) {}
+    assert(errno == EAGAIN);
+
+    mode(4, 4, FOURCC('X','R','2','4'));
+    black_frame();
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    g_capture_fifo_fd = main_pipe[1];
+    g_preview_fifo_path = base;
+    g_running = 1;
+    pthread_t main_writer, preview;
+    assert(pthread_create(&main_writer, NULL, writer_thread, NULL) == 0);
+    long long deadline = now_ms() + 1000;
+    while (!main_writer_holds_frame() && now_ms() < deadline) usleep(1000);
+    assert(main_writer_holds_frame());
+    assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
+    assert(read_test_frame(preview_reader) == 63);
+    assert(main_writer_holds_frame() && "preview must work before the main FIFO releases its frame");
+
+    g_running = 0;
+    close(main_pipe[0]);
+    notify_writer();
+    notify_event(g_preview_event);
+    pthread_join(preview, NULL);
+    pthread_join(main_writer, NULL);
+    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    close(preview_reader);
+    g_preview_fifo_path = NULL;
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+}
+
+static void preview_retries_at_the_pacing_deadline(void) {
+    atomic_store(&g_preview_dirty, 1);
+    long long stamp = now_ms();
+    atomic_store(&g_preview_last_ms, stamp);
+    unsigned char *sample = NULL;
+    size_t capacity = 0, frame_size = 0;
+    long long retry = -1;
+    assert(preview_sample_latest(atomic_load(&g_preview_generation),
+            &sample, &capacity, &frame_size, &retry) == NULL);
+    assert(retry == stamp + PREVIEW_PERIOD_MS && sample == NULL);
 }
 
 int main(int argc, char **argv) {
@@ -729,6 +797,8 @@ int main(int argc, char **argv) {
 
     g_writer_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_writer_event >= 0);
+    g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(g_preview_event >= 0);
     if (argc > 1 && (strcmp(argv[1], "pool") == 0 || strcmp(argv[1], "pool2") == 0)) {
         if (strcmp(argv[1], "pool2") == 0) g_conv_thread_limit = 2;
         conv_pool_init();
@@ -753,12 +823,15 @@ int main(int argc, char **argv) {
     preview_half_scale_averages_luma_and_separate_chroma();
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
+    preview_can_read_an_inflight_primary_frame();
+    preview_retries_at_the_pacing_deadline();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;
     pthread_cond_broadcast(&g_pool_go);
     pthread_mutex_unlock(&g_pool_mtx);
     for (int i = 1; i < g_nthreads; i++) pthread_join(g_pool[i], NULL);
     close(g_writer_event);
+    close(g_preview_event);
     puts("PASS: false damage stays idle; RGB changes, buffer rotation, modes and scaling remain correct");
     return 0;
 }
