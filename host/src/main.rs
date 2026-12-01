@@ -662,7 +662,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let (speaker_pan, speaker_pan_rx) = watch::channel(false);
             let (codec, codec_rx) = watch::channel(None);
             let video_switch = Arc::new(input::MirrorVideoSwitch::default());
-            mirror_controls.insert(hardware.clone(), MirrorControl {
+            let control = MirrorControl {
                 port: listener.local_addr()?.port(),
                 video_token: viewer.token.clone(),
                 speaker_token: speaker_token.clone(),
@@ -675,7 +675,10 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                 video_switch: video_switch.clone(),
                 video_relay,
                 restart_pending: std::sync::atomic::AtomicBool::new(false),
-            });
+                device_slot: input::InputDeviceSlot::new(instance),
+            };
+            let device_slot = control.device_slot.clone();
+            mirror_controls.insert(hardware.clone(), control);
             let shutdown = shutdown_tx.subscribe();
             let token = viewer.token.clone();
             let latency = viewer.latency.clone();
@@ -685,7 +688,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                     token, input_token, codec: codec_rx, instance, speaker_token, target: target_rx, selection,
                     monitors: monitors_rx, speaker_pan: speaker_pan_rx, wake, video_switch, latency,
                 };
-                if let Err(error) = input::serve_mirror(listener, config, shutdown).await {
+                if let Err(error) = input::serve_mirror(listener, config, shutdown, device_slot).await {
                     error!("Mirror control server failed: {error:#}");
                 }
             });
@@ -991,6 +994,7 @@ struct MirrorControl {
     // A failed ADB operation after force-stop must not strand a manually opened
     // mirror. MirrorControl is keyed by hardware, including across handoffs.
     restart_pending: std::sync::atomic::AtomicBool,
+    device_slot: input::InputDeviceSlot,
 }
 
 impl MirrorControl {
@@ -4801,6 +4805,7 @@ esac
             video_switch: Arc::default(),
             video_relay: None,
             restart_pending: std::sync::atomic::AtomicBool::new(false),
+            device_slot: input::InputDeviceSlot::new(0),
         };
         let mapped = input::MirrorTarget::Card(3);
         let source = MirrorSource { name: "source", video_port: 39801, target: Some(mapped.clone()),

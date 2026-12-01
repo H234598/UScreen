@@ -1941,9 +1941,9 @@ pub async fn serve_mirror(
     listener: TcpListener,
     config: MirrorInputConfig,
     mut shutdown: watch::Receiver<bool>,
+    device_slot: InputDeviceSlot,
 ) -> Result<()> {
-    let ident = DeviceIdentity::for_instance(config.instance);
-    let devices = Arc::new(Mutex::new(InjectDevices::new(&ident)));
+    let devices = device_slot.0;
     let mapping_serial = Arc::new(tokio::sync::Mutex::new(()));
     let text_monitor_picker = crate::x11::text_input::supported();
     let speakers = Arc::new(MediaSessions::default());
@@ -3107,7 +3107,8 @@ mod tests {
             video_switch: Arc::default(),
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
-        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
+        let device_slot = InputDeviceSlot::new(config.instance);
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot));
         for (token, privileged, expected) in [(config.token, false, Codec::Hevc),
             (config.input_token, true, Codec::H264)] {
             codec.send_replace(None);
@@ -3155,7 +3156,8 @@ mod tests {
             video_switch: Arc::default(),
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
-        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
+        let device_slot = InputDeviceSlot::new(config.instance);
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot));
         for (token, privileged) in [(config.token.as_str(), false), (config.input_token.as_str(), true)] {
             let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             ws.send(Message::Text(serde_json::json!({"type": "auth", "token": token}).to_string()))
@@ -3232,7 +3234,8 @@ mod tests {
             video_switch: Arc::default(),
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
-        let server = tokio::spawn(serve_mirror(listener, config, shutdown));
+        let device_slot = InputDeviceSlot::new(config.instance);
+        let server = tokio::spawn(serve_mirror(listener, config, shutdown, device_slot));
         let hello = Message::Text(serde_json::json!({"type": "hello", "nonce": "a".repeat(64),
                                                     "speaker_opus": true, "speaker_chunks": true}).to_string());
         let (mut old, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
@@ -3385,7 +3388,8 @@ mod tests {
             video_switch: video_switch.clone(),
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
-        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
+        let device_slot = InputDeviceSlot::new(config.instance);
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot));
         let (mut observer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         observer.send(Message::Text(serde_json::json!({
             "type": "auth", "token": config.token, "mirror_video_pause": true,
