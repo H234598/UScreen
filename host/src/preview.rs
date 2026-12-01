@@ -504,7 +504,10 @@ fn encoder_args(size: FrameSize, rendition: EvdiRendition) -> Vec<String> {
     // Keep the FIFO geometry. The legacy native-window YV12 importer needs
     // a visible height aligned to 16 rows, even when using the CLI encoder.
     if matches!(rendition, EvdiRendition::HighQuality) && size.1 % 16 != 0 {
-        args.extend(["-vf".to_owned(), format!("pad=iw:{}:0:0:black", size.1.next_multiple_of(16))]);
+        args.extend([
+            "-vf".to_owned(),
+            format!("scale=iw:{}:flags=neighbor", size.1.next_multiple_of(16)),
+        ]);
     }
     args.extend([
         "-an", "-c:v", "libx264", "-threads", "1", "-preset", "fast", "-tune", "zerolatency",
@@ -1029,9 +1032,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_encoder_pads_only_unaligned_high_quality_preview() {
-        let padded = encoder_args((960, 600), EvdiRendition::HighQuality);
-        assert!(padded.windows(2).any(|pair| pair == ["-vf", "pad=iw:608:0:0:black"]));
+    fn cli_encoder_aligns_only_unaligned_high_quality_preview() {
+        let resized = encoder_args((960, 600), EvdiRendition::HighQuality);
+        assert!(resized.windows(2).any(|pair| pair == ["-vf", "scale=iw:608:flags=neighbor"]));
         let aligned = encoder_args((960, 608), EvdiRendition::HighQuality);
         assert!(!aligned.iter().any(|arg| arg == "-vf"));
         let constrained = encoder_args((960, 600), EvdiRendition::Constrained);

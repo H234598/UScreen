@@ -86,6 +86,13 @@ def check_stream(command, visible_height):
                         input=packet, timeout=5,
                     )
                     assert geometry.strip() == f"{WIDTH}x{visible_height}".encode(), geometry
+                    raw = subprocess.check_output(
+                        ["ffmpeg", "-v", "error", "-f", "h264", "-i", "pipe:0",
+                         "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"],
+                        input=packet, timeout=5,
+                    )
+                    assert len(raw) == WIDTH * visible_height * 3 // 2
+                    assert abs(raw[WIDTH * (visible_height - 1) + WIDTH // 2] - 42) <= 3
                 if index in (0, 8):
                     assert {5, 7, 8} <= nals, f"IDR {index} is missing the decoder parameter sets"
                 else:

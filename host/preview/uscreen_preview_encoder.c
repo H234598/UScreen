@@ -143,14 +143,16 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
 {
     if (!av_ok(av_frame_make_writable(frame), "prepare NV12 frame"))
         return false;
-    for (int y = 0; y < HEIGHT; ++y)
-        memcpy(frame->data[0] + y * frame->linesize[0], pixels + y * WIDTH, WIDTH);
-    for (int y = 0; y < HEIGHT / 2; ++y)
-        memcpy(frame->data[1] + y * frame->linesize[1], pixels + LUMA_BYTES + y * WIDTH, WIDTH);
-    for (int y = HEIGHT; y < frame->height; ++y)
-        memset(frame->data[0] + y * frame->linesize[0], 16, WIDTH);
-    for (int y = HEIGHT / 2; y < frame->height / 2; ++y)
-        memset(frame->data[1] + y * frame->linesize[1], 128, WIDTH);
+    /* Scale across the whole visible surface so normalized mirror input
+       still reaches the same place after the height alignment. */
+    for (int y = 0; y < frame->height; ++y) {
+        int source_y = y * HEIGHT / frame->height;
+        memcpy(frame->data[0] + y * frame->linesize[0], pixels + source_y * WIDTH, WIDTH);
+    }
+    for (int y = 0; y < frame->height / 2; ++y) {
+        int source_y = y * HEIGHT / frame->height;
+        memcpy(frame->data[1] + y * frame->linesize[1], pixels + LUMA_BYTES + source_y * WIDTH, WIDTH);
+    }
 
     av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
     if (!previous || memcmp(previous, pixels, LUMA_BYTES) == 0)
@@ -159,6 +161,10 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
     unsigned count = new_regions(previous, pixels, regions);
     if (count == 0)
         return true;
+    for (unsigned i = 0; i < count; ++i) {
+        regions[i].top = regions[i].top * frame->height / HEIGHT;
+        regions[i].bottom = (regions[i].bottom * frame->height + HEIGHT - 1) / HEIGHT;
+    }
     size_t bytes = count * sizeof(*regions);
     AVFrameSideData *side = av_frame_new_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, bytes);
     if (!side) {
