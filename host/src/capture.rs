@@ -50,21 +50,6 @@ fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     two_frames.max(standard_window).max(text_window).max(200)
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
-fn vaapi_keyframe_interval(bitrate_kbps: u32, fps: u32) -> (u32, &'static str, bool) {
-    let low_bitrate = bitrate_kbps <= VAAPI_LOW_BITRATE_KBPS;
-    let extended_replay = low_bitrate && fps <= 30;
-    if extended_replay {
-        // On this profile a fresh intra picture can visibly degrade settled
-        // text. Extend the closed GOP and retain enough of it for later joins.
-        (fps.max(1) * 3, "0", true)
-    } else if low_bitrate {
-        (fps.max(1).saturating_mul(2), "0", false)
-    } else {
-        (fps.max(1), "1", false)
-    }
-}
-
 /// Capture FIFO, in the per-user runtime directory. It used to be
 /// /tmp/uscreen_capture.fifo with mode 0666, which let any local account read
 /// the raw frames off it.
@@ -1056,7 +1041,8 @@ impl CaptureManager {
         if self.config.ten_bit && !ten_bit {
             warn!("10-bit was asked for but {} is 8-bit only — ignoring", encoder);
         }
-        // Default GOP. VAAPI has separate intervals for low-bitrate streams.
+        // Keyframe every second: enough for fast client joins without
+        // burning the whole bitrate budget on IDR frames.
         let gop = fps.max(1);
 
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
@@ -1187,9 +1173,13 @@ impl CaptureManager {
             // CQP ignores maxrate. With quality and bitrate set, FFmpeg
             // prefers QVBR and falls back to modes the driver supports.
             // Keep the closed GOP so recovery still gets a complete IDR.
+            let low_bitrate = bitrate <= VAAPI_LOW_BITRATE_KBPS;
             let bufsize_k = vaapi_buffer_kbits(bitrate, fps);
-            let (gop, idr_interval, extended_replay) = vaapi_keyframe_interval(bitrate, fps);
-            self.video_sessions.set_extended_join_replay(extended_replay);
+            let (gop, idr_interval) = if low_bitrate {
+                (gop.saturating_mul(2), "0")
+            } else {
+                (gop, "1")
+            };
             encoder_args.extend_from_slice(&[
                 "-global_quality".into(),
                 self.config.quality.to_string(),
@@ -2222,14 +2212,6 @@ mod tests {
         assert_eq!(super::vaapi_buffer_kbits(20_000, 60), 666);
         assert_eq!(super::vaapi_buffer_kbits(44_000, 60), 1_466);
         assert_eq!(super::vaapi_buffer_kbits(60_000, 90), 1_333);
-    }
-
-    #[test]
-    fn vaapi_extends_only_low_bitrate_desktop_gops() {
-        assert_eq!(super::vaapi_keyframe_interval(4_000, 30), (90, "0", true));
-        assert_eq!(super::vaapi_keyframe_interval(4_000, 60), (120, "0", false));
-        assert_eq!(super::vaapi_keyframe_interval(5_000, 30), (30, "1", false));
-        assert_eq!(super::vaapi_keyframe_interval(60_000, 120), (120, "1", false));
     }
 
     use super::*;

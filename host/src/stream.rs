@@ -96,8 +96,6 @@ const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
 // second reader join without restarting the encoder for its existing viewer.
 // This also covers a tablet reconnect while ADB still holds its old socket.
 const JOIN_REPLAY_BYTES: usize = 1024 * 1024;
-#[cfg(not(feature = "inproc-encoder"))]
-const EXTENDED_JOIN_REPLAY_BYTES: usize = 3 * JOIN_REPLAY_BYTES / 2;
 const JOIN_REPLAY_FRAMES: usize = 256;
 
 /// Authentication, restart decisions and first-IDR publication are serialized
@@ -122,16 +120,10 @@ struct VideoSessionState {
     gop: JoinReplay,
 }
 
+#[derive(Default)]
 struct JoinReplay {
     packets: VecDeque<VideoPacket>,
     bytes: usize,
-    max_bytes: usize,
-}
-
-impl Default for JoinReplay {
-    fn default() -> Self {
-        Self { packets: VecDeque::new(), bytes: 0, max_bytes: JOIN_REPLAY_BYTES }
-    }
 }
 
 impl JoinReplay {
@@ -150,7 +142,7 @@ impl JoinReplay {
             return;
         }
         let bytes = packet.data.len() + packet.codec_config.as_ref().map_or(0, Bytes::len);
-        if self.bytes + bytes > self.max_bytes || self.packets.len() >= JOIN_REPLAY_FRAMES {
+        if self.bytes + bytes > JOIN_REPLAY_BYTES || self.packets.len() >= JOIN_REPLAY_FRAMES {
             self.clear();
             return;
         }
@@ -206,15 +198,6 @@ impl Drop for VideoSession<'_> {
 }
 
 impl VideoSessions {
-    #[cfg(not(feature = "inproc-encoder"))]
-    pub(crate) fn set_extended_join_replay(&self, extended: bool) {
-        let mut state = self.state.lock().unwrap();
-        state.gop.max_bytes = if extended { EXTENDED_JOIN_REPLAY_BYTES } else { JOIN_REPLAY_BYTES };
-        if state.gop.bytes > state.gop.max_bytes {
-            state.gop.clear();
-        }
-    }
-
     fn join(
         &self,
         video_rx: &broadcast::Receiver<VideoPacket>,
@@ -786,30 +769,6 @@ mod tests {
         assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
         assert_eq!(sessions.allowed_generation(other.id), Some(1));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
-    }
-
-    #[cfg(not(feature = "inproc-encoder"))]
-    #[test]
-    fn longer_low_rate_gop_remains_available_to_secondary_viewers() {
-        let sessions = VideoSessions::default();
-        sessions.set_extended_join_replay(true);
-        let (tx, rx) = broadcast::channel(8);
-        let (_source, _) = sessions.join(&rx, Viewer::Tablet);
-        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
-        sessions.publish_vaapi_packet(&tx, VideoPacket {
-            data: Bytes::from(vec![0; 5 * JOIN_REPLAY_BYTES / 4]),
-            is_idr: false,
-            codec_config: None,
-            seq: 1,
-            ..first_packet(0)
-        });
-        let (_mirror, reader) = sessions.join(&rx, Viewer::Mirror);
-        assert_eq!(reader.replay.iter().map(|packet| packet.seq).collect::<Vec<_>>(), [0, 1]);
-        assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
-
-        sessions.set_extended_join_replay(false);
-        let (_mirror, reader) = sessions.join(&rx, Viewer::Mirror);
-        assert!(reader.replay.is_empty());
     }
 
     #[tokio::test]
