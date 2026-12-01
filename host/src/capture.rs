@@ -285,6 +285,8 @@ pub struct VideoPacket {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncoderSettings {
     pub encoder: String,
+    /// Per-tablet preference, separate from the persisted default encoder.
+    pub(crate) tablet_software_avc: bool,
     pub fps: u32,
     pub(crate) fps_choice: u32,
     pub(crate) fps_global_auto: bool,
@@ -318,6 +320,16 @@ impl RateRequest {
 }
 
 impl EncoderSettings {
+    pub(crate) fn effective_encoder(&self) -> &str {
+        #[cfg(not(feature = "inproc-encoder"))]
+        if self.tablet_software_avc && low_rate_x264("libx264", self.fps, self.bitrate)
+            && Codec::from_encoder(&self.encoder) == Codec::H264
+        {
+            return "libx264";
+        }
+        &self.encoder
+    }
+
     pub(crate) fn frame_rate_choice(&self) -> u32 {
         if self.fps_global_auto { crate::config::AUTO_FPS } else { self.fps_choice }
     }
@@ -340,7 +352,7 @@ impl EncoderSettings {
     }
 
     fn changes_encoder(&self, config: &CaptureConfig) -> bool {
-        self.encoder != config.encoder || self.fps != config.fps
+        self.effective_encoder() != config.encoder || self.fps != config.fps
             || self.bitrate != config.bitrate || self.quality != config.quality
             || self.changes_capture_mode(config)
     }
@@ -1477,7 +1489,7 @@ impl CaptureManager {
                         #[cfg(not(feature = "inproc-encoder"))]
                         {
                             let before = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate);
-                            let after = track_raw_revision(&s.encoder, s.fps, s.bitrate);
+                            let after = track_raw_revision(s.effective_encoder(), s.fps, s.bitrate);
                             if before != after {
                                 command[count] = if after { 241 } else { 242 };
                                 count += 1;
@@ -1491,7 +1503,10 @@ impl CaptureManager {
                         }
                     }
                 }
-                self.config.encoder = s.encoder;
+                let encoder = s.effective_encoder();
+                if self.config.encoder != encoder {
+                    self.config.encoder = encoder.to_owned();
+                }
                 self.config.fps = s.fps;
                 self.config.panel_fps = s.panel_fps;
                 self.config.bitrate = s.bitrate;

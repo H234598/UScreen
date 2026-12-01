@@ -86,6 +86,9 @@ pub struct TabletProfile {
     pub panel_fps: Option<u32>,
     pub bitrate: Option<u32>,
     pub quality: Option<u32>,
+    /// Prefer the software AVC encoder when streaming at up to 4 Mbit/s and 30 fps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub low_bitrate_software_avc: Option<bool>,
     pub stream_scale: Option<u32>,
     pub position: Option<String>,
     #[serde(flatten)]
@@ -114,6 +117,7 @@ impl TabletProfile {
         profile.panel_fps = profile.panel_fps.or(legacy.panel_fps);
         profile.bitrate = profile.bitrate.or(legacy.bitrate);
         profile.quality = profile.quality.or(legacy.quality);
+        profile.low_bitrate_software_avc = profile.low_bitrate_software_avc.or(legacy.low_bitrate_software_avc);
         profile.stream_scale = profile.stream_scale.or(legacy.stream_scale);
         profile
     }

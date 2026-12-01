@@ -254,6 +254,19 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     if encoder.contains("vaapi") {
         encoders::ensure_vaapi_device(&file_cfg.vaapi_device, &encoder).await;
     }
+    let tablet_software_avc = if !cfg!(feature = "inproc-encoder")
+        && cli.encoder.is_none()
+        && capture::Codec::from_encoder(&encoder) == capture::Codec::H264
+        && file_cfg.tablets.values().any(|profile| profile.low_bitrate_software_avc == Some(true))
+    {
+        let available = encoder == "libx264" || encoders::works("libx264").await;
+        if !available {
+            warn!("Tablet software AVC is enabled but libx264 could not encode a test frame; using {encoder}");
+        }
+        available
+    } else {
+        false
+    };
     let fps_choice = config::sanitize_fps(cli.fps.unwrap_or(file_cfg.fps));
     let fps_global_auto = file_cfg.fps == config::AUTO_FPS && cli.fps.is_none();
     let fps = if fps_choice == config::AUTO_FPS { config::DEFAULT_FPS } else { fps_choice };
@@ -355,6 +368,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // file). A change restarts the encoder on the fly.
     let (settings_tx, settings_rx) = watch::channel(capture::EncoderSettings {
         encoder: encoder.clone(),
+        tablet_software_avc: false,
         fps,
         fps_choice,
         fps_global_auto,
@@ -525,7 +539,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                 // Keep this tablet's own dimensions for its next session.
                 if let Some(serial) = serial {
                     let p = cfg.tablets.entry(serial).or_default();
-                    save_tablet_frame_rate(p, &s, &previous, cli_overrides.1);
+                    save_tablet_rates(p, &s, &previous, cli_overrides.1, cli_overrides.2);
                     if s.width > 0 && s.height > 0 && (p.width == 0 || p.height == 0
                         || (s.width, s.height) != (previous.width, previous.height))
                     {
@@ -666,6 +680,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             bitrate: cli.bitrate,
             quality: cli.quality,
             stream_scale: cli.stream_scale,
+            tablet_software_avc,
         },
         cap_template: capture::CaptureConfig {
             helper_path: find_helper(&cli.helper),
@@ -1071,6 +1086,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
 
     let (settings_tx, settings_rx) = watch::channel(capture::EncoderSettings {
         encoder: cfg.encoder.clone(),
+        tablet_software_avc: false,
         fps: cfg.fps,
         fps_choice: cfg.fps,
         fps_global_auto: false,
@@ -1745,6 +1761,7 @@ async fn adb_monitor(
                     let mut previous = rx.borrow_and_update().clone();
                     let serial_for_save = hardware.to_owned();
                     let cli_fps_override = extra.cli_rates.fps.is_some();
+                    let cli_bitrate_override = extra.cli_rates.bitrate.is_some();
                     tokio::spawn(async move {
                         while rx.changed().await.is_ok() {
                             let s = rx.borrow_and_update().clone();
@@ -1757,7 +1774,7 @@ async fn adb_monitor(
                             if let Err(error) = config::FileConfig::update_async(move |cfg| {
                                 let s = current;
                                 let p = cfg.tablets.entry(serial).or_default();
-                                save_tablet_frame_rate(p, &s, &before, cli_fps_override);
+                                save_tablet_rates(p, &s, &before, cli_fps_override, cli_bitrate_override);
                                 p.width = s.width;
                                 p.height = s.height;
                                 if s.width_mm > 0 && s.height_mm > 0 {
@@ -1765,7 +1782,7 @@ async fn adb_monitor(
                                     p.height_mm = s.height_mm;
                                 }
                             }).await {
-                                warn!("Failed to persist tablet dimensions: {error:#}");
+                                warn!("Failed to persist tablet settings: {error:#}");
                             } else {
                                 previous = s;
                             }
@@ -2325,19 +2342,24 @@ struct CliRates {
     bitrate: Option<u32>,
     quality: Option<u32>,
     stream_scale: Option<u32>,
+    tablet_software_avc: bool,
 }
 
-fn save_tablet_frame_rate(
+fn save_tablet_rates(
     profile: &mut config::TabletProfile,
     current: &capture::EncoderSettings,
     previous: &capture::EncoderSettings,
-    cli_override: bool,
+    cli_fps_override: bool,
+    cli_bitrate_override: bool,
 ) {
     if let Some(panel_fps) = current.panel_fps {
         profile.panel_fps = Some(panel_fps);
     }
-    if !cli_override && current.requested_fps != previous.requested_fps {
+    if !cli_fps_override && current.requested_fps != previous.requested_fps {
         profile.fps = current.requested_fps.value;
+    }
+    if !cli_bitrate_override && current.requested_bitrate != previous.requested_bitrate {
+        profile.bitrate = current.requested_bitrate.value;
     }
 }
 
@@ -2349,6 +2371,8 @@ impl CliRates {
         profile: Option<&config::TabletProfile>,
     ) {
         // A reused capture slot can still carry the previous tablet's values.
+        settings.tablet_software_avc = self.tablet_software_avc
+            && profile.and_then(|p| p.low_bitrate_software_avc) == Some(true);
         settings.fps_choice = config::sanitize_fps(profile.and_then(|p| p.fps).or(self.fps).unwrap_or(cfg.fps));
         settings.fps_global_auto = cfg.fps == config::AUTO_FPS && self.fps.is_none();
         settings.panel_fps = profile.and_then(|p| p.panel_fps)
@@ -4872,28 +4896,38 @@ esac
         };
         let profile = config::TabletProfile {
             fps: Some(20), bitrate: Some(4_000), quality: Some(26), stream_scale: Some(2),
+            low_bitrate_software_avc: Some(true),
             ..Default::default()
         };
         let mut settings = capture::EncoderSettings {
             encoder: "h264_vaapi".into(),
+            tablet_software_avc: false,
             fps: cfg.fps, bitrate: cfg.bitrate, quality: cfg.quality, stream_scale: cfg.stream_scale,
             fps_choice: cfg.fps, fps_global_auto: false, panel_fps: None,
             width: cfg.width, height: cfg.height, width_mm: 0, height_mm: 0,
             requested_fps: Default::default(),
             requested_bitrate: Default::default(),
         };
-        let cli = CliRates { fps: Some(60), ..Default::default() };
+        let cli = CliRates { fps: Some(60), tablet_software_avc: true, ..Default::default() };
         cli.apply(&mut settings, &cfg, Some(&profile));
         settings.refresh_fps();
         assert_eq!((settings.fps, settings.bitrate, settings.quality, settings.stream_scale),
                    (20, 4_000, 26, 2));
         assert_eq!(settings.requested_fps.value, None);
         assert_eq!(settings.requested_bitrate.value, None);
+        assert_eq!(settings.encoder, "h264_vaapi");
+        #[cfg(not(feature = "inproc-encoder"))]
+        {
+            assert_eq!(settings.effective_encoder(), "libx264");
+            settings.bitrate += 1;
+            assert_eq!(settings.effective_encoder(), "h264_vaapi");
+        }
 
         cli.apply(&mut settings, &cfg, None);
         settings.refresh_fps();
         assert_eq!((settings.fps, settings.bitrate, settings.quality, settings.stream_scale),
                    (60, 44_000, 16, 1));
+        assert_eq!(settings.effective_encoder(), "h264_vaapi");
 
         let auto = config::FileConfig { fps: config::AUTO_FPS, ..cfg };
         let fast = config::TabletProfile { fps: Some(90), panel_fps: Some(120), ..Default::default() };
@@ -4910,8 +4944,12 @@ esac
 
         let previous = settings.clone();
         settings.requested_fps.record(config::AUTO_FPS);
+        settings.requested_bitrate.record(5_000);
         let mut stored = slow.clone();
-        save_tablet_frame_rate(&mut stored, &settings, &previous, false);
+        save_tablet_rates(&mut stored, &settings, &previous, false, true);
+        assert_eq!(stored.bitrate, None);
+        save_tablet_rates(&mut stored, &settings, &previous, false, false);
+        assert_eq!(stored.bitrate, Some(5_000));
         assert_eq!((stored.fps, stored.panel_fps), (Some(config::AUTO_FPS), Some(60)));
     }
 

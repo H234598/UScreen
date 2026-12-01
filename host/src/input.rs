@@ -2967,11 +2967,12 @@ fn handle_event(
                 }
                 if let Some(encoder) = encoder {
                     settings.encoder = encoder;
+                    settings.tablet_software_avc = false;
                 }
             }) {
                 info!(
                     "Tablet pushed settings: encoder={} {}kbps @{}fps",
-                    updated.encoder, updated.bitrate, updated.fps
+                    updated.effective_encoder(), updated.bitrate, updated.fps
                 );
             }
         }
@@ -3755,6 +3756,7 @@ mod tests {
     fn overlapping_control_updates_preserve_both_requested_values() {
         let (settings_tx, mut settings_rx) = watch::channel(EncoderSettings {
             encoder: "h264_vaapi".into(),
+            tablet_software_avc: false,
             fps: 30,
             fps_choice: 30,
             fps_global_auto: false,
