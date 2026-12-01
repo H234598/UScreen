@@ -1273,6 +1273,7 @@ static void *writer_thread(void *arg) {
     const long long keepalive_ns = IDLE_KEEPALIVE_MS * 1000000LL;
     long long next_allowed_ns = 0;
     long long last_write_ns = 0;
+    long long last_paced_write_ns = 0;
     long long next_progress_ms = 0;
     int have_frame = 0;
     unsigned int frame_generation = 0;
@@ -1283,12 +1284,13 @@ static void *writer_thread(void *arg) {
 
     while (g_running) {
         int opened_fifo = 0;
+        const int resuming_after_keepalive = last_write_ns != last_paced_write_ns;
         pthread_mutex_lock(&g_swap_mutex);
         while (g_running) {
             const long long requested_period = ns_per_second / atomic_load(&g_fps);
             if (requested_period != period_ns) {
                 period_ns = requested_period;
-                next_allowed_ns = last_write_ns ? last_write_ns + period_ns : 0;
+                next_allowed_ns = last_paced_write_ns ? last_paced_write_ns + period_ns : 0;
             }
             if (frame_generation != g_mode_generation) {
                 frame_generation = g_mode_generation;
@@ -1323,9 +1325,14 @@ static void *writer_thread(void *arg) {
             }
             long long deadline = next_allowed_ns;
             /* Seed a replacement encoder immediately at the next slot.
-               An unchanged screen otherwise only needs its keepalive. */
-            if (!g_latest_valid && !opened_fifo && deadline < last_write_ns + keepalive_ns)
-                deadline = last_write_ns + keepalive_ns;
+               Cap keepalives at the configured rate even below 5 fps.
+               A keepalive does not reserve a slot for pending damage. */
+            if (!g_latest_valid && !opened_fifo) {
+                const long long idle_interval_ns = period_ns > keepalive_ns ? period_ns : keepalive_ns;
+                const long long idle_deadline_ns = last_write_ns + idle_interval_ns;
+                if (deadline < idle_deadline_ns)
+                    deadline = idle_deadline_ns;
+            }
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             long long now_ns = now.tv_sec * ns_per_second + now.tv_nsec;
@@ -1358,11 +1365,14 @@ static void *writer_thread(void *arg) {
         const unsigned char *ptr = frame;
         pthread_mutex_unlock(&g_swap_mutex);
 
-        /* Keep the absolute send schedule through small delays. Reset it
-           after a long idle interval or a stalled encoder. */
-        if (!next_allowed_ns || last_write_ns - next_allowed_ns > 4 * period_ns)
-            next_allowed_ns = last_write_ns;
-        next_allowed_ns += period_ns;
+        if (fresh || opened_fifo) {
+            /* Keep the absolute schedule through small delays. Start it
+               from this write when resuming after an idle keepalive. */
+            if (!next_allowed_ns || resuming_after_keepalive || last_write_ns - next_allowed_ns > 4 * period_ns)
+                next_allowed_ns = last_write_ns;
+            next_allowed_ns += period_ns;
+            last_paced_write_ns = last_write_ns;
+        }
 
         /* Bound the time without write progress. POLLOUT guarantees room for
            some bytes, so keep the descriptor nonblocking for a whole frame. */
