@@ -271,8 +271,15 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 // Keep catch-up headroom where the decoder supports it at this
                 // size. A legacy Qualcomm decoder may accept configure() and
                 // then fail on its first buffer if the operating rate is too high.
-                val operatingRate = fps * 2
-                if (capabilities.videoCapabilities?.areSizeAndRateSupported(width, height, operatingRate.toDouble()) == true) {
+                // Fast HEVC panels can still benefit from a nominal hint
+                // when the decoder reports no full-resolution 2x headroom.
+                val rates = if (mimeType == MIME_TYPE_HEVC && fps >= 120) {
+                    intArrayOf(fps * 2, fps)
+                } else intArrayOf(fps * 2)
+                val operatingRate = rates.firstOrNull {
+                    capabilities.videoCapabilities?.areSizeAndRateSupported(width, height, it.toDouble()) == true
+                }
+                if (operatingRate != null) {
                     format.setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
                 }
                 try {
@@ -283,7 +290,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             }
             softwareAvc = codec.name == "c2.android.avc.decoder"
             softwareStartupWatchNanos = if (softwareAvc) 0L else null
-            Log.i(TAG, "Decoder ${codec.name} for $mimeType, tier $decoderTier")
+            val rateHint = if (format.containsKey(MediaFormat.KEY_OPERATING_RATE)) {
+                ", operating rate ${format.getInteger(MediaFormat.KEY_OPERATING_RATE)}"
+            } else ""
+            Log.i(TAG, "Decoder ${codec.name} for $mimeType, tier $decoderTier$rateHint")
             codec.configure(format, surface, null, 0)
             codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
 
