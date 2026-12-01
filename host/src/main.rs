@@ -3080,7 +3080,7 @@ struct UnconfirmedMirror {
 
 impl UnconfirmedMirror {
     fn must_quarantine(&self, confirmed: bool, disconnected: bool, attached: bool) -> bool {
-        !confirmed && !disconnected && (self.disconnect || self.uncertain_connect || attached)
+        !confirmed && (self.uncertain_connect || (!disconnected && (self.disconnect || attached)))
     }
 }
 
@@ -3137,7 +3137,7 @@ impl MirrorReconnectState {
         self.unconfirmed.iter().position(|pending| {
             pending.route.is_pan() == (job == MirrorReconnectJob::Pan)
                 && pending.check_after.is_none_or(|after| now >= after)
-                && (pending.route.is_pan() || !pending.uncertain_connect
+                && (pending.route.is_pan() || pending.disconnect || !pending.uncertain_connect
                     || self.endpoint_attached(pending.route.endpoint()))
         })
     }
@@ -3154,11 +3154,12 @@ impl MirrorReconnectState {
     fn finish_pending_check(&mut self, route: &MirrorReconnectTarget, confirmed: bool, disconnected: bool) -> bool {
         let index = self.unconfirmed.iter().position(|pending| pending.route == *route)
             .expect("the route remains reserved throughout verification");
-        let pending = self.unconfirmed.remove(index).expect("pending reservation exists");
+        let mut pending = self.unconfirmed.remove(index).expect("pending reservation exists");
         let attached = self.endpoint_attached(route.endpoint());
         let retry = !confirmed && pending.route.is_pan() && pending.uncertain_connect && !attached
             && self.knows_pan(route.hardware(), route.endpoint());
         if pending.must_quarantine(confirmed, disconnected, attached) {
+            pending.disconnect &= !disconnected;
             self.unconfirmed.push_back(pending);
         }
         retry
@@ -3176,7 +3177,7 @@ impl MirrorReconnectState {
     }
 
     fn reserve(&mut self, route: &MirrorReconnectTarget, check_after: Option<Instant>) -> bool {
-        if self.attached.iter().any(|serial| route.matches_serial(serial))
+        if self.endpoint_attached(route.endpoint())
             || self.unconfirmed.iter().any(|pending| pending.route.endpoint() == route.endpoint())
         {
             return false;
@@ -3198,7 +3199,7 @@ impl MirrorReconnectState {
         self.last_offer = Some(offer.clone());
         if let Some(pending) = self.unconfirmed.iter().find(|pending| pending.route.endpoint() == offer.endpoint) {
             // Retry an absent endpoint under its existing reservation.
-            return (pending.uncertain_connect && pending.route.hardware() == offer.hardware
+            return (pending.uncertain_connect && !pending.disconnect && pending.route.hardware() == offer.hardware
                 && !self.endpoint_attached(offer.endpoint))
                 .then(|| (pending.route.clone(), true));
         }
@@ -3326,9 +3327,6 @@ impl MirrorReconnect {
         let mut shared = self.shared.lock().unwrap();
         for pending in &mut shared.unconfirmed {
             pending.disconnect = false;
-            if !pending.route.is_pan() {
-                pending.uncertain_connect = false;
-            }
         }
         for pan in shared.remembered_pan.values() {
             pan.verification.send_replace(PanVerification::Idle);
@@ -3501,7 +3499,7 @@ async fn reconnect_discovered_tablet(
         offers.retain(|offer| !shared.is_pan_endpoint(offer.endpoint));
         let quarantined: Vec<_> = shared.unconfirmed.iter().filter_map(|pending| {
             match &pending.route {
-                MirrorReconnectTarget::Discovery(offer) if !pending.uncertain_connect => Some(offer.clone()),
+                MirrorReconnectTarget::Discovery(offer) if pending.disconnect || !pending.uncertain_connect => Some(offer.clone()),
                 _ => None,
             }
         }).collect();
@@ -3532,7 +3530,11 @@ async fn connect_reserved_mirror(
         let pending = shared.unconfirmed.iter_mut().find(|pending| pending.route == route)
             .expect("automatic connection remains quarantined");
         pending.disconnect = disconnect;
-        pending.uncertain_connect &= !disconnect && (retry_uncertain || connected.is_err());
+        // A confirmed new connection cannot settle an older timed-out ADB
+        // command. Keep the reservation if we have to close the new one.
+        if route.is_pan() || !retry_uncertain {
+            pending.uncertain_connect &= !disconnect && (retry_uncertain || connected.is_err());
+        }
         let verification = if disconnect { PanVerification::InProgress(Instant::now()) } else { PanVerification::Idle };
         shared.update_pan_verification(&route, verification);
     }
@@ -3551,7 +3553,7 @@ async fn connect_reserved_mirror(
         warn!(hardware = %route.hardware(), %endpoint, reason = ?probe, adb_connect_acknowledged = disconnect,
             "Wireless ADB route not verified; excluding automatic connection");
         if disconnect && !route.retry_verification(probe) && disconnect_unconfirmed_mirror(&route).await {
-            state.lock().unwrap().unconfirmed.retain(|pending| pending.route != route);
+            state.lock().unwrap().finish_pending_check(&route, false, true);
         }
     }
 }
@@ -4379,6 +4381,7 @@ esac
             assert!(first == route && !retry);
             assert!(state.ready_pending(job, now).is_none());
             assert!(!state.finish_pending_check(&route, false, false));
+            state.attached.push(alias.clone());
             let (second, retry) = state.reserve_discovery(offer).unwrap();
             assert!(second == route && retry && state.unconfirmed.len() == 1);
         }
@@ -4396,8 +4399,10 @@ esac
         }
         let mut state = reconnect.shared.lock().unwrap();
         assert!(state.begin_pending_check(job, now).is_some());
-        assert!(!state.finish_pending_check(&route, false, false));
+        state.unconfirmed[0].disconnect = true;
+        assert!(!state.finish_pending_check(&route, false, true));
         assert_eq!(state.unconfirmed.len(), 1);
+        assert!(!state.unconfirmed[0].disconnect);
         assert!(!state.finish_pending_check(&route, true, false));
         assert!(state.unconfirmed.is_empty());
     }

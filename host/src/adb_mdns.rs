@@ -85,7 +85,7 @@ pub fn next_offer<'a>(
 ) -> Option<&'a Offer> {
     let eligible = |offer: &&Offer| {
         !live_network_hardware.contains(&offer.hardware)
-            && !attached.iter().any(|serial| offer.matches_serial(serial))
+            && !attached.iter().any(|serial| serial.parse::<SocketAddr>().ok() == Some(offer.endpoint))
             && !quarantined.iter().any(|pending| pending.endpoint == offer.endpoint)
     };
     offers.iter().filter(eligible)
@@ -163,12 +163,11 @@ mod tests {
         let found = offers("adb-PAD-token _adb-tls-connect._tcp 192.0.2.1:1234", &mirrors());
         let live = HashSet::from(["PAD".into()]);
         assert!(next_offer(&found, &[], &live, &[], None).is_none());
-        for serial in ["192.0.2.1:1234", "adb-PAD-token._adb-tls-connect._tcp", "adb-PAD-token"] {
-            assert!(next_offer(&found, &[serial.into()], &HashSet::new(), &[], None).is_none());
+        assert!(next_offer(&found, &["192.0.2.1:1234".into()], &HashSet::new(), &[], None).is_none());
+        for serial in ["adb-PAD-token._adb-tls-connect._tcp", "adb-PAD-token", "PAD"] {
+            assert!(next_offer(&found, &[serial.into()], &HashSet::new(), &[], None).is_some());
         }
         assert!(next_offer(&found, &[], &HashSet::new(), &found, None).is_none());
-        // A USB mirror alone must not prevent its missing network route.
-        assert!(next_offer(&found, &["PAD".into()], &HashSet::new(), &[], None).is_some());
     }
 
     #[test]
