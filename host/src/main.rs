@@ -309,31 +309,31 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     if encoder.contains("vaapi") {
         encoders::ensure_vaapi_device(&file_cfg.vaapi_device, &encoder).await;
     }
-    let tablet_software_avc = if !cfg!(feature = "inproc-encoder")
-        && cli.encoder.is_none()
+    let use_tablet_encoders = !cfg!(feature = "inproc-encoder") && cli.encoder.is_none();
+    let check_tablet_software_avc = use_tablet_encoders
         && capture::Codec::from_encoder(&encoder) == capture::Codec::H264
-        && file_cfg.tablets.values().any(|profile| profile.low_bitrate_software_avc == Some(true))
-    {
-        let available = encoder == "libx264" || encoders::works("libx264").await;
-        if !available {
-            warn!("Tablet software AVC is enabled but libx264 could not encode a test frame; using {encoder}");
-        }
-        available
-    } else {
-        false
-    };
-    let tablet_hevc_vaapi = if !cfg!(feature = "inproc-encoder") && cli.encoder.is_none()
-        && file_cfg.tablets.values().any(|profile| profile.hevc_vaapi == Some(true))
-    {
-        let available = encoder == "hevc_vaapi"
-            || encoders::probe_on_device("hevc_vaapi", Some(&file_cfg.vaapi_device)).await.is_ok();
-        if !available {
-            warn!("Tablet HEVC is enabled but hevc_vaapi could not encode a test frame; using {encoder}");
-        }
-        available
-    } else {
-        false
-    };
+        && file_cfg.tablets.values().any(|profile| profile.low_bitrate_software_avc == Some(true));
+    let check_tablet_hevc = use_tablet_encoders
+        && file_cfg.tablets.values().any(|profile| profile.hevc_vaapi == Some(true));
+    // Software AVC has no VAAPI device to select, so it can be checked while
+    // the HEVC probe runs on its selected render node.
+    let (tablet_software_avc, tablet_hevc_vaapi) = tokio::join!(
+        async {
+            check_tablet_software_avc
+                && (encoder == "libx264" || encoders::works("libx264").await)
+        },
+        async {
+            check_tablet_hevc
+                && (encoder == "hevc_vaapi"
+                    || encoders::probe_on_device("hevc_vaapi", Some(&file_cfg.vaapi_device)).await.is_ok())
+        },
+    );
+    if check_tablet_software_avc && !tablet_software_avc {
+        warn!("Tablet software AVC is enabled but libx264 could not encode a test frame; using {encoder}");
+    }
+    if check_tablet_hevc && !tablet_hevc_vaapi {
+        warn!("Tablet HEVC is enabled but hevc_vaapi could not encode a test frame; using {encoder}");
+    }
     let fps_choice = config::sanitize_fps(cli.fps.unwrap_or(file_cfg.fps));
     let fps_global_auto = file_cfg.fps == config::AUTO_FPS && cli.fps.is_none();
     let fps = if fps_choice == config::AUTO_FPS { config::DEFAULT_FPS } else { fps_choice };
