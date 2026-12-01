@@ -1224,8 +1224,18 @@ static void on_update_ready(int buffer_to_be_updated, void *user_data) {
        first from inside this handler, before the grab, was tried and is
        worse (16 fps): the driver answers at once with the not-yet-grabbed
        damage and the cycle falls apart. */
-    if (g_pipeline && g_display_refresh <= atomic_load(&g_fps))
+    if (g_pipeline)
         g_last_request_ms = 0;
+}
+
+static unsigned int capture_request_period_ms(void) {
+    unsigned int fps = atomic_load(&g_fps);
+    /* A pending EVDI flip can hold up the whole Xorg desktop until we grab
+       its pixels. The display mode governs that handshake. The FIFO writer
+       independently limits how often the encoder receives a frame. */
+    if (g_pipeline && g_display_refresh > fps)
+        fps = g_display_refresh > 240 ? 240 : g_display_refresh;
+    return 1000 / fps;
 }
 
 static void on_crtc_state(int state, void *user_data) {
@@ -1537,7 +1547,7 @@ static void run_event_loop(evdi_handle handle, int card) {
             timeout_ms = 1000;
         } else {
             /* DRM and frame-rate changes can wake poll before this deadline. */
-            long long due = g_last_request_ms + 1000 / atomic_load(&g_fps);
+            long long due = g_last_request_ms + capture_request_period_ms();
             timeout_ms = (int)(due - now_ms());
             if (timeout_ms < 0) timeout_ms = 0;
         }
@@ -1576,10 +1586,9 @@ static void run_event_loop(evdi_handle handle, int card) {
 
         long long now = now_ms();
 
-        /* Core capture cycle: request a fresh frame from the compositor at
-           the target fps. If the kernel says pixels are ready right away,
-           grab immediately; otherwise update_ready will fire and grab. */
-        if (!g_update_pending && (now - g_last_request_ms) >= 1000 / atomic_load(&g_fps)) {
+        /* Bound immediate grabs at the capture cadence. When no pixels are
+           ready, update_ready wakes us on the driver's next change. */
+        if (!g_update_pending && (now - g_last_request_ms) >= capture_request_period_ms()) {
             g_last_request_ms = now;
             g_req_us = now_us();
             if (evdi_request_update(handle, 0)) {

@@ -63,6 +63,26 @@ static void static_damage(void) {
     assert(grabs == before + 120); /* every EVDI grab still gets serviced */
 }
 
+static void display_updates_do_not_wait_for_stream_rate(void) {
+    mode(4, 6, FOURCC('X','R','2','4'));
+    unsigned int previous_fps = atomic_exchange(&g_fps, 30);
+    assert(capture_request_period_ms() == 1000 / 60);
+
+    g_last_request_ms = now_ms();
+    g_update_pending = 1;
+    g_req_us = now_us();
+    int before = grabs;
+    on_update_ready(0, NULL);
+    assert(grabs == before + 1);
+    assert(!g_update_pending && g_last_request_ms == 0);
+    assert(atomic_load(&g_fps) == 30);
+
+    g_pipeline = 0;
+    assert(capture_request_period_ms() == 1000 / 30);
+    g_pipeline = 1;
+    atomic_store(&g_fps, previous_fps);
+}
+
 static void padding_and_unused_channel(void) {
     const unsigned formats[] = {
         FOURCC('X','R','2','4'), FOURCC('X','B','2','4'),
@@ -941,6 +961,7 @@ int main(int argc, char **argv) {
     preview_waits_for_real_desktop_pixels();
     if (argc < 2 || strcmp(argv[1], "writer") != 0) {
         static_damage();
+        display_updates_do_not_wait_for_stream_rate();
         padding_and_unused_channel();
         comparison_boundaries();
         buffer_rotation_and_mode();
