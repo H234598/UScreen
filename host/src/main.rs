@@ -1482,7 +1482,9 @@ fn save_extra_settings(session: &ExtraSession, cli: &CliRates) {
 const RELAUNCH_WAIT: Duration = Duration::from_secs(5);
 const RELAUNCH_WAIT_MAX: Duration = Duration::from_secs(600);
 // ADB can report neither transport briefly while enumerating the other one.
-const TRANSPORT_GRACE: Duration = Duration::from_secs(4);
+// Moving a cable can take longer than a short ADB reconnect, especially when
+// the other USB port has to enumerate the tablet again.
+const TRANSPORT_GRACE: Duration = Duration::from_secs(15);
 
 struct RelaunchBackoff {
     last: Option<Instant>,
