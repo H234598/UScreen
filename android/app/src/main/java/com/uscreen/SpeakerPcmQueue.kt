@@ -9,10 +9,21 @@ import okio.ByteString
 
 /** Buffers one WebSocket's speaker packets by their decoded PCM size. */
 internal class SpeakerPcmQueue(private val byteLimit: Int) {
+    data class ArrivalStats(
+        val packets: Int,
+        val pcmBytes: Long,
+        val maxGapNs: Long,
+        val discardedPcmBytes: Long,
+    )
+
     private val packets = ArrayDeque<ByteString>()
     private val ready = Channel<Unit>(Channel.CONFLATED)
     private var bufferedBytes = 0
     private var discardedBytes = 0L
+    private var lastArrivalNs = 0L
+    private var receivedPackets = 0
+    private var receivedBytes = 0L
+    private var maxArrivalGapNs = 0L
     private var bytesPerPacket: Int? = null
     private var failure: Throwable? = null
 
@@ -30,6 +41,11 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
         val wasEmpty = packets.isEmpty()
         // Bound both the playback backlog and entries for highly fragmented PCM.
         val decodedBytes = decodedSize(packet)
+        val now = System.nanoTime()
+        if (lastArrivalNs != 0L) maxArrivalGapNs = maxOf(maxArrivalGapNs, now - lastArrivalNs)
+        lastArrivalNs = now
+        receivedPackets++
+        receivedBytes += decodedBytes
         while (bufferedBytes + decodedBytes > byteLimit || packets.size >= MAX_PACKETS) {
             val removed = decodedSize(packets.removeFirst())
             bufferedBytes -= removed
@@ -52,7 +68,14 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
     }
 
     @Synchronized
-    fun discardedPcmBytes(): Long = discardedBytes
+    fun takeArrivalStats(): ArrivalStats {
+        val stats = ArrivalStats(receivedPackets, receivedBytes, maxArrivalGapNs, discardedBytes)
+        receivedPackets = 0
+        receivedBytes = 0
+        maxArrivalGapNs = 0
+        // Keep the last arrival so we also count gaps that straddle two reports.
+        return stats
+    }
 
     @Synchronized
     private fun dequeue(): ByteString {

@@ -55,7 +55,14 @@ class SpeakerPcmQueueTest {
 
         for (packet in packets.drop(1)) assertEquals(packet, queue.receiveWithin(50))
         assertNull(queue.receiveWithin(0))
-        assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), queue.discardedPcmBytes())
+        val firstWindow = queue.takeArrivalStats()
+        assertEquals(packets.size, firstWindow.packets)
+        assertEquals(packets.size.toLong() * SpeakerOpusDecoder.PCM_BYTES, firstWindow.pcmBytes)
+        assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), firstWindow.discardedPcmBytes)
+        assertEquals(
+            SpeakerPcmQueue.ArrivalStats(0, 0, 0, firstWindow.discardedPcmBytes),
+            queue.takeArrivalStats(),
+        )
     }
 
     @Test fun fragmentedPcmCanUseTheFullJitterBudget() = runBlocking {
@@ -64,7 +71,7 @@ class SpeakerPcmQueueTest {
 
         chunks.forEach(queue::offer)
 
-        assertEquals(0L, queue.discardedPcmBytes())
+        assertEquals(0L, queue.takeArrivalStats().discardedPcmBytes)
         for (packet in chunks) assertEquals(packet, queue.receiveWithin(50))
         assertNull(queue.receiveWithin(0))
     }

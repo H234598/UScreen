@@ -330,9 +330,8 @@ internal class TabletMediaUpload(
             ) / SPEAKER_FRAME_BYTES
             var underruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
             var primingHead: Int? = null
-            var reportedUnderruns = underruns
-            var reportedDiscardedBytes = 0L
-            var lastBufferReportNs = 0L
+            frames.takeArrivalStats()
+            var lastBufferReportNs = System.nanoTime()
             while (true) {
                 val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
                 val underrun = currentUnderruns != underruns
@@ -363,16 +362,15 @@ internal class TabletMediaUpload(
                 val pcm = decode(packet)
                 writeSpeakerPcm(playback, pcm)
                 writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
-                val discardedBytes = frames.discardedPcmBytes()
-                if (underruns != reportedUnderruns || discardedBytes != reportedDiscardedBytes) {
-                    val now = System.nanoTime()
-                    if (lastBufferReportNs == 0L || now - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
-                        Log.i("UScreenMedia", "Tablet speaker buffer counters: " +
-                            "underruns=$underruns, discardedFrames=${discardedBytes / SPEAKER_FRAME_BYTES}")
-                        reportedUnderruns = underruns
-                        reportedDiscardedBytes = discardedBytes
-                        lastBufferReportNs = now
-                    }
+                val now = System.nanoTime()
+                if (now - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
+                    val stats = frames.takeArrivalStats()
+                    Log.i("UScreenMedia", "Tablet speaker buffer counters: " +
+                        "windowMs=${(now - lastBufferReportNs) / 1_000_000}, " +
+                        "receivedPackets=${stats.packets}, receivedFrames=${stats.pcmBytes / SPEAKER_FRAME_BYTES}, " +
+                        "maxReceiveGapUs=${stats.maxGapNs / 1_000}, underruns=$underruns, " +
+                        "discardedFrames=${stats.discardedPcmBytes / SPEAKER_FRAME_BYTES}")
+                    lastBufferReportNs = now
                 }
             }
         } finally {
