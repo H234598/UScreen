@@ -21,6 +21,7 @@ use std::time::Duration;
 use tracing::{info, warn};
 
 const CINNAMON_MONITOR_TIMEOUT: Duration = Duration::from_secs(1);
+const CINNAMON_SETTINGS_TIMEOUT: Duration = Duration::from_secs(1);
 type CinnamonLookup = Shared<BoxFuture<'static, Option<Vec<[String; 4]>>>>;
 static CINNAMON_LOOKUP: Mutex<Weak<CinnamonLookup>> = Mutex::new(Weak::new());
 
@@ -182,9 +183,19 @@ pub async fn map_cinnamon_devices(vendor: u16, touch_product: u16, pen_product: 
     } else { triple_text(None) };
     let pen = desktop_schema_with_path("cinnamon", Kind::Tablet, vendor, pen_product);
     let touch = desktop_schema_with_path("cinnamon", Kind::Touchscreen, vendor, touch_product);
-    let pen_ok = set_output(&pen, &text).await;
-    let touch_ok = set_output(&touch, &text).await;
-    pen_ok && touch_ok
+    let update = async {
+        // The settings live under separate per-device paths. Neither write
+        // needs to wait for the other device's readback.
+        let (pen_ok, touch_ok) = tokio::join!(set_output(&pen, &text), set_output(&touch, &text));
+        pen_ok && touch_ok
+    };
+    match tokio::time::timeout(CINNAMON_SETTINGS_TIMEOUT, update).await {
+        Ok(mapped) => mapped,
+        Err(_) => {
+            warn!("Cinnamon input settings did not settle within one second");
+            false
+        }
+    }
 }
 
 /// Map the pen and touch devices to the first of `connectors` mutter lists,
@@ -276,6 +287,43 @@ exec sleep 5
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("the timed-out lookup process must be reaped");
+    }
+
+    #[tokio::test]
+    async fn cinnamon_falls_back_when_input_settings_stall() {
+        const PID_FILE: &str = "USCREEN_TEST_STALLED_CINNAMON_SETTINGS_PID_FILE";
+        const CASE: &str = "gnome::tests::cinnamon_falls_back_when_input_settings_stall";
+        let Some(pid_file) = std::env::var_os(PID_FILE) else {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::tempdir().unwrap();
+            let script = directory.path().join("gsettings");
+            std::fs::write(&script, r#"#!/bin/sh
+printf '%s\n' "$$" >> "$USCREEN_TEST_STALLED_CINNAMON_SETTINGS_PID_FILE"
+exec sleep 5
+"#).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = std::env::join_paths(std::iter::once(directory.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+            let test = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CASE]).env("PATH", path)
+                .env(PID_FILE, directory.path().join("settings.pid")).output().unwrap();
+            assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stdout));
+            return;
+        };
+
+        let mapped = tokio::time::timeout(Duration::from_secs(3),
+            map_cinnamon_devices(0x4553, 0x11, 0x12, None))
+            .await.expect("a hung settings process must give way to XInput");
+        assert!(!mapped);
+        let processes: Vec<_> = std::fs::read_to_string(pid_file).unwrap().lines()
+            .map(|pid| std::path::PathBuf::from(format!("/proc/{}", pid.parse::<u32>().unwrap())))
+            .collect();
+        assert_eq!(processes.len(), 2, "both per-device writes must start independently");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while processes.iter().any(|process| process.exists()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("both timed-out settings processes must be reaped");
     }
 
     #[test]
