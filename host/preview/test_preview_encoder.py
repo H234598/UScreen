@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Exercise the encoder's streaming stdin and stdout, without a display."""
+
+import os
+from pathlib import Path
+import re
+import select
+import struct
+import subprocess
+import sys
+import time
+
+
+WIDTH, HEIGHT = 960, 600
+LUMA_BYTES = WIDTH * HEIGHT
+
+
+class AviFrames:
+    def __init__(self):
+        self.pending = bytearray()
+        self.started = False
+
+    def push(self, data):
+        self.pending.extend(data)
+        if not self.started:
+            index = self.pending.find(b"movi")
+            if index < 0:
+                return []
+            assert self.pending[:4] == b"RIFF" and self.pending[8:12] == b"AVI "
+            del self.pending[:index + 4]
+            self.started = True
+        frames = []
+        while len(self.pending) >= 8:
+            kind, size = struct.unpack_from("<4sI", self.pending)
+            end = 8 + size + (size & 1)
+            if end > len(self.pending):
+                break
+            if kind in (b"00dc", b"00db"):
+                frames.append(bytes(self.pending[8:8 + size]))
+            del self.pending[:end]
+        return frames
+
+
+def next_picture(child, reader):
+    deadline = time.monotonic() + 3
+    while True:
+        left = deadline - time.monotonic()
+        assert left > 0 and select.select([child.stdout], [], [], left)[0], "encoder buffered an input frame"
+        chunk = os.read(child.stdout.fileno(), 64 * 1024)
+        assert chunk, "encoder exited without a frame"
+        frames = reader.push(chunk)
+        if frames:
+            assert len(frames) == 1, "one input must produce exactly one AVI frame"
+            return frames[0]
+
+
+def nal_types(frame):
+    return {nal[0] & 31 for nal in re.split(rb"\x00\x00(?:\x00)?\x01", frame) if nal}
+
+
+def sample_frames():
+    base = bytearray([42]) * LUMA_BYTES + bytearray([128]) * (LUMA_BYTES // 2)
+    changed = base.copy()
+    for y in range(104, 119):
+        for x in range(104, 119):
+            if x in (104, 111) or y in (104, 111):
+                changed[y * WIDTH + x] = 179
+    return [base, base, changed, changed, base, base, changed, changed, changed]
+
+
+def main(encoder):
+    probe = subprocess.run([encoder, "--check"], capture_output=True, check=True, timeout=5)
+    assert not probe.stdout, "the capability check must not write an AVI stream"
+    with subprocess.Popen([encoder], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            reader = AviFrames()
+            for index, frame in enumerate(sample_frames()):
+                child.stdin.write(frame)
+                child.stdin.flush()
+                nals = nal_types(next_picture(child, reader))
+                if index in (0, 8):
+                    assert {5, 7, 8} <= nals, f"IDR {index} is missing the decoder parameter sets"
+                else:
+                    assert 1 in nals and 5 not in nals, f"unexpected IDR at {index}"
+            child.stdin.close()
+            child.stdin = None
+            remaining, diagnostic = child.communicate(timeout=5)
+            assert child.returncode == 0, diagnostic.decode(errors="replace")
+            assert not reader.push(remaining), "an extra frame arrived after clean input EOF"
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+    partial = subprocess.run([encoder], input=bytes(129), capture_output=True, timeout=5)
+    assert partial.returncode != 0 and b"partial NV12 frame" in partial.stderr
+    assert not AviFrames().push(partial.stdout), "partial input must not produce a video frame"
+    print("AVC preview emits one AVI frame per input and preserves IDR and EOF handling")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve())

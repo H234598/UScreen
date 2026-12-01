@@ -1,0 +1,266 @@
+/* Optional AVC encoder for the 960x600 EVDI Bluetooth mirror rendition. */
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/log.h>
+#include <libavutil/opt.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    WIDTH = 960,
+    HEIGHT = 600,
+    LUMA_BYTES = WIDTH * HEIGHT,
+    FRAME_BYTES = LUMA_BYTES * 3 / 2,
+    FPS = 9,
+    GOP = 8,
+    MAX_RATE = 220000,
+    VBV_BUFFER = 64000,
+    BLOCK = 16,
+    BLOCK_COLUMNS = WIDTH / BLOCK,
+    BLOCK_ROWS = (HEIGHT + BLOCK - 1) / BLOCK,
+    MAX_REGIONS = 32,
+    MIN_BLOCK_DAMAGE = 4,
+    MIN_LUMA_CHANGE = 16,
+    MAX_LUMA_DAMAGE = LUMA_BYTES / 200,
+};
+
+static bool av_ok(int result, const char *operation)
+{
+    if (result >= 0)
+        return true;
+    char error[AV_ERROR_MAX_STRING_SIZE];
+    av_strerror(result, error, sizeof(error));
+    fprintf(stderr, "preview encoder: %s: %s\n", operation, error);
+    return false;
+}
+
+static bool open_codec(AVCodecContext **out)
+{
+    const AVCodec *encoder = avcodec_find_encoder_by_name("libx264");
+    if (!encoder) {
+        fputs("preview encoder: libx264 is unavailable\n", stderr);
+        return false;
+    }
+    AVCodecContext *codec = avcodec_alloc_context3(encoder);
+    if (!codec) {
+        fputs("preview encoder: cannot allocate codec\n", stderr);
+        return false;
+    }
+    *out = codec;
+    codec->width = WIDTH;
+    codec->height = HEIGHT;
+    codec->pix_fmt = AV_PIX_FMT_NV12;
+    codec->framerate = (AVRational){FPS, 1};
+    codec->time_base = (AVRational){1, FPS};
+    codec->max_b_frames = 0;
+    codec->gop_size = GOP;
+    codec->keyint_min = GOP;
+    codec->thread_count = 1;
+    codec->rc_max_rate = MAX_RATE;
+    codec->rc_buffer_size = VBV_BUFFER;
+    codec->colorspace = AVCOL_SPC_BT709;
+    codec->color_range = AVCOL_RANGE_MPEG;
+    codec->color_primaries = AVCOL_PRI_BT709;
+    codec->color_trc = AVCOL_TRC_BT709;
+    return av_ok(av_opt_set(codec->priv_data, "preset", "fast", 0), "set x264 preset")
+        && av_ok(av_opt_set(codec->priv_data, "tune", "zerolatency", 0), "set x264 tune")
+        && av_ok(av_opt_set(codec->priv_data, "crf", "30", 0), "set x264 CRF")
+        && av_ok(av_opt_set(codec->priv_data, "x264-params",
+            "scenecut=0:repeat-headers=1:aq-strength=0.8", 0), "set x264 options")
+        && av_ok(avcodec_open2(codec, encoder, NULL), "open libx264");
+}
+
+static bool open_avi(AVFormatContext **out, const AVCodecContext *codec)
+{
+    if (!av_ok(avformat_alloc_output_context2(out, NULL, "avi", "pipe:1"), "allocate AVI muxer"))
+        return false;
+    AVFormatContext *muxer = *out;
+    AVStream *video = avformat_new_stream(muxer, NULL);
+    if (!video) {
+        fputs("preview encoder: cannot allocate AVI video stream\n", stderr);
+        return false;
+    }
+    video->avg_frame_rate = codec->framerate;
+    video->r_frame_rate = codec->framerate;
+    video->time_base = codec->time_base;
+    muxer->flags |= AVFMT_FLAG_FLUSH_PACKETS;
+    return av_ok(avcodec_parameters_from_context(video->codecpar, codec), "set AVI codec")
+        && av_ok(avio_open(&muxer->pb, "pipe:1", AVIO_FLAG_WRITE), "open AVI output")
+        && av_ok(avformat_write_header(muxer, NULL), "write AVI header");
+}
+
+/* A local edit can spend more bits on its altered glyph blocks. Skip broad
+ * changes and send identical copies at the original rate-control settings. */
+static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
+                            AVRegionOfInterest regions[MAX_REGIONS])
+{
+    uint8_t damage[BLOCK_ROWS][BLOCK_COLUMNS] = {0};
+    unsigned changed = 0;
+    for (int y = 0; y < HEIGHT; ++y) {
+        for (int x = 0; x < WIDTH; ++x) {
+            int index = y * WIDTH + x;
+            if (abs((int)pixels[index] - previous[index]) < MIN_LUMA_CHANGE)
+                continue;
+            if (++changed > MAX_LUMA_DAMAGE)
+                return 0;
+            uint8_t *count = &damage[y / BLOCK][x / BLOCK];
+            if (*count < MIN_BLOCK_DAMAGE)
+                ++*count;
+        }
+    }
+
+    unsigned count = 0;
+    for (int y = 0; y < BLOCK_ROWS; ++y) {
+        for (int x = 0; x < BLOCK_COLUMNS; ++x) {
+            if (damage[y][x] < MIN_BLOCK_DAMAGE)
+                continue;
+            if (count == MAX_REGIONS)
+                return 0;
+            int bottom = (y + 1) * BLOCK;
+            regions[count++] = (AVRegionOfInterest) {
+                .self_size = sizeof(AVRegionOfInterest),
+                .top = y * BLOCK,
+                .bottom = bottom < HEIGHT ? bottom : HEIGHT,
+                .left = x * BLOCK,
+                .right = (x + 1) * BLOCK,
+                .qoffset = {-6, 51},
+            };
+        }
+    }
+    return count;
+}
+
+static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t *pixels)
+{
+    if (!av_ok(av_frame_make_writable(frame), "prepare NV12 frame"))
+        return false;
+    for (int y = 0; y < HEIGHT; ++y)
+        memcpy(frame->data[0] + y * frame->linesize[0], pixels + y * WIDTH, WIDTH);
+    for (int y = 0; y < HEIGHT / 2; ++y)
+        memcpy(frame->data[1] + y * frame->linesize[1], pixels + LUMA_BYTES + y * WIDTH, WIDTH);
+
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
+    if (!previous || memcmp(previous, pixels, LUMA_BYTES) == 0)
+        return true;
+    AVRegionOfInterest regions[MAX_REGIONS];
+    unsigned count = new_regions(previous, pixels, regions);
+    if (count == 0)
+        return true;
+    size_t bytes = count * sizeof(*regions);
+    AVFrameSideData *side = av_frame_new_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, bytes);
+    if (!side) {
+        fputs("preview encoder: cannot allocate regions of interest\n", stderr);
+        return false;
+    }
+    memcpy(side->data, regions, bytes);
+    return true;
+}
+
+static bool write_picture(AVCodecContext *codec, AVFormatContext *muxer, AVFrame *frame, AVPacket *packet)
+{
+    if (!av_ok(avcodec_send_frame(codec, frame), "encode NV12 frame")
+            || !av_ok(avcodec_receive_packet(codec, packet), "get immediate AVC frame"))
+        return false;
+    if (packet->pts != frame->pts) {
+        fputs("preview encoder: AVC frame has an unexpected timestamp\n", stderr);
+        return false;
+    }
+    AVStream *video = muxer->streams[0];
+    packet->stream_index = video->index;
+    av_packet_rescale_ts(packet, codec->time_base, video->time_base);
+    if (!av_ok(av_write_frame(muxer, packet), "write AVI frame"))
+        return false;
+    avio_flush(muxer->pb);
+    if (!av_ok(muxer->pb->error, "flush AVI frame"))
+        return false;
+    av_packet_unref(packet);
+    if (avcodec_receive_packet(codec, packet) != AVERROR(EAGAIN)) {
+        fputs("preview encoder: expected exactly one AVC frame per input\n", stderr);
+        return false;
+    }
+    return true;
+}
+
+static bool encode(AVCodecContext *codec)
+{
+    bool success = false;
+    AVFrame *frame = av_frame_alloc();
+    AVPacket *packet = av_packet_alloc();
+    AVFormatContext *muxer = NULL;
+    uint8_t *pixels = malloc(FRAME_BYTES);
+    uint8_t *previous = malloc(FRAME_BYTES);
+    if (!frame || !packet || !pixels || !previous) {
+        fputs("preview encoder: cannot allocate frame buffers\n", stderr);
+        goto done;
+    }
+    frame->width = codec->width;
+    frame->height = codec->height;
+    frame->format = codec->pix_fmt;
+    frame->colorspace = codec->colorspace;
+    frame->color_range = codec->color_range;
+    frame->color_primaries = codec->color_primaries;
+    frame->color_trc = codec->color_trc;
+    if (!av_ok(av_frame_get_buffer(frame, 32), "allocate NV12 frame") || !open_avi(&muxer, codec))
+        goto done;
+
+    for (int64_t index = 0;; ++index) {
+        size_t bytes = fread(pixels, 1, FRAME_BYTES, stdin);
+        if (ferror(stdin)) {
+            perror("preview encoder: read NV12 input");
+            goto done;
+        }
+        if (bytes == 0)
+            break;
+        if (bytes != FRAME_BYTES) {
+            fprintf(stderr, "preview encoder: partial NV12 frame (%zu of %d bytes)\n", bytes, FRAME_BYTES);
+            goto done;
+        }
+        frame->pts = index;
+        if (!prepare_frame(frame, index ? previous : NULL, pixels)
+                || !write_picture(codec, muxer, frame, packet))
+            goto done;
+        uint8_t *swap = pixels;
+        pixels = previous;
+        previous = swap;
+    }
+    if (!av_ok(avcodec_send_frame(codec, NULL), "drain AVC encoder"))
+        goto done;
+    if (avcodec_receive_packet(codec, packet) != AVERROR_EOF) {
+        fputs("preview encoder: unexpected delayed AVC frame\n", stderr);
+        goto done;
+    }
+    success = av_ok(av_write_trailer(muxer), "finish AVI output");
+
+done:
+    if (muxer && muxer->pb && !av_ok(avio_closep(&muxer->pb), "close AVI output"))
+        success = false;
+    avformat_free_context(muxer);
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    free(pixels);
+    free(previous);
+    return success;
+}
+
+int main(int argc, char **argv)
+{
+    bool check = argc == 2 && strcmp(argv[1], "--check") == 0;
+    if (argc != 1 && !check) {
+        fputs("usage: uscreen-preview-encoder [--check]\n", stderr);
+        return 2;
+    }
+    av_log_set_level(AV_LOG_WARNING);
+    if (!av_guess_format("avi", NULL, NULL) || !avio_find_protocol_name("pipe:1")) {
+        fputs("preview encoder: AVI or stdio unavailable\n", stderr);
+        return 1;
+    }
+    AVCodecContext *codec = NULL;
+    bool success = open_codec(&codec) && (check || encode(codec));
+    avcodec_free_context(&codec);
+    return success ? 0 : 1;
+}

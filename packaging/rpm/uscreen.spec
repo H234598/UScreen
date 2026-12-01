@@ -29,6 +29,9 @@ install -Dm755 bin/uscreen          %{buildroot}%{_bindir}/uscreen
 install -Dm755 bin/uscreen-gui      %{buildroot}%{_bindir}/uscreen-gui
 install -Dm755 bin/uscreen-speaker-capture %{buildroot}%{_bindir}/uscreen-speaker-capture
 install -Dm755 bin/evdi_helper      %{buildroot}%{_libdir}/uscreen/evdi_helper
+%if 0%{?with_native_preview}
+install -Dm755 bin/uscreen-preview-encoder %{buildroot}%{_libdir}/uscreen/uscreen-preview-encoder
+%endif
 install -Dm755 bin/libevdi.so.1.15.0 %{buildroot}%{_libdir}/uscreen/libevdi.so.1.15.0
 ln -sf libevdi.so.1.15.0            %{buildroot}%{_libdir}/uscreen/libevdi.so.1
 install -Dm644 scripts/uscreen.desktop %{buildroot}%{_datadir}/applications/uscreen.desktop
@@ -61,6 +64,9 @@ udevadm trigger --name-match=uinput 2>/dev/null || true
 %{_bindir}/uscreen-gui
 %{_bindir}/uscreen-speaker-capture
 %{_libdir}/uscreen/evdi_helper
+%if 0%{?with_native_preview}
+%{_libdir}/uscreen/uscreen-preview-encoder
+%endif
 %{_libdir}/uscreen/libevdi.so.1
 %{_libdir}/uscreen/libevdi.so.1.15.0
 %{_datadir}/applications/uscreen.desktop

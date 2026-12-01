@@ -28,6 +28,7 @@ const MAX_UNACKNOWLEDGED_FRAMES: usize = 4;
 const MAX_UNACKNOWLEDGED_BYTES: usize = 16 * 1024;
 const EVDI_PREVIEW_FPS: u32 = 9;
 const EVDI_PREVIEW_GOP: u32 = 8;
+const EVDI_PREVIEW_DIMENSIONS: (u32, u32) = (960, 600);
 const DESKTOP_PREVIEW_FPS: u32 = 8;
 // Leave bandwidth for ADB control traffic without shrinking the buffer that
 // preserves small text in keyframes. Keep a closed GOP for quick recovery.
@@ -175,7 +176,7 @@ pub struct PreviewServer {
 }
 
 pub(crate) fn dimensions((sw, sh): (u32, u32)) -> (u32, u32) {
-    fit_dimensions((sw, sh), (960, 600))
+    fit_dimensions((sw, sh), EVDI_PREVIEW_DIMENSIONS)
 }
 
 fn fit_dimensions((sw, sh): (u32, u32), (max_width, max_height): (u32, u32)) -> (u32, u32) {
@@ -467,6 +468,34 @@ struct PreviewFrame {
     content: Option<u64>,
 }
 
+async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static std::path::Path> {
+    if dimensions != EVDI_PREVIEW_DIMENSIONS {
+        return None;
+    }
+    static ENCODER: tokio::sync::OnceCell<Option<PathBuf>> = tokio::sync::OnceCell::const_new();
+    ENCODER.get_or_init(|| async {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        let prefix = dir.parent()?;
+        for path in [dir.join("uscreen-preview-encoder"),
+                     prefix.join("lib/uscreen/uscreen-preview-encoder"),
+                     prefix.join("lib64/uscreen/uscreen-preview-encoder")] {
+            if !path.is_file() {
+                continue;
+            }
+            let check = Command::new(&path).arg("--check")
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+                .kill_on_drop(true).status();
+            if matches!(tokio::time::timeout(Duration::from_secs(2), check).await,
+                Ok(Ok(status)) if status.success()) {
+                return Some(path);
+            }
+            warn!(path = %path.display(), "Native preview encoder check failed; using FFmpeg");
+        }
+        None
+    }).await.as_deref()
+}
+
 async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut idle: watch::Receiver<()>,
     ready: &watch::Sender<bool>) -> Result<()> {
     match source {
@@ -487,7 +516,8 @@ async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut id
             let startup_writer = tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo)?;
             let (w, h) = dimensions;
             let raw = RawPreview { pipe, startup_writer, frame_bytes: w as usize * h as usize * 3 / 2 };
-            run_encoder(encoder_args(dimensions), Some((size, raw_size)), Some(raw), idle, frames, ready).await
+            let native = native_preview_encoder(dimensions).await;
+            run_encoder(encoder_args(dimensions), native, Some((size, raw_size)), Some(raw), idle, frames, ready).await
         }
         Source::Desktop { region, preview, deduplicate } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
@@ -495,17 +525,35 @@ async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut id
             let deduplicate = if *preview { support.preview } else { support.full };
             debug!(deduplicate, preview, "Starting physical mirror encoder");
             let args = desktop_encoder_args(*region, *preview, deduplicate, &display);
-            run_encoder(args, None, None, idle, frames, ready).await
+            run_encoder(args, None, None, None, idle, frames, ready).await
         }
     }
 }
 
-async fn run_encoder(args: Vec<String>, mut size_watch: Option<SizeWatch>, raw: Option<RawPreview>,
-    mut idle: watch::Receiver<()>, frames: broadcast::Sender<PreviewFrame>, ready: &watch::Sender<bool>) -> Result<()> {
-    let mut child = Command::new("ffmpeg").args(args)
-        .stdin(if raw.is_some() { Stdio::piped() } else { Stdio::null() })
+fn spawn_encoder(command: &mut Command, raw: bool) -> std::io::Result<tokio::process::Child> {
+    command.stdin(if raw { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::inherit())
-        .kill_on_drop(true).spawn().context("start preview encoder")?;
+        .kill_on_drop(true).spawn()
+}
+
+async fn run_encoder(args: Vec<String>, native: Option<&std::path::Path>,
+    mut size_watch: Option<SizeWatch>, raw: Option<RawPreview>,
+    mut idle: watch::Receiver<()>, frames: broadcast::Sender<PreviewFrame>, ready: &watch::Sender<bool>) -> Result<()> {
+    let child = native.and_then(|path| match spawn_encoder(&mut Command::new(path), true) {
+        Ok(child) => {
+            info!(pid = child.id(), "Started native AVC preview encoder");
+            Some(child)
+        }
+        Err(error) => {
+            warn!(%error, "Could not start native preview encoder; using FFmpeg");
+            None
+        }
+    });
+    let mut child = match child {
+        Some(child) => child,
+        None => spawn_encoder(Command::new("ffmpeg").args(args), raw.is_some())
+            .context("start preview encoder")?,
+    };
     let stdout = child.stdout.take().context("preview encoder stdout")?;
     let stdin = child.stdin.take();
     ready.send_replace(true);
