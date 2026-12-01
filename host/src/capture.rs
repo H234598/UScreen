@@ -295,7 +295,8 @@ pub struct VideoPacket {
 /// Settings that can change at runtime (from the GUI or the tablet app).
 /// A change restarts the encoder. Geometry changes also restart the helper
 /// to regenerate the EDID. Frame rate changes update the running helper.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EncoderSettings {
     pub encoder: String,
     /// Per-tablet preference, separate from the persisted default encoder.
@@ -320,7 +321,8 @@ pub struct EncoderSettings {
     pub(crate) requested_bitrate: RateRequest,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RateRequest {
     pub(crate) value: Option<u32>,
     revision: u64,
@@ -600,6 +602,17 @@ pub(crate) struct PreparedCapture {
 }
 
 impl PreparedCapture {
+    pub(crate) fn instance(&self) -> u32 {
+        self.instance
+    }
+
+    pub(crate) fn check_stream_scale(&self, scale: u32) -> Result<()> {
+        anyhow::ensure!(scale > 0, "Invalid capture scale in handover");
+        let expected = ((self.mode.width / scale & !1).max(2), (self.mode.height / scale & !1).max(2));
+        anyhow::ensure!(self.stream == expected, "Live capture scale changed before handover");
+        Ok(())
+    }
+
     /// Validate the complete set before taking any helper into a live capture
     /// loop. A failed check leaves both the layout and the children alone.
     pub(crate) async fn prepare_batch(
@@ -774,6 +787,22 @@ impl CaptureManager {
             capture.helper, capture.events, capture.card, Some((capture.mode, capture.stream)),
         );
         Ok(())
+    }
+
+    pub(crate) fn seed_capture_settings(config: &mut CaptureConfig, settings: &EncoderSettings) {
+        let encoder = settings.effective_encoder();
+        if config.encoder != encoder {
+            config.encoder = encoder.to_owned();
+        }
+        config.fps = settings.fps;
+        config.panel_fps = settings.panel_fps;
+        config.bitrate = settings.bitrate;
+        config.width = settings.width;
+        config.height = settings.height;
+        config.quality = settings.quality;
+        config.width_mm = settings.width_mm;
+        config.height_mm = settings.height_mm;
+        config.stream_scale = settings.stream_scale;
     }
 
     /// Which EVDI card the helper opened; None until it has.
@@ -1754,19 +1783,7 @@ impl CaptureManager {
                         }
                     }
                 }
-                let encoder = s.effective_encoder();
-                if self.config.encoder != encoder {
-                    self.config.encoder = encoder.to_owned();
-                }
-                self.config.fps = s.fps;
-                self.config.panel_fps = s.panel_fps;
-                self.config.bitrate = s.bitrate;
-                self.config.width = s.width;
-                self.config.height = s.height;
-                self.config.quality = s.quality;
-                self.config.width_mm = s.width_mm;
-                self.config.height_mm = s.height_mm;
-                self.config.stream_scale = s.stream_scale;
+                Self::seed_capture_settings(&mut self.config, &s);
             }
 
             // No tablet being used as a screen: no helper, and so no EVDI

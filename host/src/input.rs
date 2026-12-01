@@ -1622,15 +1622,16 @@ impl InputServer {
         }
     }
 
-    pub async fn run(&self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub async fn run(&self, mut shutdown: watch::Receiver<bool>, listener: Option<TcpListener>) -> Result<()> {
         // Loopback only — see the note in stream.rs. This socket injects real
         // mouse/pen/touch events into the desktop through uinput, so exposing
         // it on the network hands over control of the machine.
         let addr = format!("127.0.0.1:{}", self.config.port);
 
-        let listener = TcpListener::bind(&addr)
-            .await
-            .context(format!("Failed to bind input server to {}", addr))?;
+        let listener = match listener {
+            Some(listener) => listener,
+            None => TcpListener::bind(&addr).await.with_context(|| format!("Failed to bind input server to {addr}"))?,
+        };
 
         info!("Input server on ws://{}", addr);
 

@@ -452,13 +452,19 @@ impl StreamServer {
         }
     }
 
-    pub async fn run(&self, video_rx: broadcast::Receiver<VideoPacket>, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    pub async fn run(
+        &self, video_rx: broadcast::Receiver<VideoPacket>, mut shutdown: watch::Receiver<bool>,
+        listener: Option<TcpListener>,
+    ) -> Result<()> {
         // Loopback only. The tablet reaches us through `adb reverse`, where the
         // adb server on this machine opens the connection locally — binding all
         // interfaces would put an unauthenticated live view of the screen on
         // the LAN for anyone who cares to connect.
         let addr = format!("127.0.0.1:{}", self.config.video_port);
-        let listener = TcpListener::bind(&addr).await?;
+        let listener = match listener {
+            Some(listener) => listener,
+            None => TcpListener::bind(&addr).await?,
+        };
 
         info!("Stream server on tcp://{}", addr);
 
