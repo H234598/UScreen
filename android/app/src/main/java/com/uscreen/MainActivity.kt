@@ -10,6 +10,7 @@ import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.util.Log
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -57,6 +58,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
 import java.security.MessageDigest
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -690,10 +692,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onGenericMotionEvent(event: android.view.MotionEvent): Boolean {
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         val w = window.decorView.width
         val h = window.decorView.height
-        if (w > 0 && h > 0 && touchCapture?.handleHoverEvent(event, w, h) == true) {
+        if (w > 0 && h > 0 && touchCapture?.handleHoverEvent(event, w, h, oledCare && !penOnlyMode) == true) {
             return true
         }
         return super.onGenericMotionEvent(event)
@@ -853,6 +855,7 @@ internal fun UScreenMain(
     var orientationChoice by remember { mutableStateOf(prefs?.orientation ?: Prefs.ORIENTATION_AUTO) }
     var osdInput by remember { mutableIntStateOf(prefs?.osdInput ?: Prefs.OSD_INPUT_KEYBOARD) }
     var oledPhase by remember { mutableIntStateOf(-1) }
+    var videoTouchActive by remember { mutableStateOf(false) }
     val osdOffset = if (oledCare && oledPhase % 2 == 0) 8.dp else 0.dp
     val videoMargin = with(LocalDensity.current) { OLED_SHIFT_PX.toDp() }
     val showMirror = !hostControls.mirror || mirrorScreen
@@ -887,6 +890,8 @@ internal fun UScreenMain(
         oledPhase = -1
         if (oledCare) while (true) {
             delay(60_000)
+            // Moving the view with fingers down changes their local positions.
+            snapshotFlow { !videoTouchActive }.first { it }
             oledPhase = (oledPhase + 1) % oledVideoOffsets.size
         }
     }
@@ -928,6 +933,15 @@ internal fun UScreenMain(
         if (showMirror) AndroidView(
             factory = { ctx ->
                 object : SurfaceView(ctx) {
+                    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                        val handled = super.dispatchTouchEvent(event)
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> videoTouchActive = handled
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> videoTouchActive = false
+                        }
+                        return handled
+                    }
+
                     override fun onPointerCaptureChange(hasCapture: Boolean) {
                         super.onPointerCaptureChange(hasCapture)
                         externalInput?.pointerCaptureChanged(hasCapture)
@@ -946,6 +960,7 @@ internal fun UScreenMain(
                                 onSurfaceReady(this@apply)
                             }
                             override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                                videoTouchActive = false
                                 onSurfaceDestroyed()
                             }
                         }

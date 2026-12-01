@@ -67,6 +67,7 @@ class TouchCapture {
         (!hostControls.mirror || (hostControls.switchMirror && mirrorInput))
     private var reconnectJob: Job? = null
     private var surfaceView: SurfaceView? = null
+    private val hoverSurfaceLocation = IntArray(2)
     private enum class MirrorVideoPhase { PAUSING, PAUSED, STARTING }
     private data class MirrorVideoRequest(
         val socket: WebSocket, val request: Long, val ticket: Long, val phase: MirrorVideoPhase
@@ -546,7 +547,7 @@ class TouchCapture {
      * touches down. Returns true only for pen hover, so nothing else the
      * activity might want to do with generic motion events is disturbed.
      */
-    fun handleHoverEvent(event: MotionEvent, width: Int, height: Int): Boolean {
+    fun handleHoverEvent(event: MotionEvent, width: Int, height: Int, shiftedVideo: Boolean): Boolean {
         if (!acceptsPointer) return false
         val vw = width.coerceAtLeast(1).toFloat()
         val vh = height.coerceAtLeast(1).toFloat()
@@ -554,7 +555,19 @@ class TouchCapture {
             MotionEvent.ACTION_HOVER_ENTER,
             MotionEvent.ACTION_HOVER_MOVE -> {
                 if (!isPenLike(event, 0)) return false
-                sendPenEvent(event, 0, 3, vw, vh)
+                val surface = surfaceView?.takeIf {
+                    shiftedVideo && it.isShown && it.width > 0 && it.height > 0
+                }
+                if (surface == null) {
+                    sendPenEvent(event, 0, 3, vw, vh)
+                } else {
+                    // This event reached the Activity, outside the view's
+                    // dispatch path. Use the same coordinates as pen contact.
+                    surface.getLocationOnScreen(hoverSurfaceLocation)
+                    sendPenEvent(event, 0, 3, surface.width.toFloat(), surface.height.toFloat(),
+                        x = (event.rawX - hoverSurfaceLocation[0]) / surface.width,
+                        y = (event.rawY - hoverSurfaceLocation[1]) / surface.height)
+                }
                 true
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
@@ -791,10 +804,10 @@ class TouchCapture {
         return Math.toDegrees(tx) to Math.toDegrees(ty)
     }
 
-    private fun sendPenEvent(event: MotionEvent, index: Int, action: Int,
-                              vw: Float, vh: Float) {
-        val x = event.getX(index) / vw
-        val y = event.getY(index) / vh
+    private fun sendPenEvent(
+        event: MotionEvent, index: Int, action: Int, vw: Float, vh: Float,
+        x: Float = event.getX(index) / vw, y: Float = event.getY(index) / vh,
+    ) {
         val pressure = event.getPressure(index).toDouble()
         val (tiltX, tiltY) = decomposeTilt(
             getAxis(event, MotionEvent.AXIS_TILT, index),
