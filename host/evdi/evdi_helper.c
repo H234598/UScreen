@@ -35,6 +35,7 @@ static unsigned int g_display_refresh = 0;
 enum {
     CAPTURE_METADATA_ENABLE = 241,
     CAPTURE_METADATA_DISABLE = 242,
+    CAPTURE_STATE_QUERY = 243,
 };
 
 /* EVDI-registered framebuffer (stride-padded, written by the kernel) */
@@ -1601,16 +1602,29 @@ static void *writer_thread(void *arg) {
 
 static void apply_capture_controls(const unsigned char *controls, size_t count, int card) {
     unsigned int fps = atomic_load(&g_fps);
+    bool report_state = false;
     for (size_t i = 0; i < count; i++) {
         if (controls[i] >= 1 && controls[i] <= 240)
             fps = controls[i];
         else if (controls[i] == CAPTURE_METADATA_ENABLE || controls[i] == CAPTURE_METADATA_DISABLE)
             atomic_store(&g_capture_frame_metadata, controls[i] == CAPTURE_METADATA_ENABLE);
+        else if (controls[i] == CAPTURE_STATE_QUERY)
+            report_state = true;
     }
     if (fps != atomic_load(&g_fps)) {
         atomic_store(&g_fps, fps);
         notify_writer();
         fprintf(stderr, "[evdi-helper] Capture rate: %u fps card=%d\n", fps, card);
+    }
+    if (report_state) {
+        /* Answer from the event thread, where geometry and buffer registration
+           change together. A controller reopening its event reader can learn
+           both sizes without requesting a new DRM mode or touching scanout. */
+        bool ready = g_have_mode && g_buffer_registered;
+        printf("CAPTURE_STATE %d %d %d %u %d %d %u\n", card,
+               ready ? g_mode_w : 0, ready ? g_mode_h : 0, ready ? g_display_refresh : 0,
+               ready ? g_out_w : 0, ready ? g_out_h : 0, fps);
+        fflush(stdout);
     }
 }
 
@@ -1680,7 +1694,7 @@ static void run_event_loop(evdi_handle handle, int card) {
         }
 
         if (ret > 0 && fds[1].revents) {
-            /* One byte per rate or frame metadata command. */
+            /* One byte per control command. */
             unsigned char controls[32];
             ssize_t n = read(fds[1].fd, controls, sizeof(controls));
             if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
@@ -1755,7 +1769,7 @@ static int find_evdi_device(void) {
         if (strncmp(entry->d_name, "evdi.", 5) != 0)
             continue;
 
-        char drm_path[256];
+        char drm_path[PATH_MAX];
         snprintf(drm_path, sizeof(drm_path), "/sys/devices/platform/%s/drm", entry->d_name);
 
         DIR *drm_dir = opendir(drm_path);

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 #[cfg(not(feature = "inproc-encoder"))]
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::pipe::{Receiver as HelperEvents, Sender as HelperControl};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
@@ -490,10 +491,34 @@ pub struct DetectedMode {
     pub refresh: u32,
 }
 
+const CAPTURE_STATE_QUERY: u8 = 243;
+
+struct RunningHelper {
+    process: Child,
+    control: HelperControl,
+}
+
+fn parse_capture_snapshot(record: &str, card: u32) -> Option<(DetectedMode, (u32, u32))> {
+    let mut fields = record.split_whitespace();
+    if fields.next()?.parse::<u32>().ok()? != card {
+        return None;
+    }
+    let mode = DetectedMode {
+        width: fields.next()?.parse().ok()?,
+        height: fields.next()?.parse().ok()?,
+        refresh: fields.next()?.parse().ok()?,
+    };
+    let width: u32 = fields.next()?.parse().ok()?;
+    let height: u32 = fields.next()?.parse().ok()?;
+    let fps: u32 = fields.next()?.parse().ok()?;
+    (mode.width > 0 && mode.height > 0 && width > 0 && height > 0
+        && (1..=240).contains(&fps) && fields.next().is_none()).then_some((mode, (width, height)))
+}
+
 pub struct CaptureManager {
     config: CaptureConfig,
     assigned_tablets: watch::Receiver<Vec<u32>>,
-    helper_child: Option<Child>,
+    helper_child: Option<RunningHelper>,
     encoder_child: Option<Child>,
     #[cfg(not(feature = "inproc-encoder"))]
     hevc_low_power: Option<(VaapiMode, bool)>,
@@ -1038,7 +1063,9 @@ impl CaptureManager {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("No stdout from helper"))?;
-
+        let stdout = HelperEvents::from_owned_fd(stdout.into_owned_fd()?)?;
+        let stdin = child.stdin.take().context("No stdin from helper")?;
+        let mut control = HelperControl::from_owned_fd(stdin.into_owned_fd()?)?;
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
 
@@ -1081,6 +1108,9 @@ impl CaptureManager {
         // A fresh helper has not negotiated a mode yet.
         let _ = self.mode_tx.send(None);
         let _ = self.stream_tx.send(None);
+        // A helper can already know its mode when the host takes over its
+        // control pipes. Older helpers ignore this advisory command.
+        let _ = tokio::time::timeout(Duration::from_millis(250), control.write_u8(CAPTURE_STATE_QUERY)).await;
 
         // Keep draining stdout for the life of the helper. Dropping the reader
         // here (as this code used to) closes the pipe, so every later
@@ -1102,6 +1132,13 @@ impl CaptureManager {
         };
         self.helper_stdout_task = Some(tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(record) = line.strip_prefix("CAPTURE_STATE ") {
+                    if let Some((mode, size)) = parse_capture_snapshot(record, card) {
+                        mode_tx.send_if_modified(|current| crate::replace_if_different(current, Some(mode)));
+                        stream_tx.send_if_modified(|current| crate::replace_if_different(current, Some(size)));
+                    }
+                    continue;
+                }
                 #[cfg(not(feature = "inproc-encoder"))]
                 if let Some(record) = line.strip_prefix("CAPTURE_RAW_FRAME ") {
                     raw_revisions.lock().unwrap().record(record);
@@ -1163,7 +1200,7 @@ impl CaptureManager {
                 crate::x11::record_capture_helper(card, pid);
             }
         }
-        self.helper_child = Some(child);
+        self.helper_child = Some(RunningHelper { process: child, control });
         Ok(())
     }
 
@@ -1485,7 +1522,7 @@ impl CaptureManager {
                     );
                     x11_layout.shutdown().await;
                     if let Some(mut h) = self.helper_child.take() {
-                        let _ = h.start_kill();
+                        let _ = h.process.start_kill();
                     }
                     // Give the compositor a moment to process the unplug
                     Self::wait_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await;
@@ -1493,7 +1530,7 @@ impl CaptureManager {
                         continue 'pipeline;
                     }
                 } else {
-                    if let Some(stdin) = self.helper_child.as_mut().and_then(|helper| helper.stdin.as_mut()) {
+                    if let Some(stdin) = self.helper_child.as_mut().map(|helper| &mut helper.control) {
                         let mut command = [0; 2];
                         let mut count = 0;
                         if s.fps != self.config.fps {
@@ -1545,7 +1582,7 @@ impl CaptureManager {
                 x11_layout.shutdown().await;
                 if let Some(mut h) = self.helper_child.take() {
                     info!("No tablet is a screen — disconnecting the virtual display");
-                    let _ = h.start_kill();
+                    let _ = h.process.start_kill();
                 }
                 if let Some(mut e) = self.encoder_child.take() {
                     let _ = e.start_kill();
@@ -1690,13 +1727,14 @@ impl CaptureManager {
                     Ok(size) => Some(size),
                     Err(e) => {
                         error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
-                        // A failed encoder launch during a live stream update
-                        // is independent of the still-running virtual display.
-                        recovering_encoder = recovering && self.helper_is_running();
+                        // Keep a connected display through an encoder launch
+                        // failure once the helper has a valid output mode.
+                        let mode_known = self.stream_rx.borrow().is_some();
+                        recovering_encoder = mode_known && self.helper_is_running();
                         if !recovering_encoder {
                             x11_layout.shutdown().await;
                             if let Some(mut h) = self.helper_child.take() {
-                                let _ = h.start_kill();
+                                let _ = h.process.start_kill();
                             }
                         }
                         Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
@@ -1781,6 +1819,7 @@ impl CaptureManager {
             let mut display_dropped = false;
             let card = self.helper_card;
             let sessions = self.video_sessions.clone();
+            let encoder_started_at = Instant::now();
 
             // Events that need no restart at all send us back here without
             // rebuilding the encoder, which now owns the stream and must not be
@@ -1958,11 +1997,12 @@ impl CaptureManager {
                 }
             }
 
-            let retry_encoder = recovering && !display_dropped && !resume_same_encoder
-                && !replace_encoder && !reconfigure_encoder && !output_ready.load(Ordering::Acquire)
+            let retry_encoder = *display_rx.borrow() && !display_dropped && !resume_same_encoder
+                && !replace_encoder && !reconfigure_encoder
+                && (encode_task_joined || (recovering && !output_ready.load(Ordering::Acquire)))
                 && self.helper_is_running();
             if retry_encoder {
-                info!("Updated encoder produced no video; retrying with the existing display");
+                info!("Retrying encoder with the existing display");
                 reconfigure_encoder = true;
             }
             if reconfigure_encoder {
@@ -1992,6 +2032,9 @@ impl CaptureManager {
                 }
                 recovering_encoder = true;
                 if retry_encoder {
+                    if output_ready.load(Ordering::Acquire) && encoder_started_at.elapsed().as_secs() >= 30 {
+                        backoff_ms = RECONNECT_DELAY_MS;
+                    }
                     tokio::select! {
                         _ = shutdown_rx.changed() => {},
                         _ = display_rx.changed() => {},
@@ -2036,7 +2079,7 @@ impl CaptureManager {
             // A failed transition or a detached display tears down the pipeline.
             x11_layout.shutdown().await;
             if let Some(mut h) = self.helper_child.take() {
-                let _ = h.start_kill();
+                let _ = h.process.start_kill();
             }
             if let Some(mut e) = self.encoder_child.take() {
                 let _ = e.start_kill();
@@ -2049,7 +2092,8 @@ impl CaptureManager {
     }
 
     fn helper_is_running(&mut self) -> bool {
-        self.helper_child.as_mut().is_some_and(|helper| matches!(helper.try_wait(), Ok(None)))
+        self.helper_stdout_task.as_ref().is_some_and(|task| !task.is_finished())
+            && self.helper_child.as_mut().is_some_and(|helper| matches!(helper.process.try_wait(), Ok(None)))
     }
 
     /// Find complete start codes without allocating a list of positions.
@@ -2225,7 +2269,7 @@ impl CaptureManager {
             task.abort();
         }
         if let Some(mut child) = self.helper_child.take() {
-            let _ = child.start_kill();
+            let _ = child.process.start_kill();
         }
         if let Some(mut child) = self.encoder_child.take() {
             let _ = child.start_kill();
@@ -2246,7 +2290,7 @@ impl CaptureManager {
             Self::terminate(&mut child, "ffmpeg").await;
         }
         if let Some(mut child) = self.helper_child.take() {
-            Self::terminate(&mut child, "evdi_helper").await;
+            Self::terminate(&mut child.process, "evdi_helper").await;
         }
         self.remove_fifo_size_link();
         let _ = std::fs::remove_file(fifo_path_for(self.config.instance));
@@ -2277,6 +2321,28 @@ impl Drop for CaptureManager {
         self.stop();
         self.remove_fifo_size_link();
         let _ = std::fs::remove_file(fifo_path_for(self.config.instance));
+    }
+}
+
+#[cfg(test)]
+mod helper_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_certifies_the_requested_card_and_the_exact_stream_size() {
+        assert_eq!(
+            parse_capture_snapshot("3 1920 1200 120 960 600 120", 3),
+            Some((DetectedMode { width: 1920, height: 1200, refresh: 120 }, (960, 600))),
+        );
+        for invalid in [
+            "2 1920 1200 120 960 600 120",
+            "3 0 0 0 0 0 120",
+            "3 1920 1200 120 960",
+            "3 1920 1200 120 960 600 0",
+            "3 1920 1200 120 960 600 120 trailing",
+        ] {
+            assert_eq!(parse_capture_snapshot(invalid, 3), None);
+        }
     }
 }
 
