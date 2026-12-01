@@ -1149,6 +1149,11 @@ impl CaptureManager {
             }
         }));
 
+        if crate::x11::active() {
+            if let Some(pid) = child.id() {
+                crate::x11::record_capture_helper(card, pid);
+            }
+        }
         self.helper_child = Some(child);
         Ok(())
     }

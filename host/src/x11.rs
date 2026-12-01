@@ -10,7 +10,7 @@
 //! any absolute device, so the cursor parked where the pen was lifted needs
 //! no desktop-wide conversion here.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}};
 use tracing::{info, warn};
 use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
@@ -20,6 +20,9 @@ pub mod text_input;
 // All tablet sessions share one RandR screen, including its framebuffer.
 // Take a fresh snapshot under the same lock used to apply each change.
 static LAYOUT_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LAYOUT_CLOSING: AtomicBool = AtomicBool::new(false);
+// Card ownership lasts only while this exact child is alive.
+static CAPTURE_HELPERS: Mutex<Vec<(u32, u32, u64)>> = Mutex::new(Vec::new());
 // A request only stays eligible while its enable task holds these targets.
 static PENDING_ENABLE: Mutex<Vec<Weak<[Target]>>> = Mutex::new(Vec::new());
 
@@ -211,6 +214,154 @@ fn is_ours(o: &Output, targets: &[Target]) -> bool {
     })
 }
 
+fn helper_start_tick(pid: u32, owner: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    let state = fields.next()?;
+    let parent: u32 = fields.next()?.parse().ok()?;
+    if matches!(state, "Z" | "X") || parent != owner {
+        return None;
+    }
+    fields.nth(17)?.parse().ok()
+}
+
+pub(crate) fn record_capture_helper(card: u32, pid: u32) {
+    if let Some(start) = helper_start_tick(pid, std::process::id()) {
+        let mut helpers = CAPTURE_HELPERS.lock().unwrap();
+        helpers.retain(|(previous, _, _)| *previous != card);
+        helpers.push((card, pid, start));
+    }
+}
+
+fn shutdown_outputs<'a>(all: &'a [Output], targets: &[Target]) -> Option<Vec<&'a str>> {
+    let mut names = Vec::new();
+    for target in targets {
+        let mut matches = all.iter().filter(|output| {
+            output.connected && output.geometry.is_some() && !target.edid.is_empty()
+                && output.edid == target.edid && is_ours(output, std::slice::from_ref(target))
+        });
+        if let Some(output) = matches.next() {
+            if matches.next().is_some() {
+                return None;
+            }
+            names.push(output.name.as_str());
+        }
+    }
+    // Let the compositor handle shutdown itself when the tablet is the only
+    // visible output. Never actively blank the last output in the batch.
+    (!names.is_empty() && all.iter().any(|o| o.geometry.is_some() && !names.contains(&o.name.as_str())))
+        .then_some(names)
+}
+
+pub(crate) async fn prepare_daemon_shutdown() {
+    LAYOUT_CLOSING.store(true, Ordering::Release);
+    let helpers = CAPTURE_HELPERS.lock().unwrap().clone();
+    if helpers.is_empty() {
+        return;
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let _change = LAYOUT_CHANGE.lock().await;
+        // A separate connection in a kill-on-drop subprocess bounds the
+        // server grab even when Xorg never answers a synchronous X11 request.
+        // /proc/self/exe remains valid when replacing the daemon's RPM.
+        tokio::process::Command::new("/proc/self/exe")
+            .arg("x11-quiesce")
+            .arg(serde_json::to_string(&helpers).expect("integer helper identities serialize"))
+            .kill_on_drop(true).output().await
+    }).await;
+    match result {
+        Ok(Ok(output)) if output.status.success() => {
+            let names = String::from_utf8_lossy(&output.stdout);
+            if !names.trim().is_empty() {
+                info!("Disabled X11 outputs {} together without changing the framebuffer", names.trim());
+            }
+        }
+        Ok(Ok(output)) => warn!("Could not disable X11 capture outputs together: {}",
+            String::from_utf8_lossy(&output.stderr).trim()),
+        Ok(Err(error)) => warn!("Could not start X11 display shutdown helper: {error}"),
+        Err(_) => warn!("X11 layout is still changing; continuing capture cleanup"),
+    }
+}
+
+pub(crate) fn quiesce_in_child(encoded_helpers: &str) -> anyhow::Result<()> {
+    let helpers: Vec<(u32, u32, u64)> = serde_json::from_str(encoded_helpers)?;
+    let owner = unsafe { libc::getppid() } as u32;
+    let targets: Vec<_> = crate::vdisplay::evdi_connectors().into_iter()
+        .filter(|connector| helpers.iter().any(|&(card, pid, start)| {
+            card == connector.card && helper_start_tick(pid, owner) == Some(start)
+        }))
+        .map(|connector| Target { name: connector.name, edid: connector.edid })
+        .collect();
+    if !targets.is_empty() {
+        disable_owned_crtcs(&targets)?;
+    }
+    Ok(())
+}
+
+fn disable_owned_crtcs(targets: &[Target]) -> anyhow::Result<()> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::{self, ConnectionExt as _};
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    let edid = conn.intern_atom(true, b"EDID")?.reply()?.atom;
+    if edid == x11rb::NONE {
+        return Ok(());
+    }
+    // Hold the server only for the local queries and CRTC changes below.
+    // The connection's drop also releases the grab on every error path.
+    conn.grab_server()?.check()?;
+    let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+    let mut active = Vec::new();
+    let mut crtcs = Vec::new();
+    for output in resources.outputs {
+        let info = conn.randr_get_output_info(output, resources.config_timestamp)?.reply()?;
+        if info.crtc == x11rb::NONE || info.connection != randr::Connection::CONNECTED {
+            continue;
+        }
+        let crtc = conn.randr_get_crtc_info(info.crtc, resources.config_timestamp)?.reply()?;
+        anyhow::ensure!(crtc.status == randr::SetConfig::SUCCESS && crtc.mode != x11rb::NONE
+            && crtc.outputs.contains(&output), "Could not verify RandR output {output:#x}");
+        let reply = conn.randr_get_output_property(output, edid, AtomEnum::INTEGER,
+            0, 256, false, false)?.reply()?;
+        let property = if reply.format == 8 && reply.bytes_after == 0 { reply.data } else { Vec::new() };
+        active.push(Output {
+            name: String::from_utf8_lossy(&info.name).into_owned(),
+            connected: true,
+            geometry: Some((crtc.width.into(), crtc.height.into(), crtc.x.into(), crtc.y.into())),
+            primary: false,
+            edid: property,
+        });
+        crtcs.push((output, info.crtc, crtc.outputs));
+    }
+    let Some(names) = shutdown_outputs(&active, targets) else { return Ok(()) };
+    let indices: Vec<_> = active.iter().enumerate().filter_map(|(index, output)|
+        names.contains(&output.name.as_str()).then_some(index)).collect();
+    let outputs_only = |output| indices.iter().any(|&i| crtcs[i].0 == output);
+    if !indices.iter().all(|&i| crtcs[i].2.iter().copied().all(outputs_only)) {
+        return Ok(()); // A cloned physical output shares one of these CRTCs.
+    }
+
+    let mut pending = std::collections::BTreeSet::new();
+    for &index in &indices {
+        pending.insert(crtcs[index].1);
+    }
+    // Do not call SetScreenSize or touch any remaining CRTC. xrandr
+    // normalizes the remaining outputs' positions even with --fb set.
+    let mut config_time = resources.config_timestamp;
+    for crtc in pending {
+        let reply = conn.randr_set_crtc_config(crtc, x11rb::CURRENT_TIME, config_time,
+            0, 0, x11rb::NONE, Rotation::ROTATE0, &[])?.reply()?;
+        anyhow::ensure!(reply.status == randr::SetConfig::SUCCESS,
+            "RandR could not disable CRTC {crtc:#x} ({:?})", reply.status);
+        config_time = conn.randr_get_screen_resources_current(root)?.reply()?.config_timestamp;
+    }
+    conn.ungrab_server()?.check()?;
+    println!("{}", names.join(", "));
+    Ok(())
+}
+
 /// `1920x1080+0+0` → (1920, 1080, 0, 0).
 fn parse_geometry(token: &str) -> Option<(i64, i64, i64, i64)> {
     let (size, rest) = token.split_once('+')?;
@@ -311,6 +462,9 @@ pub async fn enable_output(
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
         let _change = LAYOUT_CHANGE.lock().await;
+        if LAYOUT_CLOSING.load(Ordering::Acquire) {
+            return;
+        }
         let Some(mut all) = outputs(&targets, |all| all.iter().any(matches)).await else { continue };
         let Some(mine) = all.iter().find(|o| matches(o)) else {
             continue;
@@ -468,6 +622,9 @@ pub async fn restore_after_tablet_removals(mut assigned: tokio::sync::watch::Rec
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
             let _change = LAYOUT_CHANGE.lock().await;
+            if LAYOUT_CLOSING.load(Ordering::Acquire) {
+                return;
+            }
             if assigned.has_changed().unwrap_or(true) {
                 break;
             }
@@ -520,6 +677,9 @@ async fn enable_at_edge(all: &[Output], mine: &Output, targets: &[Target], posit
 pub async fn disable_output(names: &[String]) {
     let targets = targets_for(names);
     let _change = LAYOUT_CHANGE.lock().await;
+    if LAYOUT_CLOSING.load(Ordering::Acquire) {
+        return;
+    }
     let Some(all) = outputs(&targets, |all| {
         // This path may need to turn off more than one output.
         targets.iter().all(|target| all.iter().any(|o| {
@@ -791,6 +951,20 @@ pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_batch_requires_exact_identity_and_a_surviving_output() {
+        let target = Target { name: "DVI-I-1".into(), edid: vec![1, 2, 3] };
+        let tablet = Output { name: "DVI-I-1-1".into(), connected: true,
+            geometry: Some((1920, 1200, 0, 0)), primary: false, edid: target.edid.clone() };
+        let physical = Output { name: "DP-3".into(), connected: true,
+            geometry: Some((1920, 1080, 2560, 1200)), primary: true, edid: vec![4, 5, 6] };
+        let target = std::slice::from_ref(&target);
+        assert_eq!(shutdown_outputs(&[tablet.clone(), physical.clone()], target), Some(vec!["DVI-I-1-1"]));
+        assert!(shutdown_outputs(std::slice::from_ref(&tablet), target).is_none());
+        assert!(shutdown_outputs(&[Output { edid: Vec::new(), ..tablet.clone() }, physical.clone()], target).is_none());
+        assert!(shutdown_outputs(&[tablet.clone(), Output { name: "DVI-I-1-2".into(), ..tablet }, physical], target).is_none());
+    }
 
     #[test]
     fn shift_paste_matches_known_terminal_classes() {

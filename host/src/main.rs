@@ -153,6 +153,10 @@ enum Commands {
         #[arg(long = "quality")]
         video_quality: Option<u32>,
     },
+    #[command(hide = true)]
+    X11Quiesce {
+        helpers: String,
+    },
 }
 
 #[tokio::main]
@@ -171,6 +175,7 @@ async fn main() -> Result<()> {
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
         Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,
         Some(Commands::Doctor) => doctor::run().await?,
+        Some(Commands::X11Quiesce { helpers }) => x11::quiesce_in_child(helpers)?,
         Some(Commands::ApplyRates { frame_rate, video_bitrate, video_quality }) => {
             live_rates::request(live_rates::RateEdits {
                 fps: *frame_rate, bitrate: *video_bitrate, quality: *video_quality,
@@ -202,6 +207,8 @@ fn setup_logging() {
 }
 
 async fn run_daemon(cli: Cli) -> Result<()> {
+    // Handle a stop that lands while startup is still probing the devices.
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     let pid_path = get_pid_path();
     if let Some(parent) = pid_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -607,9 +614,9 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     };
 
     let tray_mode_tx = mode_tx.clone();
-    let tray_shutdown_tx = shutdown_tx.clone();
+    let (tray_quit_tx, mut tray_quit_rx) = watch::channel(false);
     let tray_handle = tokio::spawn(async move {
-        tray::run(tray_mode_tx, tray_tablet_rx, tray_shutdown_tx, update_rx).await;
+        tray::run(tray_mode_tx, tray_tablet_rx, tray_quit_tx, update_rx).await;
     });
 
     // Plug-and-play: watch for the tablet over ADB, set up port forwarding
@@ -748,17 +755,18 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // disposition and none of our cleanup (which is what kills the
     // evdi_helper/ffmpeg children via kill_on_drop) ever runs, orphaning
     // them to fight over the shared FIFO with the next daemon that starts.
-    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
-    // Quit from the tray raises the same flag the signal handlers do, so it
-    // has to be waited on here too — otherwise the pipeline winds down while
-    // the process itself stays alive with nothing left to run.
-    let mut quit_rx = shutdown_tx.subscribe();
+    // Keep requests separate from capture teardown so placement can quiesce
+    // before any helper disconnects its monitor.
     tokio::select! {
         _ = signal::ctrl_c() => {}
         _ = sigterm.recv() => {}
-        _ = async { while quit_rx.changed().await.is_ok() && !*quit_rx.borrow() {} } => {}
+        Ok(_) = tray_quit_rx.wait_for(|requested| *requested) => {}
     }
     info!("Shutting down...");
+
+    if x11::active() {
+        x11::prepare_daemon_shutdown().await;
+    }
 
     // Ask the capture pipeline to wind down, and give it a bounded moment to
     // actually reap its children before pulling the rug out.
