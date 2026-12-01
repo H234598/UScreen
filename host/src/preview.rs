@@ -494,7 +494,7 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadca
             return Ok(());
         }
         for frame in avi.push(&buf[..count])? {
-            for mut packet in packetizer.push_frame(&frame) {
+            for mut packet in packetizer.push_frame(frame) {
                 packet.seq = seq;
                 seq = seq.wrapping_add(1);
                 if frames.send(packet).is_err() {
@@ -772,8 +772,8 @@ mod tests {
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
             let mut demuxer = crate::avi::AviDemuxer::default();
             let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
-            let packets: Vec<_> = demuxer.push(&output.stdout).unwrap().into_iter()
-                .flat_map(|frame| packetizer.push_frame(&frame)).collect();
+            let packets: Vec<_> = demuxer.push(&output.stdout).unwrap()
+                .flat_map(|frame| packetizer.push_frame(frame)).collect();
             assert_eq!(packets.len(), frame_count, "one encoded frame per five identical input frames");
             let keyframes: Vec<_> = packets.iter().enumerate().filter(|(_, frame)| frame.is_idr)
                 .map(|(index, frame)| (index, frame.codec_config.is_some())).collect();

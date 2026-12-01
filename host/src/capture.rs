@@ -1822,11 +1822,7 @@ impl CaptureManager {
 
             total += n as u64;
 
-            let frames_in_read = avi.push(&buf[..n])?;
-            for mut data in frames_in_read
-                .iter()
-                .flat_map(|frame| packetizer.push_frame(frame))
-            {
+            for mut data in avi.push(&buf[..n])?.flat_map(|frame| packetizer.push_frame(frame)) {
                 data.generation = generation;
                 if waiting_for_vaapi_idr && data.codec_config.is_none() {
                     continue;
@@ -2304,10 +2300,12 @@ mod tests {
         let mut chunk = b"LIST\0\0\0\0movi00dc\x06\0\0\0".to_vec();
         let idr = nal(NAL_TYPE_IDR, &[0x80]);
         chunk.extend_from_slice(&idr[..2]);
-        assert!(avi.push(&chunk).unwrap().is_empty());
-        let frames = avi.push(&idr[2..]).unwrap();
-        assert_eq!(frames, [idr.clone()]);
-        let out = packetizer.push_frame(&frames[0]);
+        assert!(avi.push(&chunk).unwrap().next().is_none());
+        let mut frames = avi.push(&idr[2..]).unwrap();
+        let frame = frames.next().unwrap();
+        assert_eq!(frame, idr.as_slice());
+        assert!(frames.next().is_none());
+        let out = packetizer.push_frame(frame);
         assert_eq!(out.len(), 1);
         // No SPS/PPS seen, so IDR is emitted as-is
         assert_eq!(&out[0].data[..], &idr);
