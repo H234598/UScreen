@@ -125,6 +125,8 @@ pub struct VideoPacket {
     pub data: Bytes,
     pub is_idr: bool,
     pub generation: u64,
+    /// Host monotonic timestamp when the encoder output became a complete access unit.
+    pub encoded_at: Instant,
     /// Parameters from this access unit's encoder, attached only to IDRs.
     pub codec_config: Option<Bytes>,
     /// Advances per display across encoder runs and wraps at u32. Echoed back
@@ -1839,14 +1841,14 @@ impl CaptureManager {
                         config_len
                     );
                     waiting_for_vaapi_idr = false;
-                    data.seq = latency.on_encoded();
+                    data.seq = latency.on_encoded(data.encoded_at);
                     sessions.publish_first_vaapi_idr(&tx, data);
                     frames += 1;
                     continue;
                 }
                 frames += 1;
                 if tx.receiver_count() > 0 {
-                    data.seq = latency.on_encoded();
+                    data.seq = latency.on_encoded(data.encoded_at);
                     if vaapi {
                         sessions.publish_vaapi_packet(&tx, data);
                     } else {
@@ -2105,6 +2107,7 @@ impl H264AnnexBPacketizer {
             data,
             is_idr: was_idr,
             generation: 0,
+            encoded_at: Instant::now(),
             codec_config,
             seq: 0,
         })

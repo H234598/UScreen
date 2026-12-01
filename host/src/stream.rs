@@ -517,8 +517,8 @@ impl StreamServer {
                     replay_origin = None;
                 }
             }
-            if let Some(packet) = replay.pop_front() {
-                pending.push_back(packet);
+            let (packet, replayed) = if let Some(packet) = replay.pop_front() {
+                (packet, true)
             } else {
                 if pending.is_empty() {
                     match rx.recv().await {
@@ -569,10 +569,10 @@ impl StreamServer {
                     dropped += excess as u64;
                     wait_for_idr = true;
                 }
-            }
-
-            let Some(packet) = pending.pop_front() else {
-                continue;
+                let Some(packet) = pending.pop_front() else {
+                    continue;
+                };
+                (packet, false)
             };
             if session.sessions.allowed_generation(session.id) != Some(packet.generation) {
                 continue;
@@ -614,15 +614,19 @@ impl StreamServer {
             }
             // Once a config write starts, finish its paired IDR even if the
             // encoder changes generation before the write resumes.
-            // The shared stream has no per-mirror encoder timestamp. It still
-            // uses that mirror's wire sequence, so delayed ACKs cannot match
-            // a later on-demand stream after a source change.
-            let seq = session.mirror.as_ref().map_or(packet.seq, |mirror| mirror.frame_sequence(None));
+            // Cached frames retain their place in the mirror's wire sequence,
+            // but only live packets measure current encoder-to-render latency.
+            let seq = session.mirror.as_ref().map_or(packet.seq, |mirror| {
+                mirror.frame_sequence((!replayed).then_some(packet.encoded_at))
+            });
             Self::write_frame(socket, seq, &packet.data, config.as_deref()).await?;
             if config.is_some() {
                 last_sent_config = config;
             }
             socket.flush().await?;
+            if let Some(mirror) = &session.mirror {
+                mirror.maybe_report();
+            }
             if resync_requested {
                 if pending.len() + rx.len() <= MAX_BACKLOG
                     && session.sessions.allowed_generation(session.id) == Some(packet.generation)
@@ -737,6 +741,7 @@ mod tests {
             generation,
             is_idr: true,
             seq: 0,
+            encoded_at: Instant::now(),
             codec_config: Some(Bytes::from_static(b"config")),
         }
     }
@@ -777,6 +782,7 @@ mod tests {
             data: Bytes::from_static(b"p"),
             is_idr: false,
             generation: 0,
+            encoded_at: Instant::now(),
             codec_config: None,
             seq,
         };
@@ -1006,13 +1012,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sole_mirror_starts_from_cached_video_without_restarting_the_source() {
+    async fn sole_mirror_measures_live_video_after_starting_from_a_cached_keyframe() {
         let sessions = Arc::new(VideoSessions::default());
         let (tx, rx) = broadcast::channel(8);
-        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+        let mut cached = first_packet(0);
+        cached.encoded_at = Instant::now() - Duration::from_secs(2);
+        sessions.publish_first_vaapi_idr(&tx, cached);
         let (mut client, server) = socket_pair().await;
         let mirrors = MirrorViewers::new(["test".to_owned()].into_iter(), 1).unwrap();
         let viewer = mirrors.iter().next().unwrap().1;
+        let latency = viewer.latency.clone();
         let earlier_preview = viewer.latency.begin_mirror_video();
         assert_eq!(earlier_preview.frame_sequence(Some(Instant::now())), 0);
         let token = &viewer.token;
@@ -1030,6 +1039,26 @@ mod tests {
         let mut frame = [0; 23];
         tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut frame)).await.unwrap().unwrap();
         assert_eq!(&frame, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x01idr");
+        latency.on_rendered(1, -1, None);
+        assert!(latency.mirror_sample_values().is_empty(), "replayed GOPs are not live samples");
+
+        let encoded_age = Duration::from_millis(80);
+        let live = VideoPacket {
+            data: Bytes::from_static(b"p"),
+            generation: 0,
+            is_idr: false,
+            seq: 42,
+            encoded_at: Instant::now() - encoded_age,
+            codec_config: None,
+        };
+        sessions.publish_vaapi_packet(&tx, live);
+        let mut current = [0; 10];
+        tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut current)).await.unwrap().unwrap();
+        assert_eq!(&current, b"\0\0\0\x06\x01\0\0\0\x02p");
+        latency.on_rendered(2, -1, None);
+        let samples = latency.mirror_sample_values();
+        assert_eq!(samples.len(), 1);
+        assert!(u128::from(samples[0]) >= encoded_age.as_micros(), "the mirror preserved the encoder timestamp");
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
         assert!(!request_idr.load(Ordering::SeqCst));
         drop(tx);
@@ -1436,19 +1465,19 @@ mod tests {
 
         let mut first = first_packet(0);
         first.codec_config = Some(Bytes::from_static(b"old"));
-        first.seq = latency.on_encoded();
+        first.seq = latency.on_encoded(first.encoded_at);
         assert!(tx.send(first).is_ok());
         let reader = async {
             // Leave the rest of the old config write blocked while the
             // capture manager switches encoder generations.
             assert_eq!(wire.read_u8().await.unwrap(), 0);
             let mut stale = first_packet(0);
-            stale.seq = latency.on_encoded();
+            stale.seq = latency.on_encoded(stale.encoded_at);
             assert!(tx.send(stale).is_ok());
             sessions.close_generation();
             let mut next = first_packet(1);
             next.codec_config = Some(Bytes::from_static(b"new"));
-            next.seq = latency.on_encoded();
+            next.seq = latency.on_encoded(next.encoded_at);
             assert!(tx.send(next).is_ok());
             drop(tx);
 

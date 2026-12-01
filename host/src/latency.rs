@@ -91,6 +91,13 @@ struct Inner {
     video_generation: u64,
     /// Flow control must survive eviction from the separate telemetry history.
     preview_windows: HashMap<u64, PreviewWindow>,
+    output: ReportWindow,
+    /// Two sources can overlap while a mirror switches. Keep their samples separate.
+    mirror_reports: HashMap<u64, ReportWindow>,
+}
+
+#[derive(Default)]
+struct ReportWindow {
     /// Round-trip latencies in microseconds, for the current report window.
     samples: Vec<u32>,
     /// Paired tablet and remainder samples, calculated from the same ACK.
@@ -112,14 +119,24 @@ impl Inner {
     }
 
     fn track(&mut self, frame: PendingFrame) {
-        self.last_report.get_or_insert_with(Instant::now);
+        self.report_mut(frame.stream).last_report.get_or_insert_with(Instant::now);
         self.sent.push_back(frame);
         while self.sent.len() > MAX_TRACKED {
-            self.sent.pop_front();
-            self.lost += 1;
+            if let Some(frame) = self.sent.pop_front() {
+                self.report_mut(frame.stream).lost += 1;
+            }
         }
     }
 
+    fn report_mut(&mut self, stream: Option<u64>) -> &mut ReportWindow {
+        match stream {
+            Some(id) => self.mirror_reports.get_mut(&id).expect("open mirror report window"),
+            None => &mut self.output,
+        }
+    }
+}
+
+impl ReportWindow {
     fn record_sample(&mut self, total_us: u32, decode_us: i64, surface_us: Option<i64>) {
         if self.samples.len() == MAX_SAMPLES {
             return;
@@ -173,6 +190,7 @@ impl LatencyTracker {
         let mut g = self.inner.lock().unwrap();
         g.video_generation = g.video_generation.wrapping_add(1);
         let generation = g.video_generation;
+        g.mirror_reports.insert(generation, ReportWindow::default());
         let preview_room = preview.then(|| {
             let window = PreviewWindow::default();
             let room_changed = Arc::clone(&window.room_changed);
@@ -183,10 +201,10 @@ impl LatencyTracker {
     }
 
     /// An access unit just left the encoder.
-    pub fn on_encoded(&self) -> u32 {
+    pub fn on_encoded(&self, encoded_at: Instant) -> u32 {
         let mut g = self.inner.lock().unwrap();
         let seq = g.next_sequence();
-        g.track(PendingFrame { seq, encoded_at: Instant::now(), queue_us: None, stream: None });
+        g.track(PendingFrame { seq, encoded_at, queue_us: None, stream: None });
         seq
     }
 
@@ -206,7 +224,8 @@ impl LatencyTracker {
         let frame = &g.sent[pos];
         let micros = elapsed_us(frame.encoded_at);
         let queue_us = frame.queue_us;
-        if let Some(stream) = frame.stream {
+        let stream = frame.stream;
+        if let Some(stream) = stream {
             let mut index = 0;
             g.sent.retain(|frame| {
                 let keep = index > pos || frame.stream != Some(stream);
@@ -216,70 +235,73 @@ impl LatencyTracker {
         } else {
             g.sent.drain(..=pos);
         }
-        if g.samples.len() < MAX_SAMPLES {
-            g.queue_samples.extend(queue_us);
+        let report = g.report_mut(stream);
+        if report.samples.len() < MAX_SAMPLES {
+            report.queue_samples.extend(queue_us);
         }
-        g.record_sample(micros, decode_us, surface_us);
+        report.record_sample(micros, decode_us, surface_us);
     }
 
     /// Log percentiles if the report window has elapsed. Cheap to call often.
     pub fn maybe_report(&self) {
-        self.report(false);
+        self.report(None, false);
     }
 
-    fn report(&self, flush: bool) {
+    #[cfg(test)]
+    pub(crate) fn mirror_sample_values(&self) -> Vec<u32> {
+        self.inner.lock().unwrap().mirror_reports.values()
+            .flat_map(|report| report.samples.iter().copied()).collect()
+    }
+
+    fn report(&self, stream: Option<u64>, flush: bool) {
         let Ok(mut g) = self.inner.lock() else { return };
-        let Some(last) = g.last_report else { return };
+        let report = g.report_mut(stream);
+        let Some(last) = report.last_report else { return };
         if !flush && last.elapsed().as_secs() < 5 {
             return;
         }
-        g.last_report = Some(Instant::now());
+        let ReportWindow {
+            mut samples, tablet_samples: mut tablet, remainder_samples: mut remainder,
+            surface_estimates: mut surface, mut callback_delays, queue_samples: mut queue, lost, ..
+        } = std::mem::take(report);
+        report.last_report = Some(Instant::now());
+        let inflight = g.sent.iter().filter(|frame| frame.stream == stream).count();
+        drop(g);
 
-        if g.samples.is_empty() {
+        if samples.is_empty() {
             // Silence here means the tablet never acknowledged anything, which
             // is itself worth saying out loud.
-            if self.mirror.is_some() && (g.lost > 0 || !g.sent.is_empty()) {
-                info!(mirror = self.mirror, pending = g.sent.len(), aged_out = g.lost,
+            if self.mirror.is_some() && (lost > 0 || inflight > 0) {
+                info!(video_generation = stream, mirror = self.mirror, pending = inflight, aged_out = lost,
                     "Mirror latency: no frames acknowledged by the tablet");
-                g.lost = 0;
-            } else if g.lost > 0 {
+            } else if lost > 0 {
                 info!(
                     slot = self.slot,
                     mirror = self.mirror,
                     "Latency: no frames acknowledged by the tablet ({} aged out)",
-                    g.lost
+                    lost
                 );
-                g.lost = 0;
             }
             return;
         }
 
-        let mut s = std::mem::take(&mut g.samples);
-        let mut tablet = std::mem::take(&mut g.tablet_samples);
-        let mut remainder = std::mem::take(&mut g.remainder_samples);
-        let mut surface = std::mem::take(&mut g.surface_estimates);
-        let mut callback_delays = std::mem::take(&mut g.callback_delays);
-        let mut queue = std::mem::take(&mut g.queue_samples);
-        let lost = std::mem::take(&mut g.lost);
-        let inflight = g.sent.len();
-        drop(g);
-
-        s.sort_unstable();
+        samples.sort_unstable();
         info!(
             slot = self.slot,
+            video_generation = stream,
             mirror = self.mirror,
             "Latency encode→render ACK: p50 {:.1}ms  p95 {:.1}ms  max {:.1}ms  ({} samples, {} in flight, {} aged out)",
-            percentile_ms(&s, 50),
-            percentile_ms(&s, 95),
-            percentile_ms(&s, 100),
-            s.len(),
+            percentile_ms(&samples, 50),
+            percentile_ms(&samples, 95),
+            percentile_ms(&samples, 100),
+            samples.len(),
             inflight,
             lost
         );
 
         if !queue.is_empty() {
             queue.sort_unstable();
-            info!(mirror = self.mirror,
+            info!(video_generation = stream, mirror = self.mirror,
                 "Mirror encoder output→write: p50 {:.1}ms  p95 {:.1}ms  ({} acknowledged frames)",
                 percentile_ms(&queue, 50), percentile_ms(&queue, 95), queue.len());
         }
@@ -288,6 +310,7 @@ impl LatencyTracker {
             remainder.sort_unstable();
             info!(
                 slot = self.slot,
+                video_generation = stream,
                 mirror = self.mirror,
                 "  of which tablet arrival→callback p50 {:.1}ms  p95 {:.1}ms  remaining p50 {:.1}ms  p95 {:.1}ms  ({} paired samples)",
                 percentile_ms(&tablet, 50),
@@ -302,6 +325,7 @@ impl LatencyTracker {
             callback_delays.sort_unstable();
             info!(
                 slot = self.slot,
+                video_generation = stream,
                 mirror = self.mirror,
                 "Latency encode→surface estimate (includes ACK transit): p50 {:.1}ms  p95 {:.1}ms  callback delay p50 {:.1}ms  p95 {:.1}ms  ({} timed samples)",
                 percentile_ms(&surface, 50),
@@ -371,7 +395,7 @@ impl MirrorVideoTiming {
     }
 
     pub fn maybe_report(&self) {
-        self.tracker.maybe_report();
+        self.tracker.report(Some(self.generation), false);
     }
 }
 
@@ -381,9 +405,11 @@ impl Drop for MirrorVideoTiming {
         g.preview_windows.remove(&self.generation);
         let before = g.sent.len();
         g.sent.retain(|frame| frame.stream != Some(self.generation));
-        g.lost += (before - g.sent.len()) as u64;
+        let lost = (before - g.sent.len()) as u64;
+        g.report_mut(Some(self.generation)).lost += lost;
         drop(g);
-        self.tracker.report(true);
+        self.tracker.report(Some(self.generation), true);
+        self.tracker.inner.lock().unwrap().mirror_reports.remove(&self.generation);
     }
 }
 
@@ -409,32 +435,33 @@ mod tests {
         let other_seq = other.frame_sequence(Some(Instant::now()));
         assert_eq!(old_seq, other_seq);
         first.on_rendered(old_seq, -1, None);
-        assert_eq!(first.inner.lock().unwrap().samples.len(), 1);
-        assert!(second.inner.lock().unwrap().samples.is_empty());
+        assert_eq!(first.inner.lock().unwrap().mirror_reports[&old.generation].samples.len(), 1);
+        assert!(second.mirror_sample_values().is_empty());
 
         let shared = first.begin_mirror_video();
         let overlapping = old.frame_sequence(Some(Instant::now()));
         let shared_seq = shared.frame_sequence(None);
         first.on_rendered(overlapping, -1, None);
-        assert_eq!(first.inner.lock().unwrap().samples.len(), 2);
+        assert_eq!(first.inner.lock().unwrap().mirror_reports[&old.generation].samples.len(), 2);
+        assert!(first.inner.lock().unwrap().mirror_reports[&shared.generation].samples.is_empty());
 
         let stale_seq = old.frame_sequence(Some(Instant::now()));
         let current = first.begin_mirror_video();
         let current_seq = current.frame_sequence(Some(Instant::now()));
+        first.on_rendered(current_seq, -1, None);
         drop(old);
         drop(shared);
         for seq in [stale_seq, shared_seq] {
             assert_ne!(seq, current_seq);
             first.on_rendered(seq, -1, None);
         }
-        assert!(first.inner.lock().unwrap().samples.is_empty());
-        first.on_rendered(current_seq, -1, None);
-        assert_eq!(first.inner.lock().unwrap().queue_samples.len(), 1);
+        assert_eq!(first.mirror_sample_values().len(), 1);
+        assert_eq!(first.inner.lock().unwrap().mirror_reports[&current.generation].queue_samples.len(), 1);
 
         let abandoned = current.frame_sequence(Some(Instant::now()));
         drop(current);
         first.on_rendered(abandoned, -1, None);
-        assert!(first.inner.lock().unwrap().samples.is_empty());
+        assert!(first.inner.lock().unwrap().mirror_reports.is_empty());
     }
 
     #[tokio::test]
@@ -502,7 +529,7 @@ mod tests {
 
     #[test]
     fn latency_breakdown_pairs_samples_and_keeps_unpaired_totals() {
-        let mut history = Inner::default();
+        let mut history = ReportWindow::default();
         for (total_us, tablet_us) in [(100_000, 1_000), (90_000, 80_000), (11_000, 10_000)] {
             history.record_sample(total_us, tablet_us, None);
         }
@@ -519,7 +546,7 @@ mod tests {
 
     #[test]
     fn surface_estimate_removes_only_a_valid_paired_callback_delay() {
-        let mut history = Inner::default();
+        let mut history = ReportWindow::default();
         history.record_sample(820_000, 720_000, Some(26_000));
         history.record_sample(80_000, 70_000, Some(70_000));
         history.record_sample(100_000, 90_000, None);

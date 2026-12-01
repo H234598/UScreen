@@ -119,7 +119,7 @@ impl Drop for EncoderRun {
 }
 
 struct EncoderLease {
-    frames: broadcast::Sender<EncodedFrame>,
+    frames: broadcast::Sender<VideoPacket>,
     ready: watch::Receiver<bool>,
     _lifetime: watch::Sender<()>,
 }
@@ -129,7 +129,7 @@ impl SharedEncoder {
         Self { source: Arc::new(source), run: Mutex::new(None) }
     }
 
-    async fn subscribe(&self) -> (Arc<EncoderLease>, broadcast::Receiver<EncodedFrame>) {
+    async fn subscribe(&self) -> (Arc<EncoderLease>, broadcast::Receiver<VideoPacket>) {
         let mut run = self.run.lock().await;
         if let Some(lease) = run.as_ref().and_then(|run| run.lease.upgrade())
             .filter(|lease| lease.ready.has_changed().is_ok())
@@ -435,7 +435,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 
 type SizeWatch = (watch::Receiver<Option<(u32, u32)>>, (u32, u32));
 
-async fn encode(source: &Source, frames: broadcast::Sender<EncodedFrame>, mut idle: watch::Receiver<()>,
+async fn encode(source: &Source, frames: broadcast::Sender<VideoPacket>, mut idle: watch::Receiver<()>,
     ready: &watch::Sender<bool>) -> Result<()> {
     match source {
         Source::Evdi { size, fifo_base } => {
@@ -464,7 +464,7 @@ async fn encode(source: &Source, frames: broadcast::Sender<EncodedFrame>, mut id
 }
 
 async fn run_encoder(args: Vec<String>, mut size_watch: Option<SizeWatch>, mut idle: watch::Receiver<()>,
-    frames: broadcast::Sender<EncodedFrame>, ready: &watch::Sender<bool>) -> Result<()> {
+    frames: broadcast::Sender<VideoPacket>, ready: &watch::Sender<bool>) -> Result<()> {
     let mut child = Command::new("ffmpeg").args(args)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit())
         .kill_on_drop(true).spawn().context("start preview encoder")?;
@@ -483,13 +483,7 @@ async fn run_encoder(args: Vec<String>, mut size_watch: Option<SizeWatch>, mut i
     result
 }
 
-#[derive(Clone)]
-struct EncodedFrame {
-    packet: VideoPacket,
-    encoded_at: Instant,
-}
-
-async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadcast::Sender<EncodedFrame>) -> Result<()> {
+async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadcast::Sender<VideoPacket>) -> Result<()> {
     let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
     let mut avi = crate::avi::AviDemuxer::default();
     let mut buf = [0; 64 * 1024];
@@ -503,7 +497,7 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadca
             for mut packet in packetizer.push_frame(&frame) {
                 packet.seq = seq;
                 seq = seq.wrapping_add(1);
-                if frames.send(EncodedFrame { packet, encoded_at: Instant::now() }).is_err() {
+                if frames.send(packet).is_err() {
                     return Ok(());
                 }
             }
@@ -511,14 +505,14 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadca
     }
 }
 
-async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<EncodedFrame>,
+async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<VideoPacket>,
     timing: MirrorVideoTiming) -> Result<()> {
     let mut need_idr = true;
     let mut dropped = 0u64;
     let mut last_sent_config = None;
     let mut frame_deadline = Instant::now() + START_TIMEOUT;
     loop {
-        let EncodedFrame { packet, encoded_at } = match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
+        let packet = match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
             Ok(Ok(frame)) => frame,
             Ok(Err(broadcast::error::RecvError::Lagged(count))) => {
                 need_idr = true;
@@ -531,6 +525,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         };
         // Once any packet is skipped, P-frames may refer to it. Do not send
         // them until a fresh IDR supplies an independent reference picture.
+        let encoded_at = Instant::from_std(packet.encoded_at);
         let stale = encoded_at.elapsed() > MAX_PENDING_AGE;
         if stale || (need_idr && (!packet.is_idr || packet.codec_config.is_none())) {
             need_idr = true;
@@ -557,7 +552,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             debug!(dropped, seq = packet.seq, "Resumed mirror at a fresh IDR");
             dropped = 0;
         }
-        let seq = timing.frame_sequence_for_preview(encoded_at.into_std(), wire_bytes);
+        let seq = timing.frame_sequence_for_preview(packet.encoded_at, wire_bytes);
         tokio::time::timeout(Duration::from_secs(3),
             crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data, config.as_deref())).await
             .context("preview client held a frame for over 3 seconds")??;
@@ -617,15 +612,16 @@ mod tests {
             let (mut client, server) = tokio::io::duplex(128 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
             let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
-            let publish = |seq: u32, encoded_at| {
+            let publish = |seq: u32, encoded_at: Instant| {
                 let packet = VideoPacket {
                     data: bytes::Bytes::from(vec![seq as u8; 128]),
                     is_idr: seq == 0 || seq == 8,
                     generation: 0,
+                    encoded_at: encoded_at.into_std(),
                     codec_config: (seq == 0 || seq == 8).then(|| bytes::Bytes::from_static(b"sps-pps")),
                     seq,
                 };
-                assert!(frames.send(EncodedFrame { packet, encoded_at }).is_ok());
+                assert!(frames.send(packet).is_ok());
             };
             publish(0, Instant::now());
             assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
@@ -654,15 +650,16 @@ mod tests {
             let (mut client, server) = tokio::io::duplex(16);
             let timing = crate::latency::LatencyTracker::for_mirror(3).begin_mirror_video();
             let writer = tokio::spawn(send_preview_frames(server, pending, timing));
-            let publish = |seq, is_idr, encoded_at| {
+            let publish = |seq, is_idr, encoded_at: Instant| {
                 let packet = VideoPacket {
                     data: bytes::Bytes::from(vec![seq as u8; 128]),
                     is_idr,
                     generation: 0,
+                    encoded_at: encoded_at.into_std(),
                     codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
                     seq,
                 };
-                assert!(frames.send(EncodedFrame { packet, encoded_at }).is_ok());
+                assert!(frames.send(packet).is_ok());
             };
 
             publish(0, true, Instant::now());
@@ -834,19 +831,19 @@ mod tests {
             let (first, mut fast) = encoder.subscribe().await;
             let mut raw = open_preview_fifo(&fifo).await.unwrap();
             raw.write_all(&raw_frame).await.unwrap();
-            let initial = fast.recv().await.unwrap().packet;
+            let initial = fast.recv().await.unwrap();
             assert!(initial.is_idr && initial.codec_config.is_some());
 
             let (second, mut late) = encoder.subscribe().await;
             assert!(Arc::ptr_eq(&first, &second));
             for seq in 1..=PREVIEW_FPS {
                 raw.write_all(&raw_frame).await.unwrap();
-                assert_eq!(fast.recv().await.unwrap().packet.seq, seq);
+                assert_eq!(fast.recv().await.unwrap().seq, seq);
             }
             // A lagged viewer does not slow the other viewer or the producer.
             assert!(matches!(late.recv().await, Err(broadcast::error::RecvError::Lagged(_))));
             let recovered = loop {
-                let packet = late.recv().await.unwrap().packet;
+                let packet = late.recv().await.unwrap();
                 if packet.is_idr {
                     break packet;
                 }
@@ -856,7 +853,7 @@ mod tests {
 
             drop((first, fast));
             raw.write_all(&raw_frame).await.unwrap();
-            assert_eq!(late.recv().await.unwrap().packet.seq, PREVIEW_FPS + 1);
+            assert_eq!(late.recv().await.unwrap().seq, PREVIEW_FPS + 1);
             drop((second, late));
 
             // Reconnect immediately while the old FIFO writer still exists.
@@ -864,7 +861,7 @@ mod tests {
             let (replacement, mut next) = encoder.subscribe().await;
             let mut new_raw = open_preview_fifo(&fifo).await.unwrap();
             new_raw.write_all(&raw_frame).await.unwrap();
-            let restarted = next.recv().await.unwrap().packet;
+            let restarted = next.recv().await.unwrap();
             assert!(restarted.seq == 0 && restarted.is_idr);
             drop((replacement, next, raw, new_raw));
             encoder.reap().await;

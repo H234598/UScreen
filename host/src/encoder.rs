@@ -230,11 +230,13 @@ pub fn run(
                 }
             }
             if tx.receiver_count() > 0 {
+                let encoded_at = std::time::Instant::now();
                 let _ = tx.send(crate::capture::VideoPacket {
                     data,
                     is_idr,
-                    seq: latency.on_encoded(),
+                    seq: latency.on_encoded(encoded_at),
                     generation,
+                    encoded_at,
                     codec_config: if is_idr { codec_config.clone() } else { None },
                 });
             }
