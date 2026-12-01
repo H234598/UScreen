@@ -188,7 +188,7 @@ pub(super) fn active_tablet_slots(outputs: &[Output]) -> Vec<u32> {
 pub(super) fn exact_positions<'a>(
     store: &MonitorStore,
     outputs: &'a [Output],
-    target: Option<&Output>,
+    requested: impl Fn(&Output) -> bool,
     slots: &[u32],
 ) -> Option<Vec<(&'a Output, Geometry)>> {
     if slots.is_empty() {
@@ -200,7 +200,7 @@ pub(super) fn exact_positions<'a>(
     let mut tablets = Vec::new();
     let mut occupied = Vec::new();
     for output in outputs {
-        let enabling = target.is_some_and(|target| target.name == output.name);
+        let enabling = requested(output);
         if !enabling && output.geometry.is_none() {
             continue;
         }

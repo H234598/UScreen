@@ -10,6 +10,7 @@
 //! any absolute device, so the cursor parked where the pen was lifted needs
 //! no desktop-wide conversion here.
 
+use std::sync::{Arc, Mutex, Weak};
 use tracing::{info, warn};
 use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
@@ -19,6 +20,8 @@ pub mod text_input;
 // All tablet sessions share one RandR screen, including its framebuffer.
 // Take a fresh snapshot under the same lock used to apply each change.
 static LAYOUT_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// A request only stays eligible while its enable task holds these targets.
+static PENDING_ENABLE: Mutex<Vec<Weak<[Target]>>> = Mutex::new(Vec::new());
 
 /// One native RandR subscription for the daemon. Notify input listeners when
 /// RandR reports a new layout or the current layout cannot be read.
@@ -291,12 +294,19 @@ pub async fn enable_output(
     position: crate::config::Position,
     assigned: tokio::sync::watch::Receiver<Vec<u32>>,
 ) {
-    let targets = targets_for(names);
+    const ENABLE_ATTEMPTS: usize = 15;
+    let targets: Arc<[Target]> = targets_for(names).into();
     let matches = |o: &Output| o.connected && is_ours(o, &targets);
     let saved = cinnamon::saved_layout().await;
+    if saved.is_some() {
+        let mut pending = PENDING_ENABLE.lock().unwrap();
+        pending.retain(|entry| entry.strong_count() > 0);
+        pending.push(Arc::downgrade(&targets));
+    }
     let mut restoring = false;
     let mut tried_edge = false;
-    for attempt in 0..15 {
+    let mut batch = true;
+    for attempt in 0..ENABLE_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
@@ -305,8 +315,29 @@ pub async fn enable_output(
         let Some(mine) = all.iter().find(|o| matches(o)) else {
             continue;
         };
+        if let Some(layout) = saved.as_ref().filter(|_| {
+            batch && mine.geometry.is_none() && attempt + 1 < ENABLE_ATTEMPTS
+        }) {
+            // Only enable outputs that have their own live activation request.
+            // Assigned slots can also include tablets that have yet to start capture.
+            let positions = {
+                let pending: Vec<_> = PENDING_ENABLE.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+                let ready = |output: &Output| output.connected && output.geometry.is_none()
+                    && pending.iter().any(|targets| is_ours(output, targets));
+                cinnamon::exact_positions(layout, &all, ready, &assigned.borrow())
+            };
+            if let Some(positions) = positions.filter(|positions| {
+                positions.iter().filter(|(output, _)| output.geometry.is_none()).count() > 1
+            }) {
+                batch = apply_tablet_positions(&positions).await;
+                restoring |= batch;
+                // Refresh the RandR snapshot even if a command failed after
+                // applying part of the batch. Retry through the single-output path.
+                continue;
+            }
+        }
         let exact = saved.as_ref().and_then(|layout| {
-            cinnamon::exact_positions(layout, &all, Some(mine), &assigned.borrow())
+            cinnamon::exact_positions(layout, &all, |output| output.name == mine.name, &assigned.borrow())
         });
         if let Some(positions) = exact {
             if positions.iter().all(|(output, geometry)| output.geometry == Some(*geometry)) {
@@ -444,7 +475,7 @@ pub async fn restore_after_tablet_removals(mut assigned: tokio::sync::watch::Rec
             if cinnamon::active_tablet_slots(&all) != slots {
                 continue;
             }
-            let Some(positions) = cinnamon::exact_positions(&saved, &all, None, &slots) else { break };
+            let Some(positions) = cinnamon::exact_positions(&saved, &all, |_| false, &slots) else { break };
             if positions.iter().all(|(output, geometry)| output.geometry == Some(*geometry)) {
                 break;
             }
@@ -960,6 +991,15 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[3]), Some((1120, -1200)));
         assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, -1200)));
 
+        let middle_requested = |output: &Output| output.name == "DVI-I-2-2";
+        let one = cinnamon::exact_positions(&saved, &outputs, middle_requested, &[1, 2]).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].0.name, "DVI-I-2-2");
+        let both_requested = |output: &Output| middle_requested(output) || output.name == "DVI-I-3-3";
+        let batch = cinnamon::exact_positions(&saved, &outputs, both_requested, &[1, 2]).unwrap();
+        assert_eq!(batch[0].1, (1920, 1200, -800, -1200));
+        assert_eq!(batch[1].1, (1920, 1200, 1120, -1200));
+
         // After XRandR shifts the origin, the rest of the saved layout still lines up.
         outputs[0].geometry = Some((1920, 1080, 0, 1200));
         outputs[1].geometry = Some((1920, 1080, 1920, 1200));
@@ -967,18 +1007,18 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         // was not assigned, even though the larger one is also saved.
         outputs[3].geometry = Some((1920, 1200, 1120, 0));
         assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[3]), Some((1120, 0)));
-        let one_tablet = cinnamon::exact_positions(&saved, &outputs, None, &[2]).unwrap();
+        let one_tablet = cinnamon::exact_positions(&saved, &outputs, |_| false, &[2]).unwrap();
         assert_eq!(one_tablet[0].1, (1920, 1200, 320, 0));
 
         // On reattachment the new tablet's position overlaps the other tablet's
         // old position. Apply both saved positions together.
         outputs[3].geometry = Some((1920, 1200, 320, 0));
-        let both = cinnamon::exact_positions(&saved, &outputs, Some(&outputs[2]), &[1, 2]).unwrap();
+        let both = cinnamon::exact_positions(&saved, &outputs, middle_requested, &[1, 2]).unwrap();
         assert_eq!((both[0].0.name.as_str(), both[0].1), ("DVI-I-2-2", (1920, 1200, -800, 0)));
         assert_eq!((both[1].0.name.as_str(), both[1].1), ("DVI-I-3-3", (1920, 1200, 1120, 0)));
 
         outputs[2].geometry = Some((1920, 1200, 0, 0));
-        assert!(cinnamon::exact_positions(&saved, &outputs, None, &[2]).is_none());
+        assert!(cinnamon::exact_positions(&saved, &outputs, |_| false, &[2]).is_none());
         outputs[2].geometry = None;
         outputs[3].geometry = Some((1920, 1200, 1120, 0));
         assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, 0)));
