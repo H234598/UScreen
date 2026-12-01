@@ -106,6 +106,7 @@
     <string name="settings_permission_denied">Android permission denied.</string>
     <string name="settings_permission_required">Android permission needed.</string>
     <string name="settings_media_connecting">Connecting…</string>
+    <string name="settings_speaker_reconnecting">Reconnecting tablet audio…</string>
     <string name="settings_media_waiting">Waiting for UScreen.</string>
     <string name="settings_media_speaker_unsupported">A newer UScreen host is needed for tablet audio output.</string>
     <string name="settings_media_mirror_unavailable">Available in second-display and graphics-tablet connections.</string>

@@ -31,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -45,6 +46,8 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -76,135 +79,179 @@ internal class TabletMediaUpload(
     private var upload: Job? = null
     @Volatile private var connection: WebSocket? = null
 
-    fun start(onActive: (String) -> Unit, onError: (String) -> Unit) {
+    fun start(onActive: (String) -> Unit, onFailure: (String, Boolean) -> Unit) {
         upload = CoroutineScope(Dispatchers.IO).launch {
-            try {
-                val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
-                currentCoroutineContext().ensureActive()
-                val ready = CompletableDeferred<String>()
-                val disconnected = CompletableDeferred<Throwable>()
-                val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
-                    SpeakerPcmQueue(4 * SPEAKER_PACKET_BYTES)
-                } else {
-                    null
+            var nextRetryMs = SPEAKER_INITIAL_RETRY_MS
+            var publisherFailures = 0
+            while (true) {
+                var activeSince: Long? = null
+                val failure = try {
+                    shareOnce {
+                        activeSince = System.nanoTime()
+                        onActive(it)
+                    }
+                    return@launch
+                } catch (_: TimeoutCancellationException) {
+                    MediaConnectionLost("Timed out starting ${kind.title.lowercase()} sharing")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    error
                 }
-                val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
-                val socket = client.newWebSocket(
-                    Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
-                    object : WebSocketListener() {
-                        private var hostVerified = false
-                        private var speakerReady = false
-                        private var speakerChunks = false
+                currentCoroutineContext().ensureActive()
+                if (activeSince?.let { System.nanoTime() - it >= SPEAKER_STABLE_NANOS } == true) {
+                    nextRetryMs = SPEAKER_INITIAL_RETRY_MS
+                    publisherFailures = 0
+                }
+                if (failure is MediaConnectionLost && failure.publisherFailed) publisherFailures++
+                val retry = kind == TabletMediaKind.SPEAKER && failure is MediaConnectionLost &&
+                    publisherFailures <= SPEAKER_MAX_PUBLISHER_RETRIES
+                onFailure(failure.message ?: "Could not share ${kind.title.lowercase()}", retry)
+                if (!retry) return@launch
 
-                        override fun onOpen(webSocket: WebSocket, response: Response) {
-                            val hello = JSONObject().put("type", "hello").put("nonce", nonce)
-                            if (kind == TabletMediaKind.SPEAKER) hello.put("speaker_chunks", true)
-                            if (!webSocket.send(hello.toString())) {
-                                fail(IllegalStateException("Could not authenticate with the host"))
-                            }
-                        }
+                delay(nextRetryMs)
+                nextRetryMs = (nextRetryMs * 2).coerceAtMost(SPEAKER_MAX_RETRY_MS)
+            }
+        }
+    }
 
-                        override fun onMessage(webSocket: WebSocket, text: String) {
-                            val reply = runCatching { JSONObject(text) }.getOrNull()
-                            when (reply?.optString("status")) {
-                                "challenge" -> {
-                                    val hostNonce = reply.optString("nonce")
-                                    val chunks = kind == TabletMediaKind.SPEAKER && reply.optBoolean("speaker_chunks")
-                                    val framing = if (chunks) ":speaker-chunks" else ""
-                                    val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce$framing"
-                                    if (hostVerified || !hostNonce.matches(Regex("[a-f0-9]{64}")) ||
-                                        !MessageDigest.isEqual(
-                                            mac(secret, "$challenge:host").toByteArray(Charsets.US_ASCII),
-                                            reply.optString("proof").toByteArray(Charsets.US_ASCII),
-                                        )
-                                    ) {
-                                        fail(IllegalStateException("Could not verify the UScreen host"))
-                                        return
-                                    }
-                                    hostVerified = true
-                                    speakerChunks = chunks
-                                    val rotation = camera?.rotation ?: 0
-                                    val auth = JSONObject().put("type", "auth").put("rotation", rotation)
-                                        .put("proof", mac(secret, "$challenge:tablet:$rotation"))
-                                    if (!webSocket.send(auth.toString())) {
-                                        fail(IllegalStateException("Could not authenticate with the host"))
-                                    }
-                                }
-                                "ready" -> {
-                                    if (hostVerified) {
-                                        if (ready.complete(reply.optString("device", kind.title))) {
-                                            speakerReady = speakerFrames != null
-                                        }
-                                    } else {
-                                        fail(IllegalStateException("UScreen host was not authenticated"))
-                                    }
-                                }
-                                "error" -> fail(IllegalStateException(reply.optString("message", "Host rejected sharing")))
-                                else -> fail(IllegalStateException("Update the UScreen host to enable media sharing"))
-                            }
-                        }
+    private class MediaConnectionLost(message: String, val publisherFailed: Boolean = false) : IOException(message)
 
-                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                            val validSize = bytes.size == SPEAKER_PACKET_BYTES ||
-                                (speakerChunks && bytes.size in SPEAKER_FRAME_BYTES until SPEAKER_PACKET_BYTES &&
-                                    bytes.size % SPEAKER_FRAME_BYTES == 0)
-                            if (!speakerReady || !validSize) {
-                                fail(IllegalStateException("Invalid UScreen speaker data"))
-                                webSocket.cancel()
+    private suspend fun shareOnce(onActive: (String) -> Unit) {
+        val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
+        currentCoroutineContext().ensureActive()
+        val ready = CompletableDeferred<String>()
+        val disconnected = CompletableDeferred<Throwable>()
+        val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
+            SpeakerPcmQueue(4 * SPEAKER_PACKET_BYTES)
+        } else {
+            null
+        }
+        val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
+        val socket = client.newWebSocket(
+            Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
+            object : WebSocketListener() {
+                private var hostVerified = false
+                private var speakerReady = false
+                private var speakerChunks = false
+
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val hello = JSONObject().put("type", "hello").put("nonce", nonce)
+                    if (kind == TabletMediaKind.SPEAKER) hello.put("speaker_chunks", true)
+                    if (!webSocket.send(hello.toString())) {
+                        fail(MediaConnectionLost("Could not authenticate with the host"))
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    val reply = runCatching { JSONObject(text) }.getOrNull()
+                    when (reply?.optString("status")) {
+                        "challenge" -> {
+                            val hostNonce = reply.optString("nonce")
+                            val chunks = kind == TabletMediaKind.SPEAKER && reply.optBoolean("speaker_chunks")
+                            val framing = if (chunks) ":speaker-chunks" else ""
+                            val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce$framing"
+                            if (hostVerified || !hostNonce.matches(Regex("[a-f0-9]{64}")) ||
+                                !MessageDigest.isEqual(
+                                    mac(secret, "$challenge:host").toByteArray(Charsets.US_ASCII),
+                                    reply.optString("proof").toByteArray(Charsets.US_ASCII),
+                                )
+                            ) {
+                                fail(IllegalStateException("Could not verify the UScreen host"))
                                 return
                             }
-                            speakerFrames?.offer(bytes)
+                            hostVerified = true
+                            speakerChunks = chunks
+                            val rotation = camera?.rotation ?: 0
+                            val auth = JSONObject().put("type", "auth").put("rotation", rotation)
+                                .put("proof", mac(secret, "$challenge:tablet:$rotation"))
+                            if (!webSocket.send(auth.toString())) {
+                                fail(MediaConnectionLost("Could not authenticate with the host"))
+                            }
                         }
-
-                        private fun fail(error: Throwable) {
-                            ready.completeExceptionally(error)
-                            disconnected.complete(error)
-                            speakerFrames?.close(error)
+                        "ready" -> {
+                            if (hostVerified) {
+                                if (ready.complete(reply.optString("device", kind.title))) {
+                                    speakerReady = speakerFrames != null
+                                }
+                            } else {
+                                fail(IllegalStateException("UScreen host was not authenticated"))
+                            }
                         }
-
-                        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                            fail(IllegalStateException("UScreen media connection closed"))
-                            webSocket.close(code, null)
+                        "error" -> {
+                            val message = reply.optString("message", "Host rejected sharing")
+                            val error = when {
+                                hostVerified && speakerFrames != null && reply.optBoolean("retryable") ->
+                                    MediaConnectionLost(message)
+                                // The host may have lost its PipeWire sink or
+                                // started a helper that keeps failing at setup.
+                                speakerReady && !reply.has("retryable") ->
+                                    MediaConnectionLost(message, publisherFailed = true)
+                                else -> IllegalStateException(message)
+                            }
+                            fail(error)
                         }
-
-                        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                            fail(IllegalStateException("Lost the UScreen media connection"))
-                        }
-                    },
-                )
-                connection = socket
-                try {
-                    currentCoroutineContext().ensureActive()
-                    val device = withTimeout(6000) { ready.await() }
-                    if (speakerFrames != null) {
-                        streamSpeaker(speakerFrames) { onActive(device) }
-                        return@launch
+                        else -> fail(IllegalStateException("Update the UScreen host to enable media sharing"))
                     }
-                    val send: (ByteArray, Int) -> Unit = { bytes, length ->
-                        if (disconnected.isCompleted) throw disconnected.getCompleted()
-                        val queueLimit = if (camera == null) 24 * 1024 else 256 * 1024
-                        if (socket.queueSize() + length > queueLimit ||
-                            !socket.send(bytes.toByteString(0, length))) {
-                            error("Connection is too slow for ${kind.title.lowercase()} sharing")
-                        }
-                    }
-                    if (camera == null) {
-                        streamMicrophone(send) { onActive(device) }
-                    } else {
-                        streamCamera(camera, send) { onActive(device) }
-                    }
-                } finally {
-                    speakerFrames?.cancel()
-                    socket.cancel()
-                    connection = null
                 }
-            } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
-                onError("Timed out starting ${kind.title.lowercase()} sharing")
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                onError(error.message ?: "Could not share ${kind.title.lowercase()}")
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    val validSize = bytes.size == SPEAKER_PACKET_BYTES ||
+                        (speakerChunks && bytes.size in SPEAKER_FRAME_BYTES until SPEAKER_PACKET_BYTES &&
+                            bytes.size % SPEAKER_FRAME_BYTES == 0)
+                    if (!speakerReady || !validSize) {
+                        fail(IllegalStateException("Invalid UScreen speaker data"))
+                        webSocket.cancel()
+                        return
+                    }
+                    speakerFrames?.offer(bytes)
+                }
+
+                private fun fail(error: Throwable) {
+                    ready.completeExceptionally(error)
+                    disconnected.complete(error)
+                    speakerFrames?.close(error)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    val message = "UScreen media connection closed"
+                    fail(if (code == 1000 || code == 1001) MediaConnectionLost(message)
+                        else IllegalStateException(message))
+                    webSocket.close(code, null)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val message = "Lost the UScreen media connection"
+                    val retryable = response == null && t is IOException && t !is ProtocolException
+                    fail(if (retryable) MediaConnectionLost(message) else IllegalStateException(message))
+                }
+            },
+        )
+        connection = socket
+        try {
+            currentCoroutineContext().ensureActive()
+            val device = withTimeout(6000) { ready.await() }
+            if (speakerFrames != null) {
+                streamSpeaker(speakerFrames) { onActive(device) }
+                return
             }
+            val send: (ByteArray, Int) -> Unit = { bytes, length ->
+                if (disconnected.isCompleted) throw disconnected.getCompleted()
+                val queueLimit = if (camera == null) 24 * 1024 else 256 * 1024
+                if (socket.queueSize() + length > queueLimit ||
+                    !socket.send(bytes.toByteString(0, length))) {
+                    error("Connection is too slow for ${kind.title.lowercase()} sharing")
+                }
+            }
+            if (camera == null) {
+                streamMicrophone(send) { onActive(device) }
+            } else {
+                streamCamera(camera, send) { onActive(device) }
+            }
+        } finally {
+            speakerFrames?.cancel()
+            socket.cancel()
+            connection = null
         }
     }
 
@@ -476,6 +523,10 @@ internal class TabletMediaUpload(
         private const val SPEAKER_FRAME_BYTES = 2 * 2
         private const val SPEAKER_PACKET_FRAMES = SPEAKER_RATE / 50
         private const val SPEAKER_PACKET_BYTES = SPEAKER_PACKET_FRAMES * SPEAKER_FRAME_BYTES
+        private const val SPEAKER_INITIAL_RETRY_MS = 500L
+        private const val SPEAKER_MAX_RETRY_MS = 15_000L
+        private const val SPEAKER_STABLE_NANOS = 15_000_000_000L
+        private const val SPEAKER_MAX_PUBLISHER_RETRIES = 3
         private val secureRandom = SecureRandom()
 
         private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }

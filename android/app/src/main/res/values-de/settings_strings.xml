@@ -105,6 +105,7 @@
     <string name="settings_permission_denied">Android-Berechtigung verweigert.</string>
     <string name="settings_permission_required">Android-Berechtigung erforderlich.</string>
     <string name="settings_media_connecting">Verbindung wird aufgebaut …</string>
+    <string name="settings_speaker_reconnecting">Audioausgabe wird wieder verbunden …</string>
     <string name="settings_media_waiting">Warte auf UScreen.</string>
     <string name="settings_media_speaker_unsupported">Die Audioausgabe am Tablet braucht eine neuere UScreen-Version auf dem Computer.</string>
     <string name="settings_media_mirror_unavailable">Bei Verbindungen als Zweitbildschirm oder Grafiktablett verfügbar.</string>

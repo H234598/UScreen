@@ -656,11 +656,12 @@ class MainActivity : ComponentActivity() {
                     if (mediaUploads[kind] === upload) mediaStatus[kind] = MediaShareStatus(true, device, active = true)
                 }
             },
-            onError = { error ->
+            onFailure = { error, retrying ->
                 runOnUiThread {
                     if (mediaUploads[kind] === upload) {
-                        mediaUploads.remove(kind)
-                        mediaStatus[kind] = MediaShareStatus(true, error)
+                        if (!retrying) mediaUploads.remove(kind)
+                        val message = if (retrying) getString(R.string.settings_speaker_reconnecting) else error
+                        mediaStatus[kind] = MediaShareStatus(true, message)
                     }
                 }
             },
