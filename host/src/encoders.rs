@@ -75,10 +75,13 @@ pub fn nvidia_gpu_present() -> bool {
 /// Settle each codec's VAAPI render node once per run: `configured` when it is
 /// set, otherwise the first node that encodes a test frame. Falls back to the
 /// old default when none does, so the failure still reads the way it used to.
-pub async fn ensure_vaapi_device(configured: &str, encoder: &str) {
+/// Returns true only if this call encoded a frame while selecting the node.
+pub async fn ensure_vaapi_device(configured: &str, encoder: &str) -> bool {
     let (encoder, device) = vaapi_render_node(encoder);
+    let mut verified = false;
+    let verified_during_selection = &mut verified;
     device
-        .get_or_init(|| async {
+        .get_or_init(|| async move {
             if !configured.is_empty() {
                 info!(%encoder, "VAAPI device: {} (from the config)", configured);
                 return configured.to_string();
@@ -88,11 +91,13 @@ pub async fn ensure_vaapi_device(configured: &str, encoder: &str) {
                     if node != DEFAULT_VAAPI_DEVICE {
                         info!(%encoder, "VAAPI device: {} ({} cannot encode here)", node, DEFAULT_VAAPI_DEVICE);
                     }
+                    *verified_during_selection = true;
                     return node;
                 }
             }
             DEFAULT_VAAPI_DEVICE.to_string()
         }).await;
+    verified
 }
 
 pub(crate) async fn ensure_configured_vaapi(encoder: &str) {
@@ -119,8 +124,16 @@ fn setup_args(encoder: &str, vaapi_device: &str) -> Vec<String> {
 /// "cannot encode" alone does not say whether the driver, the device node
 /// or the ffmpeg build is at fault.
 pub async fn probe(encoder: &str) -> Result<(), String> {
-    if encoder.contains("vaapi") {
-        ensure_configured_vaapi(encoder).await;
+    probe_on_device(encoder, None).await
+}
+
+pub async fn probe_on_device(encoder: &str, configured: Option<&str>) -> Result<(), String> {
+    if encoder.contains("vaapi") && vaapi_render_node(encoder).1.get().is_none() {
+        let value = configured.map(str::to_owned)
+            .unwrap_or_else(|| crate::config::FileConfig::load().vaapi_device);
+        if ensure_vaapi_device(&value, encoder).await {
+            return Ok(());
+        }
     }
     probe_with(encoder, None).await
 }

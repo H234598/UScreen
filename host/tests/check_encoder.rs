@@ -60,10 +60,15 @@ fn review_probe_uses_the_explicit_device_and_explicit_auto_selection() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("renderD128 cannot encode"));
     assert!(check("/dev/dri/renderD129").status.success());
-    let _ = check("");
+    let auto = check("");
     let devices = std::fs::read_to_string(root.join("used-device")).unwrap();
     assert!(!devices.contains("/disk-only"), "Explicit auto selection must ignore the disk device");
     assert!(devices.lines().all(|device| device.starts_with("/dev/dri/renderD")));
+    if auto.status.success() {
+        let attempted: Vec<_> = devices.lines().skip(2).collect();
+        let selected = attempted.last().unwrap();
+        assert_eq!(attempted.iter().filter(|device| *device == selected).count(), 1);
+    }
     assert_eq!(std::fs::read_to_string(config).unwrap(), original);
     std::fs::remove_dir_all(root).unwrap();
 }

@@ -183,12 +183,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::CheckEncoder { encoder, vaapi_device }) => {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
-            if encoder.contains("vaapi") {
-                if let Some(device) = vaapi_device {
-                    encoders::ensure_vaapi_device(device, encoder).await;
-                }
-            }
-            encoders::probe(encoder).await.map_err(anyhow::Error::msg)?;
+            encoders::probe_on_device(encoder, vaapi_device.as_deref()).await.map_err(anyhow::Error::msg)?;
         }
     }
 
@@ -292,8 +287,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let tablet_hevc_vaapi = if !cfg!(feature = "inproc-encoder") && cli.encoder.is_none()
         && file_cfg.tablets.values().any(|profile| profile.hevc_vaapi == Some(true))
     {
-        encoders::ensure_vaapi_device(&file_cfg.vaapi_device, "hevc_vaapi").await;
-        let available = encoder == "hevc_vaapi" || encoders::works("hevc_vaapi").await;
+        let available = encoder == "hevc_vaapi"
+            || encoders::probe_on_device("hevc_vaapi", Some(&file_cfg.vaapi_device)).await.is_ok();
         if !available {
             warn!("Tablet HEVC is enabled but hevc_vaapi could not encode a test frame; using {encoder}");
         }
@@ -2903,14 +2898,10 @@ async fn on_tablet_connected(
     media_token: Option<&str>,
     app_package: &str,
 ) -> bool {
-    let forwarding = setup_adb_forwarding(serial, video_port, input_port, "").await;
-    // The capture pipeline and Android's UI startup can now run together.
-    capture.send_if_modified(|present| {
-        let changed = !*present;
-        *present = true;
-        changed
-    });
-    match forwarding {
+    // Slot ownership and profile are already committed. Let EVDI and RandR
+    // initialize while ADB sets up the forwards and launches the Activity.
+    capture.send_if_modified(|present| replace_if_different(present, true));
+    match setup_adb_forwarding(serial, video_port, input_port, "").await {
         Ok(_) => {
             info!("ADB port forwarding set up ({}, {})", video_port, input_port);
             // Rebinding ADB reverse changes future sockets only. When the
