@@ -854,36 +854,59 @@ static void *conv_worker(void *arg) {
 
 static void conv_pool_init(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    g_nthreads = (int)(n - 2);              /* leave cores for ffmpeg/KWin */
-    if (g_nthreads < 1) g_nthreads = 1;
-    if (g_nthreads > g_conv_thread_limit) g_nthreads = g_conv_thread_limit;
+    int threads = (int)(n - 2);             /* leave cores for ffmpeg/KWin */
+    if (threads > g_conv_thread_limit) threads = g_conv_thread_limit;
     /* Worker threads handle jobs 1..n-1; the caller runs job 0 itself. */
-    for (int i = 1; i < g_nthreads; i++)
-        pthread_create(&g_pool[i], NULL, conv_worker, (void *)(intptr_t)i);
+    while (g_nthreads < threads) {
+        int id = g_nthreads;
+        int error = pthread_create(&g_pool[id], NULL, conv_worker, (void *)(intptr_t)id);
+        if (error) {
+            /* The conversion barrier can only wait for workers that started. */
+            fprintf(stderr, "[evdi-helper] Could not start conversion worker %d: %s\n", id, strerror(error));
+            break;
+        }
+        g_nthreads++;
+    }
     fprintf(stderr, "[evdi-helper] NV12 conversion using %d thread(s)\n", g_nthreads);
+}
+
+static int conversion_threads(const unsigned char *dirty) {
+    if (g_nthreads == 1 || g_scale > 1)
+        return g_nthreads;
+
+    /* Each dirty chroma row converts two full luma rows. For small changes,
+       waking the whole pool can take longer than converting on the grabber. */
+    int rows_left = (256 * 1024) / (2 * g_out_w);
+    for (int i = 0; i < g_dirty_bytes; i++) {
+        rows_left -= __builtin_popcount((unsigned int)dirty[i]);
+        if (rows_left < 0)
+            return g_nthreads;
+    }
+    return 1;
 }
 
 static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
                          const unsigned char *dirty) {
     int ch = g_out_h / 2;
+    const int threads = conversion_threads(dirty);
     unsigned char *ydst = dst;
     unsigned char *uvdst = dst + (size_t)g_out_w * g_out_h;
-    for (int i = 0; i < g_nthreads; i++) {
+    for (int i = 0; i < threads; i++) {
         g_jobs[i] = (conv_job_t){ src, ydst, uvdst, g_mode_w, g_mode_h, g_mode_stride,
                                   g_out_w, g_out_h, g_scale,
-                                  ch * i / g_nthreads, ch * (i + 1) / g_nthreads,
+                                  ch * i / threads, ch * (i + 1) / threads,
                                   dirty };
     }
-    if (g_nthreads > 1) {
+    if (threads > 1) {
         pthread_mutex_lock(&g_pool_mtx);
-        g_pool_active = g_nthreads - 1;
+        g_pool_active = threads - 1;
         g_pool_gen++;
         pthread_cond_broadcast(&g_pool_go);
         pthread_mutex_unlock(&g_pool_mtx);
     }
     if (g_jobs[0].scale > 1) convert_strip_scaled(&g_jobs[0]);
     else convert_strip(&g_jobs[0]);   /* caller does its own strip */
-    if (g_nthreads > 1) {
+    if (threads > 1) {
         pthread_mutex_lock(&g_pool_mtx);
         while (g_pool_active > 0)
             pthread_cond_wait(&g_pool_done, &g_pool_mtx);

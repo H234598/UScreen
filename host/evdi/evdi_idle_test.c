@@ -1,8 +1,13 @@
-/* No DRM/X11 connection: only the kernel-facing buffer/grab boundary is fake.
-   Conversion, mode handling, triple buffers and the FIFO writer are real. */
+/* No DRM/X11 connection: fake kernel-facing grabs and inject worker-start
+   failures. Conversion, mode handling, triple buffers and FIFO writes are real. */
+#define _GNU_SOURCE
+#include <pthread.h>
+static int create_test_thread(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+#define pthread_create create_test_thread
 #define main evdi_helper_main
 #include "evdi_helper.c"
 #undef main
+#undef pthread_create
 #include <assert.h>
 #include <limits.h>
 #include <sys/inotify.h>
@@ -13,6 +18,14 @@ static int empty_grab;
 static int update_requests;
 static int update_ready_immediately;
 static int check_rearm_after_grab = -1;
+static int remaining_worker_starts = -1;
+
+static int create_test_thread(pthread_t *thread, const pthread_attr_t *attr,
+                              void *(*entry)(void *), void *arg) {
+    if (remaining_worker_starts == 0) return EAGAIN;
+    if (remaining_worker_starts > 0) remaining_worker_starts--;
+    return pthread_create(thread, attr, entry, arg);
+}
 
 void evdi_register_buffer(evdi_handle handle, struct evdi_buffer buffer) {
     (void)handle; (void)buffer;
@@ -76,6 +89,34 @@ static void static_damage(void) {
         assert(!g_latest_valid && "identical full damage must stay idle");
     }
     assert(grabs == before + 120); /* every EVDI grab still gets serviced */
+}
+
+static void small_conversions_do_not_wake_the_pool(void) {
+    if (g_nthreads == 1) return;
+    mode(1920, 1200, FOURCC('X','R','2','4'));
+    unsigned char *output = malloc((size_t)g_packed_size);
+    assert(output);
+    memset(output, 0xff, (size_t)g_packed_size);
+    unsigned char dirty[g_dirty_bytes];
+    memset(dirty, 0, sizeof(dirty));
+    int last = g_chroma_rows - 1;
+    dirty[0] = 1;
+    dirty[last / 8] |= 1u << (last % 8);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    g_framebuffer[g_off_g] = 255;
+    int generation = g_pool_gen;
+
+    bgra_to_nv12(g_framebuffer, output, dirty);
+    assert(g_pool_gen == generation);
+    assert(output[0] == 172);
+    assert(output[2 * g_out_w] == 0xff);
+    assert(output[(g_out_h - 1) * g_out_w] == 16);
+
+    memset(dirty, 0xff, sizeof(dirty));
+    bgra_to_nv12(g_framebuffer, output, dirty);
+    assert(g_pool_gen == generation + 1);
+    assert(output[0] == 172 && output[2 * g_out_w] == 16);
+    free(output);
 }
 
 static void display_updates_do_not_wait_for_stream_rate(void) {
@@ -1253,14 +1294,22 @@ int main(int argc, char **argv) {
     assert(g_writer_event >= 0);
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
-    if (argc > 1 && (strcmp(argv[1], "pool") == 0 || strcmp(argv[1], "pool2") == 0)) {
-        if (strcmp(argv[1], "pool2") == 0) g_conv_thread_limit = 2;
+    const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "partial-pool") == 0) {
+        /* Fail after one successful worker, then run real conversions and join it. */
+        remaining_worker_starts = 1;
+        conv_pool_init();
+        assert(g_nthreads <= 2);
+        remaining_worker_starts = -1;
+    } else if (strcmp(test_mode, "pool") == 0 || strcmp(test_mode, "pool2") == 0) {
+        if (strcmp(test_mode, "pool2") == 0) g_conv_thread_limit = 2;
         conv_pool_init();
         assert(g_nthreads <= g_conv_thread_limit);
     }
     preview_waits_for_real_desktop_pixels();
-    if (argc < 2 || strcmp(argv[1], "writer") != 0) {
+    if (strcmp(test_mode, "writer") != 0) {
         static_damage();
+        small_conversions_do_not_wake_the_pool();
         display_updates_do_not_wait_for_stream_rate();
         synchronous_rearm_requires_damage_and_yields();
         padding_and_unused_channel();
