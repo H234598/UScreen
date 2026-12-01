@@ -175,8 +175,8 @@ class MainActivity : ComponentActivity() {
 
         // Close the host's latency measurement loop: every acknowledged frame
         // lets the host time encoder output→render acknowledgement on its own clock.
-        videoReceiver?.onFrameRendered = { seq, tabletAckUs, surfaceUs ->
-            touchCapture?.sendRendered(seq, tabletAckUs, surfaceUs)
+        videoReceiver?.onFrameRendered = { seq, timing ->
+            touchCapture?.sendRendered(seq, timing)
             // First frame ever on screen: say thanks once, then never again.
             if (!prefs.thankedOnce) {
                 prefs.thankedOnce = true
@@ -184,7 +184,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         videoReceiver?.onFrameHeld = { seq ->
-            touchCapture?.sendRendered(seq, -1, null, presented = false)
+            touchCapture?.sendRendered(seq, null, presented = false)
         }
         videoReceiver?.onFirstFrameRendered = { run ->
             runOnUiThread {

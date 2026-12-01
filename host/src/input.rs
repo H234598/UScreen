@@ -290,6 +290,8 @@ pub enum InputEvent {
         #[serde(default)]
         surface_us: Option<i64>,
         #[serde(default)]
+        release_us: Option<i64>,
+        #[serde(default)]
         presented: Option<bool>,
     },
 }
@@ -2216,11 +2218,11 @@ where
                 acknowledge_mirror_video(&mut pending_video, request, true, ready),
             InputEvent::MirrorVideoReady { request, ready } =>
                 acknowledge_mirror_video(&mut pending_video, request, false, ready),
-            InputEvent::Rendered { seq, decode_us, surface_us, presented } => {
+            InputEvent::Rendered { seq, decode_us, surface_us, release_us, presented } => {
                 if presented == Some(false) {
                     latency.on_decoded(seq);
                 } else {
-                    latency.on_rendered(seq, decode_us, surface_us);
+                    latency.on_rendered(seq, decode_us, surface_us, release_us);
                 }
             }
             InputEvent::TextMonitors => {
@@ -2978,12 +2980,12 @@ fn handle_event(
                 }
             }
         }
-        InputEvent::Rendered { seq, decode_us, surface_us, presented } => {
+        InputEvent::Rendered { seq, decode_us, surface_us, release_us, presented } => {
             drop(guard);
             if presented == Some(false) {
                 latency.on_decoded(seq);
             } else {
-                latency.on_rendered(seq, decode_us, surface_us);
+                latency.on_rendered(seq, decode_us, surface_us, release_us);
             }
         }
         InputEvent::Config {
@@ -3347,7 +3349,7 @@ mod tests {
             let preview = latency.begin_mirror_preview();
             let now = std::time::Instant::now;
             let first = preview.frame_sequence_for_preview(now(), 1024);
-            latency.on_rendered(first, 0, None);
+            latency.on_rendered(first, 0, None, None);
             let pending = preview.frame_sequence_for_preview(now(), 1024);
             let credit = preview.wait_for_preview_room(1024, 1, 1024);
             tokio::pin!(credit);

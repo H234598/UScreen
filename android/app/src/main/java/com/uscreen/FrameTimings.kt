@@ -15,9 +15,9 @@ internal class FrameTimings {
         val acknowledgementUs: Int,
         val decodeUs: Long? = null,
         val releaseToCallbackUs: Long? = null,
-        val releaseToSurfaceUs: Long? = null,
+        val releaseToCodecTimestampUs: Long? = null,
         val callbackDeliveryUs: Long? = null,
-        val arrivalToSurfaceUs: Long? = null,
+        val arrivalToCodecTimestampUs: Long? = null,
     )
 
     @Synchronized
@@ -75,9 +75,9 @@ internal class FrameTimings {
         }
         return Sample(
             ackUs, decodeUs, afterReleaseUs,
-            releaseToSurfaceUs = (renderNanos - release) / 1000L,
+            releaseToCodecTimestampUs = (renderNanos - release) / 1000L,
             callbackDeliveryUs = (callbackNanos - renderNanos) / 1000L,
-            arrivalToSurfaceUs = (renderNanos - arrival) / 1000L,
+            arrivalToCodecTimestampUs = (renderNanos - arrival) / 1000L,
         )
     }
 
@@ -96,7 +96,7 @@ internal class FrameTimings {
         decodeSumUs += decode
         afterReleaseSumUs += afterRelease
         outputCount++
-        val surface = sample.releaseToSurfaceUs
+        val surface = sample.releaseToCodecTimestampUs
         val callback = sample.callbackDeliveryUs
         if (surface != null && callback != null) {
             surfaceSumUs += surface
@@ -110,10 +110,10 @@ internal class FrameTimings {
         val output = "on-device split: arrival→release ${decodeSumUs / outputCount / 1000.0}ms " +
             "release→callback ${afterReleaseSumUs / outputCount / 1000.0}ms ($outputCount frames)"
         val render = if (renderCount > 0) {
-            " release→surface ${surfaceSumUs / renderCount / 1000.0}ms " +
+            " release→codec timestamp ${surfaceSumUs / renderCount / 1000.0}ms " +
                 "callback delivery ${callbackSumUs / renderCount / 1000.0}ms ($renderCount timed frames)"
         } else {
-            " (no valid surface timestamp)"
+            " (no usable codec timestamp)"
         }
         decodeSumUs = 0
         afterReleaseSumUs = 0

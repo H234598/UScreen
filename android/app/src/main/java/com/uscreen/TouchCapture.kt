@@ -942,7 +942,7 @@ class TouchCapture {
     /**
      * Acknowledge frame [seq] after presentation or after a deliberate hold.
      */
-    fun sendRendered(seq: Int, tabletAckUs: Int, surfaceUs: Long?, presented: Boolean = true) {
+    internal fun sendRendered(seq: Int, timing: FrameTimings.Sample?, presented: Boolean = true) {
         if (!isConnected) return
         val msg = JSONObject().apply {
             put("type", "rendered")
@@ -951,9 +951,12 @@ class TouchCapture {
             // 60 fps, but free to get right).
             put("seq", seq.toLong() and 0xFFFFFFFFL)
             if (presented) {
-                // Keep the wire field name for the arrival → callback duration.
-                if (tabletAckUs >= 0) put("decode_us", tabletAckUs)
-                if (surfaceUs != null) put("surface_us", surfaceUs)
+                // Older hosts understand the callback and codec timestamp fields.
+                timing?.let { sample ->
+                    put("decode_us", sample.acknowledgementUs)
+                    sample.decodeUs?.let { put("release_us", it) }
+                    sample.arrivalToCodecTimestampUs?.let { put("surface_us", it) }
+                }
             } else {
                 put("presented", false)
                 put("decode_us", -1)

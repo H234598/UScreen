@@ -91,7 +91,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
      * actually on screen. The host times the round trip on its own clock, so
      * no clock synchronisation between the two devices is needed.
      */
-    var onFrameRendered: ((seq: Int, tabletAckUs: Int, surfaceUs: Long?) -> Unit)? = null
+    internal var onFrameRendered: ((seq: Int, timing: FrameTimings.Sample?) -> Unit)? = null
     /** A decoded picture whose output buffer was released without presentation. */
     var onFrameHeld: ((seq: Int) -> Unit)? = null
     var onOledFilterUnavailable: (() -> Unit)? = null
@@ -324,7 +324,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 if (renderedCount.incrementAndGet() % ACK_EVERY == 0L) {
                     val sample = timings.observed(seq, presentationTimeUs, renderNanos, callbackNanos)
                     if (sample != null) timings.report(sample, callbackNanos)?.let { Log.i(TAG, it) }
-                    onFrameRendered?.invoke(seq, sample?.acknowledgementUs ?: -1, sample?.arrivalToSurfaceUs)
+                    onFrameRendered?.invoke(seq, sample)
                 }
             }
             if (oled == null) {

@@ -927,10 +927,10 @@ mod tests {
                     if index == 8 {
                         // Android can report a discarded output before the
                         // surface callback for the last visible frame.
-                        latency.on_rendered(7, 0, None);
+                        latency.on_rendered(7, 0, None, None);
                     }
                 } else if index != 7 {
-                    latency.on_rendered(index, 0, None);
+                    latency.on_rendered(index, 0, None, None);
                 }
             }
             assert_eq!(latency.mirror_sample_values().len(), 9);
@@ -965,7 +965,7 @@ mod tests {
                     assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
                 }
                 assert!(!read_packet(&mut client).await.unwrap()[5..].starts_with(KEEP_PICTURE_SEI));
-                latency.on_rendered(index, 0, None);
+                latency.on_rendered(index, 0, None, None);
             }
             send(8, 1, true);
             send(9, 1, false);
@@ -1009,7 +1009,7 @@ mod tests {
             assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
             let first = read_packet(&mut client).await.unwrap();
             assert_eq!(first[5], 0);
-            latency.on_rendered(0, -1, None);
+            latency.on_rendered(0, -1, None, None);
 
             for seq in 1..=MAX_UNACKNOWLEDGED_FRAMES as u32 {
                 publish(seq, Instant::now());
@@ -1017,7 +1017,7 @@ mod tests {
             }
             publish(5, Instant::now() - MAX_PENDING_AGE + Duration::from_millis(20));
             assert!(tokio::time::timeout(Duration::from_millis(60), read_packet(&mut client)).await.is_err());
-            latency.on_rendered(2, -1, None);
+            latency.on_rendered(2, -1, None, None);
             publish(6, Instant::now());
             publish(8, Instant::now());
             assert_eq!(read_packet(&mut client).await.unwrap()[5], 8);
@@ -1049,7 +1049,7 @@ mod tests {
             publish(0, 128, true, Instant::now());
             assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
             assert_eq!(read_packet(&mut client).await.unwrap()[5], 0);
-            latency.on_rendered(0, -1, None);
+            latency.on_rendered(0, -1, None, None);
             publish(1, 8 * 1024, false, Instant::now());
             assert_eq!(read_packet(&mut client).await.unwrap()[5], 1);
             publish(2, 7 * 1024, false, Instant::now());

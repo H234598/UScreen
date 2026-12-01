@@ -960,13 +960,13 @@ mod tests {
                 if index + 1 == STILL_SETTLED_FRAMES {
                     latency.on_decoded(output.seq);
                 } else {
-                    latency.on_rendered(output.seq, -1, None);
+                    latency.on_rendered(output.seq, -1, None, None);
                 }
             }
             let unconfirmed = packet(&latency, Some(1), true);
             assert!(tx.send(unconfirmed.clone()).is_ok());
             read_frame(&mut wire, &unconfirmed, false).await;
-            latency.on_rendered(unconfirmed.seq, -1, None);
+            latency.on_rendered(unconfirmed.seq, -1, None, None);
 
             for is_idr in [true, false] {
                 let held = packet(&latency, Some(1), is_idr);
@@ -1051,7 +1051,7 @@ mod tests {
         for _ in 0..STILL_SETTLED_FRAMES {
             packet.seq = latency.on_encoded(Instant::now());
             assert_eq!(state.marker_offset(&packet, Some(0), false, &latency), None);
-            latency.on_rendered(packet.seq, -1, None);
+            latency.on_rendered(packet.seq, -1, None, None);
         }
         packet.seq = latency.on_encoded(Instant::now());
         packet.is_idr = true;
@@ -1356,7 +1356,7 @@ mod tests {
         let mut frame = [0; 23];
         tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut frame)).await.unwrap().unwrap();
         assert_eq!(&frame, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x01idr");
-        latency.on_rendered(1, -1, None);
+        latency.on_rendered(1, -1, None, None);
         assert!(latency.mirror_sample_values().is_empty(), "replayed GOPs are not live samples");
 
         let encoded_age = Duration::from_millis(80);
@@ -1374,7 +1374,7 @@ mod tests {
         let mut current = [0; 10];
         tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut current)).await.unwrap().unwrap();
         assert_eq!(&current, b"\0\0\0\x06\x01\0\0\0\x02p");
-        latency.on_rendered(2, -1, None);
+        latency.on_rendered(2, -1, None, None);
         let samples = latency.mirror_sample_values();
         assert_eq!(samples.len(), 1);
         assert!(u128::from(samples[0]) >= encoded_age.as_micros(), "the mirror preserved the encoder timestamp");

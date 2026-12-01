@@ -16,9 +16,9 @@ class FrameTimingsTest {
         assertEquals(720_000, sample.acknowledgementUs)
         assertEquals(20_000L, sample.decodeUs)
         assertEquals(700_000L, sample.releaseToCallbackUs)
-        assertEquals(6_000L, sample.releaseToSurfaceUs)
+        assertEquals(6_000L, sample.releaseToCodecTimestampUs)
         assertEquals(694_000L, sample.callbackDeliveryUs)
-        assertEquals(26_000L, sample.arrivalToSurfaceUs)
+        assertEquals(26_000L, sample.arrivalToCodecTimestampUs)
         assertTrue(timings.report(sample, 820_000_000)!!.contains("callback delivery 694.0ms"))
     }
 
@@ -30,9 +30,9 @@ class FrameTimingsTest {
             val sample = requireNotNull(timings.observed(5, 50_000, renderNanos, 80_000_000))
             assertEquals(50_000, sample.acknowledgementUs)
             assertEquals(40_000L, sample.releaseToCallbackUs)
-            assertNull(sample.releaseToSurfaceUs)
+            assertNull(sample.releaseToCodecTimestampUs)
             assertNull(sample.callbackDeliveryUs)
-            assertNull(sample.arrivalToSurfaceUs)
+            assertNull(sample.arrivalToCodecTimestampUs)
         }
     }
 
