@@ -86,7 +86,7 @@ pub struct TabletProfile {
     pub panel_fps: Option<u32>,
     pub bitrate: Option<u32>,
     pub quality: Option<u32>,
-    /// Prefer the software AVC encoder when streaming at up to 4 Mbit/s and 30 fps.
+    /// Prefer the software AVC encoder when streaming at up to 5 Mbit/s and 30 fps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low_bitrate_software_avc: Option<bool>,
     /// Prefer hardware HEVC for a tablet with a proven high-rate HEVC decoder.

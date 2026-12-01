@@ -5107,7 +5107,9 @@ esac
         #[cfg(not(feature = "inproc-encoder"))]
         {
             assert_eq!(settings.effective_encoder(), "libx264");
-            settings.bitrate += 1;
+            settings.bitrate = 5_000;
+            assert_eq!(settings.effective_encoder(), "libx264");
+            settings.bitrate = 5_001;
             assert_eq!(settings.effective_encoder(), "h264_vaapi");
         }
 

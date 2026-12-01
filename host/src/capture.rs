@@ -27,6 +27,8 @@ const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
 
 #[cfg(not(feature = "inproc-encoder"))]
 const LOW_BITRATE_AVC_KBPS: u32 = 4_000;
+#[cfg(not(feature = "inproc-encoder"))]
+const LOW_RATE_X264_KBPS: u32 = 5_000;
 
 #[cfg(not(feature = "inproc-encoder"))]
 static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
@@ -41,7 +43,7 @@ fn is_vaapi(encoder: &str) -> bool {
 
 #[cfg(not(feature = "inproc-encoder"))]
 fn low_rate_x264(encoder: &str, fps: u32, bitrate: u32) -> bool {
-    encoder == "libx264" && fps <= 30 && bitrate <= LOW_BITRATE_AVC_KBPS
+    encoder == "libx264" && fps <= 30 && bitrate <= LOW_RATE_X264_KBPS
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
@@ -132,8 +134,14 @@ fn x264_output_args(fps: u32, bitrate: u32, quality: u32) -> Vec<String> {
     let gop = fps.max(1);
     let low_rate = low_rate_x264("libx264", fps, bitrate);
     let (preset, buffer, gop, params) = if low_rate {
-        // A 150 ms VBV balances newly changed text detail and packet bursts.
-        ("veryfast", (bitrate * 3 / 20).max(200), gop * 2, "scenecut=0:repeat-headers=1:ref=1")
+        // The 5 Mbit preset keeps small text updates sharp with a bounded
+        // buffer and enough CPU headroom to sustain the capture cadence.
+        let (preset, buffer) = if bitrate <= LOW_BITRATE_AVC_KBPS {
+            ("veryfast", (bitrate * 3 / 20).max(200))
+        } else {
+            ("superfast", 550)
+        };
+        (preset, buffer, gop * 2, "scenecut=0:repeat-headers=1:ref=1")
     } else {
         ("ultrafast", (bitrate * 2 / gop).max(200), gop, "scenecut=0")
     };
@@ -2033,7 +2041,10 @@ impl CaptureManager {
                 recovering_encoder = true;
                 if retry_encoder {
                     if output_ready.load(Ordering::Acquire) && encoder_started_at.elapsed().as_secs() >= 30 {
+                        // A healthy encoder's first failure can recover at
+                        // once. Back off when its replacement fails early.
                         backoff_ms = RECONNECT_DELAY_MS;
+                        continue 'pipeline;
                     }
                     tokio::select! {
                         _ = shutdown_rx.changed() => {},
@@ -2636,7 +2647,15 @@ mod tests {
                 "-x264-params", "scenecut=0",
             ]
         );
-        for (fps, rate, eligible) in [(30, 4_000, true), (31, 4_000, false), (30, 4_001, false)] {
+        assert_eq!(
+            x264_output_args(30, 5_000, 16),
+            [
+                "-preset", "superfast", "-tune", "zerolatency", "-crf", "16",
+                "-maxrate", "5000k", "-bufsize", "550k", "-g", "60",
+                "-x264-params", "scenecut=0:repeat-headers=1:ref=1", "-threads", "2", "-bf", "0",
+            ]
+        );
+        for (fps, rate, eligible) in [(30, 4_000, true), (31, 4_000, false), (30, 5_000, true), (30, 5_001, false)] {
             assert_eq!(low_rate_x264("libx264", fps, rate), eligible);
             assert_eq!(track_raw_revision("libx264", fps, rate), eligible);
             assert_eq!(cached_keyframe_encoder("libx264", fps, rate).is_some(), eligible);
