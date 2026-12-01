@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
@@ -7,6 +8,37 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
 use tokio::process::Child;
+
+/// Tokio may still be reaping dropped audio or camera children. Do not lose
+/// their wait owners in exec. The named EVDI children are transferred instead.
+pub(crate) async fn drain_other_children(retained: &[u32]) -> io::Result<()> {
+    let task_dir = "/proc/self/task";
+    let last = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut other = BTreeSet::new();
+        for task in std::fs::read_dir(task_dir)? {
+            let path = task?.path().join("children");
+            let children = match std::fs::read_to_string(path) {
+                Ok(children) => children,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for pid in children.split_ascii_whitespace() {
+                let pid: u32 = pid.parse().map_err(|_| invalid_stat())?;
+                if !retained.contains(&pid) {
+                    other.insert(pid);
+                }
+            }
+        }
+        if other.is_empty() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= last {
+            return Err(io::Error::other(format!("Background child processes are still active: {other:?}")));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct HelperIdentity {

@@ -1,5 +1,6 @@
 use crate::capture::EncoderSettings;
 use crate::config::MirrorSourceId;
+use crate::admission::{self, Admission};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -883,8 +884,7 @@ impl InputSession {
 impl Drop for InputSession {
     fn drop(&mut self) {
         if let Some(mut state) = self.lock_current() {
-            state.external.disable();
-            state.release_all();
+            state.replace_session();
         }
     }
 }
@@ -1599,6 +1599,7 @@ pub struct InputServer {
     /// mapped onto that card's connector, not onto "the first EVDI output" -
     /// with two tablets that would put both pens on one screen.
     card_rx: watch::Receiver<Option<u32>>,
+    admission: Admission,
 }
 
 impl InputServer {
@@ -1610,6 +1611,7 @@ impl InputServer {
         relaunch: watch::Sender<()>,
         card_rx: watch::Receiver<Option<u32>>,
         device_slot: InputDeviceSlot,
+        admission: Admission,
     ) -> Self {
         Self {
             config,
@@ -1619,6 +1621,7 @@ impl InputServer {
             latency,
             relaunch,
             card_rx,
+            admission,
         }
     }
 
@@ -1643,18 +1646,17 @@ impl InputServer {
         let slot = uinput.clone();
         let ident_bg = ident.clone();
         let pointer_handoff = self.config.pointer_handoff;
+        let startup = self.admission.enter_when_open().await;
         tokio::task::spawn_blocking(move || -> Result<()> {
+            let _startup = startup;
             let mut devices = slot.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
             devices.ensure_devices(&ident_bg, pointer_handoff);
-            Ok(())
-        }).await.context("initialize uinput devices")??;
-        {
-            let mut devices = uinput.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
             devices.replace_session();
             devices.last_pen_pos = (0, 0);
             devices.pointer_area = None;
             devices.mapped_output = None;
-        }
+            Ok(())
+        }).await.context("initialize uinput devices")??;
         let mut tasks = JoinSet::new();
 
         // Follow the mode for as long as the daemon runs. A switch has to move
@@ -1671,40 +1673,49 @@ impl InputServer {
             let devices = uinput.clone();
             let ident_map = ident.clone();
             let mut output_changes = crate::x11::output_changes();
+            let admission = self.admission.clone();
             tasks.spawn(async move {
-                let mut first = true;
-                loop {
-                    let pen_only = *updates.mode.borrow_and_update();
-                    let card = match updates.target.snapshot() {
-                        Some(MirrorTarget::Card(card)) => Some(card),
-                        _ => None,
-                    };
-                    if !first {
-                        if let Ok(mut guard) = devices.lock() {
-                            guard.release_all();
-                            guard.mapped_output = None;
-                        }
-                        info!(
-                            "Mode is now {} — remapping input devices{}",
-                            if pen_only { "pen-only" } else { "second screen" },
-                            card.map(|c| format!(" (card{})", c)).unwrap_or_default()
-                        );
-                    }
-                    first = false;
-                    map_and_note_area(pen_only, &ident_map, card, &devices, &updates).await;
-
+                'admission: loop {
+                    admission.until_open().await;
+                    let Some(_mapping) = admission.enter().await else { continue };
+                    let mut paused = admission.subscribe();
+                    let mut first = true;
                     loop {
-                        tokio::select! {
-                            r = updates.mode.changed() => { if r.is_err() { return; } }
-                            r = updates.target.changed() => { if r.is_err() { return; } }
-                            r = async {
-                                match output_changes.as_mut() {
-                                    Some(rx) => rx.changed().await,
-                                    None => std::future::pending().await,
-                                }
-                            } => { if r.is_err() { output_changes = None; continue; } }
+                        if *paused.borrow() { continue 'admission; }
+                        let pen_only = *updates.mode.borrow_and_update();
+                        let card = match updates.target.snapshot() {
+                            Some(MirrorTarget::Card(card)) => Some(card),
+                            _ => None,
+                        };
+                        if !first {
+                            if let Ok(mut guard) = devices.lock() {
+                                guard.release_all();
+                                guard.mapped_output = None;
+                            }
+                            info!(
+                                "Mode is now {} — remapping input devices{}",
+                                if pen_only { "pen-only" } else { "second screen" },
+                                card.map(|c| format!(" (card{})", c)).unwrap_or_default()
+                            );
                         }
-                        break;
+                        first = false;
+                        map_and_note_area(pen_only, &ident_map, card, &devices, &updates).await;
+
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = admission::wait_paused(&mut paused) => continue 'admission,
+                                r = updates.mode.changed() => { if r.is_err() { return; } }
+                                r = updates.target.changed() => { if r.is_err() { return; } }
+                                r = async {
+                                    match output_changes.as_mut() {
+                                        Some(rx) => rx.changed().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => { if r.is_err() { output_changes = None; continue; } }
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -1718,7 +1729,7 @@ impl InputServer {
                 biased;
                 _ = shutdown.wait_for(|stop| *stop) => break,
                 _ = tasks.join_next(), if !tasks.is_empty() => continue,
-                res = listener.accept() => res,
+                res = async { self.admission.until_open().await; listener.accept().await } => res,
             };
 
             let (socket, peer) = match accept {
@@ -1737,13 +1748,24 @@ impl InputServer {
             let devices = uinput.clone();
             let relaunch = self.relaunch.clone();
             let media = media.clone();
+            let admission = self.admission.clone();
             tasks.spawn(async move {
                 let handler = async {
-                    let (ws, kind) = accept_connection(socket).await?;
+                    let mut paused = admission.subscribe();
+                    let (ws, kind) = tokio::select! {
+                        biased;
+                        _ = admission::wait_paused(&mut paused) => return Ok(()),
+                        connection = accept_connection(socket) => connection?,
+                    };
                     if let Some(kind) = kind {
-                        return media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(), false).await;
+                        let Some(_activity) = admission.enter().await else { return Ok(()) };
+                        return tokio::select! {
+                            biased;
+                            _ = admission::wait_paused(&mut paused) => Ok(()),
+                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(), false) => result,
+                        };
                     }
-                    handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch).await
+                    handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch, admission).await
                 };
                 if let Err(e) = handler.await {
                     warn!("Input handler {}: {}", peer, e);
@@ -1945,6 +1967,7 @@ pub async fn serve_mirror(
     config: MirrorInputConfig,
     mut shutdown: watch::Receiver<bool>,
     device_slot: InputDeviceSlot,
+    admission: Admission,
 ) -> Result<()> {
     let devices = device_slot.0;
     let mapping_serial = Arc::new(tokio::sync::Mutex::new(()));
@@ -1956,7 +1979,7 @@ pub async fn serve_mirror(
             biased;
             _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
             _ = clients.join_next(), if !clients.is_empty() => continue,
-            result = listener.accept() => result?,
+            result = async { admission.until_open().await; listener.accept().await } => result?,
         };
         let mut config = config.clone();
         let speakers = speakers.clone();
@@ -1964,11 +1987,19 @@ pub async fn serve_mirror(
         let mapping_serial = mapping_serial.clone();
         let mut speaker_route = config.speaker_pan.clone();
         let prefer_opus = *speaker_route.borrow_and_update();
+        let admission = admission.clone();
         clients.spawn(async move {
-            let (mut ws, media) = accept_connection(socket).await?;
+            let mut paused = admission.subscribe();
+            let (mut ws, media) = tokio::select! {
+                biased;
+                _ = admission::wait_paused(&mut paused) => return Ok(()),
+                connection = accept_connection(socket) => connection?,
+            };
             if media == Some(MediaKind::Speaker) {
+                let Some(_activity) = admission.enter().await else { return Ok(()) };
                 return tokio::select! {
                     biased;
+                    _ = admission::wait_paused(&mut paused) => Ok(()),
                     _ = speaker_route.changed() => Ok(()),
                     result = speakers.serve(ws, MediaKind::Speaker, config.instance, Some(&config.speaker_token), prefer_opus) => result,
                 };
@@ -2003,7 +2034,7 @@ pub async fn serve_mirror(
             ws.send(Message::Text(greeting.to_string())).await?;
             if privileged {
                 return handle_mirror_input(ws, config, devices, mapping_serial,
-                    auth.mirror_video_pause, auth.mirror_video_restart, apply_mirror_mapping).await;
+                    auth.mirror_video_pause, auth.mirror_video_restart, apply_mirror_mapping, admission).await;
             }
             // An older Android client can start its decoder using the video
             // credential, with no access to mirror controls.
@@ -2025,11 +2056,14 @@ async fn handle_mirror_input<Apply, Applied>(
     supports_video_pause: bool,
     supports_video_restart: bool,
     apply_mapping: Apply,
+    admission: Admission,
 ) -> Result<()>
 where
     Apply: Fn(MirrorMappingRequest) -> Applied + Send,
     Applied: std::future::Future<Output = Result<Option<String>>> + Send + 'static,
 {
+    let Some(_activity) = admission.enter().await else { return Ok(()) };
+    let mut paused = admission.subscribe();
     let session = InputSession::claim(devices)?;
     let mut switches = config.video_switch.attach(supports_video_pause, supports_video_restart);
     let mut pending_video: Option<MirrorVideoRequest> = None;
@@ -2049,17 +2083,24 @@ where
     let mut text_override: Option<(u64, String)> = None;
     let mut offered_monitors = None;
     loop {
+        if *paused.borrow() { return Ok(()) }
         if remap && mapping_task.is_none() {
             remap = false;
             let enabled = *mapping.mode.borrow_and_update();
             if let Some(target) = mapping.target.snapshot().filter(|_| enabled) {
-                mapping_task = Some(tokio::spawn(apply_mapping(MirrorMappingRequest {
+                let operation = apply_mapping(MirrorMappingRequest {
                     updates: mapping.clone(), target, ident: ident.clone(), serial: mapping_serial.clone(),
-                })));
+                });
+                let admission = admission.clone();
+                mapping_task = Some(tokio::spawn(async move {
+                    let Some(_mapping) = admission.enter().await else { return Ok(None) };
+                    operation.await
+                }));
             }
         }
         let message = tokio::select! {
             biased;
+            _ = admission::wait_paused(&mut paused) => return Ok(()),
             result = mapping.target.changed() => {
                 result?;
                 mapped = false;
@@ -2485,7 +2526,10 @@ async fn handle_connection(
     latency: crate::latency::LatencyTracker,
     uinput: Arc<std::sync::Mutex<InjectDevices>>,
     relaunch: watch::Sender<()>,
+    admission: Admission,
 ) -> Result<()> {
+    let Some(_activity) = admission.enter().await else { return Ok(()) };
+    let mut paused = admission.subscribe();
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
     let mut mode_rx = mode_tx.subscribe();
     // The stream settings as they are now, and a way to hear when they change.
@@ -2551,6 +2595,7 @@ async fn handle_connection(
     let mut external_request = None;
 
     loop {
+        if *paused.borrow() { break; }
         if resolution_checks.is_empty() {
             if let Some(resolution) = pending_resolution.take() {
                 resolution_checks.spawn(async move {
@@ -2566,6 +2611,7 @@ async fn handle_connection(
             }
         }
         let msg = tokio::select! {
+            _ = admission::wait_paused(&mut paused) => break,
             Some(result) = external_setup.join_next(), if !external_setup.is_empty() => {
                 if let Err(error) = result.context("external input setup").and_then(|result| result) {
                     warn!("Could not set up external input: {error:#}");
@@ -3111,7 +3157,7 @@ mod tests {
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
         let device_slot = InputDeviceSlot::new(config.instance);
-        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot));
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot, Admission::default()));
         for (token, privileged, expected) in [(config.token, false, Codec::Hevc),
             (config.input_token, true, Codec::H264)] {
             codec.send_replace(None);
@@ -3160,7 +3206,7 @@ mod tests {
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
         let device_slot = InputDeviceSlot::new(config.instance);
-        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot));
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot, Admission::default()));
         for (token, privileged) in [(config.token.as_str(), false), (config.input_token.as_str(), true)] {
             let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
             ws.send(Message::Text(serde_json::json!({"type": "auth", "token": token}).to_string()))
@@ -3238,7 +3284,7 @@ mod tests {
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
         let device_slot = InputDeviceSlot::new(config.instance);
-        let server = tokio::spawn(serve_mirror(listener, config, shutdown, device_slot));
+        let server = tokio::spawn(serve_mirror(listener, config, shutdown, device_slot, Admission::default()));
         let hello = Message::Text(serde_json::json!({"type": "hello", "nonce": "a".repeat(64),
                                                     "speaker_opus": true, "speaker_chunks": true}).to_string());
         let (mut old, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
@@ -3291,7 +3337,7 @@ mod tests {
                             finish.send(()).unwrap();
                             Ok(Some(output))
                         }
-                    }).await
+                    }, Admission::default()).await
             });
             let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
             client.send(Message::Text(r#"{"type":"mirror_input","enabled":true}"#.into())).await.unwrap();
@@ -3392,7 +3438,7 @@ mod tests {
             latency: crate::latency::LatencyTracker::for_mirror(3),
         };
         let device_slot = InputDeviceSlot::new(config.instance);
-        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot));
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, device_slot, Admission::default()));
         let (mut observer, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         observer.send(Message::Text(serde_json::json!({
             "type": "auth", "token": config.token, "mirror_video_pause": true,
@@ -3559,7 +3605,7 @@ mod tests {
                     tokio::spawn(handle_connection(
                         socket, InputConfig { token: Some("credential".into()), ..Default::default() },
                         None, watch::channel(false).0, crate::latency::LatencyTracker::new(0),
-                        devices, watch::channel(()).0,
+                        devices, watch::channel(()).0, Admission::default(),
                     ))
                 };
                 let (connection, handler) = tokio::join!(tokio_tungstenite::connect_async(endpoint), accept);
@@ -3654,7 +3700,7 @@ mod tests {
                     assert!(kind.is_none());
                     tokio::spawn(handle_connection(
                         ws, config, None, mode_tx, crate::latency::LatencyTracker::new(0),
-                        devices, watch::channel(()).0,
+                        devices, watch::channel(()).0, Admission::default(),
                     ))
                 };
                 let (client, handler) = tokio::join!(tokio_tungstenite::connect_async(endpoint), accept);

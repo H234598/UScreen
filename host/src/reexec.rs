@@ -12,6 +12,7 @@ use std::path::Path;
 use std::thread;
 
 pub(crate) const FD_ARGUMENT_PREFIX: &str = "--reexec-fd=";
+pub(crate) const VERSION_ARGUMENT: &str = "--handover-version";
 const VERSION: u32 = 1;
 const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
 const MAX_DESCRIPTORS: usize = 256;
@@ -34,6 +35,28 @@ impl Executable {
         Self::pin("/proc/self/exe")
     }
 
+    pub(crate) async fn check_protocol(&self) -> anyhow::Result<()> {
+        use anyhow::{ensure, Context};
+        use tokio::io::AsyncReadExt;
+        // Check the pinned image itself. The installation path may be
+        // replaced again between the probe and the handover.
+        let path = format!("/proc/self/fd/{}", self.0.as_raw_fd());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut probe = tokio::process::Command::new(path)
+                .arg(VERSION_ARGUMENT)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .kill_on_drop(true).spawn()?;
+            let mut reply = Vec::new();
+            probe.stdout.take().context("Read the candidate's handover version")?
+                .take(128).read_to_end(&mut reply).await?;
+            ensure!(probe.wait().await?.success() && reply == protocol_banner().as_bytes(),
+                "The installed image does not accept this host handover protocol");
+            Ok(())
+        }).await.context("Timed out checking the installed host handover protocol")?
+    }
+
     fn checked(file: File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
@@ -46,6 +69,10 @@ impl Executable {
         }
         Ok(Self(file))
     }
+}
+
+pub(crate) fn protocol_banner() -> String {
+    format!("uscreen-handover {VERSION}\n")
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
@@ -124,6 +151,7 @@ impl<T> Inherited<T> {
         self.rollback.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn into_parts(self) -> (T, Vec<OwnedFd>) {
         (self.payload, self.descriptors)
     }

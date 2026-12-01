@@ -523,6 +523,15 @@ struct CaptureEndpoint {
     info: CaptureEndpointIdentity,
     control: OwnedFd,
     events: OwnedFd,
+    geometry: CaptureGeometry,
+    stream: watch::Receiver<Option<(u32, u32)>>,
+}
+
+#[derive(Eq, PartialEq)]
+struct CaptureGeometry {
+    size: (u32, u32),
+    physical_size: (u32, u32),
+    scale: u32,
 }
 
 static CAPTURE_ENDPOINTS: Mutex<BTreeMap<u32, Weak<CaptureEndpoint>>> = Mutex::new(BTreeMap::new());
@@ -533,6 +542,19 @@ pub(crate) struct CaptureExport {
 }
 
 impl CaptureExport {
+    pub(crate) fn check_active_settings(instance: u32, settings: &EncoderSettings) -> Result<()> {
+        let endpoint = CAPTURE_ENDPOINTS.lock().unwrap().get(&instance).and_then(Weak::upgrade)
+            .context("Capture helper is no longer active")?;
+        let expected = CaptureGeometry {
+            size: (settings.width, settings.height),
+            physical_size: (settings.width_mm, settings.height_mm),
+            scale: settings.stream_scale,
+        };
+        anyhow::ensure!(endpoint.geometry == expected && endpoint.stream.borrow().is_some(),
+            "Capture slot {} has not settled on its current geometry", instance + 1);
+        Ok(())
+    }
+
     /// The caller supplies the same slot assignments as the ADB and RandR
     /// owners. Refuse an incomplete export rather than replacing a subset.
     pub(crate) fn for_slots(expected: &[(u32, u32)]) -> Result<Self> {
@@ -572,12 +594,20 @@ impl CaptureExport {
 }
 
 fn register_capture_endpoint(
-    instance: u32, card: u32, helper: &RunningHelper, events: &HelperEvents,
+    config: &CaptureConfig, card: u32, helper: &RunningHelper, events: &HelperEvents,
+    stream: watch::Receiver<Option<(u32, u32)>>,
 ) -> Result<Arc<CaptureEndpoint>> {
+    let instance = config.instance;
     let entry = Arc::new(CaptureEndpoint {
         info: CaptureEndpointIdentity { instance, card, helper: helper.process.identity()? },
         control: helper.control.as_fd().try_clone_to_owned()?,
         events: events.as_fd().try_clone_to_owned()?,
+        geometry: CaptureGeometry {
+            size: (config.width, config.height),
+            physical_size: (config.width_mm, config.height_mm),
+            scale: config.stream_scale,
+        },
+        stream,
     });
     CAPTURE_ENDPOINTS.lock().unwrap().insert(instance, Arc::downgrade(&entry));
     Ok(entry)
@@ -1332,7 +1362,7 @@ impl CaptureManager {
         initial_mode: Option<(DetectedMode, (u32, u32))>,
     ) {
         helper.handoff = register_capture_endpoint(
-            self.config.instance, card, &helper, lines.get_ref().get_ref(),
+            &self.config, card, &helper, lines.get_ref().get_ref(), self.stream_rx.clone(),
         ).ok();
         self.helper_card = Some(card);
         self.card_tx.send_replace(Some(card));
@@ -1692,10 +1722,11 @@ impl CaptureManager {
         false
     }
 
-    async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) {
+    async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>, pause: &mut watch::Receiver<bool>) {
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = shutdown.wait_for(|stop| *stop) => {}
+            _ = crate::admission::wait_paused(pause) => {}
         }
     }
 
@@ -1705,6 +1736,7 @@ impl CaptureManager {
         mut settings_rx: watch::Receiver<EncoderSettings>,
         mut display_rx: watch::Receiver<bool>,
         mut shutdown_rx: watch::Receiver<bool>,
+        admission: crate::admission::Admission,
     ) -> Result<()> {
         // Exponential backoff: a crash-looping helper floods KWin with
         // display hotplug events, which can wedge the whole desktop.
@@ -1723,6 +1755,7 @@ impl CaptureManager {
         }
         let mut last_fifo_repair: Option<Instant> = None;
         let mut last_start_repair: Option<Instant> = None;
+        let mut pause = admission.subscribe();
 
         'pipeline: loop {
             if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
@@ -1733,6 +1766,11 @@ impl CaptureManager {
                 self.shutdown().await;
                 return Ok(());
             }
+            let _activity = tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
+                activity = admission.enter_when_open() => activity,
+            };
             let mut recovering = std::mem::take(&mut recovering_encoder);
             // Apply the latest runtime settings before (re)starting anything
             {
@@ -1754,7 +1792,7 @@ impl CaptureManager {
                         let _ = h.process.start_kill();
                     }
                     // Give the compositor a moment to process the unplug
-                    Self::wait_or_shutdown(Duration::from_millis(500), &mut shutdown_rx).await;
+                    Self::wait_or_shutdown(Duration::from_millis(500), &mut shutdown_rx, &mut pause).await;
                     if *shutdown_rx.borrow() {
                         continue 'pipeline;
                     }
@@ -1806,6 +1844,7 @@ impl CaptureManager {
                 }
                 encoder_mode = None;
                 tokio::select! {
+                    _ = crate::admission::wait_paused(&mut pause) => {}
                     _ = display_rx.changed() => {}
                     _ = settings_rx.changed() => {}
                     _ = shutdown_rx.changed() => {
@@ -1846,7 +1885,7 @@ impl CaptureManager {
                             error!("{}", reason);
                         }
                     }
-                    Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
+                    Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
@@ -1882,10 +1921,15 @@ impl CaptureManager {
                 let mut wait_rx = self.stream_rx.clone();
                 let mut mode_settings = settings_rx.clone();
                 let mode_ready = tokio::select! {
-                    _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
-                    _ = display_rx.wait_for(|active| !*active) => continue 'pipeline,
-                    Ok(_) = mode_settings.wait_for(|s| s.changes_capture_mode(&self.config)) => continue 'pipeline,
-                    ready = wait_rx.wait_for(Option::is_some) => ready.is_ok(),
+                    _ = crate::admission::wait_paused(&mut pause) => {
+                        x11_layout.shutdown().await;
+                        recovering_encoder = recovering;
+                        continue 'pipeline;
+                    }
+                    _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
+                    _ = async { let _ = display_rx.wait_for(|active| !*active).await; } => continue 'pipeline,
+                    Ok(()) = async { mode_settings.wait_for(|s| s.changes_capture_mode(&self.config)).await.map(|_| ()) } => continue 'pipeline,
+                    ready = async { wait_rx.wait_for(Option::is_some).await.map(|_| ()) } => ready.is_ok(),
                     _ = async {
                         // If the output was off, give RandR time to enable it
                         // before starting the existing mode fallback timeout.
@@ -1914,8 +1958,13 @@ impl CaptureManager {
                     // once an admitted reader can receive its initial IDR.
                     let mut pending_settings = settings_rx.clone();
                     tokio::select! {
-                        _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
-                        Ok(_) = display_rx.wait_for(|active| !*active) => continue 'pipeline,
+                        _ = crate::admission::wait_paused(&mut pause) => {
+                            x11_layout.shutdown().await;
+                            recovering_encoder = recovering;
+                            continue 'pipeline;
+                        }
+                        _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
+                        Ok(()) = async { display_rx.wait_for(|active| !*active).await.map(|_| ()) } => continue 'pipeline,
                         Ok(()) = pending_settings.changed() => {
                             recovering_encoder = true;
                             continue 'pipeline;
@@ -1932,8 +1981,13 @@ impl CaptureManager {
                 let mut pending_settings = settings_rx.clone();
                 let started = tokio::select! {
                     biased;
-                    _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
-                    Ok(_) = display_rx.wait_for(|active| !*active) => continue 'pipeline,
+                    _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
+                    _ = crate::admission::wait_paused(&mut pause) => {
+                        x11_layout.shutdown().await;
+                        recovering_encoder = recovering;
+                        continue 'pipeline;
+                    }
+                    Ok(()) = async { display_rx.wait_for(|active| !*active).await.map(|_| ()) } => continue 'pipeline,
                     Ok(()) = pending_settings.changed() => {
                         recovering_encoder = true;
                         continue 'pipeline;
@@ -1954,7 +2008,7 @@ impl CaptureManager {
                                 let _ = h.process.start_kill();
                             }
                         }
-                        Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
+                        Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
                         continue;
                     }
@@ -2048,6 +2102,15 @@ impl CaptureManager {
             let mut reconfigure_encoder = false;
             let mut encode_task_joined = false;
             tokio::select! {
+                _ = crate::admission::wait_paused(&mut pause) => {
+                    // This is an encoder handoff; EVDI remains connected.
+                    x11_layout.shutdown().await;
+                    sessions.close_generation();
+                    if let Err(error) = Self::rotate_fifo(&fifo_path_for(self.config.instance)) {
+                        warn!("Could not rotate capture FIFO for handover: {error:#}");
+                    }
+                    replace_encoder = true;
+                }
                 joined = &mut encode_task => {
                     encode_task_joined = true;
                     match joined {
@@ -2256,6 +2319,7 @@ impl CaptureManager {
                         continue 'pipeline;
                     }
                     tokio::select! {
+                        _ = crate::admission::wait_paused(&mut pause) => {},
                         _ = shutdown_rx.changed() => {},
                         _ = display_rx.changed() => {},
                         _ = settings_rx.changed() => {},
@@ -2306,7 +2370,7 @@ impl CaptureManager {
             }
             encoder_mode = None;
             if !display_dropped {
-                Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
+                Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
             }
         }
     }

@@ -4,6 +4,7 @@ mod avi;
 mod adb_endpoint;
 mod adb_mdns;
 mod adb_server;
+mod admission;
 mod bluetooth;
 mod capture;
 mod config;
@@ -126,6 +127,8 @@ enum Commands {
     },
     /// Stop the uscreen daemon
     Stop,
+    /// Reload the executable without removing the displays
+    Reload,
     /// Show daemon status
     Status,
     /// List available displays
@@ -168,6 +171,11 @@ enum Commands {
 type IncomingHandover = reexec::Inherited<serde_json::Value>;
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == reexec::VERSION_ARGUMENT) && args.next().is_none() {
+        print!("{}", reexec::protocol_banner());
+        return Ok(());
+    }
     let cli = Cli::parse();
     let mut incoming = cli.reexec_fd.map(|fd| {
         // Claim inherited descriptors before the Tokio runtime starts its
@@ -181,10 +189,8 @@ fn main() -> Result<()> {
     if let (Err(error), Some(mut incoming)) = (&result, incoming) {
         if incoming.can_rollback() {
             warn!("Candidate startup rejected the handover: {error:#}. Resuming the previous image.");
-            let argv: Vec<_> = std::env::args_os().filter(|arg| {
-                !arg.as_encoded_bytes().starts_with(reexec::FD_ARGUMENT_PREFIX.as_bytes())
-            }).collect();
-            return incoming.rollback(&argv).map(|never| match never {}).context("Roll back host handover");
+            return incoming.rollback(&daemon_handover::arguments())
+                .map(|never| match never {}).context("Roll back host handover");
         }
     }
     result
@@ -199,6 +205,7 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
             run_daemon(cli, incoming).await?;
         }
         Some(Commands::Stop) => stop_daemon().await?,
+        Some(Commands::Reload) => live_rates::reload().await?,
         Some(Commands::Status) => show_status().await?,
         Some(Commands::ListDisplays) => list_displays().await?,
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
@@ -333,17 +340,18 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let bitrate = cli.bitrate.unwrap_or(file_cfg.bitrate);
     let width = cli.width.unwrap_or(file_cfg.width);
     let height = cli.height.unwrap_or(file_cfg.height);
-    let video_port = cli.video_port.unwrap_or(file_cfg.video_port);
-    let input_port = cli.input_port.unwrap_or(file_cfg.input_port);
     let app_package = std::env::var("USCREEN_ANDROID_PACKAGE").unwrap_or_else(|_| "com.uscreen".into());
     if !valid_android_package(&app_package) {
         anyhow::bail!("USCREEN_ANDROID_PACKAGE must be a valid Android application ID");
     }
     let quality = cli.quality.unwrap_or(file_cfg.quality);
     let stream_scale = cli.stream_scale.unwrap_or(file_cfg.stream_scale);
-    let pen_only = cli.pen_only || file_cfg.pen_only;
     let evdi_cards = vdisplay::evdi_cards();
-    let slot_count = file_cfg.max_tablets.capacity(evdi_cards.len(), video_port, input_port);
+    let server_options = daemon_handover::ServerOptions {
+        video_port: cli.video_port, input_port: cli.input_port, pen_only: cli.pen_only,
+    };
+    let server_settings = server_options.resolve(&file_cfg, evdi_cards.len());
+    let daemon_handover::ServerSettings { video_port, input_port, slots: slot_count, pen_only, .. } = server_settings;
 
     let mut cap_config = capture::CaptureConfig {
         helper_path: find_helper(&cli.helper),
@@ -381,11 +389,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         let snapshot: daemon_handover::Snapshot = serde_json::from_value(inherited.payload().clone())
             .map_err(|_| anyhow::anyhow!("Cannot decode host state from the handover"))?;
         Some(snapshot.prepare(daemon_handover::Startup {
-            server: daemon_handover::ServerSettings {
-                video_port, input_port, slots: slot_count, pen_only,
-                require_token: file_cfg.require_token, pointer_handoff: file_cfg.pointer_handoff,
-                ten_bit: file_cfg.ten_bit, inproc_encoder: cfg!(feature = "inproc-encoder"),
-            },
+            server: server_settings,
             app_package: &app_package,
             cards: &evdi_cards,
             helper: &cap_config.helper_path,
@@ -446,10 +450,10 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     }
     // From here the daemon owns the kernel devices. Rollback is only safe
     // before device wrappers and running capture loops have been installed.
-    drop(incoming.take());
-    let (mut resumed_displays, mut retained_inputs) = prepared.map_or_else(
-        || (HashMap::new(), HashMap::new()),
-        |prepared| (prepared.displays, prepared.inputs.into_slots().into_iter().collect()),
+    let rolled_back = incoming.take().is_some_and(|handover| handover.is_rollback());
+    let (mut resumed_displays, mut retained_inputs, mut reload_reply) = prepared.map_or_else(
+        || (HashMap::new(), HashMap::new(), None),
+        |prepared| (prepared.displays, prepared.inputs.into_slots().into_iter().collect(), prepared.reply),
     );
     let mut active_slots: Vec<_> = resumed_displays.keys().copied().collect();
     active_slots.sort_unstable();
@@ -522,6 +526,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         capture_mgr.video_sessions(),
         capture_mgr.idr_request_flag(),
     );
+    let admission = admission::Admission::default();
     let input_srv = input::InputServer::new(
         input_config,
         Some(settings_tx.clone()),
@@ -530,6 +535,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         relaunch,
         card_rx.clone(),
         input_slots[0].clone(),
+        admission.clone(),
     );
 
     // Deliberately shallow. This ring is pure latency when it fills: 256 frames
@@ -573,6 +579,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     }
 
     let video_tx_cap = video_tx.clone();
+    let capture_admission = admission.clone();
     let settings_rx_cap = settings_rx.clone();
     let cap_handle = tokio::spawn(async move {
         // Started in both modes. In pen-only the gate below holds the virtual
@@ -580,7 +587,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         // ready — which is what lets a switch back to second-screen mode show
         // a picture immediately instead of rebuilding the pipeline first.
         if let Err(e) = capture_mgr
-            .stream_frames(video_tx_cap, settings_rx_cap, gate_rx, shutdown_rx)
+            .stream_frames(video_tx_cap, settings_rx_cap, gate_rx, shutdown_rx, capture_admission)
             .await
         {
             error!("Capture manager failed: {}", e);
@@ -607,7 +614,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
 
     #[cfg(not(feature = "inproc-encoder"))]
     let preview = preview::PreviewServer::start(
-        0, &mirrors, preview_size_rx, shutdown_tx.subscribe(),
+        0, &mirrors, preview_size_rx, shutdown_tx.subscribe(), admission.clone(),
     );
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview.as_ref().map(|(port, _)| *port);
@@ -766,12 +773,13 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
             let token = viewer.token.clone();
             let latency = viewer.latency.clone();
             let wake = mirror_wake.clone();
+            let admission = admission.clone();
             tokio::spawn(async move {
                 let config = input::MirrorInputConfig {
                     token, input_token, codec: codec_rx, instance, speaker_token, target: target_rx, selection,
                     monitors: monitors_rx, speaker_pan: speaker_pan_rx, wake, video_switch, latency,
                 };
-                if let Err(error) = input::serve_mirror(listener, config, shutdown, device_slot).await {
+                if let Err(error) = input::serve_mirror(listener, config, shutdown, device_slot, admission).await {
                     error!("Mirror control server failed: {error:#}");
                 }
             });
@@ -781,9 +789,12 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     }
     let extra = ExtraSessionTemplate {
         slot_count,
+        server_options,
+        server_settings,
         assigned_tablets,
         evdi_cards,
         input_slots: input_slots.clone(),
+        admission,
         pointer_handoff: file_cfg.pointer_handoff,
         mirror_sources,
         mirror_controls,
@@ -834,6 +845,15 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         adb_monitor(video_port, input_port, auto_launch, tablet_tx, adb_token, relaunch_rx, extra,
             wifi_address, adb_transport, settings_tx_adb, serial_tx, restored).await;
     });
+    if let Some(socket) = reload_reply.as_mut() {
+        let result = if rolled_back {
+            Err(anyhow::anyhow!("The candidate rejected the handover; the previous host resumed"))
+        } else {
+            Ok(())
+        };
+        live_rates::reply(socket, result).await;
+    }
+    drop(reload_reply);
 
     println!();
     println!("================================================");
@@ -1094,9 +1114,12 @@ struct RestoredAdb {
 /// it goes.
 struct ExtraSessionTemplate {
     slot_count: u32,
+    server_options: daemon_handover::ServerOptions,
+    server_settings: daemon_handover::ServerSettings,
     assigned_tablets: watch::Sender<Vec<u32>>,
     evdi_cards: Vec<u32>,
     input_slots: Vec<input::InputDeviceSlot>,
+    admission: admission::Admission,
     pointer_handoff: bool,
     mirror_sources: std::collections::HashMap<String, String>,
     mirror_controls: std::collections::HashMap<String, MirrorControl>,
@@ -1341,6 +1364,7 @@ fn spawn_extra_session(
         relaunch,
         card_rx.clone(),
         t.input_slots.get(instance as usize)?.clone(),
+        t.admission.clone(),
     );
 
     let (tablet_tx, tablet_rx) = watch::channel(attached);
@@ -1349,7 +1373,7 @@ fn spawn_extra_session(
     let mut tasks = vec![gate_task];
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview::PreviewServer::start(
-        instance, &t.mirrors, preview_size_rx, stop_rx.clone(),
+        instance, &t.mirrors, preview_size_rx, stop_rx.clone(), t.admission.clone(),
     ).map(|(port, task)| {
         tasks.push(task);
         port
@@ -1372,8 +1396,9 @@ fn spawn_extra_session(
         }
     }));
     let cap_stop_rx = stop_rx.clone();
+    let capture_admission = t.admission.clone();
     tasks.push(tokio::spawn(async move {
-        if let Err(e) = cap.stream_frames(video_tx, settings_rx, gate_rx, cap_stop_rx).await {
+        if let Err(e) = cap.stream_frames(video_tx, settings_rx, gate_rx, cap_stop_rx, capture_admission).await {
             error!("Capture manager {} failed: {}", instance, e);
         }
     }));
@@ -1600,7 +1625,7 @@ async fn adb_monitor(
             }
         }
         let first_desktop = u16::try_from(extra.slot_count.max(1)).ok().and_then(|number| number.checked_add(1));
-        (available, desktop_mirror::DesktopMirrors::new(first_desktop, on_x11, deduplicate))
+        (available, desktop_mirror::DesktopMirrors::new(first_desktop, on_x11, deduplicate, extra.admission.clone()))
     };
 
     let managed_adb = adb_server::managed_default();
@@ -1680,7 +1705,7 @@ async fn adb_monitor(
                 tokio::select! {
                     request = live_rates::accept(&rate_listener) => {
                         if let Some(socket) = request {
-                            serve_live_rates(socket, &extra.cli_rates, &settings_tx,
+                            serve_live_control(socket, &extra, &settings_tx,
                                 current.as_deref(), &serial_tx, &extras).await;
                         } else {
                             rate_listener = None;
@@ -2311,7 +2336,7 @@ async fn adb_monitor(
         tokio::select! {
             request = live_rates::accept(&rate_listener) => {
                 if let Some(socket) = request {
-                    serve_live_rates(socket, &extra.cli_rates, &settings_tx,
+                    serve_live_control(socket, &extra, &settings_tx,
                         current.as_deref(), &serial_tx, &extras).await;
                 } else {
                     rate_listener = None;
@@ -2604,28 +2629,137 @@ fn tablet_profile<'a>(cfg: &'a config::FileConfig, serial: &str, hardware: &str)
     }
 }
 
-async fn serve_live_rates(
-    socket: tokio::net::UnixStream,
-    cli: &CliRates,
+async fn serve_live_control(
+    mut socket: tokio::net::UnixStream,
+    extra: &ExtraSessionTemplate,
     primary: &watch::Sender<capture::EncoderSettings>,
     current: Option<&str>,
     hardware: &watch::Sender<Option<String>>,
     extras: &HashMap<String, ExtraSession>,
 ) {
-    live_rates::serve(socket, |edits| {
-        let text = std::fs::read_to_string(config::config_path()).context("Read committed video settings")?;
-        let mut cfg: config::FileConfig = toml::from_str(&text).context("Read committed video settings")?;
-        cfg.sanitize();
-        anyhow::ensure!(edits.matches(&cfg), "Video settings changed before the daemon could apply them");
-        let primary_profile = current.zip(hardware.borrow().as_deref())
-            .and_then(|(serial, id)| tablet_profile(&cfg, serial, id));
-        cli.apply_live(primary, edits, primary_profile.as_deref());
-        for (serial, session) in extras {
-            let profile = tablet_profile(&cfg, serial, &session.hardware);
-            cli.apply_live(&session.settings_tx, edits, profile.as_deref());
+    let result = match live_rates::receive(&mut socket).await {
+        Ok(live_rates::Request::Reload(_)) => {
+            reload_host(&socket, extra, primary, current, hardware, extras).await
         }
-        Ok(())
-    }).await;
+        Ok(live_rates::Request::Rates(edits)) => (|| {
+            let text = std::fs::read_to_string(config::config_path()).context("Read committed video settings")?;
+            let mut cfg: config::FileConfig = toml::from_str(&text).context("Read committed video settings")?;
+            cfg.sanitize();
+            anyhow::ensure!(edits.matches(&cfg), "Video settings changed before the daemon could apply them");
+            let primary_profile = current.zip(hardware.borrow().as_deref())
+                .and_then(|(serial, id)| tablet_profile(&cfg, serial, id));
+            extra.cli_rates.apply_live(primary, edits, primary_profile.as_deref());
+            for (serial, session) in extras {
+                let profile = tablet_profile(&cfg, serial, &session.hardware);
+                extra.cli_rates.apply_live(&session.settings_tx, edits, profile.as_deref());
+            }
+            Ok(())
+        })(),
+        Err(error) => Err(error),
+    };
+    live_rates::reply(&mut socket, result).await;
+}
+
+async fn reload_host(
+    socket: &tokio::net::UnixStream,
+    extra: &ExtraSessionTemplate,
+    primary: &watch::Sender<capture::EncoderSettings>,
+    primary_serial: Option<&str>,
+    primary_hardware: &watch::Sender<Option<String>>,
+    sessions: &HashMap<String, ExtraSession>,
+) -> Result<()> {
+    use std::os::fd::AsFd;
+    let image = daemon_handover::replacement_image()?;
+    image.check_protocol().await?;
+    let previous = reexec::Executable::current().context("Pin the current UScreen executable")?;
+    let read_server = || -> Result<daemon_handover::ServerSettings> {
+        let mut config: config::FileConfig = match std::fs::read_to_string(config::config_path()) {
+            Ok(text) => toml::from_str(&text).context("Read the host configuration")?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => config::FileConfig::default(),
+            Err(error) => return Err(error).context("Read the host configuration"),
+        };
+        config.sanitize();
+        let mirrors: HashMap<_, _> = config.tablets.iter()
+            .filter_map(|(id, profile)| Some((id.clone(), profile.mirror_source.clone()?))).collect();
+        anyhow::ensure!(mirrors == extra.mirror_sources, "The configured mirror inventory changed");
+        let cards = vdisplay::evdi_cards();
+        anyhow::ensure!(cards == extra.evdi_cards, "The EVDI card inventory changed");
+        let on_disk = extra.server_options.resolve(&config, cards.len());
+        let running = daemon_handover::ServerSettings {
+            pen_only: *extra.mode_tx.borrow(), ..extra.server_settings
+        };
+        anyhow::ensure!(running == on_disk, "The host configuration differs from the running session");
+        Ok(running)
+    };
+    let server = read_server()?;
+
+    let inventory = || -> Result<Vec<daemon_handover::Display>> {
+        let mut displays = Vec::new();
+        if server.pen_only {
+            return Ok(displays);
+        }
+        if let Some(serial) = primary_serial {
+            displays.push(daemon_handover::Display {
+                instance: 0,
+                card: extra.primary_card.borrow().context("Primary capture is still starting")?,
+                serial: serial.to_owned(),
+                hardware: primary_hardware.borrow().as_ref().context("Primary tablet identity is unknown")?.clone(),
+                settings: primary.borrow().clone(),
+            });
+        }
+        for (serial, session) in sessions {
+            displays.push(daemon_handover::Display {
+                instance: session.instance,
+                card: session.card.borrow().with_context(|| format!("Capture slot {} is still starting", session.instance + 1))?,
+                serial: serial.clone(),
+                hardware: session.hardware.clone(),
+                settings: session.settings_tx.borrow().clone(),
+            });
+        }
+        displays.sort_unstable_by_key(|display| display.instance);
+        Ok(displays)
+    };
+    let capture_slots = |displays: &[daemon_handover::Display]| {
+        displays.iter().map(|display| (display.instance, display.card)).collect::<Vec<_>>()
+    };
+    // The ADB actor handles this request between reconciliation passes, so
+    // neither the tablet assignments nor their forwards can change here.
+    let before = capture::CaptureExport::for_slots(&capture_slots(&inventory()?))?;
+    let _paused = tokio::time::timeout(Duration::from_secs(8), extra.admission.pause())
+        .await.context("Timed out draining input and encoder operations")?;
+    anyhow::ensure!(server == read_server()?, "The host configuration changed while draining");
+    let displays = inventory()?;
+    let captures = capture::CaptureExport::for_slots(&capture_slots(&displays))?;
+    anyhow::ensure!(before.records == captures.records, "Capture helpers changed while draining");
+    for display in &displays {
+        capture::CaptureExport::check_active_settings(display.instance, &display.settings)?;
+    }
+    drop(before);
+
+    let mut mirrors: Vec<_> = extra.mirror_controls.keys().cloned().collect();
+    mirrors.sort_unstable();
+    let owners = handover_input_owners(extra.slot_count, &mirrors);
+    let slots: Vec<_> = owners.iter().map(|owner| {
+        let slot = match owner {
+            input::handover::Owner::Display { slot } => &extra.input_slots[*slot as usize],
+            input::handover::Owner::Mirror { hardware, .. } => &extra.mirror_controls[hardware].device_slot,
+        };
+        (owner, slot)
+    }).collect();
+    let inputs = tokio::time::timeout(Duration::from_secs(3), input::handover::Export::quiesce(&slots))
+        .await.context("Timed out draining input device setup")??;
+    let retained: Vec<_> = captures.records.iter().map(|capture| capture.helper.pid).collect();
+    helper_process::drain_other_children(&retained).await.context("Drain background processes before reload")?;
+    let snapshot = daemon_handover::Snapshot {
+        server, app_package: extra.app_package.clone(),
+        token: extra.token.clone(), media_token: extra.media_token.clone(),
+        displays, captures: captures.records, inputs: inputs.records, has_reply: true,
+    };
+    let descriptors: Vec<_> = captures.descriptors.iter().chain(&inputs.descriptors).map(AsFd::as_fd)
+        .chain(std::iter::once(socket.as_fd())).collect();
+    info!("Handing off {} active displays to the installed UScreen image", snapshot.displays.len());
+    reexec::exec(&image, &previous, &snapshot, &descriptors, &daemon_handover::arguments())
+        .map(|never| match never {}).context("Execute the installed UScreen image")
 }
 
 #[derive(Default)]

@@ -6,6 +6,29 @@ use std::collections::{HashMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
+pub(crate) struct ServerOptions {
+    pub(crate) video_port: Option<u16>,
+    pub(crate) input_port: Option<u16>,
+    pub(crate) pen_only: bool,
+}
+
+impl ServerOptions {
+    pub(crate) fn resolve(&self, config: &crate::config::FileConfig, cards: usize) -> ServerSettings {
+        let video_port = self.video_port.unwrap_or(config.video_port);
+        let input_port = self.input_port.unwrap_or(config.input_port);
+        ServerSettings {
+            video_port,
+            input_port,
+            slots: config.max_tablets.capacity(cards, video_port, input_port),
+            pen_only: self.pen_only || config.pen_only,
+            require_token: config.require_token,
+            pointer_handoff: config.pointer_handoff,
+            ten_bit: config.ten_bit,
+            inproc_encoder: cfg!(feature = "inproc-encoder"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServerSettings {
@@ -39,6 +62,8 @@ pub(crate) struct Snapshot {
     pub(crate) displays: Vec<Display>,
     pub(crate) captures: Vec<CaptureEndpointIdentity>,
     pub(crate) inputs: Vec<input::SlotRecord>,
+    #[serde(default)]
+    pub(crate) has_reply: bool,
 }
 
 pub(crate) struct Startup<'a> {
@@ -59,6 +84,7 @@ pub(crate) struct Prepared {
     pub(crate) media_token: Option<String>,
     pub(crate) displays: HashMap<u32, ActiveDisplay>,
     pub(crate) inputs: input::Prepared,
+    pub(crate) reply: Option<tokio::net::UnixStream>,
 }
 
 impl Snapshot {
@@ -66,6 +92,12 @@ impl Snapshot {
     /// an active owner. The inherited envelope keeps custody through rollback.
     pub(crate) async fn prepare(self, startup: Startup<'_>, descriptors: &[OwnedFd]) -> Result<Prepared> {
         self.check_configuration(&startup)?;
+        let (reply, descriptors) = if self.has_reply {
+            let (fd, inventory) = descriptors.split_last().context("Missing inherited reload reply")?;
+            (Some(crate::live_rates::inherit_reply(fd.try_clone()?)?), inventory)
+        } else {
+            (None, descriptors)
+        };
         let capture_slots: Vec<_> = self.displays.iter().map(|display| (display.instance, display.card)).collect();
         let count = self.captures.len() * 2;
         ensure!(count <= descriptors.len(), "Incomplete capture descriptors");
@@ -90,7 +122,7 @@ impl Snapshot {
             capture.check_stream_scale(display.settings.stream_scale)?;
             active.insert(instance, ActiveDisplay { display, capture });
         }
-        Ok(Prepared { token: self.token, media_token: self.media_token, displays: active, inputs })
+        Ok(Prepared { token: self.token, media_token: self.media_token, displays: active, inputs, reply })
     }
 
     fn check_configuration(&self, startup: &Startup<'_>) -> Result<()> {
@@ -135,6 +167,20 @@ impl Snapshot {
 
 fn valid_token(secret: &str) -> bool {
     secret.len() == 64 && secret.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn arguments() -> Vec<std::ffi::OsString> {
+    std::env::args_os().filter(|arg| {
+        !arg.as_encoded_bytes().starts_with(crate::reexec::FD_ARGUMENT_PREFIX.as_bytes())
+    }).collect()
+}
+
+pub(crate) fn replacement_image() -> Result<crate::reexec::Executable> {
+    use std::os::unix::ffi::OsStrExt;
+    let exe = std::env::current_exe().context("Identify the running executable")?;
+    let path = exe.as_os_str().as_bytes();
+    let installed = Path::new(std::ffi::OsStr::from_bytes(path.strip_suffix(b" (deleted)").unwrap_or(path)));
+    crate::reexec::Executable::pin(installed).context("Open the installed UScreen executable")
 }
 
 #[cfg(test)]
@@ -220,6 +266,7 @@ mod tests {
             }).collect(),
             captures: records.clone(),
             inputs: inputs.records,
+            has_reply: false,
         };
         let wire = serde_json::to_value(snapshot)?;
         let startup = || Startup {

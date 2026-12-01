@@ -2,6 +2,7 @@ use crate::{config, runtime};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -16,6 +17,19 @@ pub(crate) struct RateEdits {
     pub fps: Option<u32>,
     pub bitrate: Option<u32>,
     pub quality: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reload {
+    reload: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Request {
+    Reload(Reload),
+    Rates(RateEdits),
 }
 
 impl RateEdits {
@@ -75,29 +89,56 @@ pub(crate) async fn accept(listener: &Option<Listener>) -> Option<UnixStream> {
     }
 }
 
-pub(crate) async fn serve(mut socket: UnixStream, apply: impl FnOnce(RateEdits) -> Result<()>) {
-    let same_user = socket.peer_cred().is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() });
-    if !same_user {
+fn same_user(socket: &UnixStream) -> bool {
+    socket.peer_cred().is_ok_and(|peer| peer.uid() == unsafe { libc::geteuid() })
+}
+
+pub(crate) async fn receive(socket: &mut UnixStream) -> Result<Request> {
+    anyhow::ensure!(same_user(socket), "Live control requires the daemon's user");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        let mut bytes = Vec::new();
+        socket.take(MAX_MESSAGE + 1).read_to_end(&mut bytes).await?;
+        anyhow::ensure!(bytes.len() as u64 <= MAX_MESSAGE, "Invalid live control request");
+        let request = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(!matches!(&request, Request::Reload(reload) if !reload.reload),
+            "Invalid reload request");
+        Ok(request)
+    }).await.context("Timed out reading live control request")?
+}
+
+pub(crate) fn inherit_reply(fd: OwnedFd) -> Result<UnixStream> {
+    let socket = std::os::unix::net::UnixStream::from(fd);
+    anyhow::ensure!(socket.local_addr()?.as_pathname() == Some(socket_path().as_path()),
+        "Inherited reply socket does not belong to the live control listener");
+    socket.set_nonblocking(true)?;
+    let socket = UnixStream::from_std(socket)?;
+    anyhow::ensure!(same_user(&socket), "Inherited reply socket has a different user");
+    Ok(socket)
+}
+
+pub(crate) async fn reply(socket: &mut UnixStream, result: Result<()>) {
+    if !same_user(socket) {
         return;
     }
-    let result = async {
-        let mut request = Vec::new();
-        (&mut socket).take(MAX_MESSAGE + 1).read_to_end(&mut request).await?;
-        anyhow::ensure!(request.len() as u64 <= MAX_MESSAGE, "Invalid live video settings request");
-        apply(serde_json::from_slice(&request)?)
-    };
-    let reply = match tokio::time::timeout(Duration::from_secs(1), result).await {
-        Ok(Ok(())) => "OK".to_owned(),
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => return,
+    let reply = match result {
+        Ok(()) => "OK".to_owned(),
+        Err(error) => error.to_string(),
     };
     let _ = tokio::time::timeout(Duration::from_secs(1), socket.write_all(reply.as_bytes())).await;
 }
 
 pub(crate) async fn request(edits: RateEdits) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        let mut socket = UnixStream::connect(socket_path()).await.context("Live video settings are unavailable")?;
-        socket.write_all(&serde_json::to_vec(&edits)?).await?;
+    send(&serde_json::to_vec(&edits)?, Duration::from_secs(8)).await
+}
+
+pub(crate) async fn reload() -> Result<()> {
+    send(br#"{"reload":true}"#, Duration::from_secs(35)).await
+}
+
+async fn send(request: &[u8], timeout: Duration) -> Result<()> {
+    tokio::time::timeout(timeout, async {
+        let mut socket = UnixStream::connect(socket_path()).await.context("Live host control is unavailable")?;
+        socket.write_all(request).await?;
         socket.shutdown().await?;
         let mut reply = String::new();
         socket.take(MAX_MESSAGE).read_to_string(&mut reply).await?;

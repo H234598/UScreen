@@ -16,11 +16,11 @@ pub struct DesktopMirror {
 
 impl DesktopMirror {
     fn start(number: u16, region: DesktopRegion, deduplicate: watch::Receiver<DesktopDeduplication>, mirrors: &MirrorViewers,
-        viewers: usize) -> Result<Self> {
+        viewers: usize, admission: crate::admission::Admission) -> Result<Self> {
         let (lifetime, shutdown) = watch::channel(false);
         let (full, _) =
-            PreviewServer::start_desktop(region, false, deduplicate.clone(), mirrors, viewers, shutdown.clone())?;
-        let (preview, _) = PreviewServer::start_desktop(region, true, deduplicate, mirrors, viewers, shutdown)?;
+            PreviewServer::start_desktop(region, false, deduplicate.clone(), mirrors, viewers, shutdown.clone(), admission.clone())?;
+        let (preview, _) = PreviewServer::start_desktop(region, true, deduplicate, mirrors, viewers, shutdown, admission)?;
         Ok(Self {
             number,
             region,
@@ -45,17 +45,20 @@ pub struct DesktopMirrors {
     next_number: Option<u16>,
     changes: Option<watch::Receiver<()>>,
     deduplicate: watch::Receiver<DesktopDeduplication>,
+    admission: crate::admission::Admission,
     dirty: bool,
 }
 
 impl DesktopMirrors {
-    pub fn new(first_number: Option<u16>, enabled: bool, deduplicate: watch::Receiver<DesktopDeduplication>) -> Self {
+    pub fn new(first_number: Option<u16>, enabled: bool, deduplicate: watch::Receiver<DesktopDeduplication>,
+        admission: crate::admission::Admission) -> Self {
         Self {
             active: HashMap::new(),
             numbers: HashMap::new(),
             next_number: first_number,
             changes: enabled.then(crate::x11::output_changes).flatten(),
             deduplicate,
+            admission,
             dirty: true,
         }
     }
@@ -98,7 +101,7 @@ impl DesktopMirrors {
                     number
                 }
             };
-            match DesktopMirror::start(number, region, self.deduplicate.clone(), mirrors, viewers) {
+            match DesktopMirror::start(number, region, self.deduplicate.clone(), mirrors, viewers, self.admission.clone()) {
                 Ok(mirror) => {
                     tracing::info!(
                         monitor = %name,

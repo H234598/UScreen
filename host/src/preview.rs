@@ -105,6 +105,7 @@ enum Source {
 struct SharedEncoder {
     source: Arc<Source>,
     run: Mutex<Option<EncoderRun>>,
+    admission: crate::admission::Admission,
 }
 
 struct EncoderRun {
@@ -125,8 +126,8 @@ struct EncoderLease {
 }
 
 impl SharedEncoder {
-    fn new(source: Source) -> Self {
-        Self { source: Arc::new(source), run: Mutex::new(None) }
+    fn new(source: Source, admission: crate::admission::Admission) -> Self {
+        Self { source: Arc::new(source), run: Mutex::new(None), admission }
     }
 
     async fn subscribe(&self) -> (Arc<EncoderLease>, broadcast::Receiver<PreviewFrame>) {
@@ -150,8 +151,9 @@ impl SharedEncoder {
         let (ready_tx, ready) = watch::channel(false);
         let lease = Arc::new(EncoderLease { frames: frames.downgrade(), ready, _lifetime: lifetime });
         let source = self.source.clone();
+        let admission = self.admission.clone();
         let task = tokio::spawn(async move {
-            if let Err(error) = encode(&source, frames, idle, &ready_tx).await {
+            if let Err(error) = encode(&source, frames, idle, &ready_tx, admission).await {
                 warn!("Mirror encoder stopped: {error:#}");
             }
         });
@@ -173,6 +175,7 @@ pub struct PreviewServer {
     mirrors: MirrorViewers,
     source: Source,
     readers: usize,
+    admission: crate::admission::Admission,
 }
 
 pub(crate) fn dimensions((sw, sh): (u32, u32)) -> (u32, u32) {
@@ -199,6 +202,7 @@ impl PreviewServer {
         mirrors: &MirrorViewers,
         source_size: watch::Receiver<Option<(u32, u32)>>,
         shutdown: watch::Receiver<bool>,
+        admission: crate::admission::Admission,
     ) -> Option<(u16, tokio::task::JoinHandle<()>)> {
         // This rendition encodes raw pixels to AVC independently of full video.
         let readers = mirrors.len();
@@ -208,7 +212,7 @@ impl PreviewServer {
         let source = Source::Evdi {
             size: source_size, fifo_base: crate::runtime::preview_fifo_path_for(instance),
         };
-        let (port, handle) = match Self::spawn(source, mirrors, readers, shutdown) {
+        let (port, handle) = match Self::spawn(source, mirrors, readers, shutdown, admission) {
             Ok(result) => result,
             Err(error) => { warn!(instance, "Could not bind preview listener: {error:#}"); return None; }
         };
@@ -218,16 +222,17 @@ impl PreviewServer {
 
     pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, deduplicate: watch::Receiver<DesktopDeduplication>,
         mirrors: &MirrorViewers, readers: usize,
-        shutdown: watch::Receiver<bool>) -> Result<(u16, tokio::task::JoinHandle<()>)> {
-        Self::spawn(Source::Desktop { region, preview, deduplicate }, mirrors, readers, shutdown)
+        shutdown: watch::Receiver<bool>, admission: crate::admission::Admission) -> Result<(u16, tokio::task::JoinHandle<()>)> {
+        Self::spawn(Source::Desktop { region, preview, deduplicate }, mirrors, readers, shutdown, admission)
     }
 
-    fn spawn(source: Source, mirrors: &MirrorViewers, readers: usize, shutdown: watch::Receiver<bool>)
+    fn spawn(source: Source, mirrors: &MirrorViewers, readers: usize, shutdown: watch::Receiver<bool>,
+        admission: crate::admission::Admission)
         -> Result<(u16, tokio::task::JoinHandle<()>)> {
         let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
         tcp.set_nonblocking(true)?;
         let port = tcp.local_addr()?.port();
-        let server = Self { listener: TcpListener::from_std(tcp)?, mirrors: mirrors.clone(), source, readers };
+        let server = Self { listener: TcpListener::from_std(tcp)?, mirrors: mirrors.clone(), source, readers, admission };
         let handle = tokio::spawn(async move {
             if let Err(error) = server.run(shutdown).await {
                 warn!(port, "Mirror video listener failed: {error:#}");
@@ -238,7 +243,7 @@ impl PreviewServer {
 
     async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let readers = Arc::new(Semaphore::new(self.readers));
-        let encoder = Arc::new(SharedEncoder::new(self.source));
+        let encoder = Arc::new(SharedEncoder::new(self.source, self.admission.clone()));
         let mut clients = tokio::task::JoinSet::new();
         let result = loop {
             let accepted = tokio::select! {
@@ -247,7 +252,7 @@ impl PreviewServer {
                     if let Some(Err(error)) = joined { warn!("Preview task failed: {error}"); }
                     continue;
                 }
-                accepted = self.listener.accept() => accepted,
+                accepted = async { self.admission.until_open().await; self.listener.accept().await } => accepted,
             };
             let (socket, peer) = match accepted {
                 Ok(client) => client,
@@ -497,11 +502,14 @@ async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static std::
 }
 
 async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut idle: watch::Receiver<()>,
-    ready: &watch::Sender<bool>) -> Result<()> {
+    ready: &watch::Sender<bool>, admission: crate::admission::Admission) -> Result<()> {
+    let Some(_activity) = admission.enter().await else { return Ok(()) };
+    let mut pause = admission.subscribe();
     match source {
         Source::Evdi { size, fifo_base } => {
             let mut size = size.clone();
             let raw_size = tokio::select! {
+                _ = crate::admission::wait_paused(&mut pause) => return Ok(()),
                 _ = idle.changed() => return Ok(()),
                 source = tokio::time::timeout(START_TIMEOUT, size.wait_for(Option::is_some)) => {
                     (*source??).context("preview source unavailable")?
@@ -517,7 +525,7 @@ async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut id
             let (w, h) = dimensions;
             let raw = RawPreview { pipe, startup_writer, frame_bytes: w as usize * h as usize * 3 / 2 };
             let native = native_preview_encoder(dimensions).await;
-            run_encoder(encoder_args(dimensions), native, Some((size, raw_size)), Some(raw), idle, frames, ready).await
+            run_encoder(encoder_args(dimensions), native, Some((size, raw_size)), Some(raw), idle, frames, ready, pause).await
         }
         Source::Desktop { region, preview, deduplicate } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
@@ -525,7 +533,7 @@ async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut id
             let deduplicate = if *preview { support.preview } else { support.full };
             debug!(deduplicate, preview, "Starting physical mirror encoder");
             let args = desktop_encoder_args(*region, *preview, deduplicate, &display);
-            run_encoder(args, None, None, None, idle, frames, ready).await
+            run_encoder(args, None, None, None, idle, frames, ready, pause).await
         }
     }
 }
@@ -538,7 +546,8 @@ fn spawn_encoder(command: &mut Command, raw: bool) -> std::io::Result<tokio::pro
 
 async fn run_encoder(args: Vec<String>, native: Option<&std::path::Path>,
     mut size_watch: Option<SizeWatch>, raw: Option<RawPreview>,
-    mut idle: watch::Receiver<()>, frames: broadcast::Sender<PreviewFrame>, ready: &watch::Sender<bool>) -> Result<()> {
+    mut idle: watch::Receiver<()>, frames: broadcast::Sender<PreviewFrame>, ready: &watch::Sender<bool>,
+    mut pause: watch::Receiver<bool>) -> Result<()> {
     let child = native.and_then(|path| match spawn_encoder(&mut Command::new(path), true) {
         Ok(child) => {
             info!(pid = child.id(), "Started native AVC preview encoder");
@@ -558,6 +567,11 @@ async fn run_encoder(args: Vec<String>, native: Option<&std::path::Path>,
     let stdin = child.stdin.take();
     ready.send_replace(true);
     let result = tokio::select! {
+        biased;
+        _ = crate::admission::wait_paused(&mut pause) => {
+            ready.send_replace(false);
+            return child.kill().await.context("Reap preview encoder for handover");
+        },
         _ = idle.changed() => {
             ready.send_replace(false);
             Ok(())
@@ -780,7 +794,7 @@ mod tests {
         size: watch::Receiver<Option<(u32, u32)>>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let encoder = SharedEncoder::new(Source::Evdi { size, fifo_base });
+        let encoder = SharedEncoder::new(Source::Evdi { size, fifo_base }, crate::admission::Admission::default());
         let result = serve(socket, &mirrors, &encoder, shutdown).await;
         encoder.reap().await;
         result
@@ -823,7 +837,8 @@ mod tests {
             let (ready, _ack) = watch::channel(false);
             let (encoded, mut pictures) = broadcast::channel(PREVIEW_QUEUE);
             let task = tokio::spawn(async move {
-                encode(&Source::Evdi { size: size_rx, fifo_base: base }, encoded, idle, &ready).await
+                encode(&Source::Evdi { size: size_rx, fifo_base: base }, encoded, idle, &ready,
+                    crate::admission::Admission::default()).await
             });
             let mut raw = open_preview_fifo(&fifo).await.unwrap();
             let mut image = vec![128; 64 * 48 * 3 / 2];
@@ -1168,7 +1183,7 @@ mod tests {
             let fifo_base = dir.path().join("preview.fifo");
             let fifo = sized_fifo(&fifo_base, (320, 200));
             let (_size_tx, size) = watch::channel(Some((320, 200)));
-            let encoder = SharedEncoder::new(Source::Evdi { size, fifo_base });
+            let encoder = SharedEncoder::new(Source::Evdi { size, fifo_base }, crate::admission::Admission::default());
             let raw_frame = vec![0x80; 320 * 200 * 3 / 2];
 
             let (first, mut fast) = encoder.subscribe().await;
