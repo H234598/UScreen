@@ -45,10 +45,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -773,6 +775,14 @@ private val AccentSoft = Color(0xFF8B85FF)
 private val Ok = Color(0xFF4CAF50)
 private val Warn = Color(0xFFFF9800)
 
+private const val OLED_SHIFT_PX = 8
+private val oledVideoOffsets = listOf(
+    IntOffset(-OLED_SHIFT_PX, -OLED_SHIFT_PX), IntOffset(OLED_SHIFT_PX, OLED_SHIFT_PX),
+    IntOffset(0, -OLED_SHIFT_PX), IntOffset(0, OLED_SHIFT_PX),
+    IntOffset(OLED_SHIFT_PX, -OLED_SHIFT_PX), IntOffset(-OLED_SHIFT_PX, OLED_SHIFT_PX),
+    IntOffset(OLED_SHIFT_PX, 0), IntOffset(-OLED_SHIFT_PX, 0),
+)
+
 private enum class MonitorPicker { Mirror, Text }
 private data class MonitorOption(val id: String?, val label: String)
 
@@ -842,7 +852,9 @@ internal fun UScreenMain(
     var blankInPenMode by remember { mutableStateOf(prefs?.blankPenOnly ?: true) }
     var orientationChoice by remember { mutableStateOf(prefs?.orientation ?: Prefs.ORIENTATION_AUTO) }
     var osdInput by remember { mutableIntStateOf(prefs?.osdInput ?: Prefs.OSD_INPUT_KEYBOARD) }
-    var osdOffset by remember { mutableStateOf(0.dp) }
+    var oledPhase by remember { mutableIntStateOf(-1) }
+    val osdOffset = if (oledCare && oledPhase % 2 == 0) 8.dp else 0.dp
+    val videoMargin = with(LocalDensity.current) { OLED_SHIFT_PX.toDp() }
     val showMirror = !hostControls.mirror || mirrorScreen
     val mirrorCanInput = !hostControls.mirror || (hostControls.switchMirror && mirrorScreen && mirrorInput)
     val canChooseMirror = hostControls.mirrorPicker && hostControls.switchMirror && mirrorScreen
@@ -872,10 +884,10 @@ internal fun UScreenMain(
         }
     }
     LaunchedEffect(oledCare) {
-        osdOffset = 0.dp
+        oledPhase = -1
         if (oledCare) while (true) {
             delay(60_000)
-            osdOffset = if (osdOffset == 0.dp) 8.dp else 0.dp
+            oledPhase = (oledPhase + 1) % oledVideoOffsets.size
         }
     }
 
@@ -911,7 +923,8 @@ internal fun UScreenMain(
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        // Video surface — fills entire screen
+        // Move the existing SurfaceView, including its input coordinates.
+        // The fixed margin keeps the whole frame visible at every offset.
         if (showMirror) AndroidView(
             factory = { ctx ->
                 object : SurfaceView(ctx) {
@@ -939,7 +952,13 @@ internal fun UScreenMain(
                     )
                 }
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = if (oledCare) {
+                Modifier.fillMaxSize().padding(videoMargin).absoluteOffset {
+                    oledVideoOffsets.getOrNull(oledPhase) ?: IntOffset.Zero
+                }
+            } else {
+                Modifier.fillMaxSize()
+            }
         )
 
         // Pen-only: there is no picture coming, so say so instead of leaving

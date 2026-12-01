@@ -50,8 +50,8 @@
     <string name="settings_camera_down">Kamera unten</string>
     <string name="settings_screen_protection">Bildschirmschutz</string>
     <string name="settings_oled">OLED-Schutz</string>
-    <string name="settings_oled_detail">Macht fast schwarze Bildpixel ganz schwarz, senkt die Helligkeit und verschiebt die Bildschirmtasten regelmäßig.</string>
-    <string name="settings_oled_filter_unavailable">Das Gerät konnte fast schwarze Bildpixel nicht ganz schwarz darstellen. Die Helligkeit bleibt gesenkt.</string>
+    <string name="settings_oled_detail">Macht fast schwarze Bildpixel ganz schwarz, senkt die Helligkeit und verschiebt das gesamte Bild und die Bildschirmtasten einmal pro Minute.</string>
+    <string name="settings_oled_filter_unavailable">Das Gerät konnte fast schwarze Bildpixel nicht ganz schwarz darstellen. Die Helligkeitsbegrenzung und die Bildverschiebung bleiben aktiv.</string>
     <string name="settings_blank_pen">Schwarzer Bildschirm im Grafiktablettmodus</string>
     <string name="settings_blank_pen_detail">Schaltet die Anzeige nach wenigen Sekunden schwarz. Die Einstellungen für Stift und Touch gelten weiter.</string>
     <string name="settings_mirror_input">Computer vom Spiegel-Tablet aus bedienen</string>
