@@ -67,6 +67,26 @@ impl MediaKind {
     }
 }
 
+
+/// Audio policy for the ADB route already committed to this speaker session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SpeakerRoute {
+    #[default]
+    Unspecified,
+    BluetoothPan,
+    ConfirmedNetwork,
+}
+
+impl SpeakerRoute {
+    pub(crate) fn is_pan(self) -> bool {
+        self == Self::BluetoothPan
+    }
+
+    fn buffer_ms(self) -> Option<u64> {
+        (self == Self::ConfirmedNetwork).then_some(680)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Hello {
@@ -138,9 +158,9 @@ impl MediaSessions {
         kind: MediaKind,
         instance: u32,
         token: Option<&str>,
-        prefer_opus: bool,
+        speaker_route: SpeakerRoute,
     ) -> Result<()> {
-        let Ok(settings) = authenticate(&mut ws, kind, token, prefer_opus).await else {
+        let Ok(settings) = authenticate(&mut ws, kind, token, speaker_route.is_pan()).await else {
             send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet", false).await;
             return Ok(());
         };
@@ -155,7 +175,7 @@ impl MediaSessions {
             return Ok(());
         };
 
-        if let Err(error) = publish(&mut ws, kind, instance, settings).await {
+        if let Err(error) = publish(&mut ws, kind, instance, settings, speaker_route).await {
             send_error(&mut ws, &error.to_string(), false).await;
             tracing::warn!("Tablet {:?} (slot {}): {error:#}", kind, instance + 1);
         }
@@ -223,11 +243,12 @@ async fn publish(
     kind: MediaKind,
     instance: u32,
     settings: AuthenticatedMedia,
+    speaker_route: SpeakerRoute,
 ) -> Result<()> {
     let (mut command, start_error) = match kind {
         MediaKind::Microphone => (microphone_command(instance), "Could not start pw-cat (install PipeWire tools on the host)"),
         MediaKind::Camera => (camera_command(instance, settings.rotation)?, "Could not start FFmpeg on the host"),
-        MediaKind::Speaker => return play_on_tablet(ws, instance, settings.speaker).await,
+        MediaKind::Speaker => return play_on_tablet(ws, instance, settings.speaker, speaker_route).await,
     };
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true)
         .spawn().context(start_error)?;
@@ -240,7 +261,7 @@ async fn publish(
             bail!("Could not create the PipeWire microphone source");
         }
     }
-    send_ready(ws, kind, instance).await?;
+    send_ready(ws, kind, instance, SpeakerRoute::Unspecified).await?;
     let mut deadline = Instant::now() + Duration::from_secs(8);
     loop {
         tokio::select! {
@@ -274,18 +295,36 @@ async fn publish(
     Ok(())
 }
 
-async fn send_ready(ws: &mut WebSocketStream<TcpStream>, kind: MediaKind, instance: u32) -> Result<()> {
-    let response = serde_json::json!({"status": "ready", "device": kind.label(instance)});
+fn ready_response(kind: MediaKind, instance: u32, speaker_route: SpeakerRoute) -> serde_json::Value {
+    let mut response = serde_json::json!({"status": "ready", "device": kind.label(instance)});
+    if let Some(milliseconds) = speaker_route.buffer_ms().filter(|_| kind == MediaKind::Speaker) {
+        response["speaker_buffer_ms"] = milliseconds.into();
+    }
+    response
+}
+
+async fn send_ready(
+    ws: &mut WebSocketStream<TcpStream>,
+    kind: MediaKind,
+    instance: u32,
+    speaker_route: SpeakerRoute,
+) -> Result<()> {
+    let response = ready_response(kind, instance, speaker_route);
     tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await??;
     Ok(())
 }
 
-async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, speaker: SpeakerFormat) -> Result<()> {
+async fn play_on_tablet(
+    ws: &mut WebSocketStream<TcpStream>,
+    instance: u32,
+    speaker: SpeakerFormat,
+    speaker_route: SpeakerRoute,
+) -> Result<()> {
     let mut child = start_speaker_capture(instance)
         .context("Could not start the PipeWire speaker capture")?;
     let stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
     let _combined_output = AllTabletSpeakers::acquire();
-    send_ready(ws, MediaKind::Speaker, instance).await?;
+    send_ready(ws, MediaKind::Speaker, instance, speaker_route).await?;
 
     // A burst of short capture chunks must have the same continuity budget
     // as one of full-sized packets while the network catches up.
@@ -626,6 +665,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_confirmed_network_speaker_ready_carries_the_buffer_hint() {
+        for kind in [MediaKind::Speaker, MediaKind::Microphone, MediaKind::Camera] {
+            for route in [SpeakerRoute::Unspecified, SpeakerRoute::BluetoothPan, SpeakerRoute::ConfirmedNetwork] {
+                let ready = ready_response(kind, 0, route);
+                assert_eq!(ready["status"], "ready");
+                assert_eq!(ready["device"], kind.label(0));
+                if kind == MediaKind::Speaker && route == SpeakerRoute::ConfirmedNetwork {
+                    assert_eq!(ready["speaker_buffer_ms"].as_u64(), Some(680));
+                } else {
+                    assert!(ready.get("speaker_buffer_ms").is_none());
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn only_an_authenticated_busy_speaker_response_allows_retry() {
         use tokio::net::TcpListener;
@@ -635,12 +690,14 @@ mod tests {
         let _speaker = sessions.speaker.lock().await;
         let _microphone = sessions.microphone.lock().await;
         let opus_available = SpeakerOpusEncoder::open().is_ok();
-        for (kind, valid_proof, retryable, pan, chunks, opus) in [
-            (MediaKind::Speaker, false, false, true, true, true),
-            (MediaKind::Speaker, true, true, true, false, false),
-            (MediaKind::Speaker, true, true, false, true, true),
-            (MediaKind::Speaker, true, true, true, true, true),
-            (MediaKind::Microphone, true, false, true, true, true),
+        use SpeakerRoute::{BluetoothPan as Pan, ConfirmedNetwork as Network, Unspecified};
+        for (kind, valid_proof, retryable, route, chunks, opus) in [
+            (MediaKind::Speaker, false, false, Network, true, true),
+            (MediaKind::Speaker, true, true, Pan, false, false),
+            (MediaKind::Speaker, true, true, Unspecified, true, true),
+            (MediaKind::Speaker, true, true, Network, true, true),
+            (MediaKind::Speaker, true, true, Pan, true, true),
+            (MediaKind::Microphone, true, false, Network, true, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -648,7 +705,7 @@ mod tests {
             let host = async {
                 let (socket, _) = listener.accept().await.unwrap();
                 let ws = accept_async(socket).await.unwrap();
-                sessions.serve(ws, kind, 0, Some(secret), pan).await.unwrap();
+                sessions.serve(ws, kind, 0, Some(secret), route).await.unwrap();
             };
             let tablet = async {
                 let socket = TcpStream::connect(address).await.unwrap();
@@ -660,8 +717,9 @@ mod tests {
                 ws.send(Message::Text(hello.to_string())).await.unwrap();
                 let challenge: serde_json::Value = auth_message(&mut ws).await.unwrap();
                 assert_eq!(challenge["status"], "challenge");
+                assert!(challenge.get("speaker_buffer_ms").is_none());
                 let host_nonce = challenge["nonce"].as_str().unwrap();
-                let agreed_opus = opus_available && kind == MediaKind::Speaker && pan && opus;
+                let agreed_opus = opus_available && kind == MediaKind::Speaker && route.is_pan() && opus;
                 let agreed_chunks = kind == MediaKind::Speaker && chunks && !agreed_opus;
                 assert_eq!(challenge["speaker_opus"].as_bool(), agreed_opus.then_some(true));
                 assert_eq!(challenge["speaker_chunks"].as_bool(), agreed_chunks.then_some(true));
@@ -678,6 +736,7 @@ mod tests {
                 ws.send(Message::Text(auth.to_string())).await.unwrap();
                 let response: serde_json::Value = auth_message(&mut ws).await.unwrap();
                 assert_eq!(response["status"], "error");
+                assert!(response.get("speaker_buffer_ms").is_none());
                 assert_eq!(response.get("retryable").and_then(serde_json::Value::as_bool), retryable.then_some(true));
             };
             tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(host, tablet) })

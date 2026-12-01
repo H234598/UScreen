@@ -52,6 +52,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tablet_media::SpeakerRoute;
 use tokio::signal;
 use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
@@ -756,7 +757,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
             let (target, target_rx) = watch::channel(None);
             let selection = Arc::new(std::sync::Mutex::new(None));
             let (monitors, monitors_rx) = watch::channel(input::MirrorMonitors::default());
-            let (speaker_pan, speaker_pan_rx) = watch::channel(false);
+            let (speaker_route, speaker_route_rx) = watch::channel(SpeakerRoute::Unspecified);
             let (codec, codec_rx) = watch::channel(None);
             let video_switch = Arc::new(input::MirrorVideoSwitch::default());
             let control = MirrorControl {
@@ -768,7 +769,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
                 monitors,
                 target,
                 codec,
-                speaker_pan,
+                speaker_route,
                 video_switch: video_switch.clone(),
                 video_relay,
                 #[cfg(not(feature = "inproc-encoder"))]
@@ -788,7 +789,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
             tokio::spawn(async move {
                 let config = input::MirrorInputConfig {
                     token, input_token, codec: codec_rx, instance, speaker_token, target: target_rx, selection,
-                    monitors: monitors_rx, speaker_pan: speaker_pan_rx, wake, video_switch, latency,
+                    monitors: monitors_rx, speaker_route: speaker_route_rx, wake, video_switch, latency,
                 };
                 if let Err(error) = input::serve_mirror(listener, config, shutdown, device_slot, admission).await {
                     error!("Mirror control server failed: {error:#}");
@@ -1163,7 +1164,7 @@ struct MirrorControl {
     monitors: watch::Sender<input::MirrorMonitors>,
     target: watch::Sender<Option<input::MirrorTarget>>,
     codec: watch::Sender<Option<capture::Codec>>,
-    speaker_pan: watch::Sender<bool>,
+    speaker_route: watch::Sender<SpeakerRoute>,
     video_switch: Arc<input::MirrorVideoSwitch>,
     video_relay: Option<mirror_video::MirrorVideoRelay>,
     #[cfg(not(feature = "inproc-encoder"))]
@@ -1188,10 +1189,10 @@ impl MirrorControl {
         }
     }
 
-    fn finish_warm_switch(&self, route: MirrorRoute, on_pan: bool, target: Option<input::MirrorTarget>) {
+    fn finish_warm_switch(&self, route: MirrorRoute, speaker_route: SpeakerRoute, target: Option<input::MirrorTarget>) {
         self.set_codec(Some(route.codec));
         self.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.set_speaker_pan(on_pan);
+        self.set_speaker_route(speaker_route);
         self.target.send_if_modified(|current| replace_if_different(current, target));
     }
 
@@ -1199,8 +1200,8 @@ impl MirrorControl {
         self.codec.send_if_modified(|current| replace_if_different(current, codec));
     }
 
-    fn set_speaker_pan(&self, on_pan: bool) {
-        self.speaker_pan.send_if_modified(|current| replace_if_different(current, on_pan));
+    fn set_speaker_route(&self, route: SpeakerRoute) {
+        self.speaker_route.send_if_modified(|current| replace_if_different(current, route));
     }
 
     fn restart_pending(&self) -> bool {
@@ -1717,7 +1718,7 @@ async fn adb_monitor(
             network_transports.clear();
             mirror_routes.clear();
             for control in extra.mirror_controls.values() {
-                control.set_speaker_pan(false);
+                control.set_speaker_route(SpeakerRoute::Unspecified);
                 control.clear_video_relay();
             }
             retry_forwarding.extend(current.iter().chain(extras.keys()).cloned());
@@ -1771,7 +1772,11 @@ async fn adb_monitor(
                     hardware_ids.remove(serial);
                     bluetooth_routes.remove(serial);
                     app_states.remove(serial);
-                    mirror_routes.remove(serial);
+                    if let Some((hardware, _)) = mirror_routes.remove(serial) {
+                        if let Some(control) = extra.mirror_controls.get(&hardware) {
+                            control.set_speaker_route(SpeakerRoute::Unspecified);
+                        }
+                    }
                     retry_forwarding.insert(serial.clone());
                 }
             }
@@ -2147,7 +2152,7 @@ async fn adb_monitor(
                 || attached.contains(serial) && is_network_serial(serial) && !hardware_ids.contains_key(serial));
             for (hardware, control) in &extra.mirror_controls {
                 if !mirror_routes.values().any(|(active, _)| active == hardware) {
-                    control.set_speaker_pan(false);
+                    control.set_speaker_route(SpeakerRoute::Unspecified);
                     control.clear_video_relay();
                     control.set_codec(None);
                 }
@@ -2204,8 +2209,11 @@ async fn adb_monitor(
                         chosen
                     }).flatten();
                 let link = bluetooth_routes.get(serial);
-                let on_pan = link.is_some_and(bluetooth::AdbLink::is_pan);
-                let high_quality_link = preview_link_has_headroom(serial, link, !adb_endpoint::explicitly_configured());
+                let local_adb = !adb_endpoint::explicitly_configured();
+                let transport_id = transport_ids.get(serial.as_str()).copied();
+                let speaker_route = speaker_route_for(serial, link, local_adb, transport_id);
+                let on_pan = speaker_route.is_pan();
+                let high_quality_link = preview_link_has_headroom(serial, link, local_adb);
                 #[cfg(not(feature = "inproc-encoder"))]
                 let use_preview = can_preview && (on_pan || control.prefer_preview);
                 #[cfg(feature = "inproc-encoder")]
@@ -2243,7 +2251,6 @@ async fn adb_monitor(
                         codec,
                     })
                 });
-                let transport_id = transport_ids.get(serial.as_str()).copied();
                 let requested = source.as_ref().map(|source| control.route(source, transport_id, on_pan));
                 let available = sources.clone();
                 async move {
@@ -2251,11 +2258,11 @@ async fn adb_monitor(
                         reconnect_state, device_events, generation, hardware, serial, listing_started, deferred: false,
                     });
                     let (route, app_started) = reconcile_mirror(serial, transport_id,
-                        source, control, previous, refresh, auto_launch, app_package, on_pan,
+                        source, control, previous, refresh, auto_launch, app_package, speaker_route,
                         fallback.as_mut(),
                     ).await;
                     if route.is_none() {
-                        control.set_speaker_pan(false);
+                        control.set_speaker_route(SpeakerRoute::Unspecified);
                         control.clear_video_relay();
                         control.set_codec(None);
                     }
@@ -3028,7 +3035,7 @@ async fn reconcile_mirror(
     refresh: bool,
     auto_launch: bool,
     package: &str,
-    on_pan: bool,
+    speaker_route: SpeakerRoute,
     mut wlan_fallback: Option<&mut WlanFallback<'_>>,
 ) -> (Option<MirrorRoute>, bool) {
     let control_port = control.port;
@@ -3043,7 +3050,13 @@ async fn reconcile_mirror(
         }
         return (None, false);
     };
+    let on_pan = speaker_route.is_pan();
     let next = control.route(&source, transport_id, on_pan);
+    if previous.is_none_or(|old| old.transport_id != next.transport_id) {
+        // The new reverse mapping must be committed before background
+        // connections can learn the new route's audio policy.
+        control.set_speaker_route(SpeakerRoute::Unspecified);
+    }
     let MirrorSource { name: source, video_port, target, on_demand, .. } = source;
     let rebind = previous != Some(next);
     if rebind && defer_wlan(&mut wlan_fallback, false).await {
@@ -3054,7 +3067,7 @@ async fn reconcile_mirror(
     let relay_ready = relay.is_none_or(|relay| relay.is_selected(video_port));
     if !rebind && !refresh && !restart_pending && relay_ready {
         control.set_codec(Some(next.codec));
-        control.set_speaker_pan(on_pan);
+        control.set_speaker_route(speaker_route);
         control.target.send_if_modified(|current| replace_if_different(current, target));
         return (previous, false);
     }
@@ -3083,7 +3096,7 @@ async fn reconcile_mirror(
         control.restart_pending.store(true, std::sync::atomic::Ordering::Relaxed);
         let destination = relay.select(video_port);
         if control.video_switch.restart(first_frame_timeout).await && destination.connected() {
-            control.finish_warm_switch(next, on_pan, target);
+            control.finish_warm_switch(next, speaker_route, target);
             info!(%serial, %source, video_port, forward_port = next.forward_port,
                 "Tablet mirror switched video source on its fixed ADB port");
             return (Some(next), false);
@@ -3168,7 +3181,7 @@ async fn reconcile_mirror(
     };
     if let Some(paused) = paused {
         if paused.resume(first_frame_timeout).await && destination.as_ref().is_none_or(|route| route.connected()) {
-            control.finish_warm_switch(next, on_pan, target);
+            control.finish_warm_switch(next, speaker_route, target);
             info!(%serial, %source, video_port, "Tablet mirror switched video source after confirming pause");
             return (Some(next), false);
         }
@@ -3189,14 +3202,14 @@ async fn reconcile_mirror(
     }
     let start_app = repair_route || restart_pending
         || (auto_launch && app_running(serial, package).await == Some(false));
-    // Publish the codec of the committed video destination before Android can
-    // open its authenticated control connection and construct the decoder.
+    if start_app && defer_wlan(&mut wlan_fallback, false).await {
+        return (None, false);
+    }
+    // Publish the committed codec and audio policy before Android opens
+    // its authenticated connections.
     control.set_codec(Some(next.codec));
-    control.set_speaker_pan(on_pan);
+    control.set_speaker_route(speaker_route);
     if start_app {
-        if defer_wlan(&mut wlan_fallback, false).await {
-            return (None, false);
-        }
         if !deliver_app_session(serial, Some(&control.video_token), Some(&control.speaker_token),
             Some(&control.input_token), package, AppLaunch::Resume, wlan_fallback).await
         {
@@ -3423,6 +3436,24 @@ fn transport_of(serial: &str) -> Transport {
 
 fn preview_link_has_headroom(serial: &str, link: Option<&bluetooth::AdbLink>, local_adb: bool) -> bool {
     local_adb && (!is_network_serial(serial) || matches!(link, Some(bluetooth::AdbLink::NonPan)))
+}
+
+
+fn speaker_route_for(
+    serial: &str,
+    link: Option<&bluetooth::AdbLink>,
+    local_adb: bool,
+    transport_id: Option<u64>,
+) -> SpeakerRoute {
+    match link {
+        Some(bluetooth::AdbLink::Pan(_)) => SpeakerRoute::BluetoothPan,
+        Some(bluetooth::AdbLink::NonPan)
+            if local_adb && is_network_serial(serial) && transport_id.is_some() =>
+        {
+            SpeakerRoute::ConfirmedNetwork
+        }
+        _ => SpeakerRoute::Unspecified,
+    }
 }
 
 /// Pick the tablet to drive, preferring USB.
@@ -5136,7 +5167,7 @@ esac
             port: 39800,
             video_token: "fixture".into(),
             speaker_token: "fixture".into(),
-            speaker_pan: watch::channel(false).0,
+            speaker_route: watch::channel(SpeakerRoute::Unspecified).0,
             input_token: "fixture".into(),
             codec: watch::channel(None).0,
             selection: Arc::default(),
@@ -5169,7 +5200,7 @@ esac
             let check_confirmed_route = attempt == 4;
             let previous = if attempt == 0 { Some(old_codec) } else { check_confirmed_route.then_some(expected) };
             let (route, app_started) = reconcile_mirror("fixture", Some(1), Some(source.clone()), &mirror,
-                previous, check_confirmed_route, false, "com.uscreen.media", false, None).await;
+                previous, check_confirmed_route, false, "com.uscreen.media", SpeakerRoute::Unspecified, None).await;
             if attempt == 0 {
                 // The old ADB forwards still match. Only a format change
                 // forces this attempt through the verified stop path.
@@ -5222,7 +5253,7 @@ esac
         };
         let switch = reconcile_mirror("fixture", Some(1),
             Some(source.clone()), &mirror,
-            None, false, false, "com.uscreen.media", false, Some(&mut fallback));
+            None, false, false, "com.uscreen.media", SpeakerRoute::ConfirmedNetwork, Some(&mut fallback));
         let ((route, app_started), ()) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(switch, publish_pan)
         }).await.unwrap();
@@ -5234,15 +5265,16 @@ esac
         fallback.listing_started = Instant::now();
         let (route, app_started) = reconcile_mirror("fixture", Some(1),
             Some(source.clone()), &mirror,
-            None, false, false, "com.uscreen.media", false, Some(&mut fallback)).await;
+            None, false, false, "com.uscreen.media", SpeakerRoute::ConfirmedNetwork, Some(&mut fallback)).await;
         assert_eq!(route, Some(expected));
         assert!(app_started && !fallback.deferred);
+        assert_eq!(*mirror.speaker_route.borrow(), SpeakerRoute::ConfirmedNetwork);
         let ended = std::fs::read_to_string(&event_log).unwrap();
         assert_eq!(&ended[afterward.len()..], "list\nstop\nvideo\ninput\nmedia\nstart\n");
         std::fs::write(event_log.with_file_name("media_disconnect"), "").unwrap();
         let (route, app_started) = reconcile_mirror("fixture", Some(1),
             Some(source.clone()), &mirror,
-            None, false, false, "com.uscreen.media", false, Some(&mut fallback)).await;
+            None, false, false, "com.uscreen.media", SpeakerRoute::ConfirmedNetwork, Some(&mut fallback)).await;
         assert!(route.is_none() && !app_started && !fallback.deferred);
         let disconnected = std::fs::read_to_string(&event_log).unwrap();
         assert_eq!(&disconnected[ended.len()..], "list\nstop\nvideo\ninput\nmedia\n");
@@ -5264,16 +5296,17 @@ esac
         relay.select(backend_port);
         std::fs::write(event_log.with_file_name("listing_failed"), "").unwrap();
         let (route, started) = reconcile_mirror("fixture", Some(1), None, &mirror, Some(previous),
-            false, false, "com.uscreen.media", true, None).await;
+            false, false, "com.uscreen.media", SpeakerRoute::BluetoothPan, None).await;
         assert_eq!(route, Some(previous));
         assert!(!started && !relay.is_selected(backend_port));
         std::fs::remove_file(event_log.with_file_name("listing_failed")).unwrap();
         std::fs::write(event_log.with_file_name("relay_port"), format!("{}\n", relay.port)).unwrap();
         std::fs::remove_file(event_log.with_file_name("media_disconnect")).unwrap();
         let (route, started) = reconcile_mirror("fixture", Some(1), Some(source), &mirror, Some(previous),
-            false, false, "com.uscreen.media", true, None).await;
+            false, false, "com.uscreen.media", SpeakerRoute::BluetoothPan, None).await;
         assert_eq!(route, Some(previous));
         assert!(started && relay.is_selected(backend_port));
+        assert_eq!(*mirror.speaker_route.borrow(), SpeakerRoute::BluetoothPan);
         assert_eq!(*mirror.codec.borrow(), Some(capture::Codec::H264));
     }
 
@@ -5586,6 +5619,21 @@ esac
         assert!(!preview_link_has_headroom(android, Some(&bluetooth::AdbLink::Unknown), true));
         assert!(!preview_link_has_headroom("adb-pad._adb-tls-connect._tcp", None, true));
         assert!(!preview_link_has_headroom(android, Some(&bluetooth::AdbLink::NonPan), false));
+    }
+
+    #[test]
+    fn speaker_buffer_hint_requires_a_confirmed_local_network_transport() {
+        use bluetooth::AdbLink::{NonPan, Pan, Unknown};
+
+        let network = "192.0.2.1:5555";
+        let pan = Pan("bnep0".into());
+        assert_eq!(speaker_route_for(network, Some(&NonPan), true, Some(1)), SpeakerRoute::ConfirmedNetwork);
+        assert_eq!(speaker_route_for(network, Some(&pan), true, Some(1)), SpeakerRoute::BluetoothPan);
+        assert_eq!(speaker_route_for(network, Some(&Unknown), true, Some(1)), SpeakerRoute::Unspecified);
+        assert_eq!(speaker_route_for(network, None, true, Some(1)), SpeakerRoute::Unspecified);
+        assert_eq!(speaker_route_for(network, Some(&NonPan), true, None), SpeakerRoute::Unspecified);
+        assert_eq!(speaker_route_for(network, Some(&NonPan), false, Some(1)), SpeakerRoute::Unspecified);
+        assert_eq!(speaker_route_for("wired-tablet", None, true, Some(1)), SpeakerRoute::Unspecified);
     }
 
     #[test]

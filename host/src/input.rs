@@ -16,7 +16,7 @@ use tokio_tungstenite::{
     tungstenite::{handshake::server::{Request, Response}, protocol::WebSocketConfig},
     WebSocketStream,
 };
-use crate::tablet_media::{MediaKind, MediaSessions};
+use crate::tablet_media::{MediaKind, MediaSessions, SpeakerRoute};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
@@ -1764,7 +1764,7 @@ impl InputServer {
                         return tokio::select! {
                             biased;
                             _ = admission::wait_paused(&mut paused) => Ok(()),
-                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(), false) => result,
+                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(), SpeakerRoute::Unspecified) => result,
                         };
                     }
                     handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch, admission).await
@@ -1815,7 +1815,7 @@ pub struct MirrorInputConfig {
     pub codec: watch::Receiver<Option<crate::capture::Codec>>,
     pub instance: u32,
     pub speaker_token: String,
-    pub speaker_pan: watch::Receiver<bool>,
+    pub(crate) speaker_route: watch::Receiver<SpeakerRoute>,
     pub target: watch::Receiver<Option<MirrorTarget>>,
     pub selection: Arc<Mutex<Option<MirrorSelection>>>,
     pub monitors: watch::Receiver<MirrorMonitors>,
@@ -1987,8 +1987,6 @@ pub async fn serve_mirror(
         let speakers = speakers.clone();
         let devices = devices.clone();
         let mapping_serial = mapping_serial.clone();
-        let mut speaker_route = config.speaker_pan.clone();
-        let prefer_opus = *speaker_route.borrow_and_update();
         let admission = admission.clone();
         clients.spawn(async move {
             let mut paused = admission.subscribe();
@@ -1999,11 +1997,13 @@ pub async fn serve_mirror(
             };
             if media == Some(MediaKind::Speaker) {
                 let Some(_activity) = admission.enter().await else { return Ok(()) };
+                let mut speaker_route = config.speaker_route.clone();
+                let route = *speaker_route.borrow_and_update();
                 return tokio::select! {
                     biased;
                     _ = admission::wait_paused(&mut paused) => Ok(()),
                     _ = speaker_route.changed() => Ok(()),
-                    result = speakers.serve(ws, MediaKind::Speaker, config.instance, Some(&config.speaker_token), prefer_opus) => result,
+                    result = speakers.serve(ws, MediaKind::Speaker, config.instance, Some(&config.speaker_token), route) => result,
                 };
             }
             if media.is_some() {
@@ -3150,7 +3150,7 @@ mod tests {
             codec: codec_rx,
             instance: 3,
             speaker_token: "c".repeat(64),
-            speaker_pan: watch::channel(false).1,
+            speaker_route: watch::channel(SpeakerRoute::Unspecified).1,
             target: watch::channel(None).1,
             selection: Arc::default(),
             monitors: watch::channel(MirrorMonitors::default()).1,
@@ -3199,7 +3199,7 @@ mod tests {
             codec: watch::channel(Some(crate::capture::Codec::H264)).1,
             instance: 3,
             speaker_token: "c".repeat(64),
-            speaker_pan: watch::channel(false).1,
+            speaker_route: watch::channel(SpeakerRoute::Unspecified).1,
             target,
             selection: selection.clone(),
             monitors,
@@ -3270,12 +3270,12 @@ mod tests {
         let url = format!("ws://{}/media/speaker", listener.local_addr().unwrap());
         let (stop, shutdown) = watch::channel(false);
         let (_target_sender, target) = watch::channel(None);
-        let (route, speaker_pan) = watch::channel(true);
+        let (route, speaker_route) = watch::channel(SpeakerRoute::BluetoothPan);
         let config = MirrorInputConfig {
             token: "a".repeat(64),
             input_token: "b".repeat(64),
             speaker_token: "c".repeat(64),
-            speaker_pan,
+            speaker_route,
             instance: 3,
             codec: watch::channel(Some(crate::capture::Codec::H264)).1,
             target,
@@ -3292,7 +3292,7 @@ mod tests {
         let (mut old, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
         old.send(hello.clone()).await.unwrap();
         assert!(old.next().await.unwrap().unwrap().is_text());
-        route.send_replace(false);
+        route.send_replace(SpeakerRoute::ConfirmedNetwork);
         let closed = tokio::time::timeout(std::time::Duration::from_secs(1), old.next()).await.unwrap();
         assert!(!matches!(closed, Some(Ok(_))));
 
@@ -3303,6 +3303,13 @@ mod tests {
         assert_eq!(challenge["status"], "challenge");
         assert_eq!(challenge["speaker_chunks"], true);
         assert!(challenge.get("speaker_opus").is_none());
+        assert!(challenge.get("speaker_buffer_ms").is_none());
+
+        // Network and fallback both negotiate PCM. The ready buffering hints
+        // still differ, so this transition must retire the old handshake too.
+        route.send_replace(SpeakerRoute::Unspecified);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), current.next()).await.unwrap();
+        assert!(!matches!(closed, Some(Ok(_))));
         stop.send_replace(true);
         server.await.unwrap().unwrap();
     }
@@ -3317,7 +3324,7 @@ mod tests {
             let latency = crate::latency::LatencyTracker::for_mirror(3);
             let config = MirrorInputConfig {
                 token: "a".repeat(64), input_token: "b".repeat(64), speaker_token: "c".repeat(64),
-                speaker_pan: watch::channel(false).1, instance: 3, codec: watch::channel(Some(crate::capture::Codec::H264)).1,
+                speaker_route: watch::channel(SpeakerRoute::Unspecified).1, instance: 3, codec: watch::channel(Some(crate::capture::Codec::H264)).1,
                 target: target_rx, selection: Arc::default(), monitors: watch::channel(MirrorMonitors::default()).1,
                 wake: Arc::default(), video_switch: video_switch.clone(), latency: latency.clone(),
             };
@@ -3429,7 +3436,7 @@ mod tests {
             token: "a".repeat(64),
             input_token: "b".repeat(64),
             speaker_token: "c".repeat(64),
-            speaker_pan: watch::channel(false).1,
+            speaker_route: watch::channel(SpeakerRoute::Unspecified).1,
             instance: 3,
             codec: watch::channel(Some(crate::capture::Codec::H264)).1,
             target,
