@@ -1,6 +1,7 @@
 package com.uscreen
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -50,5 +51,32 @@ class FrameTimingsTest {
         assertNull(current.observed(1, 10_000, 25_000, 30_000))
         assertNull(current.observed(65, 650_000, 21_000, 21_000))
         assertEquals(8, current.observed(65, 650_000, 29_000, 30_000)?.acknowledgementUs)
+    }
+
+    @Test fun aMarkedFirstPictureIsPresentedAndLaterMarkedPicturesAreHeld() {
+        val timings = FrameTimings()
+        timings.arrived(1, 100_000, holdPresentation = true)
+        timings.arrived(2, 110_000, holdPresentation = true)
+        timings.arrived(3, 120_000)
+
+        assertTrue(timings.releasing(1, 200_000))
+        assertEquals(100L, timings.observed(1, 10_000, 220_000, 250_000)?.decodeUs)
+        assertFalse(timings.releasing(2, 300_000))
+        assertTrue(timings.releasing(3, 400_000))
+
+        val replacement = FrameTimings()
+        replacement.arrived(2, 500_000, holdPresentation = true)
+        assertTrue(replacement.releasing(2, 550_000))
+    }
+
+    @Test fun delayedOutputCannotInheritAnotherSequencesHoldFlag() {
+        val timings = FrameTimings()
+        timings.arrived(0, 100_000)
+        assertTrue(timings.releasing(0, 150_000))
+        timings.arrived(1, 200_000, holdPresentation = true)
+        for (seq in 2..65) timings.arrived(seq, 250_000)
+
+        assertTrue(timings.releasing(1, 300_000))
+        assertTrue(timings.releasing(65, 310_000))
     }
 }

@@ -183,6 +183,9 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { showThanks = true }
             }
         }
+        videoReceiver?.onFrameHeld = { seq ->
+            touchCapture?.sendRendered(seq, -1, null, presented = false)
+        }
         videoReceiver?.onFirstFrameRendered = { run ->
             runOnUiThread {
                 mirrorVideoSwitch.firstPresented(run)?.let { ticket ->

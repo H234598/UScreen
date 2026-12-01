@@ -92,6 +92,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
      * no clock synchronisation between the two devices is needed.
      */
     var onFrameRendered: ((seq: Int, tabletAckUs: Int, surfaceUs: Long?) -> Unit)? = null
+    /** A decoded picture whose output buffer was released without presentation. */
+    var onFrameHeld: ((seq: Int) -> Unit)? = null
     var onOledFilterUnavailable: (() -> Unit)? = null
 
     /** First presented frame of a decoder, tagged with the owning start() run. */
@@ -366,16 +368,12 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     private fun startOutputThread(codec: MediaCodec, timings: FrameTimings, oled: Boolean) {
         outputThread = Thread({
             val info = MediaCodec.BufferInfo()
-            var rendered = 0L
             while (codecAlive && mediaCodec === codec) {
                 try {
                     val index = codec.dequeueOutputBuffer(info, 10_000) // 10ms
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)
-                        if (!renderOutput(codec, index, seq, timings, oled)) break
-                        frameCounter.incrementAndGet()
-                        rendered++
-                        if (rendered <= 2) Log.i(TAG, "Rendered output frame #$rendered")
+                        if (!renderOutput(codec, index, seq, info.flags, timings, oled)) break
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         Log.i(TAG, "Decoder output format: ${codec.outputFormat}")
                     } else if (index == MediaCodec.INFO_TRY_AGAIN_LATER &&
@@ -396,20 +394,32 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     }
 
     @Synchronized
-    private fun renderOutput(codec: MediaCodec, index: Int, seq: Int, timings: FrameTimings, oled: Boolean): Boolean {
+    private fun renderOutput(
+        codec: MediaCodec, index: Int, seq: Int, flags: Int, timings: FrameTimings, oled: Boolean,
+    ): Boolean {
         // surfaceDestroyed() must have exclusive access before it returns.
         if (!codecAlive || mediaCodec !== codec || pendingSurface.value == null) return false
         // The codec PTS still identifies the frame. Give SurfaceView the
         // current time so it can select the newest output when several
         // decoded frames arrive within one refresh interval.
         val displayTime = System.nanoTime()
-        timings.releasing(seq, displayTime)
-        // SurfaceTexture echoes the timestamp, so the GPU can identify the
-        // frame it actually submitted even when it skipped an older buffer.
-        codec.releaseOutputBuffer(index, if (oled) ptsFor(seq) * 1000L else displayTime)
+        val held = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && !timings.releasing(seq, displayTime)
+        if (held) {
+            codec.releaseOutputBuffer(index, false)
+        } else {
+            // SurfaceTexture echoes the timestamp, so the GPU can identify the
+            // frame it actually submitted even when it skipped an older buffer.
+            codec.releaseOutputBuffer(index, if (oled) ptsFor(seq) * 1000L else displayTime)
+        }
         softwareStartupWatchNanos = null
         queuedSinceOutput.set(0)
         if (++outputsSinceStall >= STABLE_OUTPUT_FRAMES) outputStalls = 0
+        if (held) {
+            onFrameHeld?.invoke(seq)
+        } else {
+            frameCounter.incrementAndGet()
+            if (outputsSinceStall <= 2) Log.i(TAG, "Rendered output frame #$outputsSinceStall")
+        }
         return true
     }
 
@@ -619,20 +629,23 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                                     ((packetBuf[2].toInt() and 0xFF) shl 16) or
                                     ((packetBuf[3].toInt() and 0xFF) shl 8) or
                                     (packetBuf[4].toInt() and 0xFF)
+                            val payloadStart = if (mimeType == MIME_TYPE) {
+                                AvcStillFrame.strip(packetBuf, FRAME_HEADER_SIZE, frameSize)
+                            } else FRAME_HEADER_SIZE
                             if (firstFrame) {
                                 if (mimeType == MIME_TYPE) {
-                                    val nals = avcStartNals(packetBuf, FRAME_HEADER_SIZE, frameSize)
+                                    val nals = avcStartNals(packetBuf, payloadStart, frameSize)
                                     if ((parameters or nals) and AVC_PARAMETERS != AVC_PARAMETERS || nals and AVC_IDR == 0) {
                                         continue@receiveLoop
                                     }
                                 }
                                 val waitMs = (System.nanoTime() - connectedNanos) / 1_000_000
-                                Log.i(TAG, "First stream frame seq=$seq wait_ms=$waitMs bytes=${frameSize - FRAME_HEADER_SIZE}")
+                                Log.i(TAG, "First stream frame seq=$seq wait_ms=$waitMs bytes=${frameSize - payloadStart}")
                             }
-                            timings.arrived(seq, arrivalNanos)
+                            timings.arrived(seq, arrivalNanos, holdPresentation = payloadStart != FRAME_HEADER_SIZE)
                             val queued = feedDecoder(
-                                codec, packetBuf, FRAME_HEADER_SIZE,
-                                frameSize - FRAME_HEADER_SIZE, false,
+                                codec, packetBuf, payloadStart,
+                                frameSize - payloadStart, false,
                                 ptsFor(seq)
                             )
                             if (!queued) break@receiveLoop

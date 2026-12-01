@@ -6,6 +6,8 @@ internal class FrameTimings {
     private val arrivals = LongArray(sequences.size)
     private val releases = LongArray(sequences.size)
     private val released = BooleanArray(sequences.size)
+    private val holdRequests = BooleanArray(sequences.size)
+    private var hasSurfaceFrame = false
     private var next = 0
     private var count = 0
 
@@ -19,10 +21,11 @@ internal class FrameTimings {
     )
 
     @Synchronized
-    fun arrived(seq: Int, nowNanos: Long) {
+    fun arrived(seq: Int, nowNanos: Long, holdPresentation: Boolean = false) {
         sequences[next] = seq
         arrivals[next] = nowNanos
         released[next] = false
+        holdRequests[next] = holdPresentation
         next = (next + 1) % sequences.size
         count = minOf(count + 1, sequences.size)
     }
@@ -35,13 +38,19 @@ internal class FrameTimings {
         return -1
     }
 
+    /** Prepare a picture for surface release. False requests a decoder-only output. */
     @Synchronized
-    fun releasing(seq: Int, nowNanos: Long) {
+    fun releasing(seq: Int, nowNanos: Long): Boolean {
         val i = find(seq)
         if (i >= 0) {
+            if (hasSurfaceFrame && holdRequests[i]) return false
             releases[i] = nowNanos
             released[i] = true
         }
+        // The output thread releases this picture immediately. A release
+        // failure ends this decoder session before it can drain another one.
+        hasSurfaceFrame = true
+        return true
     }
 
     @Synchronized
