@@ -1,7 +1,7 @@
-//! Strict candidates for reconnecting configured mirrors, not device discovery.
+//! Strict mDNS candidates for reconnecting known tablets.
 //! This module deliberately needs only std so its policy can be tested offline.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,7 +22,7 @@ impl Offer {
 
 /// Accept only ADB's connect records. The instance column can contain spaces.
 /// A service name only selects a profile candidate. Confirm it via ro.serialno.
-pub fn offers(text: &str, mirrors: &HashMap<String, String>) -> Vec<Offer> {
+pub fn offers(text: &str, known_hardware: &HashSet<String>) -> Vec<Offer> {
     let mut offers = Vec::new();
     for line in text.lines() {
         let Some((record, address)) = line.trim_end().rsplit_once(char::is_whitespace) else { continue };
@@ -38,7 +38,7 @@ pub fn offers(text: &str, mirrors: &HashMap<String, String>) -> Vec<Offer> {
         let identity = instance.strip_suffix(')').and_then(|value| value.rsplit_once(" ("))
             .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
             .map_or(instance, |(name, _)| name);
-        let mut matching = mirrors.keys().filter(|hardware| {
+        let mut matching = known_hardware.iter().filter(|hardware| {
             !hardware.is_empty() && identity.strip_prefix(hardware.as_str())
                 .and_then(|rest| rest.strip_prefix('-'))
                 .is_some_and(|nonce| !nonce.is_empty() && nonce.bytes()
@@ -86,8 +86,7 @@ pub fn next_offer<'a>(
     let eligible = |offer: &&Offer| {
         !live_network_hardware.contains(&offer.hardware)
             && !attached.iter().any(|serial| offer.matches_serial(serial))
-            && !quarantined.iter().any(|pending| pending.hardware == offer.hardware
-                || pending.endpoint == offer.endpoint)
+            && !quarantined.iter().any(|pending| pending.endpoint == offer.endpoint)
     };
     offers.iter().filter(eligible)
         .find(|offer| last_offer.map_or(true, |last| offer_order(offer, last).is_gt()))
@@ -98,8 +97,8 @@ pub fn next_offer<'a>(
 mod tests {
     use super::*;
 
-    fn mirrors() -> HashMap<String, String> {
-        [("PAD", "source"), ("OTHER", "source")].map(|(k, v)| (k.into(), v.into())).into()
+    fn mirrors() -> HashSet<String> {
+        ["PAD".into(), "OTHER".into()].into()
     }
 
     #[test]
@@ -135,7 +134,7 @@ mod tests {
         for kind in ["_adb-tls-pairing._tcp", "_adb._tcp", "_uscreen._tcp"] {
             assert!(offers(&format!("adb-PAD-token {kind} 192.0.2.1:1234"), &mirrors()).is_empty());
         }
-        let ambiguous = [("PAD".into(), "source".into()), ("PAD-ONE".into(), "source".into())].into();
+        let ambiguous = ["PAD".into(), "PAD-ONE".into()].into();
         assert!(offers("adb-PAD-ONE-token _adb-tls-connect._tcp 192.0.2.1:1234", &ambiguous).is_empty());
     }
 
@@ -189,6 +188,7 @@ mod tests {
         let empty = HashSet::new();
         assert_eq!(next_offer(&found, &[], &empty, &[], Some(&found[0])).unwrap().endpoint.port(), 4321);
         assert_eq!(next_offer(&found, &[], &empty, &[], Some(&found[1])).unwrap().endpoint.port(), 1234);
+        assert_eq!(next_offer(&found, &[], &empty, &found[..1], None).unwrap().endpoint.port(), 4321);
     }
 
     #[test]
