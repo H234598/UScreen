@@ -2741,6 +2741,10 @@ async fn reload_host(
     // The ADB actor handles this request between reconciliation passes, so
     // neither the tablet assignments nor their forwards can change here.
     let before = capture::CaptureExport::for_slots(&capture_slots(&inventory()?))?;
+    let helper = &extra.cap_template.helper_path;
+    // Reject an installed helper change while all running streams still have
+    // their input gates and encoders. Adoption checks the image again after exec.
+    before.check_helper_image(helper)?;
     let _paused = tokio::time::timeout(Duration::from_secs(8), extra.admission.pause())
         .await.context("Timed out draining input and encoder operations")?;
     let (current_server, current_mirrors) = read_server()?;
@@ -2749,6 +2753,7 @@ async fn reload_host(
     let displays = inventory()?;
     let captures = capture::CaptureExport::for_slots(&capture_slots(&displays))?;
     anyhow::ensure!(before.records == captures.records, "Capture helpers changed while draining");
+    captures.check_helper_image(helper)?;
     for display in &displays {
         capture::CaptureExport::check_active_settings(display.instance, &display.settings)?;
     }

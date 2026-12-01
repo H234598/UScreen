@@ -6,7 +6,7 @@ use crate::frame_revision::{OutputFrameRevisions, SharedRawRevisions, MUX_STATS_
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -542,6 +542,18 @@ pub(crate) struct CaptureExport {
 }
 
 impl CaptureExport {
+    pub(crate) fn check_helper_image(&self, executable: &Path) -> Result<()> {
+        if self.records.is_empty() {
+            return Ok(());
+        }
+        let expected = std::fs::read(executable).context("Read the installed capture helper image")?;
+        for record in &self.records {
+            verify_helper_image(record.helper.pid, &expected)
+                .with_context(|| format!("Capture slot {} cannot be reloaded with the installed helper", record.instance + 1))?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_active_settings(instance: u32, settings: &EncoderSettings) -> Result<()> {
         let endpoint = CAPTURE_ENDPOINTS.lock().unwrap().get(&instance).and_then(Weak::upgrade)
             .context("Capture helper is no longer active")?;
@@ -591,6 +603,12 @@ impl CaptureExport {
             })
         }).collect()
     }
+}
+
+fn verify_helper_image(pid: u32, expected: &[u8]) -> Result<()> {
+    let actual = std::fs::read(format!("/proc/{pid}/exe")).context("Read the running capture helper image")?;
+    anyhow::ensure!(actual == expected, "Capture helper binary changed. Restart capture to activate the installed helper");
+    Ok(())
 }
 
 fn register_capture_endpoint(
@@ -648,7 +666,7 @@ impl PreparedCapture {
     pub(crate) async fn prepare_batch(
         expected: &[(u32, u32)],
         inherited: Vec<InheritedCapture>,
-        executable: &std::path::Path,
+        executable: &Path,
     ) -> Result<Vec<Self>> {
         let slots: std::collections::BTreeSet<_> = inherited.iter()
             .map(|entry| (entry.instance, entry.card)).collect();
@@ -671,8 +689,7 @@ impl PreparedCapture {
     async fn prepare(entry: InheritedCapture, verification: &[u8]) -> Result<Self> {
         let pid = entry.identity.pid;
         let process = HelperProcess::adopt(entry.identity).context("validate inherited capture helper")?;
-        let actual = std::fs::read(format!("/proc/{pid}/exe")).context("read running capture helper image")?;
-        anyhow::ensure!(actual == verification, "Capture helper binary changed before handover");
+        verify_helper_image(pid, verification)?;
         verify_helper_pipe(pid, 0, &entry.control)?;
         verify_helper_pipe(pid, 1, &entry.events)?;
         let mut control = HelperControl::from_owned_fd(entry.control).context("use inherited helper stdin")?;
@@ -2694,7 +2711,10 @@ mod helper_snapshot_tests {
             managers.push(manager);
         }
         assert!(CaptureExport::for_slots(&slots[..2]).is_err());
-        let exported = CaptureExport::for_slots(&slots)?.into_inherited()?;
+        let exported = CaptureExport::for_slots(&slots)?;
+        assert!(exported.check_helper_image(Path::new("/bin/true")).is_err());
+        exported.check_helper_image(bash)?;
+        let exported = exported.into_inherited()?;
         for entry in exported {
             verify_helper_pipe(entry.identity.pid, 0, &entry.control)?;
             verify_helper_pipe(entry.identity.pid, 1, &entry.events)?;
