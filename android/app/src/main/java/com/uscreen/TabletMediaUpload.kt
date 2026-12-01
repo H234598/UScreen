@@ -326,10 +326,10 @@ internal class TabletMediaUpload(
                 playback.bufferSizeInFrames
             }
             var writtenFrames = 0
-            var underruns = playback.underrunCount
+            var underruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
             var primingHead: Int? = playback.playbackHeadPosition
             while (true) {
-                val currentUnderruns = playback.underrunCount
+                val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
                 val underrun = currentUnderruns != underruns
                 underruns = currentUnderruns
                 var next: ByteString? = null
