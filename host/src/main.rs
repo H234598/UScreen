@@ -1249,8 +1249,8 @@ struct EvdiPreviewPorts {
 }
 
 impl EvdiPreviewPorts {
-    fn for_transport(self, on_pan: bool) -> u16 {
-        if on_pan { self.constrained } else { self.high_quality.unwrap_or(self.constrained) }
+    fn for_transport(self, high_quality: bool) -> u16 {
+        if high_quality { self.high_quality.unwrap_or(self.constrained) } else { self.constrained }
     }
 }
 
@@ -1868,8 +1868,8 @@ async fn adb_monitor(
             if !auto_launch {
                 return None;
             }
-            if bluetooth_routes.get(old).is_some_and(Option::is_some)
-                || bluetooth_routes.get(new).is_some_and(Option::is_some)
+            if bluetooth_routes.get(old).is_some_and(bluetooth::AdbLink::is_pan)
+                || bluetooth_routes.get(new).is_some_and(bluetooth::AdbLink::is_pan)
             {
                 return attached.iter().any(|serial| serial == old).then_some(AppLaunch::Restart);
             }
@@ -2203,7 +2203,9 @@ async fn adb_monitor(
                         }
                         chosen
                     }).flatten();
-                let on_pan = bluetooth_routes.get(serial).is_some_and(Option::is_some);
+                let link = bluetooth_routes.get(serial);
+                let on_pan = link.is_some_and(bluetooth::AdbLink::is_pan);
+                let high_quality_link = preview_link_has_headroom(serial, link, !adb_endpoint::explicitly_configured());
                 #[cfg(not(feature = "inproc-encoder"))]
                 let use_preview = can_preview && (on_pan || control.prefer_preview);
                 #[cfg(feature = "inproc-encoder")]
@@ -2227,7 +2229,7 @@ async fn adb_monitor(
                         (session.preview_video_port, *session.card.borrow(), &session.settings_tx)
                     };
                     let preview = preview.filter(|_| use_preview)
-                        .map(|ports| ports.for_transport(on_pan));
+                        .map(|ports| ports.for_transport(high_quality_link));
                     let codec = if preview.is_some() {
                         capture::Codec::H264
                     } else {
@@ -3419,6 +3421,10 @@ fn transport_of(serial: &str) -> Transport {
     }
 }
 
+fn preview_link_has_headroom(serial: &str, link: Option<&bluetooth::AdbLink>, local_adb: bool) -> bool {
+    local_adb && (!is_network_serial(serial) || matches!(link, Some(bluetooth::AdbLink::NonPan)))
+}
+
 /// Pick the tablet to drive, preferring USB.
 ///
 /// Both can be present at once — `adb tcpip` leaves the cable working — and
@@ -3803,7 +3809,7 @@ impl MirrorReconnect {
         &self,
         selected: &[String],
         hardware_ids: &HashMap<String, String>,
-        bluetooth_routes: &HashMap<String, Option<String>>,
+        bluetooth_routes: &HashMap<String, bluetooth::AdbLink>,
         mirrors: &HashMap<String, String>,
         live_network: HashSet<String>,
     ) {
@@ -3814,7 +3820,7 @@ impl MirrorReconnect {
         shared.remembered_pan.retain(|hardware, _| local_adb && mirrors.contains_key(hardware));
         for serial in selected.iter().filter(|serial| is_network_serial(serial)) {
             let Some(hardware) = hardware_ids.get(serial).filter(|id| mirrors.contains_key(*id)) else { continue };
-            if local_adb && bluetooth_routes.get(serial).is_some_and(Option::is_some) {
+            if local_adb && bluetooth_routes.get(serial).is_some_and(bluetooth::AdbLink::is_pan) {
                 let Ok(endpoint) = serial.parse() else { continue };
                 shared.remembered_pan.retain(|id, known| known.endpoint != endpoint || id == hardware);
                 let pan = shared.remembered_pan.entry(hardware.clone()).or_insert_with(|| RememberedPan::new(endpoint));
@@ -4158,7 +4164,7 @@ async fn select_devices(
     devices: Vec<String>,
     transport: &str,
     hardware_ids: &mut std::collections::HashMap<String, String>,
-    bluetooth_routes: &mut std::collections::HashMap<String, Option<String>>,
+    bluetooth_routes: &mut std::collections::HashMap<String, bluetooth::AdbLink>,
     mirror_sources: &std::collections::HashMap<String, String>,
     discovery_aliases: &HashMap<String, String>,
 ) -> (Vec<String>, HashSet<String>) {
@@ -4175,7 +4181,7 @@ async fn select_devices(
         .filter(|serial| !bluetooth_routes.contains_key(*serial))
         .filter_map(|serial| {
             let endpoint = serial.parse::<std::net::SocketAddr>().ok()?;
-            Some(async move { (serial.clone(), bluetooth::active_interface(endpoint).await) })
+            Some(async move { (serial.clone(), bluetooth::classify_adb_link(endpoint).await) })
         });
     let (probed_ids, routes) = tokio::join!(
         futures_util::future::join_all(probes),
@@ -4187,7 +4193,7 @@ async fn select_devices(
         .is_none_or(|expected| hardware_ids.get(serial) == Some(expected)));
     hardware_ids.retain(|k, _| devices.contains(k));
     let pan_links = bluetooth_routes.iter().filter_map(|(serial, interface)| {
-        let interface = interface.as_deref()?;
+        let interface = interface.pan_interface()?;
         Some(async move { (serial.as_str(), bluetooth::link_is_up(interface).await) })
     });
     for (serial, up) in futures_util::future::join_all(pan_links).await {
@@ -4243,9 +4249,9 @@ fn network_owner_changed(serial: &str, owner: &str, ids: &HashMap<String, String
 fn dedupe_by_hardware(
     devices: Vec<String>,
     hardware_ids: &std::collections::HashMap<String, String>,
-    bluetooth_routes: &std::collections::HashMap<String, Option<String>>,
+    bluetooth_routes: &std::collections::HashMap<String, bluetooth::AdbLink>,
 ) -> Vec<String> {
-    let is_pan = |serial: &str| bluetooth_routes.get(serial).is_some_and(Option::is_some);
+    let is_pan = |serial: &str| bluetooth_routes.get(serial).is_some_and(bluetooth::AdbLink::is_pan);
     let mut indices = std::collections::HashMap::new();
     let mut selected: Vec<String> = Vec::new();
     for serial in devices {
@@ -4716,7 +4722,7 @@ esac
         let now = Instant::now();
         let mirrors = [(identity.clone(), "source".into())].into();
         let identities = [(pan.clone(), identity.clone()), (wifi.clone(), identity.clone())].into();
-        let routes = [(pan.clone(), Some("pan0".into()))].into();
+        let routes = [(pan.clone(), bluetooth::AdbLink::Pan("pan0".into()))].into();
         reconnect.observe_selected(&[pan.clone()], &HashMap::new(), &routes, &mirrors, HashSet::new());
         assert!(reconnect.shared.lock().unwrap().next_pan(now).is_none());
         let known_hardware = HashSet::from([identity.clone()]);
@@ -4810,7 +4816,7 @@ esac
         reconnect.observe_selected(
             std::slice::from_ref(&serial),
             &[(serial.clone(), hardware.clone())].into(),
-            &[(serial.clone(), Some("pan0".into()))].into(),
+            &[(serial.clone(), bluetooth::AdbLink::Pan("pan0".into()))].into(),
             &[(hardware.clone(), "source".into())].into(),
             [hardware.clone()].into(),
         );
@@ -4894,7 +4900,8 @@ esac
         let second = "192.0.2.2:1234".to_owned();
         let mirrors = [(pad.clone(), "source".into()), (other.clone(), "source".into())].into();
         let identities = [(first.clone(), pad.clone()), (second.clone(), other.clone())].into();
-        let routes = [(first.clone(), Some("pan0".into())), (second.clone(), Some("pan1".into()))].into();
+        let routes = [(first.clone(), bluetooth::AdbLink::Pan("pan0".into())),
+            (second.clone(), bluetooth::AdbLink::Pan("pan1".into()))].into();
         reconnect.observe_selected(&[first, second.clone()], &identities, &routes, &mirrors,
             [pad.clone(), other.clone()].into());
         {
@@ -4977,7 +4984,7 @@ esac
         let mut devices = ["PAD", "source", wifi, pan].map(str::to_owned).to_vec();
         let ids = [(wifi.to_owned(), "PAD".into()), (pan.to_owned(), "PAD".into())].into();
         let mirrors = [("PAD".into(), "source".into())].into();
-        let routes = [(pan.to_owned(), Some("bnep0".into()))].into();
+        let routes = [(pan.to_owned(), bluetooth::AdbLink::Pan("bnep0".into()))].into();
         prefer_configured_mirrors(&mut devices, &ids, &mirrors);
         assert_eq!(dedupe_by_hardware(devices, &ids, &routes), [pan, "source"]);
     }
@@ -5571,6 +5578,17 @@ esac
     }
 
     #[test]
+    fn higher_preview_rate_requires_a_known_local_usb_or_non_pan_link() {
+        let android = "192.0.2.2:4242";
+        assert!(preview_link_has_headroom("usb-tablet", None, true));
+        assert!(preview_link_has_headroom(android, Some(&bluetooth::AdbLink::NonPan), true));
+        assert!(!preview_link_has_headroom(android, Some(&bluetooth::AdbLink::Pan("bnep0".into())), true));
+        assert!(!preview_link_has_headroom(android, Some(&bluetooth::AdbLink::Unknown), true));
+        assert!(!preview_link_has_headroom("adb-pad._adb-tls-connect._tcp", None, true));
+        assert!(!preview_link_has_headroom(android, Some(&bluetooth::AdbLink::NonPan), false));
+    }
+
+    #[test]
     fn pan_replaces_only_the_same_tablets_wifi_connection() {
         let wifi = "adb-pad._adb-tls-connect._tcp";
         let pan = "192.0.2.2:4242";
@@ -5578,7 +5596,7 @@ esac
             (wifi.to_owned(), "pad".to_owned()),
             (pan.to_owned(), "pad".to_owned()),
         ]);
-        let routes = std::collections::HashMap::from([(pan.to_owned(), Some("bnep0".to_owned()))]);
+        let routes = std::collections::HashMap::from([(pan.to_owned(), bluetooth::AdbLink::Pan("bnep0".into()))]);
         let devices = [wifi, "other", pan].map(str::to_owned).into();
         assert_eq!(dedupe_by_hardware(devices, &ids, &routes), [pan, "other"]);
         let devices = ["pad", wifi, "other", pan].map(str::to_owned).into();

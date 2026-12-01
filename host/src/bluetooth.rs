@@ -11,6 +11,25 @@ struct Route {
     gateway: Option<String>,
 }
 
+pub enum AdbLink {
+    Pan(String),
+    NonPan,
+    Unknown,
+}
+
+impl AdbLink {
+    pub fn pan_interface(&self) -> Option<&str> {
+        match self {
+            Self::Pan(interface) => Some(interface),
+            _ => None,
+        }
+    }
+
+    pub fn is_pan(&self) -> bool {
+        self.pan_interface().is_some()
+    }
+}
+
 async fn command(program: &str, args: &[&str]) -> Result<String> {
     let mut command = Command::new(program);
     command.args(args).kill_on_drop(true);
@@ -63,7 +82,7 @@ async fn is_pan_device(net: &Path, interface: &str) -> Result<bool> {
     Ok(has_port)
 }
 
-async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
+async fn route_to(endpoint: SocketAddr) -> Result<Route> {
     if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_loopback() {
         bail!("Use the tablet's Bluetooth PAN address and its ADB connection port");
     }
@@ -78,11 +97,17 @@ async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
     let data = command("ip", &[
         family, "-j", "route", "get", &address, "ipproto", "tcp", "dport", &port,
     ]).await?;
-    let routes: Vec<Route> = serde_json::from_str(&data).context("read Linux route lookup")?;
-    let [route] = routes.as_slice() else {
-        bail!("No unique route to {address}");
-    };
-    if route.gateway.is_some() || !valid_interface(&route.dev) {
+    let mut routes: Vec<Route> = serde_json::from_str(&data).context("read Linux route lookup")?;
+    ensure!(routes.len() == 1, "No unique route to {address}");
+    let route = routes.pop().unwrap();
+    ensure!(valid_interface(&route.dev), "Invalid network interface for {address}");
+    Ok(route)
+}
+
+async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
+    let route = route_to(endpoint).await?;
+    let address = endpoint.ip();
+    if route.gateway.is_some() {
         bail!("{address} must be directly reachable over Bluetooth PAN");
     }
     // The kernel identifies BNEP devices independently of their name.
@@ -93,6 +118,31 @@ async fn pan_interface(endpoint: SocketAddr) -> Result<String> {
         "The route to {address} uses {}, which is not a Bluetooth PAN",
         route.dev
     );
+}
+
+async fn classify_link(net: &Path, route: Route) -> Result<AdbLink> {
+    let interface = net.join(&route.dev);
+    let uevent = tokio::fs::read_to_string(interface.join("uevent")).await?;
+    if uevent.lines().any(|line| line == "DEVTYPE=bluetooth") || is_pan_device(net, &route.dev).await? {
+        return Ok(if route.gateway.is_none() { AdbLink::Pan(route.dev) } else { AdbLink::Unknown });
+    }
+    // Unknown links and bridges with mixed or unreadable ports must not be
+    // mistaken for a higher-bandwidth link. Physical WLAN/Ethernet exposes
+    // either a WLAN type or a backing network device of its own.
+    let wlan = uevent.lines().any(|line| line == "DEVTYPE=wlan");
+    let physical = tokio::fs::metadata(interface.join("device")).await.is_ok();
+    Ok(if wlan || physical { AdbLink::NonPan } else { AdbLink::Unknown })
+}
+
+pub async fn classify_adb_link(endpoint: SocketAddr) -> AdbLink {
+    let classify = async {
+        let route = route_to(endpoint).await?;
+        classify_link(Path::new("/sys/class/net"), route).await
+    };
+    match tokio::time::timeout(Duration::from_millis(750), classify).await {
+        Ok(Ok(link)) => link,
+        _ => AdbLink::Unknown,
+    }
 }
 
 pub async fn active_interface(endpoint: SocketAddr) -> Option<String> {
@@ -152,5 +202,20 @@ mod tests {
         assert!(is_pan_device(net, "bridge").await.unwrap());
         write(net.join("bridge/brif/ethernet"), "").unwrap();
         assert!(!is_pan_device(net, "bridge").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn only_verified_non_pan_links_allow_the_higher_preview_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = dir.path();
+        for (interface, devtype) in [("enp0s20", "bluetooth"), ("wlan0", "wlan"), ("bridge", "")] {
+            create_dir(net.join(interface)).unwrap();
+            write(net.join(interface).join("uevent"), format!("DEVTYPE={devtype}\n")).unwrap();
+        }
+        let route = |dev: &str| Route { dev: dev.to_owned(), gateway: None };
+        assert!(classify_link(net, route("enp0s20")).await.unwrap().is_pan());
+        assert!(matches!(classify_link(net, route("wlan0")).await.unwrap(), AdbLink::NonPan));
+        assert!(matches!(classify_link(net, route("bridge")).await.unwrap(), AdbLink::Unknown));
+        assert!(classify_link(net, route("missing")).await.is_err());
     }
 }

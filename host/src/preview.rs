@@ -1476,8 +1476,8 @@ mod tests {
         assert_eq!(legacy.for_transport(true), 1234);
         assert_eq!(legacy.for_transport(false), 1234);
         let split = crate::EvdiPreviewPorts { high_quality: Some(5678), ..legacy };
-        assert_eq!(split.for_transport(true), 1234);
-        assert_eq!(split.for_transport(false), 5678);
+        assert_eq!(split.for_transport(false), 1234);
+        assert_eq!(split.for_transport(true), 5678);
     }
 
     #[test]
@@ -1596,14 +1596,14 @@ mod tests {
                 value ^= value << 5;
                 *pixel = 16 + (value % 220) as u8;
             }
-            let mut pan = open(ports.for_transport(true), &viewer("pan").token).await;
+            let mut pan = open(ports.for_transport(false), &viewer("pan").token).await;
             let mut raw = open_preview_fifo(&primary_fifo).await.unwrap();
             let inode = primary_fifo.metadata().unwrap().ino();
             raw.write_all(&plane).await.unwrap();
             let low = start(&mut pan).await;
             ack(&low, &viewer("pan").latency);
 
-            let mut wired = open(ports.for_transport(false), &viewer("wired").token).await;
+            let mut wired = open(ports.for_transport(true), &viewer("wired").token).await;
             let high = start(&mut wired).await;
             // Both encoders joined the same raw producer and got the same
             // pixels, but their independently chosen quality limits matter.
@@ -1621,7 +1621,7 @@ mod tests {
             // A wired viewer switches to a different display. The ongoing
             // PAN viewer still owns the original capture and never rebinds.
             drop(wired);
-            let mut switched = open(other_ports.for_transport(false), &viewer("wired").token).await;
+            let mut switched = open(other_ports.for_transport(true), &viewer("wired").token).await;
             let mut other_raw = open_preview_fifo(&other_fifo).await.unwrap();
             other_raw.write_all(&plane).await.unwrap();
             let switched_idr = start(&mut switched).await;
