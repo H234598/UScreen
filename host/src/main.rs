@@ -3488,6 +3488,33 @@ struct AdbDevice {
     transport_id: Option<u64>,
 }
 
+fn ready_adb_device(line: &str) -> Option<AdbDevice> {
+    let mut tail = line.trim_end();
+    let mut transport_id = None;
+    loop {
+        let (prefix, field) = tail.rsplit_once(char::is_whitespace)?;
+        if field == "device" {
+            let serial = prefix.trim();
+            // ADB's mDNS backend adds " (2)" to duplicate instances.
+            // Keep the entire name for the authenticated transport selector.
+            if serial.is_empty() || (serial.contains(char::is_whitespace)
+                && !(serial.starts_with("adb-") && serial.ends_with("._adb-tls-connect._tcp")))
+            {
+                return None;
+            }
+            return Some(AdbDevice { serial: serial.to_owned(), transport_id });
+        }
+        let (name, value) = field.split_once(':')?;
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
+            return None;
+        }
+        if name == "transport_id" {
+            transport_id = value.parse().ok();
+        }
+        tail = prefix.trim_end();
+    }
+}
+
 /// Every device in state "device", USB entries first.
 async fn adb_devices(events: Option<&mut adb_server::DeviceEvents>) -> Option<Vec<AdbDevice>> {
     let rows = if adb_server::managed_default() {
@@ -3501,15 +3528,7 @@ async fn adb_devices(events: Option<&mut adb_server::DeviceEvents>) -> Option<Ve
     };
     let mut ready: Vec<_> = String::from_utf8_lossy(&rows)
         .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let serial = parts.next()?;
-            let state = parts.next()?;
-            (state == "device").then(|| AdbDevice {
-                serial: serial.to_owned(),
-                transport_id: parts.find_map(|part| part.strip_prefix("transport_id:")?.parse().ok()),
-            })
-        })
+        .filter_map(ready_adb_device)
         .collect();
     ready.sort_by_key(|device| transport_of(&device.serial) != Transport::Usb);
     if let Some(events) = events {
@@ -3526,22 +3545,16 @@ async fn adb_device_serial() -> Option<String> {
         .await
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let ready: Vec<&str> = text
+    let ready: Vec<_> = text
         .lines()
-        .skip(1) // "List of devices attached"
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let serial = parts.next()?;
-            let state = parts.next()?;
-            (state == "device").then_some(serial)
-        })
+        .filter_map(ready_adb_device)
         .collect();
 
     ready
         .iter()
-        .find(|s| transport_of(s) == Transport::Usb)
+        .find(|device| transport_of(&device.serial) == Transport::Usb)
         .or_else(|| ready.first())
-        .map(|s| s.to_string())
+        .map(|device| device.serial.clone())
 }
 
 fn reverse_ports(video_port: u16, input_port: u16) -> [(u16, u16); 2] {
@@ -4522,6 +4535,19 @@ esac
                 assert_eq!(args, ["-s", "test-tablet", "reverse", &format!("tcp:{device}"), &format!("tcp:{host}")]);
             }
         }
+    }
+
+    #[test]
+    fn adb_listing_preserves_spaces_added_by_mdns() {
+        let alias = "adb-5bd76a8e-8GI0GC (2)._adb-tls-connect._tcp";
+        let row = format!("{alias}\t device product:lineage_TB8704 model:Lenovo_TB_8704F transport_id:18");
+        let parsed = ready_adb_device(&row).unwrap();
+        assert_eq!(parsed.serial, alias);
+        assert_eq!(parsed.transport_id, Some(18));
+        assert_eq!(transport_of(&parsed.serial), Transport::Network);
+        assert_eq!(ready_adb_device("5bd76a8e\tdevice").unwrap().serial, "5bd76a8e");
+        assert!(ready_adb_device(&format!("{alias} unauthorized transport_id:18")).is_none());
+        assert!(ready_adb_device("List of devices attached").is_none());
     }
 
     #[test]

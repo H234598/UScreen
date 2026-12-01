@@ -20,13 +20,14 @@ impl Offer {
     }
 }
 
-/// Accept only ADB's three-column connect records. A service name is only a
-/// hint for choosing a configured profile; ro.serialno must still confirm it.
+/// Accept only ADB's connect records. The instance column can contain spaces.
+/// A service name only selects a profile candidate. Confirm it via ro.serialno.
 pub fn offers(text: &str, mirrors: &HashMap<String, String>) -> Vec<Offer> {
     let mut offers = Vec::new();
     for line in text.lines() {
-        let fields: Vec<_> = line.split_whitespace().collect();
-        let [service, kind, address] = fields.as_slice() else { continue };
+        let Some((record, address)) = line.trim_end().rsplit_once(char::is_whitespace) else { continue };
+        let Some((service, kind)) = record.trim_end().rsplit_once(char::is_whitespace) else { continue };
+        let service = service.trim();
         if kind.trim_end_matches('.') != "_adb-tls-connect._tcp" {
             continue;
         }
@@ -34,8 +35,11 @@ pub fn offers(text: &str, mirrors: &HashMap<String, String>) -> Vec<Offer> {
             .strip_suffix("._adb-tls-connect._tcp")
             .unwrap_or(service.trim_end_matches('.'));
         let Some(instance) = service.strip_prefix("adb-") else { continue };
+        let identity = instance.strip_suffix(')').and_then(|value| value.rsplit_once(" ("))
+            .filter(|(_, suffix)| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(instance, |(name, _)| name);
         let mut matching = mirrors.keys().filter(|hardware| {
-            !hardware.is_empty() && instance.strip_prefix(hardware.as_str())
+            !hardware.is_empty() && identity.strip_prefix(hardware.as_str())
                 .and_then(|rest| rest.strip_prefix('-'))
                 .is_some_and(|nonce| !nonce.is_empty() && nonce.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
@@ -110,6 +114,17 @@ mod tests {
         assert!(found[1].matches_serial("adb-PAD-token._adb-tls-connect._tcp"));
         assert!(found[1].matches_serial("192.0.2.1:1234"));
         assert!(!found[1].matches_serial("adb-PAD-token2._adb-tls-connect._tcp"));
+    }
+
+    #[test]
+    fn keeps_the_collision_suffix_in_the_adb_transport_name() {
+        let found = offers("adb-PAD-token (2)\t_adb-tls-connect._tcp\t192.0.2.1:1234", &mirrors());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].hardware, "PAD");
+        assert_eq!(found[0].service, "adb-PAD-token (2)");
+        assert!(found[0].matches_serial("adb-PAD-token (2)._adb-tls-connect._tcp"));
+        assert!(!found[0].matches_serial("adb-PAD-token._adb-tls-connect._tcp"));
+        assert!(offers("adb-PAD-token (foo) _adb-tls-connect._tcp 192.0.2.1:1234", &mirrors()).is_empty());
     }
 
     #[test]
