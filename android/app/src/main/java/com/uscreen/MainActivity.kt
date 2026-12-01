@@ -952,7 +952,7 @@ internal fun UScreenMain(
                     )
                 }
             },
-            modifier = if (oledCare) {
+            modifier = if (oledCare && !penOnly) {
                 Modifier.fillMaxSize().padding(videoMargin).absoluteOffset {
                     oledVideoOffsets.getOrNull(oledPhase) ?: IntOffset.Zero
                 }
