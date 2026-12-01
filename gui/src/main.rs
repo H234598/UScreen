@@ -106,6 +106,18 @@ const MIN_QUALITY: u32 = 12;
 const MAX_QUALITY: u32 = 32;
 
 impl FileConfig {
+    fn rate_edits(&self, draft: &Self) -> Option<RateEdits> {
+        let edits = RateEdits {
+            fps: (self.fps != draft.fps).then_some(draft.fps),
+            bitrate: (self.bitrate != draft.bitrate).then_some(draft.bitrate),
+            quality: (self.quality != draft.quality).then_some(draft.quality),
+        };
+        let other = Self {
+            fps: self.fps, bitrate: self.bitrate, quality: self.quality, ..draft.clone()
+        };
+        (&other == self && edits.args().any(|(_, value)| value.is_some())).then_some(edits)
+    }
+
     fn load() -> Self {
         let mut cfg: Self = std::fs::read_to_string(config_path())
             .ok()
@@ -362,10 +374,41 @@ fn stop_daemon() -> Result<(), String> {
 }
 
 #[derive(Clone, Copy)]
+struct RateEdits {
+    fps: Option<u32>,
+    bitrate: Option<u32>,
+    quality: Option<u32>,
+}
+
+impl RateEdits {
+    fn args(&self) -> impl Iterator<Item = (&'static str, Option<u32>)> {
+        [("--fps", self.fps), ("--bitrate", self.bitrate), ("--quality", self.quality)].into_iter()
+    }
+
+    fn apply(self) -> Result<(), String> {
+        let bin = find_uscreen_bin().ok_or("uscreen binary not found")?;
+        let mut command = Command::new(bin);
+        command.arg("apply-rates");
+        for (flag, value) in self.args() {
+            if let Some(value) = value {
+                command.args([flag, &value.to_string()]);
+            }
+        }
+        let output = command.output().map_err(|error| error.to_string())?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum DaemonAction {
     Start,
     Stop,
     Restart,
+    ApplyRates(RateEdits),
 }
 
 impl DaemonAction {
@@ -374,6 +417,7 @@ impl DaemonAction {
             Self::Start => return start_daemon(),
             Self::Stop => "stop",
             Self::Restart => "restart",
+            Self::ApplyRates(edits) => return edits.apply(),
         };
         let managed = Command::new("systemctl")
             .args(["--user", "is-active", "--quiet", "uscreen.service"])
@@ -517,6 +561,10 @@ impl App {
         if self.encoder_check.is_some() || self.daemon_action.is_some() {
             return;
         }
+        if let Some(edits) = self.saved_cfg.rate_edits(&self.cfg) {
+            self.save_rates(edits, restart);
+            return;
+        }
         let file_contents = std::fs::read(config_path()).map_err(|e| e.kind());
         if let Err(kind) = file_contents.as_ref() {
             if *kind != std::io::ErrorKind::NotFound {
@@ -552,6 +600,32 @@ impl App {
         });
         self.encoder_error = None;
         self.message = "Checking encoder…".into();
+    }
+
+    fn save_rates(&mut self, edits: RateEdits, daemon_running: bool) {
+        let saved = (|| -> Result<FileConfig, Box<dyn std::error::Error>> {
+            let store = config_store::ConfigStore::lock(config_path())?;
+            let current = match store.read() {
+                Ok(contents) => Some(contents),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let (applied, contents) = self.saved_cfg.merge_edits(&self.cfg, current.as_deref())?;
+            store.publish(contents.as_bytes())?;
+            Ok(applied)
+        })();
+        match saved {
+            Ok(applied) => {
+                self.saved_cfg = applied.clone();
+                self.cfg = applied;
+                self.encoder_error = None;
+                self.message = "Settings saved".into();
+                if daemon_running {
+                    self.begin_daemon_action(DaemonAction::ApplyRates(edits));
+                }
+            }
+            Err(error) => self.message = format!("Save failed: {error}"),
+        }
     }
 
     fn poll_encoder_check(&mut self) {
@@ -615,6 +689,7 @@ impl App {
             DaemonAction::Start => "Starting daemon…",
             DaemonAction::Stop => "Stopping daemon…",
             DaemonAction::Restart => "Settings saved — restarting daemon…",
+            DaemonAction::ApplyRates(_) => "Settings saved — applying video defaults…",
         }.into();
     }
 
@@ -626,11 +701,15 @@ impl App {
             Ok(Err(error)) if matches!(action, DaemonAction::Restart) => {
                 format!("Settings saved — restart failed: {error}")
             }
+            Ok(Err(error)) if matches!(action, DaemonAction::ApplyRates(_)) => {
+                format!("Settings saved — live update unconfirmed: {error}")
+            }
             Ok(Err(error)) => error,
             Ok(Ok(())) => match action {
                 DaemonAction::Start => "Daemon start requested",
                 DaemonAction::Stop => "Daemon stopped",
                 DaemonAction::Restart => "Settings saved — daemon start requested",
+                DaemonAction::ApplyRates(_) => "Video defaults applied",
             }.into(),
         };
         self.daemon_action = None;
@@ -1130,7 +1209,7 @@ impl eframe::App for App {
             let dirty = self.cfg != self.saved_cfg;
             ui.horizontal(|ui| {
                 let label = if status.daemon_running {
-                    "Apply & restart"
+                    if self.saved_cfg.rate_edits(&self.cfg).is_some() { "Apply" } else { "Apply & restart" }
                 } else {
                     "Save"
                 };
@@ -1358,6 +1437,29 @@ esac
     }
 
     #[test]
+    fn applying_video_defaults_does_not_restart_the_daemon() {
+        if !isolated("applying_video_defaults_does_not_restart_the_daemon", r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/daemon-actions"
+test "$1" = apply-rates
+"#) {
+            return;
+        }
+        let mut app = app_with_encoder("libx264");
+        app.cfg.fps = AUTO_FPS;
+        app.cfg.quality = 16;
+        app.apply(true);
+        assert!(app.encoder_check.is_none());
+        wait_for_daemon_action(&mut app);
+        assert_eq!(app.message, "Video defaults applied");
+        assert_eq!(FileConfig::load().fps, AUTO_FPS);
+        assert_eq!(FileConfig::load().quality, 16);
+        assert_eq!(
+            std::fs::read_to_string(PathBuf::from(home()).join("daemon-actions")).unwrap(),
+            "apply-rates --fps 0 --quality 16\n"
+        );
+    }
+
+    #[test]
     fn managed_restart_stays_with_systemd() {
         if !isolated("managed_restart_stays_with_systemd", "#!/bin/sh\nexit 1\n") {
             return;
@@ -1470,8 +1572,7 @@ height = 1200
         assert_eq!(disk["tablet_profiles_revision"].as_integer(), Some(2));
         assert_eq!(disk["encoder"].as_str(), Some("h264_vaapi"));
         assert_eq!(app.saved_cfg.encoder, "h264_vaapi");
-        let probed = std::fs::read_to_string(PathBuf::from(home()).join("probe-args")).unwrap();
-        assert_eq!(probed.lines().last(), Some("h264_vaapi"));
+        assert!(!PathBuf::from(home()).join("probe-args").exists(), "Saving only a rate probed an encoder");
     }
 
     #[test]

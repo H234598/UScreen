@@ -1676,9 +1676,14 @@ impl CaptureManager {
                     Ok(size) => Some(size),
                     Err(e) => {
                         error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
-                        x11_layout.shutdown().await;
-                        if let Some(mut h) = self.helper_child.take() {
-                            let _ = h.start_kill();
+                        // A failed encoder launch during a live stream update
+                        // is independent of the still-running virtual display.
+                        recovering_encoder = recovering && self.helper_is_running();
+                        if !recovering_encoder {
+                            x11_layout.shutdown().await;
+                            if let Some(mut h) = self.helper_child.take() {
+                                let _ = h.start_kill();
+                            }
                         }
                         Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
@@ -1939,6 +1944,13 @@ impl CaptureManager {
                 }
             }
 
+            let retry_encoder = recovering && !display_dropped && !resume_same_encoder
+                && !replace_encoder && !reconfigure_encoder && !output_ready.load(Ordering::Acquire)
+                && self.helper_is_running();
+            if retry_encoder {
+                info!("Updated encoder produced no video; retrying with the existing display");
+                reconfigure_encoder = true;
+            }
             if reconfigure_encoder {
                 // The old FIFO may still hold part of a raw frame. Isolate it
                 // before starting the next reader.
@@ -1965,6 +1977,15 @@ impl CaptureManager {
                     }
                 }
                 recovering_encoder = true;
+                if retry_encoder {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {},
+                        _ = display_rx.changed() => {},
+                        _ = settings_rx.changed() => {},
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
+                    }
+                    backoff_ms = (backoff_ms * 2).min(30_000);
+                }
                 continue 'pipeline;
             }
 
@@ -2011,6 +2032,10 @@ impl CaptureManager {
                 Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
             }
         }
+    }
+
+    fn helper_is_running(&mut self) -> bool {
+        self.helper_child.as_mut().is_some_and(|helper| matches!(helper.try_wait(), Ok(None)))
     }
 
     /// Find complete start codes without allocating a list of positions.

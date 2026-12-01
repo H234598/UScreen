@@ -26,6 +26,7 @@ mod hyprland;
 mod kwin;
 mod input;
 mod latency;
+mod live_rates;
 mod mirror_video;
 mod osk;
 #[cfg(not(feature = "inproc-encoder"))]
@@ -143,6 +144,15 @@ enum Commands {
         #[arg(long)]
         vaapi_device: Option<String>,
     },
+    /// Apply committed video defaults to the running daemon without a restart
+    ApplyRates {
+        #[arg(long = "fps")]
+        frame_rate: Option<u32>,
+        #[arg(long = "bitrate")]
+        video_bitrate: Option<u32>,
+        #[arg(long = "quality")]
+        video_quality: Option<u32>,
+    },
 }
 
 #[tokio::main]
@@ -161,6 +171,11 @@ async fn main() -> Result<()> {
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
         Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,
         Some(Commands::Doctor) => doctor::run().await?,
+        Some(Commands::ApplyRates { frame_rate, video_bitrate, video_quality }) => {
+            live_rates::request(live_rates::RateEdits {
+                fps: *frame_rate, bitrate: *video_bitrate, quality: *video_quality,
+            }).await?;
+        }
         Some(Commands::CheckEncoder { encoder, vaapi_device }) => {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
             if encoder.contains("vaapi") {
@@ -1376,6 +1391,13 @@ async fn adb_monitor(
     const DEVICE_POLL: Duration = Duration::from_secs(2);
     let mut device_poll = tokio::time::interval_at(tokio::time::Instant::now() + DEVICE_POLL, DEVICE_POLL);
     device_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut rate_listener = match live_rates::Listener::bind() {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            warn!("Live desktop video settings are unavailable: {error:#}");
+            None
+        }
+    };
 
     loop {
         let fake_tablets = std::env::var("USCREEN_FAKE_TABLET").ok();
@@ -1423,6 +1445,14 @@ async fn adb_monitor(
             None if fake_tablets.is_some() => Vec::new(),
             None => {
                 tokio::select! {
+                    request = live_rates::accept(&rate_listener) => {
+                        if let Some(socket) = request {
+                            serve_live_rates(socket, &extra.cli_rates, &settings_tx,
+                                current.as_deref(), &serial_tx, &extras).await;
+                        } else {
+                            rate_listener = None;
+                        }
+                    }
                     _ = mirror_reconnect.wait_for_job() => {},
                     _ = adb_events.changed() => {},
                     _ = tokio::time::sleep(DEVICE_POLL) => {},
@@ -1718,8 +1748,12 @@ async fn adb_monitor(
                 info!("Different tablet connected ({} → {})", old, serial);
                 announce_transport(serial);
                 let hardware = hardware_id(serial, &hardware_ids);
-                let _ = serial_tx.send(Some(hardware.to_owned()));
-                apply_tablet_profile(serial, hardware, &settings_tx, &extra.cli_rates);
+                // An alias switch keeps the existing display settings,
+                // including a tablet request still queued for persistence.
+                if serial_tx.borrow().as_deref() != Some(hardware) {
+                    let _ = serial_tx.send(Some(hardware.to_owned()));
+                    apply_tablet_profile(serial, hardware, &settings_tx, &extra.cli_rates);
+                }
                 pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 current = found.clone();
                 relaunches = 0;
@@ -2061,6 +2095,14 @@ async fn adb_monitor(
         #[cfg(feature = "inproc-encoder")]
         let desktop_changed = std::future::pending::<()>();
         tokio::select! {
+            request = live_rates::accept(&rate_listener) => {
+                if let Some(socket) = request {
+                    serve_live_rates(socket, &extra.cli_rates, &settings_tx,
+                        current.as_deref(), &serial_tx, &extras).await;
+                } else {
+                    rate_listener = None;
+                }
+            }
             _ = mirror_reconnect.wait_for_job() => {},
             _ = adb_events.changed() => {},
             _ = extra.mirror_wake.notified() => {},
@@ -2285,12 +2327,12 @@ fn apply_tablet_profile(
     cli_rates: &CliRates,
 ) {
     let cfg = config::FileConfig::load();
-    let profile = cfg.tablets.get(hardware);
-    let legacy = cfg.tablets.get(serial).filter(|_| hardware != serial);
-    let merged = profile.zip(legacy).map(|(profile, legacy)| profile.with_legacy_settings(legacy));
-    let profile = merged.as_ref().or(profile).or(legacy);
+    let profile = tablet_profile(&cfg, serial, hardware);
+    let profile = profile.as_deref();
     let updated = capture::EncoderSettings::update(settings_tx, |settings| {
         cli_rates.apply(settings, &cfg, profile);
+        settings.requested_fps.value = None;
+        settings.requested_bitrate.value = None;
         if let Some(p) = profile.filter(|p| p.has_display()) {
             settings.width = p.width;
             settings.height = p.height;
@@ -2336,6 +2378,42 @@ fn apply_tablet_profile(
     }
 }
 
+fn tablet_profile<'a>(cfg: &'a config::FileConfig, serial: &str, hardware: &str)
+    -> Option<std::borrow::Cow<'a, config::TabletProfile>>
+{
+    use std::borrow::Cow;
+    let profile = cfg.tablets.get(hardware);
+    let legacy = cfg.tablets.get(serial).filter(|_| hardware != serial);
+    match (profile, legacy) {
+        (Some(profile), Some(legacy)) => Some(Cow::Owned(profile.with_legacy_settings(legacy))),
+        _ => profile.or(legacy).map(Cow::Borrowed),
+    }
+}
+
+async fn serve_live_rates(
+    socket: tokio::net::UnixStream,
+    cli: &CliRates,
+    primary: &watch::Sender<capture::EncoderSettings>,
+    current: Option<&str>,
+    hardware: &watch::Sender<Option<String>>,
+    extras: &HashMap<String, ExtraSession>,
+) {
+    live_rates::serve(socket, |edits| {
+        let text = std::fs::read_to_string(config::config_path()).context("Read committed video settings")?;
+        let mut cfg: config::FileConfig = toml::from_str(&text).context("Read committed video settings")?;
+        cfg.sanitize();
+        anyhow::ensure!(edits.matches(&cfg), "Video settings changed before the daemon could apply them");
+        let primary_profile = current.zip(hardware.borrow().as_deref())
+            .and_then(|(serial, id)| tablet_profile(&cfg, serial, id));
+        cli.apply_live(primary, edits, primary_profile.as_deref());
+        for (serial, session) in extras {
+            let profile = tablet_profile(&cfg, serial, &session.hardware);
+            cli.apply_live(&session.settings_tx, edits, profile.as_deref());
+        }
+        Ok(())
+    }).await;
+}
+
 #[derive(Default)]
 struct CliRates {
     fps: Option<u32>,
@@ -2355,15 +2433,45 @@ fn save_tablet_rates(
     if let Some(panel_fps) = current.panel_fps {
         profile.panel_fps = Some(panel_fps);
     }
-    if !cli_fps_override && current.requested_fps != previous.requested_fps {
-        profile.fps = current.requested_fps.value;
+    if let Some(value) = current.requested_fps.value
+        .filter(|_| !cli_fps_override && current.requested_fps != previous.requested_fps)
+    {
+        profile.fps = Some(value);
     }
-    if !cli_bitrate_override && current.requested_bitrate != previous.requested_bitrate {
-        profile.bitrate = current.requested_bitrate.value;
+    if let Some(value) = current.requested_bitrate.value
+        .filter(|_| !cli_bitrate_override && current.requested_bitrate != previous.requested_bitrate)
+    {
+        profile.bitrate = Some(value);
     }
 }
 
 impl CliRates {
+    fn apply_live(
+        &self,
+        sender: &watch::Sender<capture::EncoderSettings>,
+        edits: live_rates::RateEdits,
+        profile: Option<&config::TabletProfile>,
+    ) {
+        capture::EncoderSettings::update(sender, |settings| {
+            if let Some(fps) = edits.fps.filter(|_| self.fps.is_none()) {
+                settings.fps_global_auto = fps == config::AUTO_FPS;
+                if profile.and_then(|p| p.fps).is_none() && settings.requested_fps.value.is_none() {
+                    settings.fps_choice = fps;
+                }
+            }
+            if let Some(bitrate) = edits.bitrate.filter(|_| self.bitrate.is_none()
+                && profile.and_then(|p| p.bitrate).is_none() && settings.requested_bitrate.value.is_none())
+            {
+                settings.bitrate = bitrate;
+            }
+            if let Some(quality) = edits.quality.filter(|_| self.quality.is_none()
+                && profile.and_then(|p| p.quality).is_none())
+            {
+                settings.quality = quality;
+            }
+        });
+    }
+
     fn apply(
         &self,
         settings: &mut capture::EncoderSettings,
@@ -4951,6 +5059,25 @@ esac
         save_tablet_rates(&mut stored, &settings, &previous, false, false);
         assert_eq!(stored.bitrate, Some(5_000));
         assert_eq!((stored.fps, stored.panel_fps), (Some(config::AUTO_FPS), Some(60)));
+
+        let (sender, _) = watch::channel(settings.clone());
+        let edits = live_rates::RateEdits { fps: Some(60), bitrate: Some(9_000), quality: Some(19) };
+        rates.apply_live(&sender, edits, None);
+        {
+            let live = sender.borrow();
+            assert_eq!(live.requested_bitrate, settings.requested_bitrate);
+            assert_eq!(live.bitrate, settings.bitrate);
+            assert_eq!(live.quality, 19);
+            assert_eq!(live.panel_fps, Some(60));
+            assert_eq!(live.stream_scale, settings.stream_scale);
+        }
+        let mut former = settings;
+        former.requested_fps.value = None;
+        former.requested_bitrate.value = None;
+        let (reused, _) = watch::channel(former);
+        rates.apply_live(&reused, edits, Some(&slow));
+        assert_eq!(reused.borrow().bitrate, 9_000);
+        assert!(!reused.borrow().fps_global_auto);
     }
 
     #[test]
