@@ -163,7 +163,7 @@ async fn main() -> Result<()> {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
             if encoder.contains("vaapi") {
                 if let Some(device) = vaapi_device {
-                    encoders::ensure_vaapi_device(device).await;
+                    encoders::ensure_vaapi_device(device, encoder).await;
                 }
             }
             encoders::probe(encoder).await.map_err(anyhow::Error::msg)?;
@@ -250,7 +250,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     // Settle the VAAPI render node now, also for an encoder given on the
     // command line, which skips the probe that would otherwise do it.
     if encoder.contains("vaapi") {
-        encoders::ensure_vaapi_device(&file_cfg.vaapi_device).await;
+        encoders::ensure_vaapi_device(&file_cfg.vaapi_device, &encoder).await;
     }
     let fps_choice = config::sanitize_fps(cli.fps.unwrap_or(file_cfg.fps));
     let fps_global_auto = file_cfg.fps == config::AUTO_FPS && cli.fps.is_none();

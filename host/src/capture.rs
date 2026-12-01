@@ -110,6 +110,21 @@ struct VaapiMode {
     quality: u32,
 }
 
+#[cfg(not(feature = "inproc-encoder"))]
+impl VaapiMode {
+    fn for_capture(size: (u32, u32), config: &CaptureConfig) -> Self {
+        Self { size, fps: config.fps, bitrate: config.bitrate, quality: config.quality }
+    }
+
+    fn reject_low_power(self, cached: &mut Option<(Self, bool)>) -> bool {
+        if *cached != Some((self, true)) {
+            return false;
+        }
+        *cached = Some((self, false));
+        true
+    }
+}
+
 /// Capture FIFO, in the per-user runtime directory. It used to be
 /// /tmp/uscreen_capture.fifo with mode 0666, which let any local account read
 /// the raw frames off it.
@@ -1120,7 +1135,7 @@ impl CaptureManager {
         if vaapi {
             encoder_args.extend_from_slice(&[
                 "-vaapi_device".into(),
-                crate::encoders::vaapi_device(),
+                crate::encoders::vaapi_device(encoder),
                 // The raw FIFO's dimensions, format and rate are known.
                 // With nobuffer, probing consumes the first complete frame,
                 // which costs a keepalive interval on an idle display.
@@ -1244,7 +1259,7 @@ impl CaptureManager {
             // Some Intel drivers can reach native 120 fps only through their
             // dedicated encode entrypoint. Test this exact mode once per change.
             if codec == Codec::Hevc && fps >= 120 && !ten_bit {
-                let mode = VaapiMode { size: (w, h), fps, bitrate, quality };
+                let mode = VaapiMode::for_capture((w, h), config);
                 let low_power = vaapi_output_args(codec, fps, bitrate, quality, vaapi_async_depth, false, true);
                 if hevc_low_power.is_none_or(|(tested, _)| tested != mode) {
                     let result = crate::encoders::probe_hevc_mode(mode.size, fps, &low_power).await;
@@ -1303,6 +1318,18 @@ impl CaptureManager {
             .kill_on_drop(true);
 
         cmd.spawn().context("Failed to spawn ffmpeg encoder")
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    fn reject_failed_hevc_start(&mut self, size: Option<(u32, u32)>, output_ready: bool) -> bool {
+        if output_ready || self.config.encoder != "hevc_vaapi" || self.config.ten_bit {
+            return false;
+        }
+        if size.is_some_and(|size| VaapiMode::for_capture(size, &self.config).reject_low_power(&mut self.hevc_low_power)) {
+            warn!("Low-power HEVC produced no decodable picture, retrying the regular VAAPI encoder");
+            return true;
+        }
+        false
     }
 
     async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) {
@@ -1530,7 +1557,18 @@ impl CaptureManager {
                     recovering_encoder = true;
                     continue 'pipeline;
                 }
-                encoder_mode = match self.start_encoder().await {
+                let mut pending_settings = settings_rx.clone();
+                let started = tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|stop| *stop) => continue 'pipeline,
+                    Ok(_) = display_rx.wait_for(|active| !*active) => continue 'pipeline,
+                    Ok(()) = pending_settings.changed() => {
+                        recovering_encoder = true;
+                        continue 'pipeline;
+                    }
+                    result = self.start_encoder() => result,
+                };
+                encoder_mode = match started {
                     Ok(size) => Some(size),
                     Err(e) => {
                         error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
@@ -1627,12 +1665,18 @@ impl CaptureManager {
             let mut resume_same_encoder = false;
             let mut replace_encoder = false;
             let mut reconfigure_encoder = false;
+            let mut encode_task_joined = false;
             tokio::select! {
                 joined = &mut encode_task => {
+                    encode_task_joined = true;
                     match joined {
                         Ok(Ok(_)) => info!("Encoder finished"),
                         Ok(Err(e)) => warn!("Encoder error: {}. Restarting...", e),
                         Err(e) => warn!("Encoder task failed: {}. Restarting...", e),
+                    }
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    if self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire)) {
+                        reconfigure_encoder = true;
                     }
                 }
                 _ = sessions.restart_requested() => {
@@ -1691,7 +1735,13 @@ impl CaptureManager {
                             *previous = now;
                             if now.duration_since(*since) >= ENCODER_START_STALL {
                                 resume_same_encoder = false;
-                                if last_start_repair.is_some_and(|last| last.elapsed() < START_REPAIR_BACKOFF) {
+                                #[cfg(not(feature = "inproc-encoder"))]
+                                if self.reject_failed_hevc_start(encoder_mode, false) {
+                                    reconfigure_encoder = true;
+                                }
+                                if reconfigure_encoder {
+                                    last_start_repair = Some(now);
+                                } else if last_start_repair.is_some_and(|last| last.elapsed() < START_REPAIR_BACKOFF) {
                                     warn!("Replacement encoder still silent with raw frames arriving — restarting capture");
                                 } else {
                                     warn!("Encoder produced no first frame despite raw frames arriving — replacing encoder");
@@ -1788,10 +1838,14 @@ impl CaptureManager {
                 // Finish the old reader and child before opening the new FIFO.
                 #[cfg(feature = "inproc-encoder")]
                 stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
-                encode_task.abort();
-                let _ = (&mut encode_task).await;
+                if !encode_task_joined {
+                    encode_task.abort();
+                    let _ = (&mut encode_task).await;
+                }
                 if let Some(mut child) = self.encoder_child.take() {
-                    child.kill().await.context("stop old encoder")?;
+                    if child.try_wait().context("check old encoder")?.is_none() {
+                        child.kill().await.context("stop old encoder")?;
+                    }
                 }
                 recovering_encoder = true;
                 continue 'pipeline;
@@ -2299,6 +2353,18 @@ mod tests {
         assert_eq!(option(&main10, "-async_depth"), None);
     }
 
+    #[test]
+    fn failure_after_a_successful_hevc_probe_only_disables_the_current_mode() {
+        let config = CaptureConfig { fps: 120, bitrate: 44_000, ..CaptureConfig::default() };
+        let tested = VaapiMode::for_capture((1920, 1200), &config);
+        let different = VaapiMode::for_capture((1280, 800), &config);
+        let mut cached = Some((tested, true));
+        assert!(!different.reject_low_power(&mut cached));
+        assert!(tested.reject_low_power(&mut cached));
+        assert!(!tested.reject_low_power(&mut cached));
+        assert!(cached.is_some_and(|(mode, passed)| mode == tested && !passed));
+    }
+
     #[tokio::test]
     #[ignore = "requires FFmpeg and a VAAPI HEVC encoder"]
     async fn hevc_vaapi_publishes_all_frames_and_initial_parameter_sets() -> Result<()> {
@@ -2309,7 +2375,7 @@ mod tests {
             width: 1920, height: 1200, ..CaptureConfig::default()
         };
         let size = (config.width, config.height);
-        let mode = VaapiMode { size, fps: config.fps, bitrate: config.bitrate, quality: config.quality };
+        let mode = VaapiMode::for_capture(size, &config);
         let luma_bytes = (size.0 * size.1) as usize;
         let mut frame = vec![128; luma_bytes * 3 / 2];
         let mut raw = tempfile::NamedTempFile::new()?;

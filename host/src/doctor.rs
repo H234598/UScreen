@@ -188,7 +188,7 @@ async fn check_tools(r: &mut Report, cfg: &FileConfig) {
                 &format!("{} encodes a test frame", cfg.encoder),
             );
             if cfg.encoder.contains("vaapi") {
-                r.line(Level::Ok, "VAAPI device", &crate::encoders::vaapi_device());
+                r.line(Level::Ok, "VAAPI device", &crate::encoders::vaapi_device(&cfg.encoder));
                 if crate::encoders::nvidia_gpu_present() {
                     r.hint(
                         "an NVIDIA GPU is also in this machine. With VAAPI on the other GPU, steady \

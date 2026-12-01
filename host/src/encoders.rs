@@ -15,13 +15,20 @@ use tracing::{info, warn};
 pub const CANDIDATES: [&str; 3] = ["h264_nvenc", "h264_vaapi", "libx264"];
 
 const DEFAULT_VAAPI_DEVICE: &str = "/dev/dri/renderD128";
-static VAAPI_DEVICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-static VAAPI_PICKED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+static AVC_VAAPI_DEVICE: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+static HEVC_VAAPI_DEVICE: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+
+fn vaapi_render_node(encoder: &str) -> (&'static str, &'static tokio::sync::OnceCell<String>) {
+    match encoder {
+        "hevc_vaapi" => ("hevc_vaapi", &HEVC_VAAPI_DEVICE),
+        _ => ("h264_vaapi", &AVC_VAAPI_DEVICE),
+    }
+}
 
 /// The render node VAAPI encodes on: the configured or auto-picked one once
 /// `ensure_vaapi_device` has run, `renderD128` before that.
-pub fn vaapi_device() -> String {
-    VAAPI_DEVICE.get().cloned().unwrap_or_else(|| DEFAULT_VAAPI_DEVICE.to_string())
+pub fn vaapi_device(encoder: &str) -> String {
+    vaapi_render_node(encoder).1.get().cloned().unwrap_or_else(|| DEFAULT_VAAPI_DEVICE.to_string())
 }
 
 /// The nodes worth trying for VAAPI, from `(number, driver)` pairs, in node
@@ -65,28 +72,27 @@ pub fn nvidia_gpu_present() -> bool {
     has_nvidia(&render_drivers())
 }
 
-/// Settle which render node VAAPI uses, once per run: `configured` when it is
+/// Settle each codec's VAAPI render node once per run: `configured` when it is
 /// set, otherwise the first node that encodes a test frame. Falls back to the
 /// old default when none does, so the failure still reads the way it used to.
-pub async fn ensure_vaapi_device(configured: &str) {
-    VAAPI_PICKED
+pub async fn ensure_vaapi_device(configured: &str, encoder: &str) {
+    let (encoder, device) = vaapi_render_node(encoder);
+    device
         .get_or_init(|| async {
             if !configured.is_empty() {
-                info!("VAAPI device: {} (from the config)", configured);
-                let _ = VAAPI_DEVICE.set(configured.to_string());
-                return;
+                info!(%encoder, "VAAPI device: {} (from the config)", configured);
+                return configured.to_string();
             }
             for node in render_nodes() {
-                if probe_with("h264_vaapi", Some(&node)).await.is_ok() {
+                if probe_with(encoder, Some(&node)).await.is_ok() {
                     if node != DEFAULT_VAAPI_DEVICE {
-                        info!("VAAPI device: {} ({} cannot encode here)", node, DEFAULT_VAAPI_DEVICE);
+                        info!(%encoder, "VAAPI device: {} ({} cannot encode here)", node, DEFAULT_VAAPI_DEVICE);
                     }
-                    let _ = VAAPI_DEVICE.set(node);
-                    return;
+                    return node;
                 }
             }
-        })
-        .await;
+            DEFAULT_VAAPI_DEVICE.to_string()
+        }).await;
 }
 
 /// Extra ffmpeg arguments an encoder needs before it will accept a frame.
@@ -108,7 +114,7 @@ fn setup_args(encoder: &str, vaapi_device: &str) -> Vec<String> {
 /// or the ffmpeg build is at fault.
 pub async fn probe(encoder: &str) -> Result<(), String> {
     if encoder.contains("vaapi") {
-        ensure_vaapi_device(&crate::config::FileConfig::load().vaapi_device).await;
+        ensure_vaapi_device(&crate::config::FileConfig::load().vaapi_device, encoder).await;
     }
     probe_with(encoder, None).await
 }
@@ -129,7 +135,7 @@ pub(crate) async fn probe_hevc_mode(
 async fn probe_sample(
     encoder: &str, vaapi_device_override: Option<&str>, sample: &str, options: &[String],
 ) -> Result<(), String> {
-    let device = vaapi_device_override.map(str::to_string).unwrap_or_else(vaapi_device);
+    let device = vaapi_device_override.map(str::to_string).unwrap_or_else(|| vaapi_device(encoder));
     let mut args: Vec<String> = [
         "-hide_banner",
         "-loglevel",
@@ -295,5 +301,16 @@ mod tests {
         assert_eq!(a[0], "-vaapi_device");
         assert_eq!(a[1], "/dev/dri/renderD129");
         assert!(setup_args("h264_nvenc", "/dev/dri/renderD129").is_empty());
+    }
+
+    #[test]
+    fn vaapi_render_node_is_selected_independently_for_each_codec() {
+        let (_, avc) = vaapi_render_node("h264_vaapi");
+        let (alias, old_avc) = vaapi_render_node("vaapih264enc");
+        let (name, hevc) = vaapi_render_node("hevc_vaapi");
+        assert_eq!(alias, "h264_vaapi");
+        assert_eq!(name, "hevc_vaapi");
+        assert!(std::ptr::eq(avc, old_avc));
+        assert!(!std::ptr::eq(avc, hevc));
     }
 }
