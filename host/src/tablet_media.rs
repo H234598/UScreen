@@ -108,7 +108,7 @@ impl MediaSessions {
         token: Option<&str>,
     ) -> Result<()> {
         let Ok(settings) = authenticate(&mut ws, kind, token).await else {
-            send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet").await;
+            send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet", false).await;
             return Ok(());
         };
 
@@ -118,12 +118,12 @@ impl MediaSessions {
             MediaKind::Speaker => &self.speaker,
         };
         let Ok(_lease) = mutex.try_lock() else {
-            send_error(&mut ws, "This tablet slot is already sharing this device").await;
+            send_error(&mut ws, "This tablet slot is already sharing this device", kind == MediaKind::Speaker).await;
             return Ok(());
         };
 
         if let Err(error) = publish(&mut ws, kind, instance, settings).await {
-            send_error(&mut ws, &error.to_string()).await;
+            send_error(&mut ws, &error.to_string(), false).await;
             tracing::warn!("Tablet {:?} (slot {}): {error:#}", kind, instance + 1);
         }
         Ok(())
@@ -175,8 +175,11 @@ async fn authenticate(
     Ok(AuthenticatedMedia { rotation, speaker_chunks })
 }
 
-async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str) {
-    let response = serde_json::json!({"status": "error", "message": message});
+async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str, retryable: bool) {
+    let mut response = serde_json::json!({"status": "error", "message": message});
+    if retryable {
+        response["retryable"] = true.into();
+    }
     let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await;
 }
 
@@ -535,6 +538,52 @@ mod tests {
             mac_hex("key", "The quick brown fox jumps over the lazy dog"),
             "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_authenticated_busy_speaker_response_allows_retry() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, client_async};
+
+        let sessions = MediaSessions::default();
+        let _speaker = sessions.speaker.lock().await;
+        let _microphone = sessions.microphone.lock().await;
+        for (kind, valid_proof, retryable) in [
+            (MediaKind::Speaker, false, false),
+            (MediaKind::Speaker, true, true),
+            (MediaKind::Microphone, true, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let secret = "media-session-test";
+            let host = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let ws = accept_async(socket).await.unwrap();
+                sessions.serve(ws, kind, 0, Some(secret)).await.unwrap();
+            };
+            let tablet = async {
+                let socket = TcpStream::connect(address).await.unwrap();
+                let (mut ws, _) = client_async(format!("ws://{address}"), socket).await.unwrap();
+                let nonce = "a".repeat(64);
+                let hello = serde_json::json!({"type": "hello", "nonce": nonce});
+                ws.send(Message::Text(hello.to_string())).await.unwrap();
+                let challenge: serde_json::Value = auth_message(&mut ws).await.unwrap();
+                assert_eq!(challenge["status"], "challenge");
+                let host_nonce = challenge["nonce"].as_str().unwrap();
+                let proof = if valid_proof {
+                    mac_hex(secret, &format!("uscreen-media-v1:{}:{nonce}:{host_nonce}:tablet:0", kind.wire_name()))
+                } else {
+                    "0".repeat(64)
+                };
+                let auth = serde_json::json!({"type": "auth", "proof": proof});
+                ws.send(Message::Text(auth.to_string())).await.unwrap();
+                let response: serde_json::Value = auth_message(&mut ws).await.unwrap();
+                assert_eq!(response["status"], "error");
+                assert_eq!(response.get("retryable").and_then(serde_json::Value::as_bool), retryable.then_some(true));
+            };
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(host, tablet) })
+                .await.unwrap();
+        }
     }
 
     #[tokio::test]
