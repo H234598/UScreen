@@ -5,29 +5,114 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.os.IBinder
+import android.database.ContentObserver
 import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
+import androidx.annotation.MainThread
+import java.lang.ref.WeakReference
 
 class StreamingService : Service() {
+    private enum class Mode { VIEWING, WIFI_RECOVERY }
+
     companion object {
-        const val CHANNEL_ID = "uscreen_streaming"
-        const val NOTIFICATION_ID = 1
+        private const val CHANNEL_ID = "uscreen_streaming"
+        private const val NOTIFICATION_ID = 1
         private const val TAG = "UScreenService"
+        private var viewer: WeakReference<MainActivity>? = null
+        private var running: StreamingService? = null
+
+        @MainThread
+        internal fun setViewing(activity: MainActivity, visible: Boolean) {
+            if (visible) viewer = WeakReference(activity)
+            else if (viewer?.get() === activity) viewer = null
+            refresh(activity, mayStart = visible)
+        }
+
+        @MainThread
+        internal fun refreshRecovery(context: Context, mayStart: Boolean) {
+            refresh(context, mayStart)
+        }
+
+        private fun refresh(context: Context, mayStart: Boolean) {
+            running?.let {
+                it.updateMode()
+                return
+            }
+            if (!mayStart || desiredMode(context) == null) return
+            try {
+                context.startForegroundService(Intent(context, StreamingService::class.java))
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Android deferred the UScreen foreground service", error)
+            }
+        }
+
+        private fun desiredMode(context: Context): Mode? = when {
+            viewer?.get() != null -> Mode.VIEWING
+            WirelessDebuggingRecovery.canRunInBackground(context) -> Mode.WIFI_RECOVERY
+            else -> null
+        }
     }
 
+    private var mode: Mode? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private val developerOptions = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            if (running === this@StreamingService) updateMode()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        try {
+            contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED), false, developerOptions,
+            )
+        } catch (_: SecurityException) {
+            // Some variants restrict monitoring developer settings.
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        running = this
+        return if (updateMode(startId)) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun updateMode(startId: Int? = null): Boolean {
+        val next = desiredMode(this)
+        if (next == null) {
+            // A start request can be pending while the Activity is closed.
+            // Fulfil its foreground promotion before ending the service.
+            if (startId != null && mode == null) publish(Mode.WIFI_RECOVERY)
+            stopRunning(startId)
+            return false
+        }
+        if (mode != next) {
+            if (!publish(next)) {
+                stopRunning(startId)
+                return false
+            }
+            mode = next
+        }
+        if (next == Mode.VIEWING) {
+            acquireStreamingLocks()
+        } else {
+            releaseStreamingLocks()
+            WirelessDebuggingRecovery.resume(this)
+        }
+        return true
+    }
+
+    private fun publish(next: Mode): Boolean {
         val notificationIntent = Intent(this, MainActivity::class.java)
         val pendingIntent = PendingIntent.getActivity(
             this, 0, notificationIntent,
@@ -35,35 +120,26 @@ class StreamingService : Service() {
         )
 
         val notification = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("UScreen Active")
-            .setContentText("Streaming display to this device")
+            .setContentTitle(getString(R.string.service_notification_title))
+            .setContentText(getString(
+                if (next == Mode.VIEWING) R.string.service_notification_viewing
+                else R.string.service_notification_wifi_recovery
+            ))
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
 
-        // Never let this kill the app. The foreground service only helps the
-        // process survive backgrounding — streaming itself does not depend on
-        // it, so a platform rejection (the FGS type rules change between
-        // Android releases) must degrade, not crash.
-        try {
+        return try {
             startForeground(NOTIFICATION_ID, notification)
-        } catch (e: Exception) {
-            android.util.Log.e(
-                "UScreenService",
-                "startForeground rejected: ${e.message}. Continuing without it.",
-                e
-            )
-            stopSelf()
-            return START_NOT_STICKY
+            true
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Android declined foreground mode for UScreen", error)
+            false
         }
+    }
 
-        // Acquire a partial wake lock to prevent CPU sleep.
-        //
-        // Guarded against re-entry: onStartCommand runs again on every
-        // startService call and on every START_STICKY restart, and the previous
-        // version replaced the field each time without releasing the old lock,
-        // leaking one wake lock per restart.
+    private fun acquireStreamingLocks() {
         if (wakeLock?.isHeld != true) {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(
@@ -108,17 +184,33 @@ class StreamingService : Service() {
                 Log.w(TAG, "Could not take a Wi-Fi lock: ${e.message}")
             }
         }
-
-        return START_STICKY
     }
 
-    override fun onDestroy() {
+    private fun releaseStreamingLocks() {
         wakeLock?.let {
             if (it.isHeld) it.release()
         }
         wifiLock?.let {
             if (it.isHeld) it.release()
         }
+        wakeLock = null
+        wifiLock = null
+    }
+
+    private fun stopRunning(startId: Int?) {
+        releaseStreamingLocks()
+        if (startId == null) {
+            if (running === this) running = null
+            stopSelf()
+        } else if (stopSelfResult(startId) && running === this) {
+            running = null
+        }
+    }
+
+    override fun onDestroy() {
+        if (running === this) running = null
+        contentResolver.unregisterContentObserver(developerOptions)
+        releaseStreamingLocks()
         super.onDestroy()
     }
 
@@ -127,10 +219,10 @@ class StreamingService : Service() {
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "UScreen Streaming",
+            getString(R.string.service_notification_title),
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps UScreen alive while streaming"
+            description = getString(R.string.service_notification_description)
             setShowBadge(false)
         }
         val nm = getSystemService(NotificationManager::class.java)

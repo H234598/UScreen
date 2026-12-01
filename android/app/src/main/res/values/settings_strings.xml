@@ -27,7 +27,11 @@
     <string name="settings_adb_wifi_change_failed">Android rejected the change.</string>
     <string name="settings_adb_wifi_no_network">Connect the tablet to a Wi-Fi network first.</string>
     <string name="settings_adb_wifi_return">Restore Wi-Fi ADB on return</string>
-    <string name="settings_adb_wifi_return_detail">UScreen saves details of the current Wi-Fi route and asks Android again after a new connection with the same details. Android still controls network approval. Restoration may be delayed.</string>
+    <string name="settings_adb_wifi_return_detail">UScreen keeps a notification in the background and waits for the saved Wi-Fi route to return. Android controls network approval and may delay restoration.</string>
+    <string name="service_notification_title">UScreen</string>
+    <string name="service_notification_viewing">Display streaming is ready</string>
+    <string name="service_notification_wifi_recovery">Waiting for the saved Wi-Fi connection</string>
+    <string name="service_notification_description">Keeps UScreen ready for display streaming or Wi-Fi ADB recovery.</string>
     <string name="settings_adb_wifi_return_failed">Connect to the intended Wi-Fi network and enable wireless debugging. If this keeps failing, Android is currently blocking setup.</string>
     <string name="settings_adb_wifi_return_save_failed">The changes could not be saved permanently.</string>
     <string name="settings_adb_wifi_open_failed">Open Developer options from Android Settings directly.</string>

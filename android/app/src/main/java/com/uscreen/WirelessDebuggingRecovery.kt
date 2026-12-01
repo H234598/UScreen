@@ -41,6 +41,9 @@ internal object WirelessDebuggingRecovery {
 
     fun isEnabled(context: Context): Boolean = saved(context) != null
 
+    internal fun canRunInBackground(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isEnabled(context) && context.readAdbWifiState().canChange
+
     @Synchronized
     @RequiresApi(Build.VERSION_CODES.R)
     fun enable(context: Context): Boolean {
@@ -49,6 +52,7 @@ internal object WirelessDebuggingRecovery {
         val connection = currentConnection(context) ?: return false
         if (save(context, connection) && schedule(context, checkNow = false)) {
             observeWifi(context.applicationContext)
+            StreamingService.refreshRecovery(context, mayStart = true)
             return true
         }
         disable(context)
@@ -68,6 +72,7 @@ internal object WirelessDebuggingRecovery {
             scheduler.cancel(CHECK)
             scheduler.cancel(PERIODIC)
         }
+        StreamingService.refreshRecovery(context, mayStart = false)
         return saved
     }
 
@@ -238,5 +243,8 @@ class WirelessDebuggingRecoveryJob : JobService() {
 class WirelessDebuggingRecoveryReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         WirelessDebuggingRecovery.resume(context)
+        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+            StreamingService.refreshRecovery(context, mayStart = true)
+        }
     }
 }

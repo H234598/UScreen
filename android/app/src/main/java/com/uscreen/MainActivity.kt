@@ -331,10 +331,6 @@ class MainActivity : ComponentActivity() {
         setContentView(inputRoot)
         inputRoot.requestFocus()
 
-        // Start foreground service to prevent Samsung from killing us
-        val serviceIntent = Intent(this, StreamingService::class.java)
-        startForegroundService(serviceIntent)
-
         // Enable fullscreen AFTER setContent so DecorView exists
         window.decorView.post {
             enableImmersiveMode()
@@ -704,6 +700,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        StreamingService.setViewing(this, true)
         activityStarted = true
         externalInput.start()
         mediaSecret = prefs.mediaSecret
@@ -749,12 +746,12 @@ class MainActivity : ComponentActivity() {
         stopMedia()
         videoReceiver?.stop()
         touchCapture?.disconnect()
+        StreamingService.setViewing(this, false)
     }
 
     override fun onDestroy() {
         super.onDestroy()
         stopTiltListener()
-        stopService(Intent(this, StreamingService::class.java))
     }
 }
 
