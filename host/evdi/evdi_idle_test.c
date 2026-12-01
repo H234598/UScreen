@@ -116,22 +116,67 @@ static void display_updates_do_not_wait_for_stream_rate(void) {
     on_update_ready(0, NULL); /* an event cannot replace a cached immediate response */
     assert(grabs == start_grabs + 1 && g_update_state == UPDATE_READY);
     g_framebuffer[g_off_b] = 255;
-    long long request_time = g_last_request_ms;
-    assert(capture_frame_if_ready(request_time));
-    assert(g_update_state == UPDATE_IDLE && update_requests == start_requests + 2);
+    update_ready_immediately = 0;
+    check_rearm_after_grab = start_grabs + 2;
+    assert(capture_frame_if_ready(g_last_request_ms));
+    assert(grabs == start_grabs + 2 && check_rearm_after_grab == -1);
+    assert(g_update_state == UPDATE_WAITING && update_requests == start_requests + 3);
     consume();
     assert(g_write[0] == 188);
-    assert(!capture_frame_if_ready(request_time + capture_request_period_ms() - 1));
+    assert(!capture_frame_if_ready(g_last_request_ms + 100));
+    assert(update_requests == start_requests + 3);
     assert(atomic_load(&g_fps) == 30);
 
     g_pipeline = 0;
     assert(capture_request_period_ms() == 1000 / 30);
-    g_update_state = UPDATE_WAITING;
     on_update_ready(0, NULL);
-    assert(g_update_state == UPDATE_IDLE && update_requests == start_requests + 2);
+    assert(g_update_state == UPDATE_IDLE && update_requests == start_requests + 3);
+    update_ready_immediately = 1;
+    long long due = g_last_request_ms + capture_request_period_ms();
+    assert(!capture_frame_if_ready(due - 1));
+    assert(capture_frame_if_ready(due));
+    assert(g_update_state == UPDATE_IDLE && update_requests == start_requests + 4);
     g_pipeline = 1;
     update_ready_immediately = 0;
     atomic_store(&g_fps, previous_fps);
+}
+
+static void synchronous_rearm_requires_damage_and_yields(void) {
+    mode(6, 6, FOURCC('X','R','2','4'));
+    black_frame();
+    int start_grabs = grabs;
+    int start_requests = update_requests;
+    g_update_state = UPDATE_IDLE;
+    update_ready_immediately = 1;
+    empty_grab = 1;
+
+    long long due = g_last_request_ms + capture_request_period_ms();
+    assert(capture_frame_if_ready(due));
+    assert(grabs == start_grabs + 1 && update_requests == start_requests + 1);
+    assert(g_update_state == UPDATE_IDLE && !g_latest_valid);
+    assert(!capture_frame_if_ready(due + capture_request_period_ms() - 1));
+
+    g_update_state = UPDATE_WAITING;
+    on_update_ready(0, NULL);
+    assert(grabs == start_grabs + 2 && update_requests == start_requests + 1);
+    assert(g_update_state == UPDATE_IDLE && !g_latest_valid);
+    empty_grab = 0;
+
+    assert(capture_frame_if_ready(due + capture_request_period_ms()));
+    assert(grabs == start_grabs + 3 && update_requests == start_requests + 3);
+    /* A second immediate reply is handled by the next loop. The compositor's
+       damage still gets acknowledged even if no RGB pixels have changed. */
+    assert(g_update_state == UPDATE_READY && !g_latest_valid);
+    update_ready_immediately = 0;
+    assert(capture_frame_if_ready(g_last_request_ms));
+    assert(grabs == start_grabs + 4 && update_requests == start_requests + 4);
+    assert(g_update_state == UPDATE_WAITING && !g_latest_valid);
+    assert(!capture_frame_if_ready(g_last_request_ms + 1000));
+
+    g_update_state = UPDATE_IDLE;
+    grab_now(); /* The watchdog's fallback grab has no outstanding request. */
+    assert(grabs == start_grabs + 5 && update_requests == start_requests + 4);
+    assert(g_update_state == UPDATE_IDLE && !g_latest_valid);
 }
 
 static void padding_and_unused_channel(void) {
@@ -1217,6 +1262,7 @@ int main(int argc, char **argv) {
     if (argc < 2 || strcmp(argv[1], "writer") != 0) {
         static_damage();
         display_updates_do_not_wait_for_stream_rate();
+        synchronous_rearm_requires_damage_and_yields();
         padding_and_unused_channel();
         comparison_boundaries();
         buffer_rotation_and_mode();

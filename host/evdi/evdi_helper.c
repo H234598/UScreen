@@ -1207,8 +1207,9 @@ static void grab_frame(bool rearm_after_grab) {
     long long grab_us = now_us();
     /* The ioctl has copied the pixels and released the driver's flip. Start
        the next request while we compare and convert this frame. Even if the
-       request returns ready immediately, the event loop owns the next grab. */
-    if (rearm_after_grab)
+       request returns ready immediately, the event loop owns the next grab.
+       Empty or failed grabs retain the paced retry. */
+    if (rearm_after_grab && num_rects > 0)
         request_update(now_ms());
     g_grab_sum_us += grab_us - t0;
     g_grab_n++;
@@ -1263,7 +1264,7 @@ static bool capture_frame_if_ready(long long now) {
     if (g_update_state != UPDATE_READY)
         return false;
     g_update_state = UPDATE_IDLE;
-    grab_now();
+    grab_frame(g_pipeline);
     return true;
 }
 
