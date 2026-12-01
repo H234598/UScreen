@@ -1353,6 +1353,55 @@ static void wait_for_writer_event(long long ns) {
     pthread_mutex_lock(&g_swap_mutex);
 }
 
+struct writer_stdout {
+    int fd;
+    bool is_pipe;
+};
+
+static struct writer_stdout open_writer_stdout(void) {
+    struct writer_stdout output = { .fd = -1 };
+    struct stat identity;
+    if (fstat(STDOUT_FILENO, &identity) < 0 || !S_ISFIFO(identity.st_mode))
+        return output;
+
+    output.is_pipe = true;
+    /* Reopen rather than dup: changing the flags on a duplicate would make
+       the capture event loop's stdout nonblocking too. */
+    int fd = open("/proc/self/fd/1", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return output;
+    struct stat reopened;
+    if (fstat(fd, &reopened) < 0 || !S_ISFIFO(reopened.st_mode) ||
+        reopened.st_dev != identity.st_dev || reopened.st_ino != identity.st_ino) {
+        close(fd);
+        return output;
+    }
+    output.fd = fd;
+    return output;
+}
+
+static bool report_fifo_status(struct writer_stdout output, const char *status, const struct stat *identity) {
+    char line[128];
+    int length = snprintf(line, sizeof(line), "%s %ju %ju\n", status,
+                          (uintmax_t)identity->st_dev, (uintmax_t)identity->st_ino);
+    if (length <= 0 || (size_t)length >= sizeof(line))
+        return false;
+    if (output.fd >= 0)
+        return write(output.fd, line, (size_t)length) == length;
+    return !output.is_pipe && fputs(line, stdout) >= 0 && fflush(stdout) == 0;
+}
+
+static void report_raw_frame(int fd, const struct stat *identity, uint64_t ordinal, uint64_t revision) {
+    char line[128];
+    int length = snprintf(line, sizeof(line), "CAPTURE_RAW_FRAME %ju %ju %ju %ju\n",
+                          (uintmax_t)identity->st_dev, (uintmax_t)identity->st_ino,
+                          (uintmax_t)ordinal, (uintmax_t)revision);
+    /* Shorter than PIPE_BUF, so a nonblocking write emits a complete line
+       or leaves it out. Raw frame delivery never waits for optional metadata. */
+    if (length > 0 && (size_t)length < sizeof(line))
+        (void)write(fd, line, (size_t)length);
+}
+
 /* Writer thread: choose the newest frame when the rate limiter allows a write.
    The grabber can replace a pending frame until then. An idle writer sleeps
    until it has work or owes the encoder a keepalive.
@@ -1377,6 +1426,8 @@ static void *writer_thread(void *arg) {
     struct stat fifo_identity;
     bool have_fifo_identity = g_capture_fifo_fd >= 0 && fstat(g_capture_fifo_fd, &fifo_identity) == 0;
     int awaiting_replacement = 0;
+    bool stall_report_pending = false;
+    struct writer_stdout output = open_writer_stdout();
     const int size_bound = getenv("USCREEN_SIZE_BOUND_FIFO") != NULL;
     int fifo_w = 0, fifo_h = 0;
 
@@ -1402,6 +1453,8 @@ static void *writer_thread(void *arg) {
             const int height = size_bound ? g_out_h : 0;
             if (g_capture_fifo_fd < 0 || width != fifo_w || height != fifo_h) {
                 pthread_mutex_unlock(&g_swap_mutex);
+                if (awaiting_replacement && stall_report_pending)
+                    stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo);
                 int fd = try_open_fifo(width, height, awaiting_replacement ? &stalled_fifo : NULL, &fifo_identity);
                 if (fd < 0) {
                     /* The matching reader may not have started yet. */
@@ -1417,6 +1470,7 @@ static void *writer_thread(void *arg) {
                     fifo_w = width;
                     fifo_h = height;
                     awaiting_replacement = 0;
+                    stall_report_pending = false;
                     opened_fifo = 1;
                     next_progress_ms = 0;
                 }
@@ -1490,6 +1544,7 @@ static void *writer_thread(void *arg) {
                 if (pr == 0 && have_fifo_identity) {
                     stalled_fifo = fifo_identity;
                     awaiting_replacement = 1;
+                    stall_report_pending = true;
                 }
                 fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
                 close(g_capture_fifo_fd);
@@ -1498,12 +1553,8 @@ static void *writer_thread(void *arg) {
             }
             if (first_write) {
                 first_write = false;
-                if (have_fifo_identity && atomic_load(&g_capture_frame_metadata)) {
-                    printf("CAPTURE_RAW_FRAME %ju %ju %ju %ju\n",
-                           (uintmax_t)fifo_identity.st_dev, (uintmax_t)fifo_identity.st_ino,
-                           (uintmax_t)ordinal, (uintmax_t)frame_revision);
-                    fflush(stdout);
-                }
+                if (output.fd >= 0 && have_fifo_identity && atomic_load(&g_capture_frame_metadata))
+                    report_raw_frame(output.fd, &fifo_identity, ordinal, frame_revision);
             }
             ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
             if (written <= 0) {
@@ -1532,22 +1583,18 @@ static void *writer_thread(void *arg) {
         pthread_mutex_unlock(&g_swap_mutex);
         if (frame) free(frame);
 
-        if (awaiting_replacement) {
-            printf("CAPTURE_FIFO_STALLED %ju %ju\n",
-                   (uintmax_t)stalled_fifo.st_dev, (uintmax_t)stalled_fifo.st_ino);
-            fflush(stdout);
-        }
+        if (awaiting_replacement && stall_report_pending)
+            stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo);
         if (remaining == 0 && g_capture_fifo_fd >= 0) {
             ordinal++;
             long long now = now_ms();
             if (now >= next_progress_ms && have_fifo_identity) {
-                printf("CAPTURE_FIFO_PROGRESS %ju %ju\n",
-                       (uintmax_t)fifo_identity.st_dev, (uintmax_t)fifo_identity.st_ino);
-                fflush(stdout);
+                (void)report_fifo_status(output, "CAPTURE_FIFO_PROGRESS", &fifo_identity);
                 next_progress_ms = now + 1000;
             }
         }
     }
+    if (output.fd >= 0) close(output.fd);
     return NULL;
 }
 

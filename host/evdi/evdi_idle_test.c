@@ -449,6 +449,11 @@ static void no_reference_memory(void) {
     assert(g_write[0] == 63);
 }
 
+static FILE *capture_metadata_stdout(int *saved_stdout);
+static void restore_metadata_stdout(FILE *lines, int saved_stdout);
+static size_t fill_stdout_pipe(void);
+static void drain_stdout_filler(FILE *lines, size_t remaining);
+
 static void stalled_fifo_releases_the_writer(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], path[PATH_MAX], next[PATH_MAX];
@@ -465,6 +470,9 @@ static void stalled_fifo_releases_the_writer(void) {
     mode(1920, 1200, FOURCC('X','R','2','4'));
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
+    int saved_stdout;
+    FILE *lines = capture_metadata_stdout(&saved_stdout);
+    size_t filler_bytes = fill_stdout_pipe();
     g_fifo_path = path;
     g_running = 1;
     pthread_t writer;
@@ -487,6 +495,19 @@ static void stalled_fifo_releases_the_writer(void) {
     size_t total = 0;
     while ((n = read(reader, bytes, sizeof(bytes))) > 0) total += (size_t)n;
     assert(n == 0 && total > 0 && total < (size_t)g_packed_size);
+
+    /* A full status pipe must neither delay the FIFO close nor lose the
+       only notification that tells the host which old inode to rotate. */
+    struct stat identity;
+    assert(fstat(reader, &identity) == 0);
+    drain_stdout_filler(lines, filler_bytes);
+    ready.fd = fileno(lines);
+    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    char line[128];
+    uintmax_t dev, ino;
+    assert(fgets(line, sizeof(line), lines));
+    assert(sscanf(line, "CAPTURE_FIFO_STALLED %ju %ju", &dev, &ino) == 2);
+    assert(dev == (uintmax_t)identity.st_dev && ino == (uintmax_t)identity.st_ino);
 
     int replacement = open(next, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(replacement >= 0 && rename(next, path) == 0);
@@ -512,6 +533,7 @@ static void stalled_fifo_releases_the_writer(void) {
     close(closed);
     close(reader);
     close(replacement);
+    restore_metadata_stdout(lines, saved_stdout);
     assert(unlink(path) == 0 && rmdir(dir) == 0);
 }
 
@@ -541,6 +563,30 @@ static void restore_metadata_stdout(FILE *lines, int saved_stdout) {
     assert(dup2(saved_stdout, STDOUT_FILENO) == STDOUT_FILENO);
     close(saved_stdout);
     fclose(lines);
+}
+
+static size_t fill_stdout_pipe(void) {
+    struct writer_stdout output = open_writer_stdout();
+    assert(output.fd >= 0 && output.is_pipe);
+    unsigned char filler[4096] = {0};
+    size_t written = 0;
+    ssize_t n;
+    while ((n = write(output.fd, filler, sizeof(filler))) > 0)
+        written += (size_t)n;
+    assert(n < 0 && errno == EAGAIN && written > 0);
+    assert(write(output.fd, filler, 1) < 0 && errno == EAGAIN);
+    close(output.fd);
+    return written;
+}
+
+static void drain_stdout_filler(FILE *lines, size_t remaining) {
+    unsigned char filler[4096];
+    while (remaining > 0) {
+        size_t count = remaining < sizeof(filler) ? remaining : sizeof(filler);
+        ssize_t n = read(fileno(lines), filler, count);
+        assert(n > 0);
+        remaining -= (size_t)n;
+    }
 }
 
 static bool read_frame_metadata(FILE *lines, uintmax_t fields[4]) {
@@ -633,6 +679,45 @@ static void fifo_reports_raw_frame_identity(void) {
     close(replacement);
     restore_metadata_stdout(lines, saved_stdout);
     assert(unlink(path) == 0 && rmdir(dir) == 0);
+}
+
+static void full_metadata_pipe_does_not_stall_frames(void) {
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    mode(4, 4, FOURCC('X','R','2','4'));
+    int saved_stdout;
+    FILE *lines = capture_metadata_stdout(&saved_stdout);
+    int stdout_flags = fcntl(STDOUT_FILENO, F_GETFL);
+    assert(stdout_flags >= 0 && !(stdout_flags & O_NONBLOCK));
+    size_t filler_bytes = fill_stdout_pipe();
+    set_frame_metadata(true);
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    /* More than one second of complete frames also crosses a periodic
+       progress line, which must not wait on the same full stdout pipe. */
+    for (int i = 0; i < 7; i++)
+        assert(read_test_frame(pipes[0]) == 37);
+    assert(fcntl(STDOUT_FILENO, F_GETFL) == stdout_flags);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 63);
+
+    drain_stdout_filler(lines, filler_bytes);
+    assert(read_test_frame(pipes[0]) == 63);
+    expect_frame_metadata(lines, pipes[0], 8, 1);
+
+    set_frame_metadata(false);
+    g_running = 0;
+    notify_writer();
+    pthread_join(writer, NULL);
+    close(pipes[0]);
+    close(pipes[1]);
+    g_capture_fifo_fd = -1;
+    restore_metadata_stdout(lines, saved_stdout);
 }
 
 static void preview_waits_for_real_desktop_pixels(void) {
@@ -1144,6 +1229,7 @@ int main(int argc, char **argv) {
     stalled_fifo_releases_the_writer();
     fifo_uses_latest_frame_at_pacing_deadline();
     fifo_reports_raw_frame_identity();
+    full_metadata_pipe_does_not_stall_frames();
     mode_change_does_not_wait_for_an_inflight_frame();
     fifo_never_sends_a_new_geometry_to_the_old_reader();
     no_reference_memory();
