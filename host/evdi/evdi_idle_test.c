@@ -9,6 +9,7 @@
 #include <sys/resource.h>
 
 static int grabs;
+static int empty_grab;
 
 void evdi_register_buffer(evdi_handle handle, struct evdi_buffer buffer) {
     (void)handle; (void)buffer;
@@ -21,6 +22,10 @@ void evdi_unregister_buffer(evdi_handle handle, int id) {
 void evdi_grab_pixels(evdi_handle handle, struct evdi_rect *rects, int *n) {
     (void)handle;
     grabs++;
+    if (empty_grab) {
+        *n = 0;
+        return;
+    }
     rects[0] = (struct evdi_rect){0, 0, g_mode_w, g_mode_h};
     *n = 1;  /* reproduce full damage even when the pixels are unchanged */
 }
@@ -447,6 +452,55 @@ static unsigned char read_test_frame(int fd) {
     return nv12[0];
 }
 
+static void preview_waits_for_real_desktop_pixels(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/uscreen-preview-first.XXXXXX", tmp ? tmp : "/tmp");
+    assert(mkdtemp(dir));
+    snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    g_preview_fifo_path = base;
+
+    for (int black = 0; black < 2; black++) {
+        /* Both modes contain 24 bytes of NV12, but have different geometry. */
+        int width = black ? 8 : 4;
+        int height = black ? 2 : 4;
+        snprintf(path, sizeof(path), "%s.%dx%d", base, width, height);
+        assert(mkfifo(path, 0600) == 0);
+        int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        assert(reader >= 0);
+        mode(width, height, FOURCC('X','R','2','4'));
+        assert(g_latest_valid && g_latest_grab_us == 0); /* main encoder seed */
+
+        g_running = 1;
+        pthread_t preview;
+        assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
+        long long deadline = now_ms() + 1000;
+        while (!atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
+        assert(atomic_load(&g_preview_reader));
+        struct pollfd ready = { .fd = reader, .events = POLLIN };
+        assert(poll(&ready, 1, 60) == 0 && "preview must not send the mode seed");
+        empty_grab = 1;
+        grab_now();
+        empty_grab = 0;
+        assert(poll(&ready, 1, 60) == 0 && "an empty grab must not release the seed");
+
+        if (black) memset(g_framebuffer, 0, (size_t)g_fb_size);
+        grab_now();
+        assert(read_test_frame(reader) == (black ? 16 : 37));
+        assert((g_latest_grab_us > 0) == black);
+
+        g_running = 0;
+        notify_event(g_preview_event);
+        pthread_join(preview, NULL);
+        assert(g_preview_fifo_fd == -1);
+        close(reader);
+        assert(unlink(path) == 0);
+    }
+    g_preview_fifo_path = NULL;
+    g_running = 1;
+    assert(rmdir(dir) == 0);
+}
+
 static void mode_change_does_not_wait_for_an_inflight_frame(void) {
     int pipes[2];
     assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
@@ -864,6 +918,7 @@ int main(int argc, char **argv) {
         conv_pool_init();
         assert(g_nthreads <= g_conv_thread_limit);
     }
+    preview_waits_for_real_desktop_pixels();
     if (argc < 2 || strcmp(argv[1], "writer") != 0) {
         static_damage();
         padding_and_unused_channel();

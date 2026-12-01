@@ -136,7 +136,6 @@ static long long now_us(void);
 #define LAT_SAMPLES 256
 static int g_lat_us[LAT_SAMPLES];
 static int g_lat_count = 0;
-static long long g_grab_us = 0;      /* when the frame now in g_fill was grabbed */
 static long long g_latest_grab_us = 0;
 
 static int cmp_int(const void *a, const void *b) {
@@ -490,6 +489,7 @@ static void *preview_writer_thread(void *arg) {
         }
     }
     if (g_preview_fifo_fd >= 0) close(g_preview_fifo_fd);
+    g_preview_fifo_fd = -1;
     free(last_frame);
     free(sample.data);
     atomic_store(&g_preview_reader, 0);
@@ -919,13 +919,34 @@ static void notify_writer(void) {
     notify_event(g_writer_event);
 }
 
+/* Commit the preview mask and readiness under g_swap_mutex. A preview of
+   the old frame must never acknowledge changes still being converted. */
+static void preview_commit_frame(const unsigned char *converted_rows) {
+    g_preview_source_ready = 1;
+    if (!g_preview_fifo_path || !atomic_load(&g_preview_reader)) return;
+    if (g_preview_dirty_rows && converted_rows) {
+        for (int i = 0; i < g_dirty_bytes; i++)
+            g_preview_dirty_rows[i] |= converted_rows[i];
+    }
+    atomic_store(&g_preview_dirty, 1);
+    notify_event(g_preview_event);
+}
+
 /* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer and
-   publish it as the latest frame. Called from the event-loop thread. */
-static void publish_frame(void) {
+   publish it as the latest frame. A zero timestamp marks the main FIFO's
+   mode seed. Only a successful pixel grab makes a preview available. */
+static void publish_frame(long long grab_us) {
     if (!g_buffers_ready || !g_framebuffer)
         return;
-    if (!framebuffer_changed())
+    if (!framebuffer_changed()) {
+        /* A real desktop can have the same pixels as the mode seed. */
+        if (grab_us && !g_preview_source_ready) {
+            pthread_mutex_lock(&g_swap_mutex);
+            preview_commit_frame(NULL);
+            pthread_mutex_unlock(&g_swap_mutex);
+        }
         return;  /* writer retains the last frame and its normal idle keepalive */
+    }
 
     /* Only the rows this particular buffer is missing. */
     bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill);
@@ -939,18 +960,8 @@ static void publish_frame(void) {
     unsigned char *dtmp = g_dirty_latest;
     g_dirty_latest = g_dirty_fill;
     g_dirty_fill = dtmp;
-    g_latest_grab_us = g_grab_us;
-    g_preview_source_ready = 1;
-    if (g_preview_fifo_path && atomic_load(&g_preview_reader)) {
-        /* Commit the mask together with the pixels. A preview of the old
-           frame must never acknowledge changes still being converted. */
-        if (g_preview_dirty_rows) {
-            for (int i = 0; i < g_dirty_bytes; i++)
-                g_preview_dirty_rows[i] |= g_dirty_latest[i];
-        }
-        atomic_store(&g_preview_dirty, 1);
-        notify_event(g_preview_event);
-    }
+    g_latest_grab_us = grab_us;
+    if (grab_us) preview_commit_frame(g_dirty_latest);
     memset(g_dirty_latest, 0, (size_t)g_dirty_bytes);
     if (!g_latest_valid) {
         g_latest_valid = 1;
@@ -1082,7 +1093,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
         return;
     }
 
-    /* Dark gray initial frame so the tablet shows something immediately */
+    /* Prime the main encoder while the compositor prepares its scanout. */
     memset(g_framebuffer, 0x18, g_fb_size);
 
     struct evdi_buffer buf = {
@@ -1104,7 +1115,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     g_buffers_ready = 1;
     notify_writer();
     pthread_mutex_unlock(&g_swap_mutex);
-    publish_frame();
+    publish_frame(0);
 
     g_have_mode = 1;
     g_update_pending = 0;
@@ -1117,12 +1128,12 @@ static void grab_now(void) {
     int num_rects = 64;
     long long t0 = now_us();
     evdi_grab_pixels(g_handle, rects, &num_rects);
-    g_grab_sum_us += now_us() - t0;
+    long long grab_us = now_us();
+    g_grab_sum_us += grab_us - t0;
     g_grab_n++;
     if (num_rects <= 0) g_empty_n++;
     if (num_rects > 0) {
         g_grab_count++;
-        g_grab_us = now_us();
         /* Under the swap lock: the writer thread reassigns the mask pointers
            when it takes a frame, so touching them unlocked would race.
            If the driver returned more rectangles than we gave it room for,
@@ -1135,7 +1146,7 @@ static void grab_now(void) {
                 mark_damage(rects, num_rects);
             pthread_mutex_unlock(&g_swap_mutex);
         }
-        publish_frame();
+        publish_frame(grab_us);
     }
 }
 
