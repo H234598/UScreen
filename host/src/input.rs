@@ -273,8 +273,8 @@ pub enum InputEvent {
     MirrorVideoPaused { request: u64, ready: bool },
     #[serde(rename = "mirror_video_ready")]
     MirrorVideoReady { request: u64, ready: bool },
-    /// The tablet acknowledged the frame from its render callback. The host
-    /// measures the round trip on one clock.
+    /// The tablet acknowledged a presented frame or decoded a frame while
+    /// retaining the current preview image.
     #[serde(rename = "rendered")]
     Rendered {
         seq: u32,
@@ -284,6 +284,8 @@ pub enum InputEvent {
         /// Microseconds from video arrival to the validated surface timestamp.
         #[serde(default)]
         surface_us: Option<i64>,
+        #[serde(default)]
+        presented: Option<bool>,
     },
 }
 
@@ -2159,8 +2161,12 @@ where
                 acknowledge_mirror_video(&mut pending_video, request, true, ready),
             InputEvent::MirrorVideoReady { request, ready } =>
                 acknowledge_mirror_video(&mut pending_video, request, false, ready),
-            InputEvent::Rendered { seq, decode_us, surface_us } => {
-                latency.on_rendered(seq, decode_us, surface_us);
+            InputEvent::Rendered { seq, decode_us, surface_us, presented } => {
+                if presented == Some(false) {
+                    latency.on_decoded(seq);
+                } else {
+                    latency.on_rendered(seq, decode_us, surface_us);
+                }
             }
             InputEvent::TextMonitors => {
                 let selected = config.monitors.borrow().text_override(text_override.as_ref());
@@ -2900,9 +2906,13 @@ fn handle_event(
                 }
             }
         }
-        InputEvent::Rendered { seq, decode_us, surface_us } => {
+        InputEvent::Rendered { seq, decode_us, surface_us, presented } => {
             drop(guard);
-            latency.on_rendered(seq, decode_us, surface_us);
+            if presented == Some(false) {
+                latency.on_decoded(seq);
+            } else {
+                latency.on_rendered(seq, decode_us, surface_us);
+            }
         }
         InputEvent::Config {
             bitrate,

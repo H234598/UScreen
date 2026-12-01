@@ -23,9 +23,15 @@ pub struct AviDemuxer {
     in_movi: bool,
     consumed: usize,
     frames: Vec<Range<usize>>,
+    include_empty_frames: bool,
 }
 
 impl AviDemuxer {
+    /// Keep AVI timestamp gaps when matching output to input frame ordinals.
+    pub fn with_empty_frames() -> Self {
+        Self { include_empty_frames: true, ..Self::default() }
+    }
+
     /// Add bytes from the encoder and borrow each completed frame until the next read.
     pub fn push(&mut self, data: &[u8]) -> Result<impl Iterator<Item = &[u8]> + '_> {
         self.buffer.drain(..std::mem::take(&mut self.consumed));
@@ -53,7 +59,7 @@ impl AviDemuxer {
                 break;
             }
             // ffmpeg writes empty chunks for skipped timestamps.
-            if tag == VIDEO_CHUNK && size > 0 {
+            if tag == VIDEO_CHUNK && (size > 0 || self.include_empty_frames) {
                 self.frames.push(start..start + size);
             }
             pos = next;

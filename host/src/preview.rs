@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::{broadcast, watch, Mutex, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -31,6 +31,8 @@ const PREVIEW_FPS: u32 = 8;
 // preserves small text in keyframes. Keep a closed GOP for quick recovery.
 const PREVIEW_RATE_K: u32 = 220;
 const PREVIEW_BUFFER_K: u32 = 64;
+// H.264 user_data_unregistered SEI. Old players can decode the same AU.
+const KEEP_PICTURE_SEI: &[u8] = b"\0\0\0\x01\x06\x05\x10UScreenStill.v1!\x80";
 const DESKTOP_FPS: u32 = 30;
 // mpdecimate scans overlapping 8x8 blocks and skips edge pixels. Put every
 // visible pixel inside an inspected block, then remove the temporary pad.
@@ -119,7 +121,7 @@ impl Drop for EncoderRun {
 }
 
 struct EncoderLease {
-    frames: broadcast::Sender<VideoPacket>,
+    frames: broadcast::Sender<PreviewFrame>,
     ready: watch::Receiver<bool>,
     _lifetime: watch::Sender<()>,
 }
@@ -129,7 +131,7 @@ impl SharedEncoder {
         Self { source: Arc::new(source), run: Mutex::new(None) }
     }
 
-    async fn subscribe(&self) -> (Arc<EncoderLease>, broadcast::Receiver<VideoPacket>) {
+    async fn subscribe(&self) -> (Arc<EncoderLease>, broadcast::Receiver<PreviewFrame>) {
         let mut run = self.run.lock().await;
         if let Some(lease) = run.as_ref().and_then(|run| run.lease.upgrade())
             .filter(|lease| lease.ready.has_changed().is_ok())
@@ -318,12 +320,11 @@ impl Drop for FifoLease {
     }
 }
 
-fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
+fn encoder_args(size: (u32, u32)) -> Vec<String> {
     let fps = PREVIEW_FPS.to_string();
     let rate = format!("{PREVIEW_RATE_K}k");
     let buffer = format!("{PREVIEW_BUFFER_K}k");
     let size_arg = format!("{}x{}", size.0, size.1);
-    let fifo_arg = fifo.to_string_lossy();
     // The raw format is fully specified. With nobuffer, probing consumes the
     // first frame and can leave startup waiting for an idle keepalive.
     // At this low rate, one encoding thread gives the whole picture one
@@ -335,7 +336,7 @@ fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
         "-color_primaries", "bt709", "-color_trc", "bt709",
         "-colorspace", "bt709", "-color_range", "tv",
         "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &size_arg,
-        "-framerate", &fps, "-i", &fifo_arg,
+        "-framerate", &fps, "-i", "pipe:0", "-fps_mode", "passthrough",
         "-an", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-tune", "zerolatency",
         "-crf", "30", "-maxrate", &rate, "-bufsize", &buffer,
         "-bf", "0", "-g", &fps, "-keyint_min", &fps,
@@ -438,7 +439,18 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 
 type SizeWatch = (watch::Receiver<Option<(u32, u32)>>, (u32, u32));
 
-async fn encode(source: &Source, frames: broadcast::Sender<VideoPacket>, mut idle: watch::Receiver<()>,
+struct RawPreview {
+    pipe: tokio::net::unix::pipe::Receiver,
+    frame_bytes: usize,
+}
+
+#[derive(Clone)]
+struct PreviewFrame {
+    packet: VideoPacket,
+    content: Option<u64>,
+}
+
+async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut idle: watch::Receiver<()>,
     ready: &watch::Sender<bool>) -> Result<()> {
     match source {
         Source::Evdi { size, fifo_base } => {
@@ -451,9 +463,12 @@ async fn encode(source: &Source, frames: broadcast::Sender<VideoPacket>, mut idl
             };
             let dimensions = dimensions(raw_size);
             let fifo = sized_fifo(fifo_base, dimensions);
-            let args = encoder_args(dimensions, &fifo);
-            let _fifo_lease = FifoLease::create(fifo)?;
-            run_encoder(args, Some((size, raw_size)), idle, frames, ready).await
+            let _fifo_lease = FifoLease::create(fifo.clone())?;
+            // Hold the read end while the helper is opening its writer.
+            let pipe = tokio::net::unix::pipe::OpenOptions::new().read_write(true).open_receiver(fifo)?;
+            let (w, h) = dimensions;
+            let raw = RawPreview { pipe, frame_bytes: w as usize * h as usize * 3 / 2 };
+            run_encoder(encoder_args(dimensions), Some((size, raw_size)), Some(raw), idle, frames, ready).await
         }
         Source::Desktop { region, preview, deduplicate } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
@@ -461,17 +476,19 @@ async fn encode(source: &Source, frames: broadcast::Sender<VideoPacket>, mut idl
             let deduplicate = if *preview { support.preview } else { support.full };
             debug!(deduplicate, preview, "Starting physical mirror encoder");
             let args = desktop_encoder_args(*region, *preview, deduplicate, &display);
-            run_encoder(args, None, idle, frames, ready).await
+            run_encoder(args, None, None, idle, frames, ready).await
         }
     }
 }
 
-async fn run_encoder(args: Vec<String>, mut size_watch: Option<SizeWatch>, mut idle: watch::Receiver<()>,
-    frames: broadcast::Sender<VideoPacket>, ready: &watch::Sender<bool>) -> Result<()> {
+async fn run_encoder(args: Vec<String>, mut size_watch: Option<SizeWatch>, raw: Option<RawPreview>,
+    mut idle: watch::Receiver<()>, frames: broadcast::Sender<PreviewFrame>, ready: &watch::Sender<bool>) -> Result<()> {
     let mut child = Command::new("ffmpeg").args(args)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+        .stdin(if raw.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::inherit())
         .kill_on_drop(true).spawn().context("start preview encoder")?;
     let stdout = child.stdout.take().context("preview encoder stdout")?;
+    let stdin = child.stdin.take();
     ready.send_replace(true);
     let result = tokio::select! {
         _ = idle.changed() => Ok(()),
@@ -479,16 +496,50 @@ async fn run_encoder(args: Vec<String>, mut size_watch: Option<SizeWatch>, mut i
             let Some((size_rx, raw_size)) = size_watch.as_mut() else { return std::future::pending().await };
             let _ = size_rx.wait_for(|size| *size != Some(*raw_size)).await;
         } => Ok(()),
-        result = read_encoded_frames(stdout, frames) => result,
+        result = async {
+            if let Some(raw) = raw {
+                let stdin = stdin.context("preview encoder stdin")?;
+                let (content_tx, content_rx) = mpsc::channel(2);
+                tokio::select! {
+                    result = forward_raw_preview(raw, stdin, content_tx) => result,
+                    result = read_encoded_frames(stdout, frames, Some(content_rx)) => result,
+                }
+            } else {
+                read_encoded_frames(stdout, frames, None).await
+            }
+        } => result,
     };
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
     result
 }
 
-async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadcast::Sender<VideoPacket>) -> Result<()> {
+async fn forward_raw_preview(mut raw: RawPreview, mut stdin: impl AsyncWrite + Unpin,
+    content: mpsc::Sender<u64>) -> Result<()> {
+    let mut previous = vec![0; raw.frame_bytes];
+    let mut current = vec![0; raw.frame_bytes];
+    let mut revision = 0u64;
+    loop {
+        raw.pipe.read_exact(&mut current).await.context("read complete preview pixels")?;
+        if current != previous {
+            revision = revision.wrapping_add(1);
+        }
+        // A zero-latency, passthrough encoder delivers one AVI video chunk
+        // per input. Publish the ordinal before its bytes can be encoded.
+        content.send(revision).await.context("preview ended before encoding its input")?;
+        stdin.write_all(&current).await.context("feed preview encoder")?;
+        std::mem::swap(&mut previous, &mut current);
+    }
+}
+
+async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadcast::Sender<PreviewFrame>,
+    mut raw_revisions: Option<mpsc::Receiver<u64>>) -> Result<()> {
     let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
-    let mut avi = crate::avi::AviDemuxer::default();
+    let mut avi = if raw_revisions.is_some() {
+        crate::avi::AviDemuxer::with_empty_frames()
+    } else {
+        crate::avi::AviDemuxer::default()
+    };
     let mut buf = [0; 64 * 1024];
     let mut seq = 0u32;
     loop {
@@ -497,10 +548,19 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadca
             return Ok(());
         }
         for frame in avi.push(&buf[..count])? {
-            for mut packet in packetizer.push_frame(frame) {
+            let content = match &mut raw_revisions {
+                Some(revisions) => Some(revisions.recv().await.context("unpaired encoded preview frame")?),
+                None => None,
+            };
+            if frame.is_empty() {
+                continue;
+            }
+            let packets = packetizer.push_frame(frame);
+            anyhow::ensure!(content.is_none() || packets.len() == 1, "unexpected access-unit count in raw preview");
+            for mut packet in packets {
                 packet.seq = seq;
                 seq = seq.wrapping_add(1);
-                if frames.send(packet).is_err() {
+                if frames.send(PreviewFrame { packet, content }).is_err() {
                     return Ok(());
                 }
             }
@@ -508,14 +568,52 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadca
     }
 }
 
-async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<VideoPacket>,
+#[derive(Clone, Copy, Default)]
+struct PreviewPresentation {
+    content: Option<u64>,
+    frames: u32,
+    retain: bool,
+}
+
+impl PreviewPresentation {
+    fn advance(&mut self, content: Option<u64>, keyframe: bool, resync: bool) -> bool {
+        if content.is_none() || self.content != content || resync {
+            *self = Self { content, ..Self::default() };
+        }
+        // Give each viewer a complete group to build up text detail. When
+        // the next IDR would replace that same picture, retain it instead.
+        self.retain |= keyframe && self.frames >= PREVIEW_FPS;
+        self.frames = self.frames.saturating_add(1);
+        self.retain
+    }
+}
+
+fn retain_picture_payload(packet: &VideoPacket) -> Option<Vec<u8>> {
+    let split = if packet.is_idr {
+        // The packetizer puts the repeated parameter sets before the AU.
+        // The supplemental message belongs after them and before the slices.
+        let config = packet.codec_config.as_ref()?;
+        packet.data.strip_prefix(config.as_ref())?;
+        config.len()
+    } else {
+        0
+    };
+    let mut payload = Vec::with_capacity(packet.data.len() + KEEP_PICTURE_SEI.len());
+    payload.extend_from_slice(&packet.data[..split]);
+    payload.extend_from_slice(KEEP_PICTURE_SEI);
+    payload.extend_from_slice(&packet.data[split..]);
+    Some(payload)
+}
+
+async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<PreviewFrame>,
     timing: MirrorVideoTiming) -> Result<()> {
     let mut need_idr = true;
     let mut dropped = 0u64;
     let mut last_sent_config = None;
+    let mut presentation = PreviewPresentation::default();
     let mut frame_deadline = Instant::now() + START_TIMEOUT;
     loop {
-        let packet = match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
+        let PreviewFrame { mut packet, content } = match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
             Ok(Ok(frame)) => frame,
             Ok(Err(broadcast::error::RecvError::Lagged(count))) => {
                 need_idr = true;
@@ -536,8 +634,13 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         }
         // Every IDR already carries SPS/PPS. A separate copy is only needed
         // when initializing or changing the decoder.
-        let config = packet.codec_config.filter(|config| last_sent_config.as_ref() != Some(config));
-        let wire_bytes = packet.data.len() + crate::stream::FRAME_HEADER_BYTES
+        let mut next = presentation;
+        let config_changed = packet.codec_config.as_ref().is_some_and(|config| last_sent_config.as_ref() != Some(config));
+        let retained = next.advance(content, packet.is_idr, need_idr || config_changed)
+            .then(|| retain_picture_payload(&packet)).flatten();
+        let payload = retained.as_deref().unwrap_or(&packet.data);
+        let config = packet.codec_config.take().filter(|_| config_changed);
+        let wire_bytes = payload.len() + crate::stream::FRAME_HEADER_BYTES
             + config.as_ref().map_or(0, |set| set.len() + crate::stream::CONFIG_HEADER_BYTES);
         // ADB can immediately accept local writes while its Bluetooth transport
         // queues them. A packet which expires while waiting must give way to
@@ -562,8 +665,9 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         }
         let seq = timing.frame_sequence_for_preview(packet.encoded_at, wire_bytes);
         tokio::time::timeout(Duration::from_secs(3),
-            crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data, config.as_deref())).await
+            crate::stream::StreamServer::write_frame(&mut socket, seq, payload, config.as_deref())).await
             .context("preview client held a frame for over 3 seconds")??;
+        presentation = next;
         timing.maybe_report();
         if config.is_some() {
             last_sent_config = config;
@@ -614,6 +718,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evdi_preview_pairs_exact_pixels_with_encoded_access_units() {
+        if !x264_available().await {
+            return;
+        }
+        tokio::time::timeout(START_TIMEOUT, async {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("preview.fifo");
+            let size = (64, 48);
+            let fifo = sized_fifo(&base, size);
+            let (_size_tx, size_rx) = watch::channel(Some(size));
+            let (lifetime, idle) = watch::channel(());
+            let (ready, _ack) = watch::channel(false);
+            let (encoded, mut pictures) = broadcast::channel(PREVIEW_QUEUE);
+            let task = tokio::spawn(async move {
+                encode(&Source::Evdi { size: size_rx, fifo_base: base }, encoded, idle, &ready).await
+            });
+            let mut raw = open_preview_fifo(&fifo).await.unwrap();
+            let mut image = vec![128; 64 * 48 * 3 / 2];
+            for index in 0..18 {
+                if index == 9 {
+                    image[17] = 129; // One changed luma sample.
+                }
+                raw.write_all(&image).await.unwrap();
+                let picture = pictures.recv().await.unwrap();
+                assert_eq!(picture.content, Some(if index < 9 { 1 } else { 2 }));
+                assert_eq!(picture.packet.seq, index);
+                assert_eq!(picture.packet.is_idr, index % PREVIEW_FPS == 0);
+            }
+            drop(lifetime);
+            task.await.unwrap().unwrap();
+            assert!(!fifo.exists());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_viewer_with_a_complete_unchanged_group_retains_the_picture() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let latency = crate::latency::LatencyTracker::for_mirror(3);
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let config = bytes::Bytes::from_static(b"sps-pps");
+            let send = |seq, revision, key: bool| {
+                let data = if key { b"sps-ppsimage".as_slice() } else { b"image".as_slice() };
+                let packet = VideoPacket {
+                    data: bytes::Bytes::copy_from_slice(data),
+                    is_idr: key,
+                    generation: 0,
+                    encoded_at: std::time::Instant::now(),
+                    codec_config: key.then(|| config.clone()),
+                    seq,
+                };
+                assert!(frames.send(PreviewFrame { packet, content: Some(revision) }).is_ok());
+            };
+            for index in 0..11 {
+                let key = matches!(index, 0 | 8);
+                send(index, if index < 10 { 1 } else { 2 }, key);
+                if index == 0 {
+                    assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+                }
+                let wire = read_packet(&mut client).await.unwrap();
+                let payload = &wire[5..];
+                match index {
+                    8 => assert_eq!(payload, [b"sps-pps".as_slice(), KEEP_PICTURE_SEI, b"image"].concat()),
+                    9 => assert_eq!(payload, [KEEP_PICTURE_SEI, b"image"].concat()),
+                    0 => assert_eq!(payload, b"sps-ppsimage"),
+                    _ => assert_eq!(payload, b"image"),
+                }
+                if matches!(index, 8 | 9) {
+                    latency.on_decoded(index);
+                } else {
+                    latency.on_rendered(index, 0, None);
+                }
+            }
+            assert_eq!(latency.mirror_sample_values().len(), 9);
+            writer.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn writable_adb_preview_waits_for_tablet_render_ack_before_piling_up_frames() {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
@@ -629,7 +813,7 @@ mod tests {
                     codec_config: (seq == 0 || seq == 8).then(|| bytes::Bytes::from_static(b"sps-pps")),
                     seq,
                 };
-                assert!(frames.send(packet).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
             };
             publish(0, Instant::now());
             assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
@@ -667,7 +851,7 @@ mod tests {
                     codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
                     seq,
                 };
-                assert!(frames.send(packet).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
             };
 
             publish(0, 128, true, Instant::now());
@@ -707,7 +891,7 @@ mod tests {
                     codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
                     seq,
                 };
-                assert!(frames.send(packet).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
             };
 
             publish(0, true, Instant::now());
@@ -843,7 +1027,7 @@ mod tests {
 
     #[test]
     fn preview_encoder_starts_with_short_closed_gop_and_bounded_rate() {
-        let args = encoder_args((960, 600), std::path::Path::new("/tmp/preview.fifo"));
+        let args = encoder_args((960, 600));
         assert!(args.windows(2).any(|pair| pair == ["-g", "8"]));
         assert!(args.windows(2).any(|pair| pair == ["-maxrate", "220k"]));
         assert!(args.windows(2).any(|pair| pair == ["-threads", "1"]));

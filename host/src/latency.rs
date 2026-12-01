@@ -37,7 +37,7 @@ struct PendingFrame {
 
 #[derive(Default)]
 struct PreviewWindow {
-    has_rendered: bool,
+    has_acknowledged: bool,
     sent: VecDeque<(u32, usize)>,
     room_changed: Arc<Notify>,
 }
@@ -47,7 +47,7 @@ impl PreviewWindow {
         self.sent.push_back((seq, wire_bytes));
         // Old clients may never acknowledge video. Keep enough history to
         // recognize their first ACK without growing the queue indefinitely.
-        if !self.has_rendered && self.sent.len() > MAX_TRACKED {
+        if !self.has_acknowledged && self.sent.len() > MAX_TRACKED {
             self.sent.pop_front();
         }
     }
@@ -56,7 +56,7 @@ impl PreviewWindow {
         let Some(position) = self.sent.iter().position(|&(pending, _)| pending == seq) else {
             return false;
         };
-        self.has_rendered = true;
+        self.has_acknowledged = true;
         self.sent.drain(..=position);
         self.room_changed.notify_waiters();
         true
@@ -65,7 +65,7 @@ impl PreviewWindow {
     fn has_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) -> bool {
         // Once the tablet acknowledges frames, bound all later writes. An
         // empty window still admits one frame so even a large IDR can progress.
-        if !self.has_rendered || self.sent.is_empty() {
+        if !self.has_acknowledged || self.sent.is_empty() {
             return true;
         }
         let Some(remaining_bytes) = max_bytes.checked_sub(wire_bytes) else {
@@ -106,6 +106,7 @@ struct ReportWindow {
     surface_estimates: Vec<u32>,
     callback_delays: Vec<u32>,
     queue_samples: Vec<u32>,
+    retained: u64,
     /// Frames aged out before an acknowledgement arrived.
     lost: u64,
     last_report: Option<Instant>,
@@ -210,6 +211,15 @@ impl LatencyTracker {
 
     /// The tablet reports that this frame is on screen.
     pub fn on_rendered(&self, seq: u32, decode_us: i64, surface_us: Option<i64>) {
+        self.acknowledge_frame(seq, Some((decode_us, surface_us)));
+    }
+
+    /// Return preview credits without counting a presentation that did not happen.
+    pub fn on_decoded(&self, seq: u32) {
+        self.acknowledge_frame(seq, None);
+    }
+
+    fn acknowledge_frame(&self, seq: u32, presented: Option<(i64, Option<i64>)>) {
         let Ok(mut g) = self.inner.lock() else { return };
         for window in g.preview_windows.values_mut() {
             if window.acknowledge(seq) {
@@ -219,6 +229,14 @@ impl LatencyTracker {
         // Everything queued before this frame is now known to be behind it;
         // drop it so the deque tracks only genuinely in-flight frames.
         let Some(pos) = g.sent.iter().position(|frame| frame.seq == seq) else {
+            return;
+        };
+        let Some((decode_us, surface_us)) = presented else {
+            // A discarded output can be acknowledged before Android calls
+            // back for an earlier frame actually queued on the surface.
+            if let Some(frame) = g.sent.remove(pos) {
+                g.report_mut(frame.stream).retained += 1;
+            }
             return;
         };
         let frame = &g.sent[pos];
@@ -262,13 +280,20 @@ impl LatencyTracker {
         }
         let ReportWindow {
             mut samples, tablet_samples: mut tablet, remainder_samples: mut remainder,
-            surface_estimates: mut surface, mut callback_delays, queue_samples: mut queue, lost, ..
+            surface_estimates: mut surface, mut callback_delays, queue_samples: mut queue, lost, retained, ..
         } = std::mem::take(report);
         report.last_report = Some(Instant::now());
         let inflight = g.sent.iter().filter(|frame| frame.stream == stream).count();
         drop(g);
 
+        if retained > 0 {
+            info!(slot = self.slot, video_generation = stream, mirror = self.mirror, retained, aged_out = lost,
+                "Preview retained its displayed picture");
+        }
         if samples.is_empty() {
+            if retained > 0 {
+                return;
+            }
             // Silence here means the tablet never acknowledged anything, which
             // is itself worth saying out loud.
             if self.mirror.is_some() && (lost > 0 || inflight > 0) {
