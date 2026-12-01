@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use crate::helper_process::{HelperIdentity, HelperProcess};
 #[cfg(not(feature = "inproc-encoder"))]
 use crate::frame_revision::{OutputFrameRevisions, SharedRawRevisions, MUX_STATS_DESTINATION, MUX_STATS_FORMAT};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(not(feature = "inproc-encoder"))]
 use tokio::io::AsyncReadExt;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::pipe::{Receiver as HelperEvents, Sender as HelperControl};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
@@ -494,8 +496,97 @@ pub struct DetectedMode {
 const CAPTURE_STATE_QUERY: u8 = 243;
 
 struct RunningHelper {
-    process: Child,
+    process: HelperProcess,
     control: HelperControl,
+}
+
+/// One connected helper and the host ends of its control and event pipes.
+pub(crate) struct InheritedCapture {
+    pub(crate) instance: u32,
+    pub(crate) identity: HelperIdentity,
+    pub(crate) card: u32,
+    pub(crate) control: OwnedFd,
+    pub(crate) events: OwnedFd,
+}
+
+pub(crate) struct PreparedCapture {
+    instance: u32,
+    card: u32,
+    helper: RunningHelper,
+    events: Lines<BufReader<HelperEvents>>,
+    mode: DetectedMode,
+    stream: (u32, u32),
+}
+
+impl PreparedCapture {
+    /// Validate the complete set before taking any helper into a live capture
+    /// loop. A failed check leaves both the layout and the children alone.
+    pub(crate) async fn prepare_batch(
+        expected: &[(u32, u32)],
+        inherited: Vec<InheritedCapture>,
+        executable: &std::path::Path,
+    ) -> Result<Vec<Self>> {
+        let slots: std::collections::BTreeSet<_> = inherited.iter()
+            .map(|entry| (entry.instance, entry.card)).collect();
+        let instances: std::collections::BTreeSet<_> = slots.iter().map(|(slot, _)| slot).collect();
+        let cards: std::collections::BTreeSet<_> = slots.iter().map(|(_, card)| card).collect();
+        let helpers: std::collections::BTreeSet<_> = inherited.iter().map(|entry| entry.identity.pid).collect();
+        anyhow::ensure!(
+            instances.len() == inherited.len() && cards.len() == inherited.len()
+                && helpers.len() == inherited.len() && expected.len() == inherited.len()
+                && expected.iter().copied().collect::<std::collections::BTreeSet<_>>() == slots,
+            "Capture handover does not match the assigned helper slots"
+        );
+        let verification = std::fs::read(executable).context("read expected capture helper image")?;
+        futures_util::future::try_join_all(inherited.into_iter().map(|entry| {
+            let verification = &verification;
+            async move { Self::prepare(entry, verification).await }
+        })).await
+    }
+
+    async fn prepare(entry: InheritedCapture, verification: &[u8]) -> Result<Self> {
+        let pid = entry.identity.pid;
+        let process = HelperProcess::adopt(entry.identity).context("validate inherited capture helper")?;
+        let actual = std::fs::read(format!("/proc/{pid}/exe")).context("read running capture helper image")?;
+        anyhow::ensure!(actual == verification, "Capture helper binary changed before handover");
+        verify_helper_pipe(pid, 0, &entry.control)?;
+        verify_helper_pipe(pid, 1, &entry.events)?;
+        let mut control = HelperControl::from_owned_fd(entry.control).context("use inherited helper stdin")?;
+        let events = HelperEvents::from_owned_fd(entry.events).context("use inherited helper stdout")?;
+        let mut events = BufReader::new(events).lines();
+        let (mode, stream) = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, async {
+            control.write_u8(CAPTURE_STATE_QUERY).await?;
+            while let Some(line) = events.next_line().await? {
+                if let Some(record) = line.strip_prefix("CAPTURE_STATE ") {
+                    if let Some(snapshot) = parse_capture_snapshot(record, entry.card) {
+                        return Ok(snapshot);
+                    }
+                    anyhow::bail!("Incorrect or unready mode from inherited card{}", entry.card);
+                }
+            }
+            anyhow::bail!("Inherited helper closed its event pipe");
+        }).await.context("inherited capture helper did not report its mode")??;
+        anyhow::ensure!(
+            process.identity()? == entry.identity, "Capture helper changed during handover"
+        );
+        Ok(Self {
+            instance: entry.instance,
+            card: entry.card,
+            helper: RunningHelper { process, control },
+            events, mode, stream,
+        })
+    }
+}
+
+fn verify_helper_pipe(pid: u32, child_fd: u32, host_fd: &OwnedFd) -> Result<()> {
+    let child = std::fs::metadata(format!("/proc/{pid}/fd/{child_fd}"))?;
+    let host = std::fs::metadata(format!("/proc/self/fd/{}", host_fd.as_raw_fd()))?;
+    anyhow::ensure!(
+        child.file_type().is_fifo() && host.file_type().is_fifo()
+            && (child.dev(), child.ino()) == (host.dev(), host.ino()),
+        "Inherited file descriptor is not capture helper {pid}'s pipe {child_fd}"
+    );
+    Ok(())
 }
 
 fn parse_capture_snapshot(record: &str, card: u32) -> Option<(DetectedMode, (u32, u32))> {
@@ -590,6 +681,18 @@ impl CaptureManager {
             latency,
             idr_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) fn adopt_prepared(&mut self, capture: PreparedCapture) -> Result<()> {
+        anyhow::ensure!(
+            self.helper_child.is_none() && self.config.instance == capture.instance
+                && self.config.card.is_none_or(|card| card == capture.card),
+            "Prepared helper does not belong to this capture slot"
+        );
+        self.install_helper(
+            capture.helper, capture.events, capture.card, Some((capture.mode, capture.stream)),
+        );
+        Ok(())
     }
 
     /// Which EVDI card the helper opened; None until it has.
@@ -1066,6 +1169,7 @@ impl CaptureManager {
         let stdout = HelperEvents::from_owned_fd(stdout.into_owned_fd()?)?;
         let stdin = child.stdin.take().context("No stdin from helper")?;
         let mut control = HelperControl::from_owned_fd(stdin.into_owned_fd()?)?;
+        let mut process = HelperProcess::from_spawned(child)?;
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
 
@@ -1097,20 +1201,30 @@ impl CaptureManager {
         let card = match ready {
             Ok(Some(card)) => card,
             stopped_or_failed => {
-                Self::terminate(&mut child, "evdi_helper").await;
+                Self::terminate_helper(&mut process).await;
                 return stopped_or_failed.map(|_| ());
             }
         };
         info!("Helper connected on card{}", card);
 
-        self.helper_card = Some(card);
-        let _ = self.card_tx.send(Some(card));
-        // A fresh helper has not negotiated a mode yet.
-        let _ = self.mode_tx.send(None);
-        let _ = self.stream_tx.send(None);
         // A helper can already know its mode when the host takes over its
         // control pipes. Older helpers ignore this advisory command.
         let _ = tokio::time::timeout(Duration::from_millis(250), control.write_u8(CAPTURE_STATE_QUERY)).await;
+        self.install_helper(RunningHelper { process, control }, lines, card, None);
+        Ok(())
+    }
+
+    fn install_helper(
+        &mut self,
+        helper: RunningHelper,
+        mut lines: Lines<BufReader<HelperEvents>>,
+        card: u32,
+        initial_mode: Option<(DetectedMode, (u32, u32))>,
+    ) {
+        self.helper_card = Some(card);
+        self.card_tx.send_replace(Some(card));
+        self.mode_tx.send_replace(initial_mode.map(|(mode, _)| mode));
+        self.stream_tx.send_replace(initial_mode.map(|(_, size)| size));
 
         // Keep draining stdout for the life of the helper. Dropping the reader
         // here (as this code used to) closes the pipe, so every later
@@ -1196,12 +1310,11 @@ impl CaptureManager {
         }));
 
         if crate::x11::active() {
-            if let Some(pid) = child.id() {
+            if let Some(pid) = helper.process.id() {
                 crate::x11::record_capture_helper(card, pid);
             }
         }
-        self.helper_child = Some(RunningHelper { process: child, control });
-        Ok(())
+        self.helper_child = Some(helper);
     }
 
     /// With the in-process encoder there is no child to spawn; the encode loop
@@ -1491,7 +1604,10 @@ impl CaptureManager {
         // Frame size the running encoder was configured for, so a later mode
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
-        let mut recovering_encoder = false;
+        let mut recovering_encoder = self.helper_child.is_some();
+        if recovering_encoder {
+            Self::rotate_fifo(&fifo_path_for(self.config.instance))?;
+        }
         let mut last_fifo_repair: Option<Instant> = None;
         let mut last_start_repair: Option<Instant> = None;
 
@@ -2290,10 +2406,18 @@ impl CaptureManager {
             Self::terminate(&mut child, "ffmpeg").await;
         }
         if let Some(mut child) = self.helper_child.take() {
-            Self::terminate(&mut child.process, "evdi_helper").await;
+            Self::terminate_helper(&mut child.process).await;
         }
         self.remove_fifo_size_link();
         let _ = std::fs::remove_file(fifo_path_for(self.config.instance));
+    }
+
+    async fn terminate_helper(process: &mut HelperProcess) {
+        match process.terminate().await {
+            Ok(status) if status.success() => info!("evdi_helper exited cleanly"),
+            Ok(status) => warn!(%status, "evdi_helper exited with a failure status"),
+            Err(error) => warn!(%error, "Could not reap evdi_helper"),
+        }
     }
 
     /// SIGTERM first, then reap. The helper installs a SIGTERM handler and uses
@@ -2327,6 +2451,7 @@ impl Drop for CaptureManager {
 #[cfg(test)]
 mod helper_snapshot_tests {
     use super::*;
+    use std::os::fd::AsFd;
 
     #[test]
     fn a_snapshot_certifies_the_requested_card_and_the_exact_stream_size() {
@@ -2343,6 +2468,67 @@ mod helper_snapshot_tests {
         ] {
             assert_eq!(parse_capture_snapshot(invalid, 3), None);
         }
+    }
+
+    struct FixtureHelper(std::process::Child);
+
+    impl Drop for FixtureHelper {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn adopt_three_capture_slots_only_after_every_helper_is_verified() -> Result<()> {
+        let bash = std::path::Path::new("/bin/bash");
+        let slots = [(1021, 421), (1022, 422), (1023, 423)];
+        let fixture = r#"
+            while IFS= read -n 1 -r command; do
+                if [[ $command == $'\xf3' ]]; then
+                    printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\n' "$1"
+                fi
+            done
+        "#;
+        let children: Vec<_> = slots.iter().map(|(_, card)| {
+            std::process::Command::new(bash).env("LC_ALL", "C")
+                .args(["-c", fixture, "fixture", &card.to_string()])
+                .stdin(Stdio::piped()).stdout(Stdio::piped())
+                .spawn().map(FixtureHelper)
+        }).collect::<std::io::Result<_>>()?;
+        let build_entries = || children.iter().zip(slots).map(|(child, (instance, card))| {
+            let child = &child.0;
+            Ok(InheritedCapture {
+                instance, card,
+                identity: HelperIdentity::for_parent(child.id(), std::process::id())?,
+                control: child.stdin.as_ref().unwrap().as_fd().try_clone_to_owned()?,
+                events: child.stdout.as_ref().unwrap().as_fd().try_clone_to_owned()?,
+            })
+        }).collect::<std::io::Result<Vec<_>>>();
+
+        assert!(PreparedCapture::prepare_batch(&slots[..2], build_entries()?, bash).await.is_err());
+        let mut wrong = build_entries()?;
+        wrong[0].control = wrong[1].control.try_clone()?;
+        assert!(PreparedCapture::prepare_batch(&slots, wrong, bash).await.is_err());
+        // The rejected batches have not signalled or lost any helper.
+        let origins: Vec<_> = build_entries()?.iter().map(|entry| entry.identity).collect();
+        let prepared = PreparedCapture::prepare_batch(&slots, build_entries()?, bash).await?;
+        let mut managers = Vec::new();
+        for (resumed, ((instance, card), origin)) in prepared.into_iter().zip(slots.into_iter().zip(origins)) {
+            let cap = CaptureConfig { instance, card: Some(card), ..Default::default() };
+            let mut manager = CaptureManager::new(cap, watch::channel(Vec::new()).1);
+            manager.adopt_prepared(resumed)?;
+            assert_eq!(manager.helper_child.as_ref().unwrap().process.identity()?, origin);
+            assert_eq!(*manager.card_rx().borrow(), Some(card));
+            assert_eq!(manager.active_mode(), (960, 600));
+            managers.push(manager);
+        }
+        for manager in &mut managers {
+            manager.shutdown().await;
+        }
+        Ok(())
     }
 }
 

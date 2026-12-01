@@ -22,6 +22,7 @@ mod encoders;
 #[cfg(not(feature = "inproc-encoder"))]
 mod frame_revision;
 mod gnome;
+mod helper_process;
 mod hyprland;
 mod kwin;
 mod input;
