@@ -25,7 +25,7 @@ const RAW_PROGRESS_MAX_GAP: Duration = Duration::from_secs(2);
 const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
 
 #[cfg(not(feature = "inproc-encoder"))]
-const VAAPI_LOW_BITRATE_KBPS: u32 = 4_000;
+const LOW_BITRATE_AVC_KBPS: u32 = 4_000;
 
 #[cfg(not(feature = "inproc-encoder"))]
 static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
@@ -39,8 +39,26 @@ fn is_vaapi(encoder: &str) -> bool {
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
+fn low_rate_x264(encoder: &str, fps: u32, bitrate: u32) -> bool {
+    encoder == "libx264" && fps <= 30 && bitrate <= LOW_BITRATE_AVC_KBPS
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
 fn track_raw_revision(encoder: &str, fps: u32, bitrate: u32) -> bool {
-    matches!(encoder, "h264_vaapi" | "vaapih264enc") && fps <= 30 && bitrate <= VAAPI_LOW_BITRATE_KBPS
+    (matches!(encoder, "h264_vaapi" | "vaapih264enc")
+        && fps <= 30 && bitrate <= LOW_BITRATE_AVC_KBPS)
+        || low_rate_x264(encoder, fps, bitrate)
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+fn cached_keyframe_encoder(encoder: &str, fps: u32, bitrate: u32) -> Option<&'static str> {
+    if is_vaapi(encoder) {
+        Some("VAAPI")
+    } else if low_rate_x264(encoder, fps, bitrate) {
+        Some("libx264")
+    } else {
+        None
+    }
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
@@ -57,7 +75,7 @@ async fn vaapi_async_depth_supported(codec: Codec) -> bool {
 #[cfg(not(feature = "inproc-encoder"))]
 fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     let two_frames = bitrate_kbps.saturating_mul(2) / fps.max(1);
-    let standard_window = if bitrate_kbps <= VAAPI_LOW_BITRATE_KBPS {
+    let standard_window = if bitrate_kbps <= LOW_BITRATE_AVC_KBPS {
         bitrate_kbps * 13 / 80
     } else {
         (bitrate_kbps / 8).min(500)
@@ -77,7 +95,7 @@ fn vaapi_output_args(
     // With bitrate and quality configured FFmpeg prefers QVBR when the driver
     // supports it. A low-rate AVC stream needs extra time between intra pictures.
     let gop = fps.max(1);
-    let (gop, idr_interval) = if codec == Codec::H264 && bitrate <= VAAPI_LOW_BITRATE_KBPS {
+    let (gop, idr_interval) = if codec == Codec::H264 && bitrate <= LOW_BITRATE_AVC_KBPS {
         (gop.saturating_mul(2), "0")
     } else {
         (gop, "1")
@@ -104,6 +122,31 @@ fn vaapi_output_args(
         if low_power {
             args.extend(["-low_power", "1"].map(String::from));
         }
+    }
+    args
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+fn x264_output_args(fps: u32, bitrate: u32, quality: u32) -> Vec<String> {
+    let gop = fps.max(1);
+    let low_rate = low_rate_x264("libx264", fps, bitrate);
+    let (preset, buffer, gop, params) = if low_rate {
+        // A 150 ms VBV balances newly changed text detail and packet bursts.
+        ("veryfast", (bitrate * 3 / 20).max(200), gop * 2, "scenecut=0:repeat-headers=1:ref=1")
+    } else {
+        ("ultrafast", (bitrate * 2 / gop).max(200), gop, "scenecut=0")
+    };
+    let mut args = vec![
+        "-preset".into(), preset.into(),
+        "-tune".into(), "zerolatency".into(),
+        "-crf".into(), quality.to_string(),
+        "-maxrate".into(), format!("{bitrate}k"),
+        "-bufsize".into(), format!("{buffer}k"),
+        "-g".into(), gop.to_string(),
+        "-x264-params".into(), params.into(),
+    ];
+    if low_rate {
+        args.extend(["-threads", "2", "-bf", "0"].map(String::from));
     }
     args
 }
@@ -1173,11 +1216,12 @@ impl CaptureManager {
             encoder_args.extend_from_slice(&[
                 "-vaapi_device".into(),
                 crate::encoders::vaapi_device(encoder),
-                // The raw FIFO's dimensions, format and rate are known.
-                // With nobuffer, probing consumes the first complete frame,
-                // which costs a keepalive interval on an idle display.
-                "-nofind_stream_info".into(),
             ]);
+        }
+        if cached_keyframe_encoder(encoder, fps, bitrate).is_some() {
+            // Probing the known raw input with nobuffer would consume the
+            // first frame and leave an idle viewer waiting for a keepalive.
+            encoder_args.push("-nofind_stream_info".into());
         }
 
         encoder_args.extend_from_slice(&[
@@ -1314,23 +1358,7 @@ impl CaptureManager {
                 encoder_args.extend(normal);
             }
         } else if encoder == "libx264" {
-            let bufsize_k = (bitrate * 2 / fps.max(1)).max(200);
-            encoder_args.extend_from_slice(&[
-                "-preset".into(),
-                "ultrafast".into(),
-                "-tune".into(),
-                "zerolatency".into(),
-                "-crf".into(),
-                config.quality.to_string(),
-                "-maxrate".into(),
-                format!("{}k", bitrate),
-                "-bufsize".into(),
-                format!("{}k", bufsize_k),
-                "-g".into(),
-                gop.to_string(),
-                "-x264-params".into(),
-                "scenecut=0".into(),
-            ]);
+            encoder_args.extend(x264_output_args(fps, bitrate, config.quality));
         } else {
             anyhow::bail!(
                 "Unknown encoder: {}. Use h264_nvenc, hevc_nvenc, h264_vaapi, hevc_vaapi, or libx264",
@@ -1598,7 +1626,7 @@ impl CaptureManager {
             // Start encoder if not running
             if self.encoder_child.is_none() {
                 #[cfg(not(feature = "inproc-encoder"))]
-                if is_vaapi(&self.config.encoder) {
+                if cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some() {
                     // FFmpeg cannot be asked for an IDR on demand. Start it
                     // once an admitted reader can receive its initial IDR.
                     let mut pending_settings = settings_rx.clone();
@@ -1670,10 +1698,12 @@ impl CaptureManager {
                     let (tx2, sessions, lat) =
                         (tx.clone(), self.video_sessions.clone(), self.latency.clone());
                     let codec = Codec::from_encoder(&self.config.encoder);
-                    let vaapi = is_vaapi(&self.config.encoder);
+                    let cached_keyframe = cached_keyframe_encoder(
+                        &self.config.encoder, self.config.fps, self.config.bitrate,
+                    );
                     let output_ready = output_ready.clone();
                     tokio::spawn(async move {
-                        Self::read_loop(stdout, tx2, sessions, lat, codec, generation, vaapi, output_ready, tracked).await
+                        Self::read_loop(stdout, tx2, sessions, lat, codec, generation, cached_keyframe, output_ready, tracked).await
                     })
                 }
                 #[cfg(feature = "inproc-encoder")]
@@ -1741,14 +1771,19 @@ impl CaptureManager {
                     }
                 }
                 _ = sessions.restart_requested() => {
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    let encoder = cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate)
+                        .unwrap_or("external");
+                    #[cfg(feature = "inproc-encoder")]
+                    let encoder = "external";
                     match sessions.restart_if_alone(|| Self::rotate_fifo(&fifo_path_for(self.config.instance))) {
                         Ok(true) => {
-                            info!("Sole video receiver requested a fresh VAAPI IDR — restarting ffmpeg");
+                            info!("Sole video receiver requested a fresh {encoder} IDR — restarting ffmpeg");
                             replace_encoder = true;
                         }
                         Ok(false) => resume_same_encoder = true,
                         Err(error) => {
-                            warn!("Could not prepare VAAPI encoder restart: {error}");
+                            warn!("Could not prepare {encoder} encoder restart: {error}");
                             resume_same_encoder = true;
                         }
                     }
@@ -2011,7 +2046,7 @@ impl CaptureManager {
         latency: crate::latency::LatencyTracker,
         codec: Codec,
         generation: u64,
-        vaapi: bool,
+        cached_keyframe: Option<&str>,
         output_ready: Arc<AtomicBool>,
         tracked: Option<(tokio::process::ChildStderr, Option<OutputFrameRevisions>)>,
     ) -> Result<()> {
@@ -2028,7 +2063,7 @@ impl CaptureManager {
             crate::avi::AviDemuxer::default()
         };
         let mut packetizer = H264AnnexBPacketizer::new(codec);
-        let mut waiting_for_vaapi_idr = vaapi;
+        let mut waiting_for_first_idr = cached_keyframe;
         let mut first_output = Some(output_ready);
 
         loop {
@@ -2066,10 +2101,9 @@ impl CaptureManager {
             };
 
             if n == 0 {
-                anyhow::ensure!(
-                    !waiting_for_vaapi_idr,
-                    "VAAPI encoder exited before sending an IDR with SPS/PPS"
-                );
+                if let Some(encoder) = waiting_for_first_idr {
+                    anyhow::bail!("{encoder} encoder exited before sending an IDR with SPS/PPS");
+                }
                 return Ok(());
             }
 
@@ -2084,19 +2118,18 @@ impl CaptureManager {
                 packets
             }) {
                 data.generation = generation;
-                if waiting_for_vaapi_idr && data.codec_config.is_none() {
+                if waiting_for_first_idr.is_some() && data.codec_config.is_none() {
                     continue;
                 }
                 if let Some(ready) = first_output.take() {
                     ready.store(true, Ordering::Release);
                 }
-                if waiting_for_vaapi_idr {
+                if let Some(encoder) = waiting_for_first_idr.take() {
                     let config_len = data.codec_config.as_ref().map_or(0, |config| config.len());
                     info!(
-                        "VAAPI generation {generation} ready at IDR, SPS/PPS {} bytes",
+                        "{encoder} generation {generation} ready at IDR, SPS/PPS {} bytes",
                         config_len
                     );
-                    waiting_for_vaapi_idr = false;
                     data.seq = latency.on_encoded(data.encoded_at);
                     sessions.publish_first_vaapi_idr(&tx, data);
                     frames += 1;
@@ -2105,7 +2138,7 @@ impl CaptureManager {
                 frames += 1;
                 if tx.receiver_count() > 0 {
                     data.seq = latency.on_encoded(data.encoded_at);
-                    if vaapi {
+                    if cached_keyframe.is_some() {
                         sessions.publish_vaapi_packet(&tx, data);
                     } else {
                         let _ = tx.send(data);
@@ -2465,6 +2498,33 @@ mod tests {
     }
 
     #[test]
+    fn constrained_x264_uses_the_measured_closed_gop_profile() {
+        assert_eq!(
+            x264_output_args(30, 4_000, 16),
+            [
+                "-preset", "veryfast", "-tune", "zerolatency", "-crf", "16",
+                "-maxrate", "4000k", "-bufsize", "600k", "-g", "60",
+                "-x264-params", "scenecut=0:repeat-headers=1:ref=1", "-threads", "2", "-bf", "0",
+            ]
+        );
+        assert_eq!(
+            x264_output_args(60, 12_000, 22),
+            [
+                "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "22",
+                "-maxrate", "12000k", "-bufsize", "400k", "-g", "60",
+                "-x264-params", "scenecut=0",
+            ]
+        );
+        for (fps, rate, eligible) in [(30, 4_000, true), (31, 4_000, false), (30, 4_001, false)] {
+            assert_eq!(low_rate_x264("libx264", fps, rate), eligible);
+            assert_eq!(track_raw_revision("libx264", fps, rate), eligible);
+            assert_eq!(cached_keyframe_encoder("libx264", fps, rate).is_some(), eligible);
+        }
+        assert!(!low_rate_x264("h264_vaapi", 30, 4_000));
+        assert_eq!(cached_keyframe_encoder("h264_vaapi", 60, 44_000), Some("VAAPI"));
+    }
+
+    #[test]
     fn failure_after_a_successful_hevc_probe_only_disables_the_current_mode() {
         let config = CaptureConfig { fps: 120, bitrate: 44_000, ..CaptureConfig::default() };
         let tested = VaapiMode::for_capture((1920, 1200), &config);
@@ -2505,7 +2565,7 @@ mod tests {
             let sessions = Arc::new(crate::stream::VideoSessions::default());
             let ready = Arc::new(AtomicBool::new(false));
             tokio::time::timeout(Duration::from_secs(10), CaptureManager::read_loop(
-                stdout, tx, sessions, crate::latency::LatencyTracker::new(0), Codec::Hevc, 0, true,
+                stdout, tx, sessions, crate::latency::LatencyTracker::new(0), Codec::Hevc, 0, Some("VAAPI"),
                 ready.clone(), None,
             )).await??;
             assert!(child.wait().await?.success());
@@ -2524,11 +2584,23 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires FFmpeg mux statistics and a VAAPI AVC encoder"]
     async fn low_rate_vaapi_pairs_complete_packets_with_native_revisions() -> Result<()> {
+        check_low_rate_avc_revisions("h264_vaapi").await
+    }
+
+    #[tokio::test]
+    async fn low_rate_x264_pairs_complete_packets_with_native_revisions() -> Result<()> {
+        if !crate::frame_revision::mux_stats_supported().await || !crate::preview::x264_available().await {
+            return Ok(());
+        }
+        check_low_rate_avc_revisions("libx264").await
+    }
+
+    async fn check_low_rate_avc_revisions(encoder: &str) -> Result<()> {
         use std::io::Write;
 
         assert!(crate::frame_revision::mux_stats_supported().await);
         let config = CaptureConfig {
-            encoder: "h264_vaapi".into(), fps: 30, bitrate: 4_000, quality: 16,
+            encoder: encoder.into(), fps: 30, bitrate: 4_000, quality: 16,
             width: 1920, height: 1200, ..CaptureConfig::default()
         };
         let size = (config.width, config.height);
@@ -2550,13 +2622,18 @@ mod tests {
         let stderr = child.stderr.take().context("missing encoder stderr")?;
         let revisions = OutputFrameRevisions::new(raw_revisions, (1, 12), config.fps);
         let (tx, mut rx) = broadcast::channel(16);
+        let ready = Arc::new(AtomicBool::new(false));
+        let cached_keyframe = cached_keyframe_encoder(encoder, config.fps, config.bitrate);
         tokio::time::timeout(Duration::from_secs(10), CaptureManager::read_loop(
             stdout, tx, Arc::new(crate::stream::VideoSessions::default()),
-            crate::latency::LatencyTracker::new(0), Codec::H264, 0, true,
-            Arc::new(AtomicBool::new(false)), Some((stderr, Some(revisions))),
+            crate::latency::LatencyTracker::new(0), Codec::H264, 0, cached_keyframe,
+            ready.clone(), Some((stderr, Some(revisions))),
         )).await??;
         assert!(child.wait().await?.success());
-        let mut actual = Vec::new();
+        assert!(ready.load(Ordering::Acquire));
+        let first = rx.try_recv()?;
+        assert!(first.is_idr && first.codec_config.is_some());
+        let mut actual = vec![first.raw_revision];
         while let Ok(packet) = rx.try_recv() {
             actual.push(packet.raw_revision);
         }
