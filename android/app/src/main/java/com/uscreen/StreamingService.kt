@@ -1,6 +1,5 @@
 package com.uscreen
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -17,6 +16,8 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.annotation.MainThread
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import java.lang.ref.WeakReference
 
 class StreamingService : Service() {
@@ -48,7 +49,7 @@ class StreamingService : Service() {
             }
             if (!mayStart || desiredMode(context) == null) return
             try {
-                context.startForegroundService(Intent(context, StreamingService::class.java))
+                ContextCompat.startForegroundService(context, Intent(context, StreamingService::class.java))
             } catch (error: RuntimeException) {
                 Log.w(TAG, "Android deferred the UScreen foreground service", error)
             }
@@ -72,7 +73,7 @@ class StreamingService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) createNotificationChannel()
         try {
             contentResolver.registerContentObserver(
                 Settings.Global.getUriFor(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED), false, developerOptions,
@@ -119,7 +120,7 @@ class StreamingService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = Notification.Builder(this, CHANNEL_ID)
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.service_notification_title))
             .setContentText(getString(
                 if (next == Mode.VIEWING) R.string.service_notification_viewing
