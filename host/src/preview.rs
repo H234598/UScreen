@@ -32,7 +32,7 @@ const PREVIEW_FPS: u32 = 8;
 const PREVIEW_RATE_K: u32 = 220;
 const PREVIEW_BUFFER_K: u32 = 64;
 // H.264 user_data_unregistered SEI. Old players can decode the same AU.
-const KEEP_PICTURE_SEI: &[u8] = b"\0\0\0\x01\x06\x05\x10UScreenStill.v1!\x80";
+use crate::stream::KEEP_PICTURE_SEI;
 const DESKTOP_FPS: u32 = 30;
 // A listener forced to stop can still be dropping its lease when a replacement
 // listener opens the same slot. Serialize pathname changes between both tasks.

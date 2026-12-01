@@ -486,7 +486,7 @@ impl CaptureManager {
             #[cfg(not(feature = "inproc-encoder"))]
             hevc_low_power: None,
             fifo_size_link: None,
-            video_sessions: Arc::new(crate::stream::VideoSessions::default()),
+            video_sessions: Arc::new(crate::stream::VideoSessions::with_latency(latency.clone())),
             mode_tx,
             mode_rx,
             stream_tx,

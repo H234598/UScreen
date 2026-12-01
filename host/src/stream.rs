@@ -362,6 +362,7 @@ impl VideoSessions {
 #[derive(Default)]
 struct DirectStillPresentation {
     source: Option<(u64, u64, u64)>,
+    has_keyframe: bool,
     frames: u8,
     settled_seq: Option<u32>,
     last_seq: Option<u32>,
@@ -382,6 +383,14 @@ impl DirectStillPresentation {
             *self = Self { source, ..Self::default() };
         }
         source?;
+        // A complex scene can remain blurry until its first true refresh.
+        // Always display that keyframe and allow its following frames to refine it.
+        if !self.has_keyframe {
+            if !packet.is_idr {
+                return None;
+            }
+            self.has_keyframe = true;
+        }
 
         let start_holding = packet.is_idr && !self.retaining
             && self.settled_seq.zip(self.last_seq)
@@ -1001,6 +1010,26 @@ mod tests {
             assert_eq!(state.marker_offset(&packet, epoch, config_or_resync, &latency), None);
             assert!(!state.retaining);
         }
+    }
+
+    #[test]
+    fn the_first_keyframe_for_a_new_scene_is_always_presented() {
+        let latency = LatencyTracker::new(0);
+        let mut state = DirectStillPresentation::default();
+        let mut packet = first_packet(0);
+        packet.raw_revision = Some(2);
+        packet.is_idr = false;
+        for _ in 0..STILL_SETTLED_FRAMES {
+            packet.seq = latency.on_encoded(Instant::now());
+            assert_eq!(state.marker_offset(&packet, Some(0), false, &latency), None);
+            latency.on_rendered(packet.seq, -1, None);
+        }
+        packet.seq = latency.on_encoded(Instant::now());
+        packet.is_idr = true;
+        packet.data = Bytes::from_static(b"configidr");
+        assert_eq!(state.marker_offset(&packet, Some(0), false, &latency), None);
+        assert!(state.has_keyframe);
+        assert!(!state.retaining);
     }
 
     #[test]
