@@ -25,6 +25,10 @@
     <string name="settings_adb_wifi_setup_detail">Führe diesen Befehl am Computer über eine bereits autorisierte ADB-Verbindung aus. Ersetze TABLET durch die ADB-Seriennummer. Die Berechtigung umfasst auch andere geschützte Systemeinstellungen.</string>
     <string name="settings_adb_wifi_change_failed">Android hat die Änderung abgelehnt.</string>
     <string name="settings_adb_wifi_no_network">Verbinde das Tablet zuerst mit einem WLAN.</string>
+    <string name="settings_adb_wifi_return">WLAN-ADB bei Rückkehr reaktivieren</string>
+    <string name="settings_adb_wifi_return_detail">UScreen speichert die lokalen Netzwerkdaten der aktuellen WLAN-Verbindung und fragt Android bei einer neuen Verbindung mit diesen Daten erneut an. Android entscheidet weiterhin über die WLAN-Freigabe. Der Wiederanlauf kann sich verzögern.</string>
+    <string name="settings_adb_wifi_return_failed">Verbinde das Tablet mit dem gewünschten WLAN und schalte WLAN-ADB ein. Falls der Fehler bleibt, lässt Android die Einrichtung derzeit nicht zu.</string>
+    <string name="settings_adb_wifi_return_save_failed">Die Änderung konnte nicht dauerhaft gespeichert werden.</string>
     <string name="settings_adb_wifi_open_failed">Öffne die Entwickleroptionen direkt in den Android-Einstellungen.</string>
     <string name="settings_video">Video und Diagnose</string>
     <string name="settings_video_summary">Bildqualität und Live-Statistik</string>

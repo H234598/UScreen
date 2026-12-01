@@ -31,9 +31,9 @@ import androidx.compose.ui.res.stringResource
 
 // Used by Android's wireless debugging controller since Android 11. The
 // platform key is readable, but is not declared in the public SDK stubs.
-private const val ADB_WIFI_ENABLED = "adb_wifi_enabled"
+internal const val ADB_WIFI_ENABLED = "adb_wifi_enabled"
 
-private data class AdbWifiState(
+internal data class AdbWifiState(
     val enabled: Boolean?,
     val developerOptions: Boolean,
     val restricted: Boolean,
@@ -42,7 +42,7 @@ private data class AdbWifiState(
     val canChange get() = enabled != null && developerOptions && !restricted && granted
 }
 
-private fun Context.readAdbWifiState(): AdbWifiState {
+internal fun Context.readAdbWifiState(): AdbWifiState {
     val users = getSystemService(UserManager::class.java)
     val enabled = when (readGlobalInt(ADB_WIFI_ENABLED)) {
         0 -> false
@@ -59,7 +59,7 @@ private fun Context.readAdbWifiState(): AdbWifiState {
     )
 }
 
-private fun Context.readGlobalInt(key: String): Int? = try {
+internal fun Context.readGlobalInt(key: String): Int? = try {
     Settings.Global.getString(contentResolver, key)?.toIntOrNull()
 } catch (_: SecurityException) {
     null
@@ -67,7 +67,7 @@ private fun Context.readGlobalInt(key: String): Int? = try {
     null
 }
 
-private fun Context.setAdbWifiEnabled(enabled: Boolean): Boolean {
+internal fun Context.setAdbWifiEnabled(enabled: Boolean): Boolean {
     if (!readAdbWifiState().canChange) return false
     return try {
         Settings.Global.putInt(contentResolver, ADB_WIFI_ENABLED, if (enabled) 1 else 0)
@@ -93,6 +93,7 @@ internal fun WirelessDebuggingSettings() {
     if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI)) return
 
     var status by remember(context) { mutableStateOf(context.readAdbWifiState()) }
+    var recovery by remember(context) { mutableStateOf(WirelessDebuggingRecovery.isEnabled(context)) }
     var setupVisible by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<Int?>(null) }
     val openSettings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -137,6 +138,25 @@ internal fun WirelessDebuggingSettings() {
                 val written = context.setAdbWifiEnabled(enabled)
                 status = context.readAdbWifiState()
                 error = if (written && status.enabled == enabled) null else R.string.settings_adb_wifi_change_failed
+                if (written && status.enabled == false && recovery) {
+                    if (!WirelessDebuggingRecovery.disable(context)) error = R.string.settings_adb_wifi_return_save_failed
+                    recovery = false
+                }
+            }
+        }
+        SettingSwitch(
+            title = stringResource(R.string.settings_adb_wifi_return),
+            detail = stringResource(R.string.settings_adb_wifi_return_detail),
+            checked = recovery,
+            enabled = recovery || (status.canChange && status.enabled == true),
+        ) { enabled ->
+            if (enabled) {
+                recovery = WirelessDebuggingRecovery.enable(context)
+                error = if (recovery) null else R.string.settings_adb_wifi_return_failed
+            } else {
+                val saved = WirelessDebuggingRecovery.disable(context)
+                recovery = false
+                error = if (saved) null else R.string.settings_adb_wifi_return_save_failed
             }
         }
         SettingsLink(stringResource(R.string.settings_adb_wifi_open_android),

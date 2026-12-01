@@ -26,6 +26,10 @@
     <string name="settings_adb_wifi_setup_command" translatable="false">adb -s TABLET shell pm grant %1$s android.permission.WRITE_SECURE_SETTINGS</string>
     <string name="settings_adb_wifi_change_failed">Android rejected the change.</string>
     <string name="settings_adb_wifi_no_network">Connect the tablet to a Wi-Fi network first.</string>
+    <string name="settings_adb_wifi_return">Restore Wi-Fi ADB on return</string>
+    <string name="settings_adb_wifi_return_detail">UScreen saves details of the current Wi-Fi route and asks Android again after a new connection with the same details. Android still controls network approval. Restoration may be delayed.</string>
+    <string name="settings_adb_wifi_return_failed">Connect to the intended Wi-Fi network and enable wireless debugging. If this keeps failing, Android is currently blocking setup.</string>
+    <string name="settings_adb_wifi_return_save_failed">The changes could not be saved permanently.</string>
     <string name="settings_adb_wifi_open_failed">Open Developer options from Android Settings directly.</string>
     <string name="settings_video">Video and diagnostics</string>
     <string name="settings_video_summary">Picture quality and live stream statistics</string>
