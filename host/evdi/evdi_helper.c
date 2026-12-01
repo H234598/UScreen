@@ -215,30 +215,83 @@ static void preview_half_plane(const unsigned char *src, int sw,
     }
 }
 
-static void preview_scale_nv12(const unsigned char *src, int sw, int sh,
+struct preview_span {
+    int first, last;
+    unsigned int head, tail;
+};
+
+/* Destination pixel boundaries in units of 1/dst source pixels. The edge
+   weights count only the covered fractions of the first and last samples. */
+static struct preview_span preview_span_for(int index, int src, int dst) {
+    int start = index * src;
+    int end = start + src;
+    int first = start / dst;
+    int last = (end - 1) / dst;
+    return (struct preview_span) {
+        .first = first,
+        .last = last,
+        .head = first == last ? src : (first + 1) * dst - start,
+        .tail = end - last * dst,
+    };
+}
+
+/* Preserve thin strokes even at fractional scale factors: every source
+   sample contributes according to its coverage. Widths are samples per
+   component, and step separates U and V in the interleaved plane. */
+static void preview_area_plane(const unsigned char *src, int sw, int sh,
+                               unsigned char *dst, int dw, int dh, int step,
+                               unsigned int *row_sums) {
+    struct preview_span columns[PREVIEW_MAX_W];
+    int input_stride = sw * step;
+    for (int x = 0; x < dw; x++)
+        columns[x] = preview_span_for(x, sw, dw);
+    uint64_t area = (uint64_t)sw * sh;
+    for (int y = 0; y < dh; y++) {
+        struct preview_span vertical = preview_span_for(y, sh, dh);
+        const unsigned char *first = src + (size_t)vertical.first * input_stride;
+        for (int x = 0; x < input_stride; x++)
+            row_sums[x] = first[x] * vertical.head;
+        for (int sy = vertical.first + 1; sy <= vertical.last; sy++) {
+            unsigned int weight = sy == vertical.last ? vertical.tail : (unsigned int)dh;
+            const unsigned char *row = src + (size_t)sy * input_stride;
+            for (int x = 0; x < input_stride; x++)
+                row_sums[x] += row[x] * weight;
+        }
+        unsigned char *out = dst + (size_t)y * dw * step;
+        for (int x = 0; x < dw; x++) {
+            struct preview_span span = columns[x];
+            for (int c = 0; c < step; c++) {
+                uint64_t sum = (uint64_t)row_sums[span.first * step + c] * span.head;
+                if (span.last != span.first) {
+                    for (int sx = span.first + 1; sx < span.last; sx++)
+                        sum += (uint64_t)row_sums[sx * step + c] * dw;
+                    sum += (uint64_t)row_sums[span.last * step + c] * span.tail;
+                }
+                out[x * step + c] = (sum + area / 2) / area;
+            }
+        }
+    }
+}
+
+static int preview_scale_nv12(const unsigned char *src, int sw, int sh,
                                unsigned char *dst, int dw, int dh) {
+    if (sw == dw && sh == dh) {
+        memcpy(dst, src, (size_t)sw * sh * 3 / 2);
+        return 1;
+    }
     if (sw == 2 * dw && sh == 2 * dh) {
         preview_half_plane(src, sw, dst, dw, dh, 1);
         preview_half_plane(src + (size_t)sw * sh, sw,
                            dst + (size_t)dw * dh, dw, dh / 2, 2);
-        return;
+        return 1;
     }
-    for (int y = 0; y < dh; y++) {
-        const unsigned char *row = src + (size_t)(y * sh / dh) * sw;
-        unsigned char *out = dst + (size_t)y * dw;
-        for (int x = 0; x < dw; x++) out[x] = row[x * sw / dw];
-    }
-    const unsigned char *uv = src + (size_t)sw * sh;
-    unsigned char *out_uv = dst + (size_t)dw * dh;
-    for (int y = 0; y < dh / 2; y++) {
-        const unsigned char *row = uv + (size_t)(y * (sh / 2) / (dh / 2)) * sw;
-        unsigned char *out = out_uv + (size_t)y * dw;
-        for (int x = 0; x < dw / 2; x++) {
-            int sx = x * (sw / 2) / (dw / 2);
-            out[2 * x] = row[2 * sx];
-            out[2 * x + 1] = row[2 * sx + 1];
-        }
-    }
+    unsigned int *row_sums = malloc((size_t)sw * sizeof(*row_sums));
+    if (!row_sums) return 0;
+    preview_area_plane(src, sw, sh, dst, dw, dh, 1, row_sums);
+    preview_area_plane(src + (size_t)sw * sh, sw / 2, sh / 2,
+                       dst + (size_t)dw * dh, dw / 2, dh / 2, 2, row_sums);
+    free(row_sums);
+    return 1;
 }
 
 static void notify_event(int fd) {
@@ -326,12 +379,12 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     preview_dimensions(w, h, &dw, &dh);
     *frame_size = (size_t)dw * dh * 3 / 2;
     unsigned char *frame = malloc(*frame_size);
-    if (!frame) {
+    if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh)) {
+        free(frame);
         atomic_store(&g_preview_dirty, 1);
         *retry_ms = now_ms() + 50;
         return NULL;
     }
-    preview_scale_nv12(sample->data, w, h, frame, dw, dh);
     pthread_mutex_lock(&g_preview_mutex);
     int current_generation = generation == atomic_load(&g_preview_generation);
     if (current_generation) atomic_store(&g_preview_last_ms, sampled_ms);

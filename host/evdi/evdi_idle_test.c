@@ -662,7 +662,27 @@ static void preview_half_scale_averages_luma_and_separate_chroma() {
     };
     const unsigned char expected[] = {3, 5, 11, 13, 40, 50};
     unsigned char actual[sizeof(expected)] = {0};
-    preview_scale_nv12(source, 4, 4, actual, 2, 2);
+    assert(preview_scale_nv12(source, 4, 4, actual, 2, 2));
+    assert(memcmp(expected, actual, sizeof(expected)) == 0);
+}
+
+static void preview_fractional_scale_keeps_thin_strokes_and_chroma() {
+    unsigned char source[6 * 6 * 3 / 2];
+    unsigned char expected[4 * 4 * 3 / 2], actual[sizeof(expected)];
+    memset(source, 16, 36);
+    memset(source + 36, 128, sizeof(source) - 36);
+    memset(expected, 16, 16);
+    memset(expected + 16, 128, sizeof(expected) - 16);
+    // Neither pixel falls on the former 6-to-4 nearest-neighbour grid.
+    source[2 * 6 + 2] = 235;
+    source[5 * 6 + 5] = 235;
+    expected[1 * 4 + 1] = 113;
+    expected[3 * 4 + 3] = 113;
+    source[36 + 2 * 6 + 4] = 218;
+    source[36 + 2 * 6 + 5] = 38;
+    expected[16 + 4 + 2] = 168;
+    expected[16 + 4 + 3] = 88;
+    assert(preview_scale_nv12(source, 6, 6, actual, 4, 4));
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
@@ -936,6 +956,7 @@ int main(int argc, char **argv) {
     fifo_never_sends_a_new_geometry_to_the_old_reader();
     no_reference_memory();
     preview_half_scale_averages_luma_and_separate_chroma();
+    preview_fractional_scale_keeps_thin_strokes_and_chroma();
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
     preview_can_read_an_inflight_primary_frame();

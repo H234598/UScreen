@@ -379,7 +379,10 @@ fn desktop_output_args(region: (u32, u32), preview: bool, deduplicate: bool) -> 
     let fps = fps.to_string();
     // x11grab timestamps start at the wall clock. Base the AVI timestamps on
     // the first captured frame so the muxer does not see billions of gaps.
-    let scale = format!("scale={}:{}:flags=fast_bilinear:out_color_matrix=bt709", size.0, size.1);
+    // At preview sizes, sampling the full footprint preserves fine text and
+    // avoids spending the small rate allowance on downsampling artifacts.
+    let scale_flags = if preview { "area" } else { "fast_bilinear" };
+    let scale = format!("scale={}:{}:flags={scale_flags}:out_color_matrix=bt709", size.0, size.1);
     let filter = match (deduplicate, preview) {
         // Compare the pixels the preview can actually transmit. Doing this
         // after downscaling avoids scanning and padding the full desktop.
@@ -998,9 +1001,9 @@ mod tests {
     #[test]
     fn desktop_profiles_crop_the_same_output_and_keep_pan_small() {
         let region = crate::x11::DesktopRegion { x: 1079, y: 1200, width: 1920, height: 1080 };
-        for (preview, fps, scale, rate, preset) in [
-            (true, "8", "960:540", "220k", "veryfast"),
-            (false, "30", "1920:1080", "8000k", "superfast"),
+        for (preview, fps, scale, scale_flags, rate, preset) in [
+            (true, "8", "960:540", "area", "220k", "veryfast"),
+            (false, "30", "1920:1080", "fast_bilinear", "8000k", "superfast"),
         ] {
             let args = desktop_encoder_args(region, preview, false, ":0");
             let value = |key| args.windows(2).find(|pair| pair[0] == key).unwrap()[1].as_str();
@@ -1014,7 +1017,7 @@ mod tests {
             assert_eq!(value("-r"), fps);
             assert_eq!(value("-maxrate"), rate);
             assert_eq!(value("-preset"), preset);
-            assert!(value("-vf").starts_with(&format!("scale={scale}:")));
+            assert!(value("-vf").starts_with(&format!("scale={scale}:flags={scale_flags}:")));
             assert!(value("-vf").ends_with(",setpts=PTS-STARTPTS"));
         }
     }
