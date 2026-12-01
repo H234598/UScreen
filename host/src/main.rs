@@ -620,8 +620,12 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     });
 
     #[cfg(not(feature = "inproc-encoder"))]
+    let high_quality_preview = mirror_sources.keys().any(|hardware| {
+        file_cfg.tablets.get(hardware).is_some_and(|profile| profile.mirror_preview == Some(true))
+    });
+    #[cfg(not(feature = "inproc-encoder"))]
     let preview = preview::PreviewServer::start(
-        0, &mirrors, preview_size_rx, shutdown_tx.subscribe(), admission.clone(),
+        0, &mirrors, preview_size_rx, shutdown_tx.subscribe(), admission.clone(), high_quality_preview,
     );
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview.as_ref().map(|(port, _)| *port);
@@ -809,6 +813,8 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         primary_card: card_rx,
         mirrors,
         preview_video_port,
+        #[cfg(not(feature = "inproc-encoder"))]
+        high_quality_preview,
         cli_rates: CliRates {
             fps: cli.fps,
             bitrate: cli.bitrate,
@@ -1133,7 +1139,9 @@ struct ExtraSessionTemplate {
     mirror_wake: Arc<tokio::sync::Notify>,
     primary_card: watch::Receiver<Option<u32>>,
     mirrors: stream::MirrorViewers,
-    preview_video_port: Option<u16>,
+    preview_video_port: Option<EvdiPreviewPorts>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    high_quality_preview: bool,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
     video_port: u16,
@@ -1234,6 +1242,18 @@ struct MirrorSource<'a> {
     codec: capture::Codec,
 }
 
+#[derive(Clone, Copy)]
+struct EvdiPreviewPorts {
+    constrained: u16,
+    high_quality: Option<u16>,
+}
+
+impl EvdiPreviewPorts {
+    fn for_transport(self, on_pan: bool) -> u16 {
+        if on_pan { self.constrained } else { self.high_quality.unwrap_or(self.constrained) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MirrorRoute {
     video_port: u16,
@@ -1279,7 +1299,7 @@ struct ExtraSession {
     stop_tx: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     video_port: u16,
-    preview_video_port: Option<u16>,
+    preview_video_port: Option<EvdiPreviewPorts>,
     input_port: u16,
 }
 
@@ -1380,7 +1400,7 @@ fn spawn_extra_session(
     let mut tasks = vec![gate_task];
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview::PreviewServer::start(
-        instance, &t.mirrors, preview_size_rx, stop_rx.clone(), t.admission.clone(),
+        instance, &t.mirrors, preview_size_rx, stop_rx.clone(), t.admission.clone(), t.high_quality_preview,
     ).map(|(port, task)| {
         tasks.push(task);
         port
@@ -2206,7 +2226,8 @@ async fn adb_monitor(
                         let session = extras.values().find(|session| session.video_port == full_port)?;
                         (session.preview_video_port, *session.card.borrow(), &session.settings_tx)
                     };
-                    let preview = preview.filter(|_| use_preview);
+                    let preview = preview.filter(|_| use_preview)
+                        .map(|ports| ports.for_transport(on_pan));
                     let codec = if preview.is_some() {
                         capture::Codec::H264
                     } else {

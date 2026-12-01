@@ -39,7 +39,7 @@ static bool av_ok(int result, const char *operation)
     return false;
 }
 
-static bool open_codec(AVCodecContext **out)
+static bool open_codec(AVCodecContext **out, bool high_quality)
 {
     const AVCodec *encoder = avcodec_find_encoder_by_name("libx264");
     if (!encoder) {
@@ -61,15 +61,15 @@ static bool open_codec(AVCodecContext **out)
     codec->gop_size = GOP;
     codec->keyint_min = GOP;
     codec->thread_count = 1;
-    codec->rc_max_rate = MAX_RATE;
-    codec->rc_buffer_size = VBV_BUFFER;
+    codec->rc_max_rate = high_quality ? 800000 : MAX_RATE;
+    codec->rc_buffer_size = high_quality ? 192000 : VBV_BUFFER;
     codec->colorspace = AVCOL_SPC_BT709;
     codec->color_range = AVCOL_RANGE_MPEG;
     codec->color_primaries = AVCOL_PRI_BT709;
     codec->color_trc = AVCOL_TRC_BT709;
     return av_ok(av_opt_set(codec->priv_data, "preset", "fast", 0), "set x264 preset")
         && av_ok(av_opt_set(codec->priv_data, "tune", "zerolatency", 0), "set x264 tune")
-        && av_ok(av_opt_set(codec->priv_data, "crf", "30", 0), "set x264 CRF")
+        && av_ok(av_opt_set(codec->priv_data, "crf", high_quality ? "22" : "30", 0), "set x264 CRF")
         && av_ok(av_opt_set_int(codec->priv_data, "forced-idr", 1, 0), "enable explicit IDRs")
         && av_ok(av_opt_set(codec->priv_data, "x264-params",
             "scenecut=0:repeat-headers=1:aq-strength=0.8", 0), "set x264 options")
@@ -259,9 +259,11 @@ done:
 
 int main(int argc, char **argv)
 {
-    bool check = argc == 2 && strcmp(argv[1], "--check") == 0;
-    if (argc != 1 && !check) {
-        fputs("usage: uscreen-preview-encoder [--check]\n", stderr);
+    bool high_quality = argc > 1 && strcmp(argv[1], "--high-quality") == 0;
+    int next = high_quality ? 2 : 1;
+    bool check = argc > next && strcmp(argv[next], "--check") == 0;
+    if (argc != next + check) {
+        fputs("usage: uscreen-preview-encoder [--high-quality] [--check]\n", stderr);
         return 2;
     }
     av_log_set_level(AV_LOG_WARNING);
@@ -270,7 +272,7 @@ int main(int argc, char **argv)
         return 1;
     }
     AVCodecContext *codec = NULL;
-    bool success = open_codec(&codec) && (check || encode(codec));
+    bool success = open_codec(&codec, high_quality) && (check || encode(codec));
     avcodec_free_context(&codec);
     if (success && check)
         puts("static-resume-v1");

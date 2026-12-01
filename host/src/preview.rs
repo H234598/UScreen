@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -93,14 +93,123 @@ async fn probe_desktop_deduplication(preview: bool) -> bool {
 
 enum Source {
     Evdi {
-        size: watch::Receiver<Option<(u32, u32)>>,
-        fifo_base: PathBuf,
+        raw: Arc<EvdiPreviewSource>,
+        rendition: EvdiRendition,
     },
     Desktop {
         region: crate::x11::DesktopRegion,
         preview: bool,
         deduplicate: watch::Receiver<DesktopDeduplication>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvdiRendition {
+    Constrained,
+    HighQuality,
+}
+
+impl EvdiRendition {
+    fn encoding_limits(self) -> (u32, u32, u32) {
+        match self {
+            Self::Constrained => (PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30),
+            Self::HighQuality => (800, 192, 22),
+        }
+    }
+
+    fn in_flight_bytes(self) -> usize {
+        match self {
+            Self::Constrained => MAX_UNACKNOWLEDGED_BYTES,
+            Self::HighQuality => 32 * 1024,
+        }
+    }
+}
+
+type FrameSize = (u32, u32);
+
+struct EvdiPreviewSource {
+    size: watch::Receiver<Option<FrameSize>>,
+    fifo_base: PathBuf,
+    run: Mutex<Option<RawPreviewRun>>,
+}
+
+struct RawPreviewRun {
+    lease: Weak<RawPreviewLease>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for RawPreviewRun {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct RawPreviewLease {
+    size: FrameSize,
+    frames: watch::Receiver<Option<RawPreviewFrame>>,
+    error: Arc<OnceLock<anyhow::Error>>,
+    _lifetime: watch::Sender<()>,
+}
+
+#[derive(Clone)]
+struct RawPreviewFrame {
+    pixels: Arc<Vec<u8>>,
+    revision: u64,
+}
+
+impl EvdiPreviewSource {
+    fn new(size: watch::Receiver<Option<FrameSize>>, fifo_base: PathBuf) -> Self {
+        Self { size, fifo_base, run: Mutex::new(None) }
+    }
+
+    async fn subscribe(&self, size: FrameSize, admission: crate::admission::Admission) -> Option<Arc<RawPreviewLease>> {
+        let mut run = self.run.lock().await;
+        if *self.size.borrow() != Some(size) {
+            return None;
+        }
+        if let Some(lease) = run.as_ref().and_then(|current| current.lease.upgrade())
+            .filter(|lease| lease.size == size && lease.frames.has_changed().is_ok())
+        {
+            return Some(lease);
+        }
+        if let Some(old) = run.as_mut() {
+            // The producer retires on a mode change or last-reader exit.
+            // A replacement may not open the same path until it has retired.
+            let _ = (&mut old.task).await;
+        }
+        if *self.size.borrow() != Some(size) {
+            return None;
+        }
+        let (frames_tx, frames) = watch::channel(None);
+        let (lifetime, idle) = watch::channel(());
+        let error = Arc::new(OnceLock::new());
+        let lease = Arc::new(RawPreviewLease { size, frames, error: error.clone(), _lifetime: lifetime });
+        let size_rx = self.size.clone();
+        let fifo = sized_fifo(&self.fifo_base, dimensions(size));
+        let task = tokio::spawn(async move {
+            if let Err(failure) = read_raw_preview(fifo, size, size_rx, idle, &frames_tx, admission).await {
+                let _ = error.set(failure);
+            }
+        });
+        *run = Some(RawPreviewRun { lease: Arc::downgrade(&lease), task });
+        Some(lease)
+    }
+
+    async fn reap(&self) {
+        let mut run = self.run.lock().await;
+        if let Some(current) = run.as_mut() {
+            let _ = (&mut current.task).await;
+        }
+        *run = None;
+    }
+
+    async fn reap_idle(&self) {
+        let mut run = self.run.lock().await;
+        if let Some(current) = run.as_mut().filter(|current| current.lease.strong_count() == 0) {
+            let _ = (&mut current.task).await;
+            *run = None;
+        }
+    }
 }
 
 struct SharedEncoder {
@@ -173,6 +282,7 @@ impl SharedEncoder {
 
 pub struct PreviewServer {
     listener: TcpListener,
+    high_quality: Option<TcpListener>,
     mirrors: MirrorViewers,
     source: Source,
     readers: usize,
@@ -204,46 +314,69 @@ impl PreviewServer {
         source_size: watch::Receiver<Option<(u32, u32)>>,
         shutdown: watch::Receiver<bool>,
         admission: crate::admission::Admission,
-    ) -> Option<(u16, tokio::task::JoinHandle<()>)> {
+        enable_high_quality: bool,
+    ) -> Option<(crate::EvdiPreviewPorts, tokio::task::JoinHandle<()>)> {
         // This rendition encodes raw pixels to AVC independently of full video.
         let readers = mirrors.len();
         if readers == 0 {
             return None;
         }
         let source = Source::Evdi {
-            size: source_size, fifo_base: crate::runtime::preview_fifo_path_for(instance),
+            raw: Arc::new(EvdiPreviewSource::new(source_size, crate::runtime::preview_fifo_path_for(instance))),
+            rendition: EvdiRendition::Constrained,
         };
-        let (port, handle) = match Self::spawn(source, mirrors, readers, shutdown, admission) {
+        let (ports, handle) = match Self::spawn(source, mirrors, readers, shutdown, admission, enable_high_quality) {
             Ok(result) => result,
             Err(error) => { warn!(instance, "Could not bind preview listener: {error:#}"); return None; }
         };
-        info!(port, instance, "Preview listener ready");
-        Some((port, handle))
+        info!(port = ports.constrained, high_quality_port = ports.high_quality, instance, "Preview listener ready");
+        Some((ports, handle))
     }
 
     pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, deduplicate: watch::Receiver<DesktopDeduplication>,
         mirrors: &MirrorViewers, readers: usize,
         shutdown: watch::Receiver<bool>, admission: crate::admission::Admission) -> Result<(u16, tokio::task::JoinHandle<()>)> {
-        Self::spawn(Source::Desktop { region, preview, deduplicate }, mirrors, readers, shutdown, admission)
+        let (ports, task) = Self::spawn(Source::Desktop { region, preview, deduplicate }, mirrors, readers, shutdown, admission, false)?;
+        Ok((ports.constrained, task))
     }
 
     fn spawn(source: Source, mirrors: &MirrorViewers, readers: usize, shutdown: watch::Receiver<bool>,
-        admission: crate::admission::Admission)
-        -> Result<(u16, tokio::task::JoinHandle<()>)> {
-        let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-        tcp.set_nonblocking(true)?;
-        let port = tcp.local_addr()?.port();
-        let server = Self { listener: TcpListener::from_std(tcp)?, mirrors: mirrors.clone(), source, readers, admission };
+        admission: crate::admission::Admission, enable_high_quality: bool)
+        -> Result<(crate::EvdiPreviewPorts, tokio::task::JoinHandle<()>)> {
+        let listener = loopback_listener()?;
+        let constrained = listener.local_addr()?.port();
+        let high_quality = if enable_high_quality {
+            match loopback_listener() {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    warn!("Could not bind the higher-quality preview listener: {error:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let ports = crate::EvdiPreviewPorts { constrained,
+            high_quality: high_quality.as_ref().and_then(|listener| listener.local_addr().ok()).map(|addr| addr.port()) };
+        let server = Self { listener, high_quality, mirrors: mirrors.clone(), source, readers, admission };
         let handle = tokio::spawn(async move {
             if let Err(error) = server.run(shutdown).await {
-                warn!(port, "Mirror video listener failed: {error:#}");
+                warn!(port = ports.constrained, "Mirror video listener failed: {error:#}");
             }
         });
-        Ok((port, handle))
+        Ok((ports, handle))
     }
 
     async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let readers = Arc::new(Semaphore::new(self.readers));
+        let higher_quality = match (&self.high_quality, &self.source) {
+            (Some(listener), Source::Evdi { raw, .. }) => {
+                let encoder = SharedEncoder::new(Source::Evdi { raw: raw.clone(), rendition: EvdiRendition::HighQuality },
+                    self.admission.clone());
+                Some((listener, Arc::new(encoder), Arc::new(Semaphore::new(self.readers))))
+            }
+            _ => None,
+        };
         let encoder = Arc::new(SharedEncoder::new(self.source, self.admission.clone()));
         let mut clients = tokio::task::JoinSet::new();
         let result = loop {
@@ -253,8 +386,17 @@ impl PreviewServer {
                     if let Some(Err(error)) = joined { warn!("Preview task failed: {error}"); }
                     continue;
                 }
-                accepted = async { self.admission.until_open().await; self.listener.accept().await } => accepted,
+                accepted = async { self.admission.until_open().await; self.listener.accept().await } =>
+                    (accepted, &encoder, &readers),
+                accepted = async {
+                    let Some((listener, high_encoder, high_readers)) = &higher_quality else {
+                        return std::future::pending().await;
+                    };
+                    self.admission.until_open().await;
+                    (listener.accept().await, high_encoder, high_readers)
+                } => accepted,
             };
+            let (accepted, selected, readers) = accepted;
             let (socket, peer) = match accepted {
                 Ok(client) => client,
                 Err(error) => break Err(error.into()),
@@ -267,7 +409,7 @@ impl PreviewServer {
             let Ok(permit) = readers.clone().try_acquire_owned() else { continue };
             let mirrors = self.mirrors.clone();
             let stop = shutdown.clone();
-            let encoder = encoder.clone();
+            let encoder = selected.clone();
             clients.spawn(async move {
                 let _permit = permit;
                 if let Err(error) = serve(socket, &mirrors, &encoder, stop).await {
@@ -277,8 +419,20 @@ impl PreviewServer {
         };
         clients.shutdown().await;
         encoder.reap().await;
+        if let Some((_, high_encoder, _)) = higher_quality {
+            high_encoder.reap().await;
+        }
+        if let Source::Evdi { raw, .. } = &*encoder.source {
+            raw.reap().await;
+        }
         result
     }
+}
+
+fn loopback_listener() -> Result<TcpListener> {
+    let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    tcp.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(tcp)?)
 }
 
 fn sized_fifo(base: &std::path::Path, (w, h): (u32, u32)) -> PathBuf {
@@ -326,11 +480,13 @@ impl Drop for FifoLease {
     }
 }
 
-fn encoder_args(size: (u32, u32)) -> Vec<String> {
+fn encoder_args(size: FrameSize, rendition: EvdiRendition) -> Vec<String> {
     let fps = EVDI_PREVIEW_FPS.to_string();
     let gop = EVDI_PREVIEW_GOP.to_string();
-    let rate = format!("{PREVIEW_RATE_K}k");
-    let buffer = format!("{PREVIEW_BUFFER_K}k");
+    let (rate, buffer, crf) = rendition.encoding_limits();
+    let rate = format!("{rate}k");
+    let buffer = format!("{buffer}k");
+    let crf = crf.to_string();
     let size_arg = format!("{}x{}", size.0, size.1);
     // The raw format is fully specified. With nobuffer, probing consumes the
     // first frame and can leave startup waiting for an idle keepalive.
@@ -345,7 +501,7 @@ fn encoder_args(size: (u32, u32)) -> Vec<String> {
         "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &size_arg,
         "-framerate", &fps, "-i", "pipe:0", "-fps_mode", "passthrough",
         "-an", "-c:v", "libx264", "-threads", "1", "-preset", "fast", "-tune", "zerolatency",
-        "-crf", "30", "-maxrate", &rate, "-bufsize", &buffer,
+        "-crf", &crf, "-maxrate", &rate, "-bufsize", &buffer,
         "-bf", "0", "-g", &gop, "-keyint_min", &gop,
         "-x264-params", "scenecut=0:repeat-headers=1:aq-strength=0.8",
         "-flush_packets", "1", "-f", "avi", "pipe:1",
@@ -433,6 +589,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let preview = matches!(&*encoder.source, Source::Evdi { .. } | Source::Desktop { preview: true, .. });
+    let in_flight_bytes = match &*encoder.source {
+        Source::Evdi { rendition, .. } => rendition.in_flight_bytes(),
+        Source::Desktop { .. } => MAX_UNACKNOWLEDGED_BYTES,
+    };
     let timing = authenticate(&mut socket, mirrors, preview).await?;
     let (mut read, write) = tokio::io::split(socket);
     let mut peer_read = [0; 1];
@@ -454,19 +614,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         std::future::pending::<()>().await;
                     }
                 } => Ok(()),
-                result = send_preview_frames(write, pending, timing) => result,
+                result = send_preview_frames(write, pending, timing, in_flight_bytes) => result,
             }
         } => result,
     }
 }
 
-type SizeWatch = (watch::Receiver<Option<(u32, u32)>>, (u32, u32));
-
-struct RawPreview {
-    pipe: tokio::net::unix::pipe::Receiver,
-    startup_writer: tokio::net::unix::pipe::Sender,
-    frame_bytes: usize,
-}
+type SizeWatch = (watch::Receiver<Option<FrameSize>>, FrameSize);
 
 #[derive(Clone)]
 struct PreviewFrame {
@@ -480,12 +634,17 @@ struct NativePreviewEncoder {
     resumes_with_idr: bool,
 }
 
-async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static NativePreviewEncoder> {
+async fn native_preview_encoder(dimensions: FrameSize, rendition: EvdiRendition) -> Option<&'static NativePreviewEncoder> {
     if dimensions != EVDI_PREVIEW_DIMENSIONS {
         return None;
     }
-    static ENCODER: tokio::sync::OnceCell<Option<NativePreviewEncoder>> = tokio::sync::OnceCell::const_new();
-    ENCODER.get_or_init(|| async {
+    static CONSTRAINED: tokio::sync::OnceCell<Option<NativePreviewEncoder>> = tokio::sync::OnceCell::const_new();
+    static HIGH_QUALITY: tokio::sync::OnceCell<Option<NativePreviewEncoder>> = tokio::sync::OnceCell::const_new();
+    let cache = match rendition {
+        EvdiRendition::Constrained => &CONSTRAINED,
+        EvdiRendition::HighQuality => &HIGH_QUALITY,
+    };
+    cache.get_or_init(|| async {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
         let prefix = dir.parent()?;
@@ -495,8 +654,8 @@ async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static Nativ
             if !path.is_file() {
                 continue;
             }
-            let check = Command::new(&path).arg("--check")
-                .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
+            let mut command = native_command(&path, rendition);
+            let check = command.arg("--check").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
             if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), check).await {
                 if output.status.success() {
                     return Some(NativePreviewEncoder {
@@ -510,13 +669,21 @@ async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static Nativ
     }).await.as_ref()
 }
 
+fn native_command(path: &std::path::Path, rendition: EvdiRendition) -> Command {
+    let mut command = Command::new(path);
+    if rendition == EvdiRendition::HighQuality {
+        command.arg("--high-quality");
+    }
+    command
+}
+
 async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut idle: watch::Receiver<()>,
     ready: &watch::Sender<bool>, admission: crate::admission::Admission) -> Result<()> {
     let Some(_activity) = admission.enter().await else { return Ok(()) };
     let mut pause = admission.subscribe();
     match source {
-        Source::Evdi { size, fifo_base } => {
-            let mut size = size.clone();
+        Source::Evdi { raw, rendition } => {
+            let mut size = raw.size.clone();
             let raw_size = tokio::select! {
                 _ = crate::admission::wait_paused(&mut pause) => return Ok(()),
                 _ = idle.changed() => return Ok(()),
@@ -524,17 +691,13 @@ async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut id
                     (*source??).context("preview source unavailable")?
                 }
             };
-            let dimensions = dimensions(raw_size);
-            let fifo = sized_fifo(fifo_base, dimensions);
-            let _fifo_lease = FifoLease::create(fifo.clone())?;
-            // Avoid EOF before the helper attaches, then let its later
-            // disconnect terminate the stream, including a partial frame.
-            let pipe = tokio::net::unix::pipe::OpenOptions::new().open_receiver(&fifo)?;
-            let startup_writer = tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo)?;
-            let (w, h) = dimensions;
-            let raw = RawPreview { pipe, startup_writer, frame_bytes: w as usize * h as usize * 3 / 2 };
-            let native = native_preview_encoder(dimensions).await;
-            run_encoder(encoder_args(dimensions), native, Some((size, raw_size)), Some(raw), idle, frames, ready, pause).await
+            let preview_size = dimensions(raw_size);
+            let Some(lease) = raw.subscribe(raw_size, admission.clone()).await else { return Ok(()) };
+            let native = native_preview_encoder(preview_size, *rendition).await.map(|native| (native, *rendition));
+            let result = run_encoder(encoder_args(preview_size, *rendition), native, Some((size, raw_size)),
+                Some(lease), idle, frames, ready, pause).await;
+            raw.reap_idle().await;
+            result
         }
         Source::Desktop { region, preview, deduplicate } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
@@ -553,11 +716,11 @@ fn spawn_encoder(command: &mut Command, raw: bool) -> std::io::Result<tokio::pro
         .kill_on_drop(true).spawn()
 }
 
-async fn run_encoder(args: Vec<String>, native: Option<&NativePreviewEncoder>,
-    mut size_watch: Option<SizeWatch>, raw: Option<RawPreview>,
+async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, EvdiRendition)>,
+    mut size_watch: Option<SizeWatch>, raw: Option<Arc<RawPreviewLease>>,
     mut idle: watch::Receiver<()>, frames: broadcast::Sender<PreviewFrame>, ready: &watch::Sender<bool>,
     mut pause: watch::Receiver<bool>) -> Result<()> {
-    let child = native.and_then(|encoder| match spawn_encoder(&mut Command::new(&encoder.path), true) {
+    let child = native.and_then(|(encoder, rendition)| match spawn_encoder(&mut native_command(&encoder.path, rendition), true) {
         Ok(child) => {
             info!(pid = child.id(), "Started native AVC preview encoder");
             Some(child)
@@ -567,7 +730,7 @@ async fn run_encoder(args: Vec<String>, native: Option<&NativePreviewEncoder>,
             None
         }
     });
-    let resumes_with_idr = child.is_some() && native.is_some_and(|encoder| encoder.resumes_with_idr);
+    let resumes_with_idr = child.is_some() && native.is_some_and(|(encoder, _)| encoder.resumes_with_idr);
     let mut child = match child {
         Some(child) => child,
         None => spawn_encoder(Command::new("ffmpeg").args(args), raw.is_some())
@@ -624,26 +787,66 @@ async fn run_encoder(args: Vec<String>, native: Option<&NativePreviewEncoder>,
     result
 }
 
-async fn forward_raw_preview(mut raw: RawPreview, mut stdin: impl AsyncWrite + Unpin,
+async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::Receiver<Option<FrameSize>>,
+    mut idle: watch::Receiver<()>, frames: &watch::Sender<Option<RawPreviewFrame>>,
+    admission: crate::admission::Admission) -> Result<()> {
+    let Some(_activity) = admission.enter().await else { return Ok(()) };
+    let mut pause = admission.subscribe();
+    let _fifo_lease = FifoLease::create(fifo.clone())?;
+    // Avoid EOF before the helper attaches. Its later disconnect ends the
+    // shared source, even if one of the rendition encoders is blocked.
+    let mut pipe = tokio::net::unix::pipe::OpenOptions::new().open_receiver(&fifo)?;
+    let mut startup_writer = Some(tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo)?);
+    let (width, height) = dimensions(raw_size);
+    let bytes = width as usize * height as usize * 3 / 2;
+    let mut current = vec![0; bytes];
+    let mut previous: Option<RawPreviewFrame> = None;
+    tokio::select! {
+        biased;
+        _ = crate::admission::wait_paused(&mut pause) => Ok(()),
+        _ = size.wait_for(|mode| *mode != Some(raw_size)) => Ok(()),
+        _ = idle.changed() => Ok(()),
+        result = async {
+            loop {
+                if pipe.read(&mut current[..1]).await.context("read preview producer")? == 0 {
+                    return Ok(());
+                }
+                startup_writer.take();
+                pipe.read_exact(&mut current[1..]).await.context("read complete preview pixels")?;
+                let picture = match &previous {
+                    Some(frame) if *frame.pixels == current => frame.clone(),
+                    old => {
+                        let revision = old.as_ref().map_or(1, |frame| frame.revision.wrapping_add(1));
+                        let pixels = Arc::new(std::mem::replace(&mut current, vec![0; bytes]));
+                        RawPreviewFrame { pixels, revision }
+                    }
+                };
+                // A slow encoder must not block other renditions or the EVDI
+                // writer. Each rendition can independently take the latest frame.
+                frames.send_replace(Some(picture.clone()));
+                previous = Some(picture);
+            }
+        } => result,
+    }
+}
+
+async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWrite + Unpin,
     content: mpsc::Sender<u64>) -> Result<()> {
-    let mut previous = vec![0; raw.frame_bytes];
-    let mut current = vec![0; raw.frame_bytes];
-    let mut revision = 0u64;
-    let mut startup_writer = Some(raw.startup_writer);
+    let mut frames = raw.frames.clone();
     loop {
-        if raw.pipe.read(&mut current[..1]).await.context("read preview producer")? == 0 {
+        let next = frames.borrow_and_update().clone();
+        if let Some(frame) = next {
+            // A zero-latency, passthrough encoder delivers one AVI video
+            // chunk per input. Publish the exact revision before its bytes.
+            content.send(frame.revision).await.context("preview ended before encoding its input")?;
+            stdin.write_all(&frame.pixels).await.context("feed preview encoder")?;
+        }
+        if frames.changed().await.is_err() {
+            if let Some(error) = raw.error.get() {
+                anyhow::bail!("{error:#}");
+            }
             return Ok(());
         }
-        startup_writer.take();
-        raw.pipe.read_exact(&mut current[1..]).await.context("read complete preview pixels")?;
-        if current != previous {
-            revision = revision.wrapping_add(1);
-        }
-        // A zero-latency, passthrough encoder delivers one AVI video chunk
-        // per input. Publish the ordinal before its bytes can be encoded.
-        content.send(revision).await.context("preview ended before encoding its input")?;
-        stdin.write_all(&current).await.context("feed preview encoder")?;
-        std::mem::swap(&mut previous, &mut current);
     }
 }
 
@@ -732,7 +935,7 @@ fn retain_picture_payload(packet: &VideoPacket) -> Option<Vec<u8>> {
 }
 
 async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<PreviewFrame>,
-    timing: MirrorVideoTiming) -> Result<()> {
+    timing: MirrorVideoTiming, max_unacknowledged_bytes: usize) -> Result<()> {
     let mut need_idr = true;
     let mut dropped = 0u64;
     let mut last_sent_config = None;
@@ -780,7 +983,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // ADB can immediately accept local writes while its Bluetooth transport
         // queues them. A packet which expires while waiting must give way to
         // a fresh IDR that can fit in the remaining window.
-        let room = timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES);
+        let room = timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, max_unacknowledged_bytes);
         let admitted = match tokio::time::timeout_at(frame_deadline.min(expires_at), room).await {
             Ok(()) => Instant::now() < expires_at,
             Err(error) if frame_deadline <= expires_at => {
@@ -819,6 +1022,10 @@ mod tests {
     use std::io::ErrorKind;
     use tokio::io::AsyncWriteExt;
 
+    fn evdi_source(size: watch::Receiver<Option<FrameSize>>, fifo_base: PathBuf) -> Source {
+        Source::Evdi { raw: Arc::new(EvdiPreviewSource::new(size, fifo_base)), rendition: EvdiRendition::Constrained }
+    }
+
     async fn serve_test_preview(
         socket: tokio::io::DuplexStream,
         fifo_base: PathBuf,
@@ -826,7 +1033,7 @@ mod tests {
         size: watch::Receiver<Option<(u32, u32)>>,
         shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
-        let encoder = SharedEncoder::new(Source::Evdi { size, fifo_base }, crate::admission::Admission::default());
+        let encoder = SharedEncoder::new(evdi_source(size, fifo_base), crate::admission::Admission::default());
         let result = serve(socket, &mirrors, &encoder, shutdown).await;
         encoder.reap().await;
         result
@@ -869,7 +1076,7 @@ mod tests {
             let (ready, _ack) = watch::channel(false);
             let (encoded, mut pictures) = broadcast::channel(PREVIEW_QUEUE);
             let task = tokio::spawn(async move {
-                encode(&Source::Evdi { size: size_rx, fifo_base: base }, encoded, idle, &ready,
+                encode(&evdi_source(size_rx, base), encoded, idle, &ready,
                     crate::admission::Admission::default()).await
             });
             let mut raw = open_preview_fifo(&fifo).await.unwrap();
@@ -899,7 +1106,7 @@ mod tests {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES));
             let config = bytes::Bytes::from_static(b"sps-pps");
             let send = |seq, revision, key: bool| {
                 let data = if key { b"sps-ppsimage".as_slice() } else { b"image".as_slice() };
@@ -969,7 +1176,7 @@ mod tests {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES));
             let config = bytes::Bytes::from_static(b"sps-pps");
             let send = |seq, revision, key: bool| {
                 let packet = VideoPacket {
@@ -1016,7 +1223,7 @@ mod tests {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(128 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES));
             let publish = |seq: u32, encoded_at: Instant| {
                 let packet = VideoPacket {
                     codec: Codec::H264,
@@ -1056,7 +1263,7 @@ mod tests {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(32 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES));
             let publish = |seq, size, is_idr, encoded_at: Instant| {
                 let packet = VideoPacket {
                     codec: Codec::H264,
@@ -1098,7 +1305,7 @@ mod tests {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16);
             let timing = crate::latency::LatencyTracker::for_mirror(3).begin_mirror_video();
-            let writer = tokio::spawn(send_preview_frames(server, pending, timing));
+            let writer = tokio::spawn(send_preview_frames(server, pending, timing, MAX_UNACKNOWLEDGED_BYTES));
             let publish = |seq, is_idr, encoded_at: Instant| {
                 let packet = VideoPacket {
                     codec: Codec::H264,
@@ -1246,7 +1453,7 @@ mod tests {
 
     #[test]
     fn preview_encoder_starts_with_short_closed_gop_and_bounded_rate() {
-        let args = encoder_args((960, 600));
+        let args = encoder_args((960, 600), EvdiRendition::Constrained);
         for (flag, value) in [
             ("-framerate", "9"), ("-fps_mode", "passthrough"),
             ("-g", "8"), ("-keyint_min", "8"), ("-bf", "0"),
@@ -1256,6 +1463,21 @@ mod tests {
         ] {
             assert!(args.windows(2).any(|pair| pair == [flag, value]), "missing {flag} {value}");
         }
+        let args = encoder_args((960, 600), EvdiRendition::HighQuality);
+        for (flag, value) in [("-framerate", "9"), ("-g", "8"), ("-bf", "0"),
+            ("-maxrate", "800k"), ("-bufsize", "192k"), ("-crf", "22")] {
+            assert!(args.windows(2).any(|pair| pair == [flag, value]), "missing {flag} {value}");
+        }
+    }
+
+    #[test]
+    fn preview_without_high_quality_uses_the_legacy_port_for_every_transport() {
+        let legacy = crate::EvdiPreviewPorts { constrained: 1234, high_quality: None };
+        assert_eq!(legacy.for_transport(true), 1234);
+        assert_eq!(legacy.for_transport(false), 1234);
+        let split = crate::EvdiPreviewPorts { high_quality: Some(5678), ..legacy };
+        assert_eq!(split.for_transport(true), 1234);
+        assert_eq!(split.for_transport(false), 5678);
     }
 
     #[test]
@@ -1280,7 +1502,7 @@ mod tests {
             let fifo_base = dir.path().join("preview.fifo");
             let fifo = sized_fifo(&fifo_base, (320, 200));
             let (_size_tx, size) = watch::channel(Some((320, 200)));
-            let encoder = SharedEncoder::new(Source::Evdi { size, fifo_base }, crate::admission::Admission::default());
+            let encoder = SharedEncoder::new(evdi_source(size, fifo_base), crate::admission::Admission::default());
             let raw_frame = vec![0x80; 320 * 200 * 3 / 2];
 
             let (first, mut fast) = encoder.subscribe().await;
@@ -1322,6 +1544,98 @@ mod tests {
             encoder.reap().await;
             assert!(!fifo.exists());
         }).await.expect("shared preview must remain decodable across viewer and encoder changes");
+    }
+
+    #[tokio::test]
+    async fn evdi_renditions_share_pixels_without_sharing_backpressure_or_source_changes() {
+        if !x264_available().await {
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = dir.path().join("primary.fifo");
+            let other = dir.path().join("other.fifo");
+            let size = (320, 200);
+            let primary_fifo = sized_fifo(&primary, size);
+            let other_fifo = sized_fifo(&other, size);
+            let admission = crate::admission::Admission::default();
+            let mirrors = MirrorViewers::new(["pan".into(), "wired".into()].into_iter(), 3).unwrap();
+            let viewer = |name| mirrors.iter().find(|(hardware, _)| hardware.as_str() == name).unwrap().1;
+            let (_primary_size, primary_size) = watch::channel(Some(size));
+            let (_other_size, other_size) = watch::channel(Some(size));
+            let (stop, shutdown) = watch::channel(false);
+            let (ports, primary_task) = PreviewServer::spawn(evdi_source(primary_size, primary),
+                &mirrors, 2, shutdown.clone(), admission.clone(), true).unwrap();
+            let (other_ports, other_task) = PreviewServer::spawn(evdi_source(other_size, other),
+                &mirrors, 2, shutdown, admission, true).unwrap();
+            assert_ne!(ports.for_transport(true), ports.for_transport(false));
+            assert!(!primary_fifo.exists() && !other_fifo.exists());
+
+            async fn open(port: u16, token: &str) -> tokio::net::TcpStream {
+                let mut socket = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await.unwrap();
+                socket.write_all(token.as_bytes()).await.unwrap();
+                socket
+            }
+
+            async fn start(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+                assert_eq!(read_packet(socket).await.unwrap()[0], 0);
+                let packet = read_packet(socket).await.unwrap();
+                assert_eq!(packet[0], 1);
+                packet
+            }
+
+            fn ack(packet: &[u8], timing: &crate::latency::LatencyTracker) {
+                timing.on_rendered(u32::from_be_bytes(packet[1..5].try_into().unwrap()), 0, None, None);
+            }
+
+            let mut plane = vec![128; 320 * 200 * 3 / 2];
+            let mut value = 17u32;
+            for pixel in &mut plane[..320 * 200] {
+                value ^= value << 13;
+                value ^= value >> 17;
+                value ^= value << 5;
+                *pixel = 16 + (value % 220) as u8;
+            }
+            let mut pan = open(ports.for_transport(true), &viewer("pan").token).await;
+            let mut raw = open_preview_fifo(&primary_fifo).await.unwrap();
+            let inode = primary_fifo.metadata().unwrap().ino();
+            raw.write_all(&plane).await.unwrap();
+            let low = start(&mut pan).await;
+            ack(&low, &viewer("pan").latency);
+
+            let mut wired = open(ports.for_transport(false), &viewer("wired").token).await;
+            let high = start(&mut wired).await;
+            // Both encoders joined the same raw producer and got the same
+            // pixels, but their independently chosen quality limits matter.
+            assert!(high.len() > low.len(), "higher bitrate did not preserve more of the textured frame");
+            assert_eq!(primary_fifo.metadata().unwrap().ino(), inode);
+
+            // Leave all high-quality pictures unacknowledged, then deliver
+            // more low-quality pictures than the high-quality window allows.
+            for index in 0..MAX_UNACKNOWLEDGED_FRAMES + 2 {
+                plane[7 + index] = (16 + index) as u8;
+                raw.write_all(&plane).await.unwrap();
+                ack(&read_packet(&mut pan).await.unwrap(), &viewer("pan").latency);
+            }
+
+            // A wired viewer switches to a different display. The ongoing
+            // PAN viewer still owns the original capture and never rebinds.
+            drop(wired);
+            let mut switched = open(other_ports.for_transport(false), &viewer("wired").token).await;
+            let mut other_raw = open_preview_fifo(&other_fifo).await.unwrap();
+            other_raw.write_all(&plane).await.unwrap();
+            let switched_idr = start(&mut switched).await;
+            ack(&switched_idr, &viewer("wired").latency);
+            assert_eq!(primary_fifo.metadata().unwrap().ino(), inode);
+            raw.write_all(&plane).await.unwrap();
+            ack(&read_packet(&mut pan).await.unwrap(), &viewer("pan").latency);
+
+            drop((pan, switched));
+            stop.send_replace(true);
+            primary_task.await.unwrap();
+            other_task.await.unwrap();
+            assert!(!primary_fifo.exists() && !other_fifo.exists());
+        }).await.expect("preview sources and profile limits must remain independent");
     }
 
     #[tokio::test]

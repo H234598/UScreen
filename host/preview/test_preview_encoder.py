@@ -68,10 +68,10 @@ def sample_frames():
     return [base, base, changed, changed, base, base, changed, changed, changed]
 
 
-def main(encoder):
-    probe = subprocess.run([encoder, "--check"], capture_output=True, check=True, timeout=5)
-    assert not probe.stdout, "the capability check must not write an AVI stream"
-    with subprocess.Popen([encoder], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+def check_stream(command):
+    probe = subprocess.run([*command, "--check"], capture_output=True, check=True, timeout=5)
+    assert probe.stdout == b"static-resume-v1\n", "expected the existing static-resume capability"
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
             reader = AviFrames()
             for index, frame in enumerate(sample_frames()):
@@ -92,10 +92,15 @@ def main(encoder):
                 child.kill()
                 child.wait(timeout=5)
 
-    partial = subprocess.run([encoder], input=bytes(129), capture_output=True, timeout=5)
+    partial = subprocess.run(command, input=bytes(129), capture_output=True, timeout=5)
     assert partial.returncode != 0 and b"partial NV12 frame" in partial.stderr
     assert not AviFrames().push(partial.stdout), "partial input must not produce a video frame"
-    print("AVC preview emits one AVI frame per input and preserves IDR and EOF handling")
+
+
+def main(encoder):
+    check_stream([encoder])
+    check_stream([encoder, "--high-quality"])
+    print("Both AVC preview profiles emit one AVI frame per input and preserve IDR and EOF handling")
 
 
 if __name__ == "__main__":
