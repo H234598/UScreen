@@ -441,6 +441,7 @@ type SizeWatch = (watch::Receiver<Option<(u32, u32)>>, (u32, u32));
 
 struct RawPreview {
     pipe: tokio::net::unix::pipe::Receiver,
+    startup_writer: tokio::net::unix::pipe::Sender,
     frame_bytes: usize,
 }
 
@@ -464,10 +465,12 @@ async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut id
             let dimensions = dimensions(raw_size);
             let fifo = sized_fifo(fifo_base, dimensions);
             let _fifo_lease = FifoLease::create(fifo.clone())?;
-            // Hold the read end while the helper is opening its writer.
-            let pipe = tokio::net::unix::pipe::OpenOptions::new().read_write(true).open_receiver(fifo)?;
+            // Avoid EOF before the helper attaches, then let its later
+            // disconnect terminate the stream, including a partial frame.
+            let pipe = tokio::net::unix::pipe::OpenOptions::new().open_receiver(&fifo)?;
+            let startup_writer = tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo)?;
             let (w, h) = dimensions;
-            let raw = RawPreview { pipe, frame_bytes: w as usize * h as usize * 3 / 2 };
+            let raw = RawPreview { pipe, startup_writer, frame_bytes: w as usize * h as usize * 3 / 2 };
             run_encoder(encoder_args(dimensions), Some((size, raw_size)), Some(raw), idle, frames, ready).await
         }
         Source::Desktop { region, preview, deduplicate } => {
@@ -519,8 +522,12 @@ async fn forward_raw_preview(mut raw: RawPreview, mut stdin: impl AsyncWrite + U
     let mut previous = vec![0; raw.frame_bytes];
     let mut current = vec![0; raw.frame_bytes];
     let mut revision = 0u64;
+    raw.pipe.read_exact(&mut current[..1]).await.context("wait for the preview producer")?;
+    drop(raw.startup_writer);
+    let mut filled = 1;
     loop {
-        raw.pipe.read_exact(&mut current).await.context("read complete preview pixels")?;
+        raw.pipe.read_exact(&mut current[filled..]).await.context("read complete preview pixels")?;
+        filled = 0;
         if current != previous {
             revision = revision.wrapping_add(1);
         }
@@ -746,8 +753,11 @@ mod tests {
                 assert_eq!(picture.packet.seq, index);
                 assert_eq!(picture.packet.is_idr, index % PREVIEW_FPS == 0);
             }
+            raw.write_all(&image[..100]).await.unwrap();
+            drop(raw);
+            let result = tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+            assert!(result.unwrap_err().to_string().contains("read complete preview pixels"));
             drop(lifetime);
-            task.await.unwrap().unwrap();
             assert!(!fifo.exists());
         }).await.unwrap();
     }
@@ -788,7 +798,12 @@ mod tests {
                 }
                 if matches!(index, 8 | 9) {
                     latency.on_decoded(index);
-                } else {
+                    if index == 8 {
+                        // Android can report a discarded output before the
+                        // surface callback for the last visible frame.
+                        latency.on_rendered(7, 0, None);
+                    }
+                } else if index != 7 {
                     latency.on_rendered(index, 0, None);
                 }
             }
