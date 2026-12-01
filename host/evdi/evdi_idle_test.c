@@ -523,6 +523,118 @@ static unsigned char read_test_frame(int fd) {
     return nv12[0];
 }
 
+static FILE *capture_metadata_stdout(int *saved_stdout) {
+    int pipes[2];
+    assert(pipe2(pipes, O_CLOEXEC) == 0);
+    assert(fcntl(pipes[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fflush(stdout) == 0);
+    *saved_stdout = dup(STDOUT_FILENO);
+    assert(*saved_stdout >= 0 && dup2(pipes[1], STDOUT_FILENO) == STDOUT_FILENO);
+    close(pipes[1]);
+    FILE *lines = fdopen(pipes[0], "r");
+    assert(lines);
+    return lines;
+}
+
+static void restore_metadata_stdout(FILE *lines, int saved_stdout) {
+    assert(fflush(stdout) == 0);
+    assert(dup2(saved_stdout, STDOUT_FILENO) == STDOUT_FILENO);
+    close(saved_stdout);
+    fclose(lines);
+}
+
+static bool read_frame_metadata(FILE *lines, uintmax_t fields[4]) {
+    char line[256];
+    while (fgets(line, sizeof(line), lines)) {
+        if (sscanf(line, "CAPTURE_RAW_FRAME %ju %ju %ju %ju", fields, fields + 1, fields + 2, fields + 3) == 4)
+            return true;
+    }
+    clearerr(lines);
+    return false;
+}
+
+static void expect_frame_metadata(FILE *lines, int fd, uint64_t ordinal, uint64_t revision) {
+    struct stat identity;
+    uintmax_t fields[4];
+    assert(fstat(fd, &identity) == 0 && read_frame_metadata(lines, fields));
+    assert(fields[0] == (uintmax_t)identity.st_dev && fields[1] == (uintmax_t)identity.st_ino);
+    assert(fields[2] == ordinal && fields[3] == revision);
+}
+
+static void set_frame_metadata(bool enabled) {
+    unsigned char command = enabled ? CAPTURE_METADATA_ENABLE : CAPTURE_METADATA_DISABLE;
+    apply_capture_controls(&command, 1, 0);
+}
+
+static void fifo_reports_raw_frame_identity(void) {
+    assert(!atomic_load(&g_capture_frame_metadata));
+    const unsigned int fps = atomic_load(&g_fps);
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], path[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-raw-identity.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(path, sizeof(path), "%s/capture.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(path) && mkfifo(path, 0600) == 0);
+    int replacement = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(replacement >= 0);
+
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    int saved_stdout;
+    FILE *lines = capture_metadata_stdout(&saved_stdout);
+    mode(8, 2, FOURCC('X','R','2','4'));
+    g_fifo_path = path;
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    uintmax_t fields[4];
+    assert(read_test_frame(pipes[0]) == 37);
+    assert(!read_frame_metadata(lines, fields));
+    set_frame_metadata(true);
+    assert(read_test_frame(pipes[0]) == 37);
+    expect_frame_metadata(lines, pipes[0], 1, 0);
+
+    /* A real grab with the seed's own pixels remains an unclassified replay. */
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 37);
+    expect_frame_metadata(lines, pipes[0], 2, 0);
+
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 63);
+    expect_frame_metadata(lines, pipes[0], 3, 1);
+    assert(read_test_frame(pipes[0]) == 63);
+    expect_frame_metadata(lines, pipes[0], 4, 1);
+
+    set_frame_metadata(false);
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    assert(!read_frame_metadata(lines, fields));
+    set_frame_metadata(true);
+    assert(read_test_frame(pipes[0]) == 235);
+    expect_frame_metadata(lines, pipes[0], 6, 2);
+    assert(atomic_load(&g_fps) == fps);
+
+    close(pipes[0]);
+    assert(read_test_frame(replacement) == 235);
+    expect_frame_metadata(lines, replacement, 0, 2);
+
+    set_frame_metadata(false);
+    g_running = 0;
+    notify_writer();
+    pthread_join(writer, NULL);
+    close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    g_fifo_path = NULL;
+    close(replacement);
+    restore_metadata_stdout(lines, saved_stdout);
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+}
+
 static void preview_waits_for_real_desktop_pixels(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
@@ -582,6 +694,9 @@ static void mode_change_does_not_wait_for_an_inflight_frame(void) {
     size_t old_size = (size_t)g_packed_size;
     int capacity = fcntl(pipes[0], F_GETPIPE_SZ);
     assert(capacity > 0 && (size_t)capacity < old_size);
+    int saved_stdout;
+    FILE *lines = capture_metadata_stdout(&saved_stdout);
+    set_frame_metadata(true);
     g_capture_fifo_fd = pipes[1];
     g_running = 1;
     pthread_t writer;
@@ -589,6 +704,7 @@ static void mode_change_does_not_wait_for_an_inflight_frame(void) {
 
     struct pollfd ready = { .fd = pipes[0], .events = POLLIN };
     assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    expect_frame_metadata(lines, pipes[0], 0, 1); /* present before the first partial chunk can be read */
     /* The previous frame is still in flight. Leave the pipe full while
        replacing the capture buffers twice. */
     long long started = now_us();
@@ -610,6 +726,8 @@ static void mode_change_does_not_wait_for_an_inflight_frame(void) {
             assert(bytes[i] == (offset < (size_t)width * height ? 235 : 128));
     }
     assert(read_test_frame(pipes[0]) == 37);
+    expect_frame_metadata(lines, pipes[0], 1, 0);
+    set_frame_metadata(false);
 
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
@@ -619,6 +737,7 @@ static void mode_change_does_not_wait_for_an_inflight_frame(void) {
     close(pipes[0]);
     close(pipes[1]);
     g_capture_fifo_fd = -1;
+    restore_metadata_stdout(lines, saved_stdout);
 }
 
 static void fifo_never_sends_a_new_geometry_to_the_old_reader(void) {
@@ -1024,6 +1143,7 @@ int main(int argc, char **argv) {
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
     fifo_uses_latest_frame_at_pacing_deadline();
+    fifo_reports_raw_frame_identity();
     mode_change_does_not_wait_for_an_inflight_frame();
     fifo_never_sends_a_new_geometry_to_the_old_reader();
     no_reference_memory();

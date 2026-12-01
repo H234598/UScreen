@@ -29,7 +29,13 @@ static volatile int g_running = 1;
 static int g_capture_fifo_fd = -1;
 static const char *g_fifo_path = NULL;
 static atomic_uint g_fps = 60;
+static atomic_bool g_capture_frame_metadata = false;
 static unsigned int g_display_refresh = 0;
+
+enum {
+    CAPTURE_METADATA_ENABLE = 241,
+    CAPTURE_METADATA_DISABLE = 242,
+};
 
 /* EVDI-registered framebuffer (stride-padded, written by the kernel) */
 static unsigned char *g_framebuffer = NULL;
@@ -1278,7 +1284,7 @@ static void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data)
 
 /* (Re)open the capture FIFO without blocking forever: O_NONBLOCK open fails
    with ENXIO while no reader (ffmpeg) has the other end open. */
-static int try_open_fifo(int width, int height, const struct stat *stalled) {
+static int try_open_fifo(int width, int height, const struct stat *stalled, struct stat *identity) {
     char sized_path[PATH_MAX];
     const char *path = g_fifo_path;
     if (width) {
@@ -1316,6 +1322,7 @@ static int try_open_fifo(int width, int height, const struct stat *stalled) {
        Avoid hundreds of small round-trips with the encoder in that case. */
     for (int size = 1 << 20; size >= 1 << 16; size >>= 1)
         if (fcntl(fd, F_SETPIPE_SZ, size) >= 0) break;
+    *identity = info;
     fprintf(stderr, "[evdi-helper] Capture FIFO opened\n");
     return fd;
 }
@@ -1361,9 +1368,14 @@ static void *writer_thread(void *arg) {
     long long last_write_ns = 0;
     long long last_paced_write_ns = 0;
     long long next_progress_ms = 0;
+    uint64_t ordinal = 0;
+    uint64_t revision = 0;
+    uint64_t frame_revision = 0;
     int have_frame = 0;
     unsigned int frame_generation = 0;
     struct stat stalled_fifo;
+    struct stat fifo_identity;
+    bool have_fifo_identity = g_capture_fifo_fd >= 0 && fstat(g_capture_fifo_fd, &fifo_identity) == 0;
     int awaiting_replacement = 0;
     const int size_bound = getenv("USCREEN_SIZE_BOUND_FIFO") != NULL;
     int fifo_w = 0, fifo_h = 0;
@@ -1390,7 +1402,7 @@ static void *writer_thread(void *arg) {
             const int height = size_bound ? g_out_h : 0;
             if (g_capture_fifo_fd < 0 || width != fifo_w || height != fifo_h) {
                 pthread_mutex_unlock(&g_swap_mutex);
-                int fd = try_open_fifo(width, height, awaiting_replacement ? &stalled_fifo : NULL);
+                int fd = try_open_fifo(width, height, awaiting_replacement ? &stalled_fifo : NULL, &fifo_identity);
                 if (fd < 0) {
                     /* The matching reader may not have started yet. */
                     struct timespec idle = { .tv_sec = 0, .tv_nsec = 50000000L };
@@ -1400,6 +1412,8 @@ static void *writer_thread(void *arg) {
                        ready. A switch back may have coalesced at the host. */
                     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
                     g_capture_fifo_fd = fd;
+                    have_fifo_identity = true;
+                    ordinal = 0;
                     fifo_w = width;
                     fifo_h = height;
                     awaiting_replacement = 0;
@@ -1443,6 +1457,9 @@ static void *writer_thread(void *arg) {
             g_dirty_latest = dtmp;
             g_latest_valid = 0;
             have_frame = 1;
+            /* A mode seed is unclassified. Keep the sequence for real
+               frames across later seeds, reader changes and FIFO rotation. */
+            frame_revision = grab_us > 0 ? ++revision : 0;
         }
         size_t remaining = (size_t)g_packed_size;
         unsigned char *frame = g_write;
@@ -1463,18 +1480,30 @@ static void *writer_thread(void *arg) {
         /* Bound the time without write progress. POLLOUT guarantees room for
            some bytes, so keep the descriptor nonblocking for a whole frame. */
         long long write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
+        bool first_write = true;
         while (remaining > 0 && g_running) {
             struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
             long long wait_ms = write_deadline - now_ms();
             int pr = wait_ms > 0 ? poll(&wfd, 1, (int)wait_ms) : 0;
             if (pr < 0 && errno == EINTR) continue;
             if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                if (pr == 0)
-                    awaiting_replacement = fstat(g_capture_fifo_fd, &stalled_fifo) == 0;
+                if (pr == 0 && have_fifo_identity) {
+                    stalled_fifo = fifo_identity;
+                    awaiting_replacement = 1;
+                }
                 fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
                 close(g_capture_fifo_fd);
                 g_capture_fifo_fd = -1;
                 break;
+            }
+            if (first_write) {
+                first_write = false;
+                if (have_fifo_identity && atomic_load(&g_capture_frame_metadata)) {
+                    printf("CAPTURE_RAW_FRAME %ju %ju %ju %ju\n",
+                           (uintmax_t)fifo_identity.st_dev, (uintmax_t)fifo_identity.st_ino,
+                           (uintmax_t)ordinal, (uintmax_t)frame_revision);
+                    fflush(stdout);
+                }
             }
             ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
             if (written <= 0) {
@@ -1509,19 +1538,32 @@ static void *writer_thread(void *arg) {
             fflush(stdout);
         }
         if (remaining == 0 && g_capture_fifo_fd >= 0) {
+            ordinal++;
             long long now = now_ms();
-            if (now >= next_progress_ms) {
-                struct stat info;
-                if (fstat(g_capture_fifo_fd, &info) == 0) {
-                    printf("CAPTURE_FIFO_PROGRESS %ju %ju\n",
-                           (uintmax_t)info.st_dev, (uintmax_t)info.st_ino);
-                    fflush(stdout);
-                }
+            if (now >= next_progress_ms && have_fifo_identity) {
+                printf("CAPTURE_FIFO_PROGRESS %ju %ju\n",
+                       (uintmax_t)fifo_identity.st_dev, (uintmax_t)fifo_identity.st_ino);
+                fflush(stdout);
                 next_progress_ms = now + 1000;
             }
         }
     }
     return NULL;
+}
+
+static void apply_capture_controls(const unsigned char *controls, size_t count, int card) {
+    unsigned int fps = atomic_load(&g_fps);
+    for (size_t i = 0; i < count; i++) {
+        if (controls[i] >= 1 && controls[i] <= 240)
+            fps = controls[i];
+        else if (controls[i] == CAPTURE_METADATA_ENABLE || controls[i] == CAPTURE_METADATA_DISABLE)
+            atomic_store(&g_capture_frame_metadata, controls[i] == CAPTURE_METADATA_ENABLE);
+    }
+    if (fps != atomic_load(&g_fps)) {
+        atomic_store(&g_fps, fps);
+        notify_writer();
+        fprintf(stderr, "[evdi-helper] Capture rate: %u fps card=%d\n", fps, card);
+    }
 }
 
 static void run_event_loop(evdi_handle handle, int card) {
@@ -1590,20 +1632,13 @@ static void run_event_loop(evdi_handle handle, int card) {
         }
 
         if (ret > 0 && fds[1].revents) {
-            // The host writes one byte per requested frame rate.
-            unsigned char rates[32];
-            ssize_t n = read(fds[1].fd, rates, sizeof(rates));
+            /* One byte per rate or frame metadata command. */
+            unsigned char controls[32];
+            ssize_t n = read(fds[1].fd, controls, sizeof(controls));
             if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN))
                 fds[1].fd = -1;
-            unsigned int fps = atomic_load(&g_fps);
-            for (ssize_t i = 0; i < n; i++)
-                if (rates[i] >= 1 && rates[i] <= 240)
-                    fps = rates[i];
-            if (fps != atomic_load(&g_fps)) {
-                atomic_store(&g_fps, fps);
-                notify_writer();
-                fprintf(stderr, "[evdi-helper] Capture rate: %u fps card=%d\n", fps, card);
-            }
+            if (n > 0)
+                apply_capture_controls(controls, (size_t)n, card);
         }
 
         if (!g_have_mode)
@@ -1859,6 +1894,8 @@ int main(int argc, char *argv[]) {
     pthread_t writer = 0;
     pthread_t preview_writer = 0;
     if (fifo_path) {
+        const char *frame_metadata = getenv("USCREEN_CAPTURE_FRAME_METADATA");
+        atomic_store(&g_capture_frame_metadata, frame_metadata && strcmp(frame_metadata, "1") == 0);
         g_fifo_path = fifo_path;
         conv_pool_init();   /* spawn NV12 conversion workers before first grab */
         fprintf(stderr, "[evdi-helper] Capture FIFO: %s (opened on demand)\n", fifo_path);
