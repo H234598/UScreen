@@ -308,7 +308,9 @@ async fn capture_speaker_opus(
 ) -> Result<()> {
     let mut pcm = [0; speaker_opus::PCM_BYTES];
     const STEREO_FRAME_BYTES: usize = 4;
+    const SILENT_TAIL_BYTES: usize = 10 * speaker_opus::PCM_BYTES; // 100 ms of source PCM
     let mut buffered = 0;
+    let mut silent_bytes = 0;
     let mut deadline = None;
     let mut flush_lookahead = false;
     loop {
@@ -335,11 +337,19 @@ async fn capture_speaker_opus(
         let mut tail = [0; STEREO_FRAME_BYTES - 1];
         tail[..remainder].copy_from_slice(&pcm[complete..buffered]);
         pcm[complete..].fill(0);
-        let packet = encoder.encode(&pcm)?;
-        debug_assert_eq!(packet.len(), speaker_opus::PACKET_BYTES);
-        if audio.send(packet).is_err() {
+        let silent = pcm[..complete].iter().all(|&byte| byte == 0);
+        if !silent || silent_bytes < SILENT_TAIL_BYTES {
+            let packet = encoder.encode(&pcm)?;
+            debug_assert_eq!(packet.len(), speaker_opus::PACKET_BYTES);
+            if audio.send(packet).is_err() {
+                return Ok(());
+            }
+        } else if audio.receiver_count() == 0 {
             return Ok(());
         }
+        // Retain short pauses and the encoder tail. During a longer exact
+        // silence, neither codec advances. Padding cannot reach the limit.
+        silent_bytes = if silent { (silent_bytes + complete).min(SILENT_TAIL_BYTES) } else { 0 };
         pcm[..remainder].copy_from_slice(&tail[..remainder]);
         buffered = remainder;
         // The encoder retains some of the last samples even after an exact
@@ -704,6 +714,57 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
         drop(writer);
         assert!(capture.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn opus_omits_sustained_digital_silence_without_advancing_codec_state() {
+        let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
+        let mut reference = SpeakerOpusEncoder::open().unwrap();
+        let (mut writer, reader) = tokio::io::duplex(speaker_opus::PCM_BYTES);
+        let (audio, mut packets) = broadcast::channel(4);
+        let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
+
+        async fn receive(packets: &mut broadcast::Receiver<Vec<u8>>) -> Vec<u8> {
+            tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap()
+        }
+
+        let tone = [27; speaker_opus::PCM_BYTES];
+        let silence = [0; speaker_opus::PCM_BYTES];
+        writer.write_all(&tone).await.unwrap();
+        assert_eq!(receive(&mut packets).await, reference.encode(&tone).unwrap());
+
+        // A single real stereo sample and a synthetic lookahead packet
+        // must not use up 20 ms of the real-input silence budget.
+        writer.write_all(&silence[..4]).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+        }
+        for _ in 0..10 {
+            writer.write_all(&silence).await.unwrap();
+            assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+        }
+        for _ in 0..24 {
+            writer.write_all(&silence).await.unwrap();
+        }
+
+        // The quietest nonzero sample is split at the end of the silence.
+        // Do not discard it or turn its incomplete prefix into a frame.
+        writer.write_all(&[0, 0, 1]).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
+        writer.write_all(&[0]).await.unwrap();
+        let mut quiet = silence;
+        quiet[2] = 1;
+        assert_eq!(receive(&mut packets).await, reference.encode(&quiet).unwrap());
+        assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+
+        for _ in 0..10 {
+            writer.write_all(&silence).await.unwrap();
+            assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+        }
+        writer.write_all(&silence).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
+        drop(writer);
+        assert_eq!(capture.await.unwrap().unwrap_err().to_string(), "Linux speaker sink closed");
     }
 
     #[tokio::test]
