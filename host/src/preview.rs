@@ -699,10 +699,17 @@ impl PreviewPresentation {
         if content.is_none() || self.content != content || resync {
             *self = Self { content, ..Self::default() };
         }
-        // Give each viewer a complete group to build up text detail. When
-        // the next IDR would replace that same picture, retain it instead.
-        self.retain |= keyframe && self.frames >= EVDI_PREVIEW_GOP;
-        self.frames = self.frames.saturating_add(1);
+        // An IDR can discard detail that earlier P-frames restored. Count
+        // refinement from the last visible IDR for this revision, then keep
+        // the resulting picture when the next IDR would replace it.
+        if keyframe {
+            self.retain |= self.refined(content);
+            if !self.retain {
+                self.frames = 1;
+            }
+        } else if self.frames > 0 {
+            self.frames = self.frames.saturating_add(1);
+        }
         self.retain
     }
 }
@@ -936,6 +943,24 @@ mod tests {
             assert_eq!(latency.mirror_sample_values().len(), 9);
             writer.abort();
         }).await.unwrap();
+    }
+
+    #[test]
+    fn preview_refines_a_still_that_begins_at_any_position_in_the_gop() {
+        for change in 1..EVDI_PREVIEW_GOP {
+            let mut presentation = PreviewPresentation::default();
+            for index in 0..2 * EVDI_PREVIEW_GOP {
+                let content = Some(if index < change { 1 } else { 2 });
+                let idr = index % EVDI_PREVIEW_GOP == 0;
+                assert!(!presentation.refined(content), "change {change}, frame {index}");
+                assert!(!presentation.advance(content, idr, false));
+            }
+
+            assert!(presentation.refined(Some(2)));
+            assert!(presentation.advance(Some(2), true, false));
+            assert!(!presentation.advance(Some(3), true, false));
+            assert!(!presentation.refined(Some(3)));
+        }
     }
 
     #[tokio::test]
