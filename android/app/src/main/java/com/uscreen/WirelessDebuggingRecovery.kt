@@ -82,6 +82,7 @@ internal object WirelessDebuggingRecovery {
     @Synchronized
     fun run(context: Context, parameters: JobParameters) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !isEnabled(context)) return
+        observeWifi(context.applicationContext)
         parameters.network?.let { evaluate(context, it) }
     }
 
@@ -94,7 +95,7 @@ internal object WirelessDebuggingRecovery {
 
     @Synchronized
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun evaluate(context: Context, network: Network) {
+    private fun evaluate(context: Context, network: Network?) {
         val last = saved(context) ?: return
         val current = currentConnection(context, network) ?: return
         if (!current.isNewConnectionOnSavedRoute(last)) return
@@ -113,7 +114,12 @@ internal object WirelessDebuggingRecovery {
         if (networkObserver != null) return
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+                checkAfterRouteChange(network)
+
+            override fun onLost(network: Network) = checkAfterRouteChange(null)
+
+            private fun checkAfterRouteChange(network: Network?) {
                 handler.removeCallbacksAndMessages(this)
                 // Wait for Android's own ADB disable and the new route to
                 // settle. Query ConnectivityManager outside its callback.
