@@ -148,7 +148,13 @@ static int capture_percentile(const int *sorted, int count, int percent) {
     return sorted[((count - 1) * percent + 50) / 100];
 }
 
-static volatile int g_update_pending = 0;  /* request_update sent, waiting for update_ready */
+/* Only the event loop owns EVDI requests and grabs. An immediate response
+   may wait here while the previous grab is being published. */
+static enum {
+    UPDATE_IDLE,
+    UPDATE_WAITING,
+    UPDATE_READY,
+} g_update_state = UPDATE_IDLE;
 static unsigned int g_mode_generation = 0; /* protected by g_swap_mutex */
 static volatile long long g_grab_count = 0;
 
@@ -1055,7 +1061,6 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
             pthread_mutex_unlock(&g_swap_mutex);
         }
         fprintf(stderr, "[evdi-helper] Mode unchanged, keeping buffer\n");
-        g_update_pending = 0;
         return;
     }
 
@@ -1171,17 +1176,34 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     publish_frame(0);
 
     g_have_mode = 1;
-    g_update_pending = 0;
+    /* A mode notification does not cancel the driver's outstanding request.
+       Libevdi retains buffer id 0, which now names the new registered buffer. */
     fprintf(stderr, "[evdi-helper] Buffer 0 registered: %dx%d stride=%d (row_bytes=%d)\n",
             g_mode_w, g_mode_h, buf.stride, row_bytes);
 }
 
-static void grab_now(void) {
+static void request_update(long long now) {
+    g_last_request_ms = now;
+    g_req_us = now_us();
+    if (evdi_request_update(g_handle, 0)) {
+        g_immediate_n++;
+        g_update_state = UPDATE_READY;
+    } else {
+        g_update_state = UPDATE_WAITING;
+    }
+}
+
+static void grab_frame(bool rearm_after_grab) {
     struct evdi_rect rects[64];
     int num_rects = 64;
     long long t0 = now_us();
     evdi_grab_pixels(g_handle, rects, &num_rects);
     long long grab_us = now_us();
+    /* The ioctl has copied the pixels and released the driver's flip. Start
+       the next request while we compare and convert this frame. Even if the
+       request returns ready immediately, the event loop owns the next grab. */
+    if (rearm_after_grab)
+        request_update(now_ms());
     g_grab_sum_us += grab_us - t0;
     g_grab_n++;
     if (num_rects <= 0) g_empty_n++;
@@ -1203,29 +1225,20 @@ static void grab_now(void) {
     }
 }
 
+static void grab_now(void) {
+    grab_frame(false);
+}
+
 static void on_update_ready(int buffer_to_be_updated, void *user_data) {
     (void)user_data;
     (void)buffer_to_be_updated;
-    if (g_update_pending) {
-        g_wait_sum_us += now_us() - g_req_us;
-        g_wait_n++;
-    }
-    g_update_pending = 0;
-    grab_now();
-    /* Ask for the next frame straight away rather than at the next tick of
-       the target period. The cycle is serial by the driver's design — the
-       compositor's flip only completes once we have copied the frame out,
-       and it renders the next one after that — so at 2960x1848 the two
-       halves (about 9 ms in KWin, 6 ms in the grab) already take a frame
-       period or more. Gating the request on the period as well pushed the
-       next request past the compositor's vblank slot, so a 30 fps target
-       delivered 24 and a 90 fps target 50-ish. The mode's refresh rate is
-       what paces the compositor; nothing here needs to hold it back. Asking
-       first from inside this handler, before the grab, was tried and is
-       worse (16 fps): the driver answers at once with the not-yet-grabbed
-       damage and the cycle falls apart. */
-    if (g_pipeline)
-        g_last_request_ms = 0;
+    if (g_update_state != UPDATE_WAITING)
+        return;
+    g_wait_sum_us += now_us() - g_req_us;
+    g_wait_n++;
+    g_update_state = UPDATE_IDLE;
+    if (g_have_mode)
+        grab_frame(g_pipeline);
 }
 
 static unsigned int capture_request_period_ms(void) {
@@ -1236,6 +1249,16 @@ static unsigned int capture_request_period_ms(void) {
     if (g_pipeline && g_display_refresh > fps)
         fps = g_display_refresh > 240 ? 240 : g_display_refresh;
     return 1000 / fps;
+}
+
+static bool capture_frame_if_ready(long long now) {
+    if (g_update_state == UPDATE_IDLE && (now - g_last_request_ms) >= capture_request_period_ms())
+        request_update(now);
+    if (g_update_state != UPDATE_READY)
+        return false;
+    g_update_state = UPDATE_IDLE;
+    grab_now();
+    return true;
 }
 
 static void on_crtc_state(int state, void *user_data) {
@@ -1533,7 +1556,9 @@ static void run_event_loop(evdi_handle handle, int card) {
         int timeout_ms;
         if (!g_have_mode) {
             timeout_ms = 100;
-        } else if (g_update_pending) {
+        } else if (g_update_state == UPDATE_READY) {
+            timeout_ms = 0;
+        } else if (g_update_state == UPDATE_WAITING) {
             /* Waiting for update_ready. The capture deadline below has
                already passed and cannot advance until the request
                completes, so deriving a timeout from it yields 0 forever and
@@ -1586,18 +1611,7 @@ static void run_event_loop(evdi_handle handle, int card) {
 
         long long now = now_ms();
 
-        /* Bound immediate grabs at the capture cadence. When no pixels are
-           ready, update_ready wakes us on the driver's next change. */
-        if (!g_update_pending && (now - g_last_request_ms) >= capture_request_period_ms()) {
-            g_last_request_ms = now;
-            g_req_us = now_us();
-            if (evdi_request_update(handle, 0)) {
-                g_immediate_n++;
-                grab_now();
-            } else {
-                g_update_pending = 1;
-            }
-        }
+        bool grabbed = capture_frame_if_ready(now);
 
         /* No watchdog on a pending request. The driver keeps the request
            flagged until it sends update_ready, and says nothing while the
@@ -1611,7 +1625,7 @@ static void run_event_loop(evdi_handle handle, int card) {
         /* Fallback grab once a second in case no events flow at all */
         if ((now - last_fallback_grab_ms) >= 1000) {
             last_fallback_grab_ms = now;
-            if (!g_update_pending)
+            if (!grabbed && g_update_state == UPDATE_IDLE)
                 grab_now();
         }
 
@@ -1620,7 +1634,7 @@ static void run_event_loop(evdi_handle handle, int card) {
             long long grabs = g_grab_count - stats_grab_base;
             fprintf(stderr, "[evdi-helper] %.1f grabs/s (total %lld), mode:%d dpms:%d pending:%d card=%d\n",
                     elapsed > 0 ? grabs / elapsed : 0,
-                    g_grab_count, g_have_mode, g_dpms_on, g_update_pending, card);
+                    g_grab_count, g_have_mode, g_dpms_on, g_update_state == UPDATE_WAITING, card);
             fprintf(stderr, "[evdi-helper] cycle: request→ready avg %.1fms (%d waited, %d immediate), grab avg %.1fms (%d, %d empty) card=%d\n",
                     g_wait_n ? g_wait_sum_us / 1000.0 / g_wait_n : 0.0, g_wait_n, g_immediate_n,
                     g_grab_n ? g_grab_sum_us / 1000.0 / g_grab_n : 0.0, g_grab_n, g_empty_n, card);

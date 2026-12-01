@@ -10,6 +10,9 @@
 
 static int grabs;
 static int empty_grab;
+static int update_requests;
+static int update_ready_immediately;
+static int check_rearm_after_grab = -1;
 
 void evdi_register_buffer(evdi_handle handle, struct evdi_buffer buffer) {
     (void)handle; (void)buffer;
@@ -28,6 +31,18 @@ void evdi_grab_pixels(evdi_handle handle, struct evdi_rect *rects, int *n) {
     }
     rects[0] = (struct evdi_rect){0, 0, g_mode_w, g_mode_h};
     *n = 1;  /* reproduce full damage even when the pixels are unchanged */
+}
+
+bool evdi_request_update(evdi_handle handle, int buffer_id) {
+    (void)handle;
+    assert(buffer_id == 0 && g_update_state == UPDATE_IDLE);
+    if (check_rearm_after_grab >= 0) {
+        assert(grabs == check_rearm_after_grab);
+        assert(!g_latest_valid && "request must precede publication");
+        check_rearm_after_grab = -1;
+    }
+    update_requests++;
+    return update_ready_immediately;
 }
 
 static void mode(int w, int h, unsigned fmt) {
@@ -64,22 +79,58 @@ static void static_damage(void) {
 }
 
 static void display_updates_do_not_wait_for_stream_rate(void) {
-    mode(4, 6, FOURCC('X','R','2','4'));
+    mode(6, 6, FOURCC('X','R','2','4'));
+    black_frame();
     unsigned int previous_fps = atomic_exchange(&g_fps, 30);
     assert(capture_request_period_ms() == 1000 / 60);
 
-    g_last_request_ms = now_ms();
-    g_update_pending = 1;
-    g_req_us = now_us();
-    int before = grabs;
+    int start_grabs = grabs;
+    int start_requests = update_requests;
+    g_framebuffer[g_off_r] = 255;
+    g_update_state = UPDATE_WAITING;
+    check_rearm_after_grab = start_grabs + 1;
     on_update_ready(0, NULL);
-    assert(grabs == before + 1);
-    assert(!g_update_pending && g_last_request_ms == 0);
+    assert(grabs == start_grabs + 1 && update_requests == start_requests + 1);
+    assert(check_rearm_after_grab == -1 && g_update_state == UPDATE_WAITING);
+    consume();
+    assert(g_write[0] == 63); /* first red pixel was converted after rearming */
+
+    mode(6, 6, FOURCC('X','R','2','4'));
+    assert(g_update_state == UPDATE_WAITING && !capture_frame_if_ready(now_ms() + 100));
+    mode(4, 8, FOURCC('X','R','2','4'));
+    assert(g_update_state == UPDATE_WAITING && !capture_frame_if_ready(now_ms() + 100));
+    assert(update_requests == start_requests + 1);
+
+    consume(); /* mode seed */
+    memset(g_framebuffer, 0, g_fb_size);
+    g_framebuffer[g_off_g] = 255;
+    start_grabs = grabs;
+    check_rearm_after_grab = start_grabs + 1;
+    update_ready_immediately = 1;
+    on_update_ready(0, NULL);
+    assert(grabs == start_grabs + 1 && check_rearm_after_grab == -1);
+    assert(g_update_state == UPDATE_READY && update_requests == start_requests + 2);
+    consume();
+    assert(g_write[0] == 172); /* green published before any second grab */
+
+    on_update_ready(0, NULL); /* an event cannot replace a cached immediate response */
+    assert(grabs == start_grabs + 1 && g_update_state == UPDATE_READY);
+    g_framebuffer[g_off_b] = 255;
+    long long request_time = g_last_request_ms;
+    assert(capture_frame_if_ready(request_time));
+    assert(g_update_state == UPDATE_IDLE && update_requests == start_requests + 2);
+    consume();
+    assert(g_write[0] == 188);
+    assert(!capture_frame_if_ready(request_time + capture_request_period_ms() - 1));
     assert(atomic_load(&g_fps) == 30);
 
     g_pipeline = 0;
     assert(capture_request_period_ms() == 1000 / 30);
+    g_update_state = UPDATE_WAITING;
+    on_update_ready(0, NULL);
+    assert(g_update_state == UPDATE_IDLE && update_requests == start_requests + 2);
     g_pipeline = 1;
+    update_ready_immediately = 0;
     atomic_store(&g_fps, previous_fps);
 }
 
