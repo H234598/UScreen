@@ -6,16 +6,20 @@
 /// DVI monitor on a dock produces exactly the same name pattern, and acting on
 /// it would enable/move the user's physical screen instead of ours.
 pub fn evdi_cards() -> Vec<u32> {
+    evdi_cards_in(std::path::Path::new("/sys/devices/platform"))
+}
+
+fn evdi_cards_in(platform: &std::path::Path) -> Vec<u32> {
     let mut cards = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/sys/devices/platform") else {
-        return cards;
+    let Ok(entries) = std::fs::read_dir(platform) else {
+        return Vec::new();
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("evdi.") {
+        let Some(instance) = name.to_str().and_then(|name| name.strip_prefix("evdi."))
+            .and_then(|index| index.parse::<u32>().ok()) else {
             continue;
-        }
+        };
         let Ok(drm) = std::fs::read_dir(entry.path().join("drm")) else {
             continue;
         };
@@ -26,13 +30,15 @@ pub fn evdi_cards() -> Vec<u32> {
                 .and_then(|n| n.strip_prefix("card"))
                 .and_then(|n| n.parse::<u32>().ok())
             {
-                cards.push(idx);
+                cards.push((instance, idx));
             }
         }
     }
+    // A newly registered device can reuse a low DRM card number. Its EVDI
+    // platform instance still follows the existing virtual displays.
     cards.sort_unstable();
-    cards.dedup();
-    cards
+    let mut seen = std::collections::HashSet::new();
+    cards.into_iter().map(|(_, card)| card).filter(|card| seen.insert(*card)).collect()
 }
 
 /// A DRM connector belonging to an EVDI card, e.g. `DVI-I-1`.
@@ -85,4 +91,19 @@ pub fn evdi_connectors() -> Vec<EvdiConnector> {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reused_drm_card_number_does_not_move_existing_displays() {
+        let platform = tempfile::tempdir().unwrap();
+        for (instance, card) in [(2, 3), (0, 1), (10, 9), (3, 0), (1, 2)] {
+            std::fs::create_dir_all(platform.path().join(format!("evdi.{instance}/drm/card{card}"))).unwrap();
+        }
+        std::fs::create_dir_all(platform.path().join("other.0/drm/card4")).unwrap();
+        assert_eq!(evdi_cards_in(platform.path()), [1, 2, 3, 0, 9]);
+    }
 }
