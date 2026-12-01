@@ -26,7 +26,9 @@ const PREVIEW_QUEUE: usize = 4;
 const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
 const MAX_UNACKNOWLEDGED_FRAMES: usize = 4;
 const MAX_UNACKNOWLEDGED_BYTES: usize = 16 * 1024;
-const PREVIEW_FPS: u32 = 8;
+const EVDI_PREVIEW_FPS: u32 = 9;
+const EVDI_PREVIEW_GOP: u32 = 8;
+const DESKTOP_PREVIEW_FPS: u32 = 8;
 // Leave bandwidth for ADB control traffic without shrinking the buffer that
 // preserves small text in keyframes. Keep a closed GOP for quick recovery.
 const PREVIEW_RATE_K: u32 = 220;
@@ -76,7 +78,7 @@ pub async fn desktop_deduplication_available() -> DesktopDeduplication {
 async fn probe_desktop_deduplication(preview: bool) -> bool {
     // Exercise both filter graphs and their output options. FFmpeg builds
     // may differ in the pixel formats supported by mpdecimate.
-    let fps = if preview { PREVIEW_FPS } else { DESKTOP_FPS };
+    let fps = if preview { DESKTOP_PREVIEW_FPS } else { DESKTOP_FPS };
     let probe = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
                &format!("color=s=16x16:r={fps},format=bgr0"), "-t", "1.2"])
@@ -319,7 +321,8 @@ impl Drop for FifoLease {
 }
 
 fn encoder_args(size: (u32, u32)) -> Vec<String> {
-    let fps = PREVIEW_FPS.to_string();
+    let fps = EVDI_PREVIEW_FPS.to_string();
+    let gop = EVDI_PREVIEW_GOP.to_string();
     let rate = format!("{PREVIEW_RATE_K}k");
     let buffer = format!("{PREVIEW_BUFFER_K}k");
     let size_arg = format!("{}x{}", size.0, size.1);
@@ -335,9 +338,9 @@ fn encoder_args(size: (u32, u32)) -> Vec<String> {
         "-colorspace", "bt709", "-color_range", "tv",
         "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &size_arg,
         "-framerate", &fps, "-i", "pipe:0", "-fps_mode", "passthrough",
-        "-an", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-tune", "zerolatency",
+        "-an", "-c:v", "libx264", "-threads", "1", "-preset", "fast", "-tune", "zerolatency",
         "-crf", "30", "-maxrate", &rate, "-bufsize", &buffer,
-        "-bf", "0", "-g", &fps, "-keyint_min", &fps,
+        "-bf", "0", "-g", &gop, "-keyint_min", &gop,
         "-x264-params", "scenecut=0:repeat-headers=1:aq-strength=0.8",
         "-flush_packets", "1", "-f", "avi", "pipe:1",
     ].into_iter().map(str::to_owned).collect()
@@ -353,7 +356,7 @@ async fn authenticate(socket: &mut (impl AsyncRead + Unpin), mirrors: &MirrorVie
 
 fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, deduplicate: bool,
     display: &str) -> Vec<String> {
-    let fps = if preview { PREVIEW_FPS } else { DESKTOP_FPS };
+    let fps = if preview { DESKTOP_PREVIEW_FPS } else { DESKTOP_FPS };
     let geometry = format!("{}x{}", region.width, region.height);
     let mut args: Vec<_> = [
         "-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer", "-nofind_stream_info",
@@ -366,7 +369,7 @@ fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, dedupl
 
 fn desktop_output_args(region: (u32, u32), preview: bool, deduplicate: bool) -> Vec<String> {
     let (fps, rate, buffer, crf, limit, preset) = if preview {
-        (PREVIEW_FPS, PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30, (960, 600), "veryfast")
+        (DESKTOP_PREVIEW_FPS, PREVIEW_RATE_K, PREVIEW_BUFFER_K, 30, (960, 600), "veryfast")
     } else {
         (DESKTOP_FPS, 8000, 1000, 23, (1920, 1200), "superfast")
     };
@@ -623,7 +626,7 @@ impl PreviewPresentation {
         }
         // Give each viewer a complete group to build up text detail. When
         // the next IDR would replace that same picture, retain it instead.
-        self.retain |= keyframe && self.frames >= PREVIEW_FPS;
+        self.retain |= keyframe && self.frames >= EVDI_PREVIEW_GOP;
         self.frames = self.frames.saturating_add(1);
         self.retain
     }
@@ -785,7 +788,7 @@ mod tests {
                 let picture = pictures.recv().await.unwrap();
                 assert_eq!(picture.content, Some(if index < 9 { 1 } else { 2 }));
                 assert_eq!(picture.packet.seq, index);
-                assert_eq!(picture.packet.is_idr, index % PREVIEW_FPS == 0);
+                assert_eq!(picture.packet.is_idr, index % EVDI_PREVIEW_GOP == 0);
             }
             raw.write_all(&image[..100]).await.unwrap();
             drop(raw);
@@ -1033,7 +1036,7 @@ mod tests {
         let support = desktop_deduplication_available().await;
         for (preview, supported, fps, frame_count, idrs) in [
             (false, support.full, DESKTOP_FPS, 13, [0, 6, 12]),
-            (true, support.preview, PREVIEW_FPS, 7, [0, 3, 6]),
+            (true, support.preview, DESKTOP_PREVIEW_FPS, 7, [0, 3, 6]),
         ] {
             if !supported {
                 continue;
@@ -1081,13 +1084,15 @@ mod tests {
     #[test]
     fn preview_encoder_starts_with_short_closed_gop_and_bounded_rate() {
         let args = encoder_args((960, 600));
-        assert!(args.windows(2).any(|pair| pair == ["-g", "8"]));
-        assert!(args.windows(2).any(|pair| pair == ["-maxrate", "220k"]));
-        assert!(args.windows(2).any(|pair| pair == ["-threads", "1"]));
-        assert!(args.windows(2).any(|pair| pair == ["-x264-params", "scenecut=0:repeat-headers=1:aq-strength=0.8"]));
-        assert_eq!(PREVIEW_FPS, 8);
-        assert_eq!(PREVIEW_RATE_K, 220);
-        assert_eq!(PREVIEW_BUFFER_K, 64);
+        for (flag, value) in [
+            ("-framerate", "9"), ("-fps_mode", "passthrough"),
+            ("-g", "8"), ("-keyint_min", "8"), ("-bf", "0"),
+            ("-maxrate", "220k"), ("-bufsize", "64k"),
+            ("-preset", "fast"), ("-threads", "1"),
+            ("-x264-params", "scenecut=0:repeat-headers=1:aq-strength=0.8"),
+        ] {
+            assert!(args.windows(2).any(|pair| pair == [flag, value]), "missing {flag} {value}");
+        }
     }
 
     #[test]
@@ -1123,7 +1128,7 @@ mod tests {
 
             let (second, mut late) = encoder.subscribe().await;
             assert!(Arc::ptr_eq(&first, &second));
-            for seq in 1..=PREVIEW_FPS {
+            for seq in 1..=EVDI_PREVIEW_GOP {
                 raw.write_all(&raw_frame).await.unwrap();
                 assert_eq!(fast.recv().await.unwrap().packet.seq, seq);
             }
@@ -1135,12 +1140,12 @@ mod tests {
                     break packet;
                 }
             };
-            assert_eq!(recovered.seq, PREVIEW_FPS);
+            assert_eq!(recovered.seq, EVDI_PREVIEW_GOP);
             assert!(recovered.codec_config.is_some());
 
             drop((first, fast));
             raw.write_all(&raw_frame).await.unwrap();
-            assert_eq!(late.recv().await.unwrap().packet.seq, PREVIEW_FPS + 1);
+            assert_eq!(late.recv().await.unwrap().packet.seq, EVDI_PREVIEW_GOP + 1);
             drop((second, late));
 
             // Reconnect immediately while the old FIFO writer still exists.
@@ -1178,7 +1183,7 @@ mod tests {
             let frame = vec![0x80u8; 320 * 200 * 3 / 2];
             raw.write_all(&frame).await?;
             // The next raw frame may be delayed on a still desktop.
-            for _ in 0..PREVIEW_FPS {
+            for _ in 0..EVDI_PREVIEW_GOP {
                 if send_next.recv().await.is_none() {
                     break;
                 }
@@ -1188,7 +1193,7 @@ mod tests {
         });
         let got = tokio::time::timeout(Duration::from_secs(10), async {
             let mut config_count = 0;
-            for seq in 0..=PREVIEW_FPS {
+            for seq in 0..=EVDI_PREVIEW_GOP {
                 let frame = loop {
                     let packet = read_packet(&mut client).await?;
                     if packet[0] == 0 {
@@ -1200,13 +1205,13 @@ mod tests {
                 anyhow::ensure!(frame[0] == 1 && frame.get(1..5) == Some(&seq.to_be_bytes()),
                     "unexpected preview frame sequence {seq}");
                 anyhow::ensure!(config_count == 1, "expected exactly one standalone decoder config");
-                if seq == 0 || seq == PREVIEW_FPS {
+                if seq == 0 || seq == EVDI_PREVIEW_GOP {
                     for nal in [7, 8, 5] {
                         anyhow::ensure!(frame[5..].windows(4).any(|data| data[..3] == [0, 0, 1] && data[3] & 0x1f == nal),
                             "preview IDR {seq} is missing H.264 NAL type {nal}");
                     }
                 }
-                if seq < PREVIEW_FPS {
+                if seq < EVDI_PREVIEW_GOP {
                     frame_received.send(()).await?;
                 }
             }

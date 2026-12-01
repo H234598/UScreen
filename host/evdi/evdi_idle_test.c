@@ -1130,7 +1130,7 @@ static void preview_retries_at_the_pacing_deadline(void) {
     long long retry = -1;
     assert(preview_sample_latest(atomic_load(&g_preview_generation),
             &sample, &frame_size, &retry) == NULL);
-    assert(retry == stamp + PREVIEW_PERIOD_MS && sample.data == NULL);
+    assert(retry == stamp + 111 && sample.data == NULL);
 }
 
 static void check_preview_snapshot(struct preview_snapshot *sample) {

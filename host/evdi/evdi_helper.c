@@ -84,7 +84,7 @@ static int g_packed_size = 0;          /* NV12 frame: out_w*out_h*3/2 */
    or scaling. */
 #define PREVIEW_MAX_W 960
 #define PREVIEW_MAX_H 600
-#define PREVIEW_PERIOD_MS 125
+#define PREVIEW_PERIOD_MS 111       /* ~9 Hz when the preview pixels change */
 #define PREVIEW_WRITE_STALL_MS 100
 static const char *g_preview_fifo_path = NULL;
 static int g_preview_fifo_fd = -1;
