@@ -34,11 +34,6 @@ const PREVIEW_BUFFER_K: u32 = 64;
 // H.264 user_data_unregistered SEI. Old players can decode the same AU.
 const KEEP_PICTURE_SEI: &[u8] = b"\0\0\0\x01\x06\x05\x10UScreenStill.v1!\x80";
 const DESKTOP_FPS: u32 = 30;
-// mpdecimate scans overlapping 8x8 blocks and skips edge pixels. Put every
-// visible pixel inside an inspected block, then remove the temporary pad.
-const DESKTOP_DEDUP_FILTER: &str =
-    "pad=iw+32:ih+32:16:16,mpdecimate=hi=0:lo=0:frac=0:max=4,crop=iw-32:ih-32:16:16";
-
 // A listener forced to stop can still be dropping its lease when a replacement
 // listener opens the same slot. Serialize pathname changes between both tasks.
 static FIFO_PATHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -383,11 +378,18 @@ fn desktop_output_args(region: (u32, u32), preview: bool, deduplicate: bool) -> 
     // avoids spending the small rate allowance on downsampling artifacts.
     let scale_flags = if preview { "area" } else { "fast_bilinear" };
     let scale = format!("scale={}:{}:flags={scale_flags}:out_color_matrix=bt709", size.0, size.1);
+    // At 8 Hz, keep a repeated picture every 375 ms so predictive frames
+    // can restore text detail between the small keyframes.
+    let max_drops = if preview { 2 } else { 4 };
+    // mpdecimate skips edge pixels. Inspect all visible pixels by adding
+    // temporary padding around them.
+    let dedup_filter =
+        format!("pad=iw+32:ih+32:16:16,mpdecimate=hi=0:lo=0:frac=0:max={max_drops},crop=iw-32:ih-32:16:16");
     let filter = match (deduplicate, preview) {
         // Compare the pixels the preview can actually transmit. Doing this
         // after downscaling avoids scanning and padding the full desktop.
-        (true, true) => format!("{scale},format=yuv420p,{DESKTOP_DEDUP_FILTER}"),
-        (true, false) => format!("format=gbrp,{DESKTOP_DEDUP_FILTER},{scale}"),
+        (true, true) => format!("{scale},format=yuv420p,{dedup_filter}"),
+        (true, false) => format!("format=gbrp,{dedup_filter},{scale}"),
         (false, _) => scale,
     };
     let filter = format!("{filter},setpts=PTS-STARTPTS");
@@ -1027,7 +1029,7 @@ mod tests {
         let support = desktop_deduplication_available().await;
         for (preview, supported, fps, frame_count, idrs) in [
             (false, support.full, DESKTOP_FPS, 13, [0, 6, 12]),
-            (true, support.preview, PREVIEW_FPS, 5, [0, 2, 4]),
+            (true, support.preview, PREVIEW_FPS, 7, [0, 3, 6]),
         ] {
             if !supported {
                 continue;
@@ -1053,7 +1055,7 @@ mod tests {
             let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
             let packets: Vec<_> = demuxer.push(&output.stdout).unwrap()
                 .flat_map(|frame| packetizer.push_frame(frame)).collect();
-            assert_eq!(packets.len(), frame_count, "one encoded frame per five identical input frames");
+            assert_eq!(packets.len(), frame_count, "unexpected cadence for repeated desktop frames");
             let keyframes: Vec<_> = packets.iter().enumerate().filter(|(_, frame)| frame.is_idr)
                 .map(|(index, frame)| (index, frame.codec_config.is_some())).collect();
             assert_eq!(keyframes, idrs.map(|index| (index, true)));
