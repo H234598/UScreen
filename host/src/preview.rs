@@ -22,6 +22,7 @@ use tracing::{debug, info, warn};
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(8);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+const STATIC_PREVIEW_PULSE: Duration = Duration::from_secs(3);
 const PREVIEW_QUEUE: usize = 4;
 const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
 const MAX_UNACKNOWLEDGED_FRAMES: usize = 4;
@@ -471,13 +472,19 @@ struct RawPreview {
 struct PreviewFrame {
     packet: VideoPacket,
     content: Option<u64>,
+    resumes_with_idr: bool,
 }
 
-async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static std::path::Path> {
+struct NativePreviewEncoder {
+    path: PathBuf,
+    resumes_with_idr: bool,
+}
+
+async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static NativePreviewEncoder> {
     if dimensions != EVDI_PREVIEW_DIMENSIONS {
         return None;
     }
-    static ENCODER: tokio::sync::OnceCell<Option<PathBuf>> = tokio::sync::OnceCell::const_new();
+    static ENCODER: tokio::sync::OnceCell<Option<NativePreviewEncoder>> = tokio::sync::OnceCell::const_new();
     ENCODER.get_or_init(|| async {
         let exe = std::env::current_exe().ok()?;
         let dir = exe.parent()?;
@@ -489,16 +496,18 @@ async fn native_preview_encoder(dimensions: (u32, u32)) -> Option<&'static std::
                 continue;
             }
             let check = Command::new(&path).arg("--check")
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-                .kill_on_drop(true).status();
-            if matches!(tokio::time::timeout(Duration::from_secs(2), check).await,
-                Ok(Ok(status)) if status.success()) {
-                return Some(path);
+                .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
+            if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), check).await {
+                if output.status.success() {
+                    return Some(NativePreviewEncoder {
+                        path, resumes_with_idr: output.stdout == b"static-resume-v1\n",
+                    });
+                }
             }
             warn!(path = %path.display(), "Native preview encoder check failed; using FFmpeg");
         }
         None
-    }).await.as_deref()
+    }).await.as_ref()
 }
 
 async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut idle: watch::Receiver<()>,
@@ -544,11 +553,11 @@ fn spawn_encoder(command: &mut Command, raw: bool) -> std::io::Result<tokio::pro
         .kill_on_drop(true).spawn()
 }
 
-async fn run_encoder(args: Vec<String>, native: Option<&std::path::Path>,
+async fn run_encoder(args: Vec<String>, native: Option<&NativePreviewEncoder>,
     mut size_watch: Option<SizeWatch>, raw: Option<RawPreview>,
     mut idle: watch::Receiver<()>, frames: broadcast::Sender<PreviewFrame>, ready: &watch::Sender<bool>,
     mut pause: watch::Receiver<bool>) -> Result<()> {
-    let child = native.and_then(|path| match spawn_encoder(&mut Command::new(path), true) {
+    let child = native.and_then(|encoder| match spawn_encoder(&mut Command::new(&encoder.path), true) {
         Ok(child) => {
             info!(pid = child.id(), "Started native AVC preview encoder");
             Some(child)
@@ -558,6 +567,7 @@ async fn run_encoder(args: Vec<String>, native: Option<&std::path::Path>,
             None
         }
     });
+    let resumes_with_idr = child.is_some() && native.is_some_and(|encoder| encoder.resumes_with_idr);
     let mut child = match child {
         Some(child) => child,
         None => spawn_encoder(Command::new("ffmpeg").args(args), raw.is_some())
@@ -588,7 +598,7 @@ async fn run_encoder(args: Vec<String>, native: Option<&std::path::Path>,
                 let stdin = stdin.context("preview encoder stdin")?;
                 let (content_tx, content_rx) = mpsc::channel(2);
                 let input = forward_raw_preview(raw, stdin, content_tx);
-                let output = read_encoded_frames(stdout, frames, Some(content_rx));
+                let output = read_encoded_frames(stdout, frames, Some(content_rx), resumes_with_idr);
                 tokio::pin!(input, output);
                 tokio::select! {
                     result = &mut input => {
@@ -600,7 +610,7 @@ async fn run_encoder(args: Vec<String>, native: Option<&std::path::Path>,
                     result = &mut output => result,
                 }
             } else {
-                read_encoded_frames(stdout, frames, None).await
+                read_encoded_frames(stdout, frames, None, false).await
             }
         } => {
             if result.is_err() {
@@ -638,7 +648,7 @@ async fn forward_raw_preview(mut raw: RawPreview, mut stdin: impl AsyncWrite + U
 }
 
 async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadcast::Sender<PreviewFrame>,
-    mut raw_revisions: Option<mpsc::Receiver<u64>>) -> Result<()> {
+    mut raw_revisions: Option<mpsc::Receiver<u64>>, resumes_with_idr: bool) -> Result<()> {
     let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
     let mut avi = if raw_revisions.is_some() {
         crate::avi::AviDemuxer::with_empty_frames()
@@ -665,7 +675,7 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, frames: broadca
             for mut packet in packets {
                 packet.seq = seq;
                 seq = seq.wrapping_add(1);
-                if frames.send(PreviewFrame { packet, content }).is_err() {
+                if frames.send(PreviewFrame { packet, content, resumes_with_idr }).is_err() {
                     return Ok(());
                 }
             }
@@ -681,6 +691,10 @@ struct PreviewPresentation {
 }
 
 impl PreviewPresentation {
+    fn refined(&self, content: Option<u64>) -> bool {
+        content.is_some() && self.content == content && self.frames >= EVDI_PREVIEW_GOP
+    }
+
     fn advance(&mut self, content: Option<u64>, keyframe: bool, resync: bool) -> bool {
         if content.is_none() || self.content != content || resync {
             *self = Self { content, ..Self::default() };
@@ -716,9 +730,10 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
     let mut dropped = 0u64;
     let mut last_sent_config = None;
     let mut presentation = PreviewPresentation::default();
-    let mut frame_deadline = Instant::now() + START_TIMEOUT;
+    let mut static_pulse_at = Instant::now();
+    let mut frame_deadline = static_pulse_at + START_TIMEOUT;
     loop {
-        let PreviewFrame { mut packet, content } = match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
+        let PreviewFrame { mut packet, content, resumes_with_idr } = match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
             Ok(Ok(frame)) => frame,
             Ok(Err(broadcast::error::RecvError::Lagged(count))) => {
                 need_idr = true;
@@ -729,10 +744,19 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             Err(_) if last_sent_config.is_none() => anyhow::bail!("preview encoder produced no IDR"),
             Err(_) => anyhow::bail!("preview encoder produced no fresh decodable frame"),
         };
+        let now = Instant::now();
+        let config_changed = packet.codec_config.as_ref().is_some_and(|config| last_sent_config.as_ref() != Some(config));
+        let hold_static = resumes_with_idr && !config_changed && presentation.refined(content);
+        if hold_static && (!packet.is_idr || now < static_pulse_at) {
+            // The original decoder stream continues for every viewer. After
+            // skipping packets, resume this connection at an independent AU.
+            need_idr = true;
+            continue;
+        }
         // Once any packet is skipped, P-frames may refer to it. Do not send
         // them until a fresh IDR supplies an independent reference picture.
         let expires_at = Instant::from_std(packet.encoded_at) + MAX_PENDING_AGE;
-        if Instant::now() >= expires_at || (need_idr && (!packet.is_idr || packet.codec_config.is_none())) {
+        if now >= expires_at || (need_idr && (!packet.is_idr || packet.codec_config.is_none())) {
             need_idr = true;
             dropped += 1;
             continue;
@@ -740,8 +764,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // Every IDR already carries SPS/PPS. A separate copy is only needed
         // when initializing or changing the decoder.
         let mut next = presentation;
-        let config_changed = packet.codec_config.as_ref().is_some_and(|config| last_sent_config.as_ref() != Some(config));
-        let retained = next.advance(content, packet.is_idr, need_idr || config_changed)
+        let retained = next.advance(content, packet.is_idr, config_changed || (need_idr && !hold_static))
             .then(|| retain_picture_payload(&packet)).flatten();
         let payload = retained.as_deref().unwrap_or(&packet.data);
         let config = packet.codec_config.take().filter(|_| config_changed);
@@ -777,7 +800,9 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         if config.is_some() {
             last_sent_config = config;
         }
-        frame_deadline = Instant::now() + FRAME_TIMEOUT;
+        let written_at = Instant::now();
+        static_pulse_at = written_at + STATIC_PREVIEW_PULSE;
+        frame_deadline = written_at + FRAME_TIMEOUT;
     }
 }
 
@@ -881,7 +906,7 @@ mod tests {
                     raw_revision: None,
                     seq,
                 };
-                assert!(frames.send(PreviewFrame { packet, content: Some(revision) }).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content: Some(revision), resumes_with_idr: false }).is_ok());
             };
             for index in 0..11 {
                 let key = matches!(index, 0 | 8);
@@ -914,6 +939,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_preview_omits_static_frames_but_resumes_with_the_first_new_idr() {
+        tokio::time::timeout(STATIC_PREVIEW_PULSE + Duration::from_secs(2), async {
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let latency = crate::latency::LatencyTracker::for_mirror(3);
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let config = bytes::Bytes::from_static(b"sps-pps");
+            let send = |seq, revision, key: bool| {
+                let packet = VideoPacket {
+                    codec: Codec::H264,
+                    data: bytes::Bytes::from_static(if key { b"sps-ppsimage" } else { b"image" }),
+                    is_idr: key,
+                    generation: 0,
+                    encoded_at: std::time::Instant::now(),
+                    codec_config: key.then(|| config.clone()),
+                    raw_revision: None,
+                    seq,
+                };
+                assert!(frames.send(PreviewFrame { packet, content: Some(revision), resumes_with_idr: true }).is_ok());
+            };
+            for index in 0..EVDI_PREVIEW_GOP {
+                send(index, 1, index == 0);
+                if index == 0 {
+                    assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+                }
+                assert!(!read_packet(&mut client).await.unwrap()[5..].starts_with(KEEP_PICTURE_SEI));
+                latency.on_rendered(index, 0, None);
+            }
+            send(8, 1, true);
+            send(9, 1, false);
+            let early = tokio::time::timeout(Duration::from_millis(40), read_packet(&mut client)).await;
+            assert!(early.is_err(), "static GOP was transmitted ahead of the pulse");
+
+            tokio::time::sleep(STATIC_PREVIEW_PULSE).await;
+            send(16, 1, true);
+            let pulse = read_packet(&mut client).await.unwrap();
+            assert_eq!(&pulse[5..], [b"sps-pps".as_slice(), KEEP_PICTURE_SEI, b"image"].concat());
+            latency.on_decoded(EVDI_PREVIEW_GOP);
+
+            send(17, 1, false);
+            send(18, 2, true);
+            assert_eq!(&read_packet(&mut client).await.unwrap()[5..], b"sps-ppsimage");
+            writer.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn writable_adb_preview_waits_for_tablet_render_ack_before_piling_up_frames() {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
@@ -931,7 +1003,7 @@ mod tests {
                     raw_revision: None,
                     seq,
                 };
-                assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).is_ok());
             };
             publish(0, Instant::now());
             assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
@@ -971,7 +1043,7 @@ mod tests {
                     raw_revision: None,
                     seq,
                 };
-                assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).is_ok());
             };
 
             publish(0, 128, true, Instant::now());
@@ -1013,7 +1085,7 @@ mod tests {
                     raw_revision: None,
                     seq,
                 };
-                assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).is_ok());
             };
 
             publish(0, true, Instant::now());

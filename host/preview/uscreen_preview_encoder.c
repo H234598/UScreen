@@ -70,6 +70,7 @@ static bool open_codec(AVCodecContext **out)
     return av_ok(av_opt_set(codec->priv_data, "preset", "fast", 0), "set x264 preset")
         && av_ok(av_opt_set(codec->priv_data, "tune", "zerolatency", 0), "set x264 tune")
         && av_ok(av_opt_set(codec->priv_data, "crf", "30", 0), "set x264 CRF")
+        && av_ok(av_opt_set_int(codec->priv_data, "forced-idr", 1, 0), "enable explicit IDRs")
         && av_ok(av_opt_set(codec->priv_data, "x264-params",
             "scenecut=0:repeat-headers=1:aq-strength=0.8", 0), "set x264 options")
         && av_ok(avcodec_open2(codec, encoder, NULL), "open libx264");
@@ -208,6 +209,7 @@ static bool encode(AVCodecContext *codec)
     if (!av_ok(av_frame_get_buffer(frame, 32), "allocate NV12 frame") || !open_avi(&muxer, codec))
         goto done;
 
+    unsigned same_picture_frames = 0;
     for (int64_t index = 0;; ++index) {
         size_t bytes = fread(pixels, 1, FRAME_BYTES, stdin);
         if (ferror(stdin)) {
@@ -221,6 +223,14 @@ static bool encode(AVCodecContext *codec)
             goto done;
         }
         frame->pts = index;
+        bool unchanged = index > 0 && memcmp(previous, pixels, FRAME_BYTES) == 0;
+        // A viewer may omit a static run after one GOP of refinement. The
+        // first changed picture must not depend on any omitted frame.
+        frame->pict_type = !unchanged && same_picture_frames >= GOP ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        if (!unchanged)
+            same_picture_frames = 1;
+        else if (same_picture_frames < GOP)
+            ++same_picture_frames;
         if (!prepare_frame(frame, index ? previous : NULL, pixels)
                 || !write_picture(codec, muxer, frame, packet))
             goto done;
@@ -262,5 +272,7 @@ int main(int argc, char **argv)
     AVCodecContext *codec = NULL;
     bool success = open_codec(&codec) && (check || encode(codec));
     avcodec_free_context(&codec);
+    if (success && check)
+        puts("static-resume-v1");
     return success ? 0 : 1;
 }
