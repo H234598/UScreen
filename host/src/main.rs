@@ -1188,6 +1188,23 @@ impl RelaunchBackoff {
     }
 }
 
+async fn app_scan_or_mirror_switch<T>(
+    wake: &tokio::sync::Notify,
+    switch_waiting: impl Fn() -> bool,
+    scan: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let wait_for_switch = async {
+        while !switch_waiting() {
+            wake.notified().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_switch => None,
+        result = scan => Some(result),
+    }
+}
+
 /// Keeps watching for tablets. The first serial seen gets the pipeline wired
 /// at startup; with max_tablets > 1, further serials each get a pipeline of
 /// their own for as long as they stay attached.
@@ -1277,6 +1294,7 @@ async fn adb_monitor(
     let mut bluetooth_routes = std::collections::HashMap::new();
     let mut app_states = std::collections::HashMap::new();
     let mut last_app_scan = std::time::Instant::now();
+    let mut postponed_app_scan = false;
     let app_package = extra.app_package.as_str();
     let mut adb_unavailable = false;
     let mut adb_server = adb_server::ServerGuard::default();
@@ -1369,13 +1387,11 @@ async fn adb_monitor(
         }
         devices = select_devices(devices, &adb_transport, &mut hardware_ids, &mut bluetooth_routes, &extra.mirror_sources).await;
         app_states.retain(|serial, _| devices.contains(serial));
-        let refresh = last_app_scan.elapsed() >= std::time::Duration::from_secs(10);
-        if refresh {
-            last_app_scan = std::time::Instant::now();
-        }
+        let scan_started = Instant::now();
+        let scan_due = scan_started.duration_since(last_app_scan) >= Duration::from_secs(10);
         let probe_targets: Vec<_> = devices
             .iter()
-            .filter(|s| !is_fake_serial(s) && (refresh || !app_states.contains_key(*s)))
+            .filter(|s| !is_fake_serial(s) && (scan_due || !app_states.contains_key(*s)))
             .filter(|serial| {
                 // A mirror already awaiting its own restart is eligible even
                 // without an app-status result. Keep the extra shell round
@@ -1385,10 +1401,43 @@ async fn adb_monitor(
                     .is_some_and(MirrorControl::restart_pending)
             })
             .collect();
-        let scanned = refresh || !probe_targets.is_empty();
+        let has_probe_targets = !probe_targets.is_empty();
         let probes = probe_targets.into_iter()
             .map(|serial| async move { (serial, app_available(serial, app_package, auto_launch).await) });
-        for (serial, status) in futures_util::future::join_all(probes).await {
+        let scan = futures_util::future::join_all(probes);
+        let observations = if scan_due && has_probe_targets && !postponed_app_scan && !mirror_routes.is_empty() {
+            // An authenticated mirror with a confirmed route can act on its
+            // own selection while an unrelated device's app check is slow.
+            // Newly seen routes still need their initial app check.
+            let switch_waiting = || devices.iter().any(|serial| {
+                let Some((owner, route)) = mirror_routes.get(serial) else { return false; };
+                let transport_id = transport_ids.get(serial.as_str()).copied();
+                if route.transport_id.is_none() || route.transport_id != transport_id
+                    || hardware_id(serial, &hardware_ids) != owner
+                    || !app_states.get(serial).copied().flatten().unwrap_or(true)
+                {
+                    return false;
+                }
+                extra.mirror_controls.get(owner).is_some_and(|control| {
+                    !control.restart_pending() && control.video_switch.available()
+                        && control.selection.lock().unwrap().is_some()
+                })
+            });
+            app_scan_or_mirror_switch(&extra.mirror_wake, switch_waiting, scan).await
+        } else {
+            Some(scan.await)
+        };
+        postponed_app_scan = observations.is_none();
+        let refresh = scan_due && !postponed_app_scan;
+        let scanned = (scan_due || has_probe_targets) && !postponed_app_scan;
+        if refresh {
+            last_app_scan = scan_started;
+        }
+        if postponed_app_scan {
+            info!(elapsed_ms = scan_started.elapsed().as_millis() as u64,
+                "Deferred tablet app scan for a pending mirror selection");
+        }
+        for (serial, status) in observations.into_iter().flatten() {
             let previous = app_states.entry(serial.clone()).or_default();
             // A transient ADB failure is not evidence that the app is gone.
             if status.is_some() {
@@ -1867,6 +1916,11 @@ async fn adb_monitor(
             release_stale_forwarding(serial, transport_ids.get(serial.as_str()).copied(),
                 video_port, input_port, extra.slot_count.max(1))
         })).await;
+
+        if postponed_app_scan {
+            // Run one full maintenance pass before another switch can defer it.
+            continue;
+        }
 
         // Retain the periodic repair checks even when ADB events wake this
         // loop between polls. Also wake at once if a client turned up
@@ -3764,6 +3818,32 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_mirror_selection_interrupts_a_slow_app_scan() {
+        let wake = tokio::sync::Notify::new();
+        let pending_selection = std::cell::Cell::new(false);
+        let (send, slow_scan) = tokio::sync::oneshot::channel::<()>();
+        let first = app_scan_or_mirror_switch(&wake, || pending_selection.get(), slow_scan);
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+
+        wake.notify_one();
+        assert!(futures_util::poll!(&mut first).is_pending(), "an unrelated wake cannot defer the scan");
+
+        pending_selection.set(true);
+        wake.notify_one();
+        assert!(matches!(futures_util::poll!(&mut first), std::task::Poll::Ready(None)));
+        assert!(send.send(()).is_err(), "abandoned app queries must be cancelled");
+    }
+
+    #[tokio::test]
+    async fn app_scan_keeps_results_when_no_mirror_can_switch() {
+        let wake = tokio::sync::Notify::new();
+        wake.notify_one();
+        assert_eq!(app_scan_or_mirror_switch(&wake, || false, async { 7 }).await, Some(7));
+        assert_eq!(app_scan_or_mirror_switch(&wake, || true, async { 7 }).await, None);
+    }
 
     #[test]
     fn mirror_reconnect_is_disabled_for_usb_and_throttled_from_the_first_scan() {
