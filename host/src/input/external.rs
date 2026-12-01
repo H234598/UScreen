@@ -26,14 +26,22 @@ pub enum Event {
 }
 
 pub(super) struct Devices {
-    keyboard: UInputDevice,
-    mouse: UInputDevice,
+    pub(super) keyboard: UInputDevice,
+    pub(super) mouse: UInputDevice,
 }
 
 impl Devices {
-    pub(super) fn create(instance: u32) -> Result<Self> {
+    pub(super) fn identities(instance: u32) -> [(String, u16); 2] {
         let suffix = if instance == 0 { String::new() } else { format!(" {}", instance + 1) };
         let base = (instance as u16) * 16;
+        [
+            (format!("UScreen Keyboard{suffix}"), base + KEYBOARD_PRODUCT),
+            (format!("UScreen Mouse{suffix}"), base + MOUSE_PRODUCT),
+        ]
+    }
+
+    pub(super) fn create(instance: u32) -> Result<Self> {
+        let [(keyboard_name, keyboard_product), (mouse_name, mouse_product)] = Self::identities(instance);
         let keyboard = UInputDevice::open_uinput()?;
         let fd = keyboard.as_raw_fd();
         unsafe {
@@ -42,10 +50,10 @@ impl Devices {
             for key in (1..=194).filter(|key| keyboard_key(*key)) {
                 UInputDevice::ioctl_val(fd, UI_SET_KEYBIT, key.into())?;
             }
-            UInputDevice::dev_setup_and_create(fd, &format!("UScreen Keyboard{suffix}"), base + KEYBOARD_PRODUCT)?;
+            UInputDevice::dev_setup_and_create(fd, &keyboard_name, keyboard_product)?;
         }
         let keyboard = UInputDevice { file: keyboard };
-        let mouse = UInputDevice::new_mouse(&format!("UScreen Mouse{suffix}"), base + MOUSE_PRODUCT, &MOUSE_BUTTONS)?;
+        let mouse = UInputDevice::new_mouse(&mouse_name, mouse_product, &MOUSE_BUTTONS)?;
         // Both devices settle together, on the blocking worker.
         std::thread::sleep(UINPUT_DISCOVERY_DELAY);
         Ok(Self { keyboard, mouse })

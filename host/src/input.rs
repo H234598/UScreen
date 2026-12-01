@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{error, info, warn};
 
 mod external;
+pub(crate) mod handover;
 
 // Linux input event constants
 const EV_SYN: u16 = 0x00;
