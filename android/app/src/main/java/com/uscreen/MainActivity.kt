@@ -66,6 +66,7 @@ class MainActivity : ComponentActivity() {
     private var showThanks by mutableStateOf(false)
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
+    private var lastTransportHandoff = 0L
     private val mirrorVideoSwitch = MirrorVideoSwitchGate()
     private var activityStarted = false
     private lateinit var externalInput: ExternalInputCapture
@@ -482,14 +483,13 @@ class MainActivity : ComponentActivity() {
 
     private fun applyToken(intent: android.content.Intent, restart: Boolean) {
         val fromIntent = intent.getStringExtra("token")
-        val transportChanged = restart && intent.getBooleanExtra("reconnect_transport", false)
-        if (transportChanged) {
-            // The launcher Activity is exported. Only the current video
-            // credential may request a reconnect of an existing session.
-            val current = videoReceiver?.token ?: return
-            if (fromIntent == null ||
-                !MessageDigest.isEqual(current.toByteArray(), fromIntent.toByteArray())) return
-        }
+        val handoff = intent.getLongExtra("transport_handoff", 0L)
+        val current = videoReceiver?.token
+        // The launcher is exported. A forced reconnect requires the current
+        // credential. New credentials use the normal token-change path.
+        val transportChanged = restart && handoff > 0 && current != null && fromIntent != null &&
+            MessageDigest.isEqual(current.toByteArray(), fromIntent.toByteArray())
+        if (transportChanged && handoff <= lastTransportHandoff) return
         if (fromIntent != null) {
             prefs.hostToken = fromIntent
             prefs.controlToken = intent.getStringExtra("control_token")
@@ -498,6 +498,9 @@ class MainActivity : ComponentActivity() {
         val controlToken = prefs.controlToken ?: token
         val control = touchCapture
         val changed = control?.token != controlToken || videoReceiver?.token != token
+        if (transportChanged || (changed && fromIntent != null)) {
+            lastTransportHandoff = handoff.coerceAtLeast(0L)
+        }
         val recreateSockets = changed || transportChanged
         if (recreateSockets) {
             mirrorVideoSwitch.cancel()

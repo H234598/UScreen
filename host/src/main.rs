@@ -1287,6 +1287,7 @@ async fn adb_monitor(
     let mut missing_since = std::collections::HashMap::new();
     let mut retry_forwarding = std::collections::HashSet::new();
     let mut handoff_launches = HashMap::new();
+    let mut next_handoff_id = 1u64;
     let mut mirror_routes: HashMap<String, (String, MirrorRoute)> = HashMap::new();
     let mut mirror_selections = std::collections::HashMap::new();
     let mut pending_mirror_selections = std::collections::HashMap::new();
@@ -1507,7 +1508,7 @@ async fn adb_monitor(
                 serial.as_str() != old && hardware_id(serial, &hardware_ids) == hardware
             }).cloned()
         };
-        let handoff_launch = |old: &str, new: &str| {
+        let mut handoff_launch = |old: &str, new: &str| {
             if !auto_launch {
                 return None;
             }
@@ -1516,8 +1517,11 @@ async fn adb_monitor(
             {
                 return attached.iter().any(|serial| serial == old).then_some(AppLaunch::Restart);
             }
-            (token.is_some() && transport_of(old) != transport_of(new))
-                .then_some(AppLaunch::ReconnectTransport)
+            (token.is_some() && transport_of(old) != transport_of(new)).then(|| {
+                let id = next_handoff_id;
+                next_handoff_id += 1;
+                AppLaunch::ReconnectTransport(id)
+            })
         };
         if let Some((old, hardware)) = current.as_ref().zip(primary_hardware.as_deref()) {
             if let Some(serial) = replacement(old, hardware).filter(|serial| !extras.contains_key(serial)) {
@@ -2636,7 +2640,7 @@ fn replace_if_different<T: PartialEq>(value: &mut T, next: T) -> bool {
 enum AppLaunch {
     None,
     Resume,
-    ReconnectTransport,
+    ReconnectTransport(u64),
     Restart,
 }
 
@@ -2672,7 +2676,7 @@ async fn on_tablet_connected(
                 return false;
             }
             let delivered = deliver_app_session(serial, token, media_token, None, app_package, launch, None).await;
-            delivered || launch != AppLaunch::ReconnectTransport
+            delivered || !matches!(launch, AppLaunch::ReconnectTransport(_))
         }
         Err(e) => {
             warn!("ADB forwarding failed: {}", e);
@@ -2727,13 +2731,13 @@ async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Opt
             cmd.push_str(" --es control_token ");
             cmd.push_str(t);
         }
-        if mode == AppLaunch::ReconnectTransport {
-            cmd.push_str(" --ez reconnect_transport true");
+        if let AppLaunch::ReconnectTransport(id) = mode {
+            cmd.push_str(&format!(" --el transport_handoff {id}"));
         }
         cmd.push_str(" >/dev/null 2>&1\n");
     }
     // Transport recovery retries if Android could not start the Activity.
-    cmd.push_str(if mode == AppLaunch::ReconnectTransport { "exit $?\n" } else { "exit\n" });
+    cmd.push_str(if matches!(mode, AppLaunch::ReconnectTransport(_)) { "exit $?\n" } else { "exit\n" });
 
     let child = adb_server::command()
         .args(["-s", serial, "shell"])
