@@ -513,7 +513,7 @@ class MainActivity : ComponentActivity() {
 
     private fun wantsVideo() = !penOnlyMode && (!hostControls.mirror || mirrorScreen)
 
-    private suspend fun pauseMirrorVideo(ticket: Long) {
+    private fun pauseMirrorVideo(ticket: Long) {
         val control = touchCapture ?: return
         if (!control.isMirrorVideoRequestCurrent(ticket)) return
         val receiver = videoReceiver

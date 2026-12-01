@@ -465,18 +465,18 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         return runEpoch
     }
 
-    suspend fun pauseForMirror(ticket: Long): Boolean {
-        synchronized(this) {
-            // An open attempt without a decoded packet may still be waiting
-            // in adbd's listener backlog. Such a switch needs the cold path.
-            val current = socket ?: return false
-            if (!isRunning || current !== streamingSocket || current.isClosed ||
-                !mirrorPause.pause(ticket)) return false
-            stop()
-        }
-        // The receiver owns socket/codec teardown in finally. Acquiring this
-        // lock also waits for a cancelled receiver of an earlier Activity.
-        return receiverOwner.withLock { mirrorPause.owns(ticket) }
+    @Synchronized
+    fun pauseForMirror(ticket: Long): Boolean {
+        // An open attempt without a decoded packet may still be waiting
+        // in adbd's listener backlog. Such a switch needs the cold path.
+        val current = socket ?: return false
+        if (!isRunning || current !== streamingSocket || current.isClosed ||
+            !mirrorPause.pause(ticket)) return false
+        stop()
+        // The host can replace the forward while this receiver releases its
+        // decoder and renderer. Resume still takes receiverOwner before it
+        // opens a socket, and the pause ticket also blocks Activity restarts.
+        return current.isClosed && mirrorPause.owns(ticket)
     }
 
     @Synchronized
