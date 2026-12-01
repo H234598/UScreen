@@ -1065,19 +1065,19 @@ mod tests {
             let (first, mut fast) = encoder.subscribe().await;
             let mut raw = open_preview_fifo(&fifo).await.unwrap();
             raw.write_all(&raw_frame).await.unwrap();
-            let initial = fast.recv().await.unwrap();
+            let initial = fast.recv().await.unwrap().packet;
             assert!(initial.is_idr && initial.codec_config.is_some());
 
             let (second, mut late) = encoder.subscribe().await;
             assert!(Arc::ptr_eq(&first, &second));
             for seq in 1..=PREVIEW_FPS {
                 raw.write_all(&raw_frame).await.unwrap();
-                assert_eq!(fast.recv().await.unwrap().seq, seq);
+                assert_eq!(fast.recv().await.unwrap().packet.seq, seq);
             }
             // A lagged viewer does not slow the other viewer or the producer.
             assert!(matches!(late.recv().await, Err(broadcast::error::RecvError::Lagged(_))));
             let recovered = loop {
-                let packet = late.recv().await.unwrap();
+                let packet = late.recv().await.unwrap().packet;
                 if packet.is_idr {
                     break packet;
                 }
@@ -1087,7 +1087,7 @@ mod tests {
 
             drop((first, fast));
             raw.write_all(&raw_frame).await.unwrap();
-            assert_eq!(late.recv().await.unwrap().seq, PREVIEW_FPS + 1);
+            assert_eq!(late.recv().await.unwrap().packet.seq, PREVIEW_FPS + 1);
             drop((second, late));
 
             // Reconnect immediately while the old FIFO writer still exists.
@@ -1095,7 +1095,7 @@ mod tests {
             let (replacement, mut next) = encoder.subscribe().await;
             let mut new_raw = open_preview_fifo(&fifo).await.unwrap();
             new_raw.write_all(&raw_frame).await.unwrap();
-            let restarted = next.recv().await.unwrap();
+            let restarted = next.recv().await.unwrap().packet;
             assert!(restarted.seq == 0 && restarted.is_idr);
             drop((replacement, next, raw, new_raw));
             encoder.reap().await;

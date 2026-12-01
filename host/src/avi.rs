@@ -155,6 +155,17 @@ mod tests {
     }
 
     #[test]
+    fn keeps_empty_video_chunks_when_matching_input_ordinals() {
+        let mut avi = AviDemuxer::with_empty_frames();
+        let mut data = header();
+        data.extend(chunk(b"00dc", b"first"));
+        data.extend(chunk(b"00dc", b""));
+        data.extend(chunk(b"JUNK", b"padding"));
+        data.extend(chunk(b"00dc", b"third"));
+        assert!(avi.push(&data).unwrap().eq([b"first".as_slice(), b"", b"third"]));
+    }
+
+    #[test]
     fn keeps_only_the_incomplete_tail_after_a_batch_of_frames() {
         let mut avi = AviDemuxer::default();
         let mut data = header();
