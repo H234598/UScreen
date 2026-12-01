@@ -1744,31 +1744,24 @@ impl CaptureManager {
         }
     }
 
-    /// Find all NAL start codes in a buffer and return their positions.
+    /// Find complete start codes without allocating a list of positions.
     #[cfg(not(feature = "inproc-encoder"))]
-    fn find_start_codes(data: &[u8]) -> Vec<usize> {
-        let mut starts = Vec::new();
-        let mut i = 0;
-        while i < data.len().saturating_sub(3) {
-            // Check for 4-byte start code: 00 00 00 01
-            if i + 3 < data.len()
-                && data[i] == 0
-                && data[i + 1] == 0
-                && data[i + 2] == 0
-                && data[i + 3] == 1
-            {
-                starts.push(i);
-                i += 4;
-            }
-            // Check for 3-byte start code: 00 00 01
-            else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-                starts.push(i);
-                i += 3;
+    fn find_start_codes(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
+        use memchr::memmem::Finder;
+        use std::sync::LazyLock;
+
+        static PREFIX: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\0\0\x01"));
+        let last = data.len().saturating_sub(3);
+        PREFIX.find_iter(data).filter_map(move |offset| {
+            // Both prefix lengths share the last three bytes. Keep the
+            // preceding zero as part of a four-byte prefix when present.
+            let start = if offset > 0 && data[offset - 1] == 0 {
+                offset - 1
             } else {
-                i += 1;
-            }
-        }
-        starts
+                offset
+            };
+            (start < last).then_some(start)
+        })
     }
 
     #[cfg(not(feature = "inproc-encoder"))]
@@ -1971,9 +1964,9 @@ impl H264AnnexBPacketizer {
     /// so NALs can be borrowed directly and the final picture emitted here.
     pub(crate) fn push_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
         let mut out = Vec::new();
-        let starts = CaptureManager::find_start_codes(frame);
-        for (index, &start) in starts.iter().enumerate() {
-            let end = starts.get(index + 1).copied().unwrap_or(frame.len());
+        let mut starts = CaptureManager::find_start_codes(frame).peekable();
+        while let Some(start) = starts.next() {
+            let end = starts.peek().copied().unwrap_or(frame.len());
             self.process_nal(&frame[start..end], &mut out);
         }
         out.extend(self.take_pending_access_unit());
@@ -2274,6 +2267,17 @@ mod tests {
         assert_eq!(Codec::from_encoder("libx264"), Codec::H264);
         assert_eq!(Codec::from_encoder("hevc_nvenc"), Codec::Hevc);
         assert_eq!(Codec::from_encoder("hevc_vaapi"), Codec::Hevc);
+    }
+
+    #[test]
+    fn annex_b_scanner_keeps_short_and_long_prefix_boundaries() {
+        let payload = b"\xff\0\0\0\0\x01\x67\0\0\x01\x68\0\0\0\x01";
+        assert_eq!(
+            CaptureManager::find_start_codes(payload).collect::<Vec<_>>(),
+            [2, 7, 11]
+        );
+        let short_tail = b"\0\0\x01\x65\0\0\x01";
+        assert_eq!(CaptureManager::find_start_codes(short_tail).collect::<Vec<_>>(), [0]);
     }
 
     #[test]
