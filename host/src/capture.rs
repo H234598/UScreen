@@ -4,11 +4,12 @@ use crate::helper_process::{HelperIdentity, HelperProcess};
 #[cfg(not(feature = "inproc-encoder"))]
 use crate::frame_revision::{OutputFrameRevisions, SharedRawRevisions, MUX_STATS_DESTINATION, MUX_STATS_FORMAT};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::collections::BTreeMap;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 #[cfg(not(feature = "inproc-encoder"))]
 use tokio::io::AsyncReadExt;
@@ -498,6 +499,78 @@ const CAPTURE_STATE_QUERY: u8 = 243;
 struct RunningHelper {
     process: HelperProcess,
     control: HelperControl,
+    handoff: Option<Arc<CaptureEndpoint>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct CaptureEndpointIdentity {
+    pub(crate) instance: u32,
+    pub(crate) card: u32,
+    pub(crate) helper: HelperIdentity,
+}
+
+struct CaptureEndpoint {
+    info: CaptureEndpointIdentity,
+    control: OwnedFd,
+    events: OwnedFd,
+}
+
+static CAPTURE_ENDPOINTS: Mutex<BTreeMap<u32, Weak<CaptureEndpoint>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) struct CaptureExport {
+    pub(crate) records: Vec<CaptureEndpointIdentity>,
+    pub(crate) descriptors: Vec<OwnedFd>,
+}
+
+impl CaptureExport {
+    /// The caller supplies the same slot assignments as the ADB and RandR
+    /// owners. Refuse an incomplete export rather than replacing a subset.
+    pub(crate) fn for_slots(expected: &[(u32, u32)]) -> Result<Self> {
+        let mut endpoints = CAPTURE_ENDPOINTS.lock().unwrap();
+        endpoints.retain(|_, entry| entry.strong_count() > 0);
+        anyhow::ensure!(endpoints.len() == expected.len(), "Active EVDI helper count changed before handover");
+        let mut records: Vec<CaptureEndpointIdentity> = Vec::with_capacity(expected.len());
+        let mut descriptors = Vec::with_capacity(expected.len() * 2);
+        for &(instance, card) in expected {
+            let entry = endpoints.get(&instance).and_then(Weak::upgrade)
+                .context("An assigned capture slot is no longer active")?;
+            let identity = HelperIdentity::for_parent(entry.info.helper.pid, std::process::id())?;
+            anyhow::ensure!(entry.info.card == card && entry.info.helper == identity
+                && !records.iter().any(|known| known.card == card), "Capture slot ownership changed before handover");
+            records.push(entry.info);
+            descriptors.push(entry.control.try_clone()?);
+            descriptors.push(entry.events.try_clone()?);
+        }
+        Ok(Self { records, descriptors })
+    }
+
+    pub(crate) fn into_inherited(self) -> Result<Vec<InheritedCapture>> {
+        anyhow::ensure!(
+            self.descriptors.len() == self.records.len() * 2, "Incomplete capture descriptors"
+        );
+        let mut descriptors = self.descriptors.into_iter();
+        self.records.into_iter().map(|record| {
+            Ok(InheritedCapture {
+                instance: record.instance,
+                identity: record.helper,
+                card: record.card,
+                control: descriptors.next().context("missing capture control pipe")?,
+                events: descriptors.next().context("missing capture event pipe")?,
+            })
+        }).collect()
+    }
+}
+
+fn register_capture_endpoint(
+    instance: u32, card: u32, helper: &RunningHelper, events: &HelperEvents,
+) -> Result<Arc<CaptureEndpoint>> {
+    let entry = Arc::new(CaptureEndpoint {
+        info: CaptureEndpointIdentity { instance, card, helper: helper.process.identity()? },
+        control: helper.control.as_fd().try_clone_to_owned()?,
+        events: events.as_fd().try_clone_to_owned()?,
+    });
+    CAPTURE_ENDPOINTS.lock().unwrap().insert(instance, Arc::downgrade(&entry));
+    Ok(entry)
 }
 
 /// One connected helper and the host ends of its control and event pipes.
@@ -572,7 +645,7 @@ impl PreparedCapture {
         Ok(Self {
             instance: entry.instance,
             card: entry.card,
-            helper: RunningHelper { process, control },
+            helper: RunningHelper { process, control, handoff: None },
             events, mode, stream,
         })
     }
@@ -1210,17 +1283,20 @@ impl CaptureManager {
         // A helper can already know its mode when the host takes over its
         // control pipes. Older helpers ignore this advisory command.
         let _ = tokio::time::timeout(Duration::from_millis(250), control.write_u8(CAPTURE_STATE_QUERY)).await;
-        self.install_helper(RunningHelper { process, control }, lines, card, None);
+        self.install_helper(RunningHelper { process, control, handoff: None }, lines, card, None);
         Ok(())
     }
 
     fn install_helper(
         &mut self,
-        helper: RunningHelper,
+        mut helper: RunningHelper,
         mut lines: Lines<BufReader<HelperEvents>>,
         card: u32,
         initial_mode: Option<(DetectedMode, (u32, u32))>,
     ) {
+        helper.handoff = register_capture_endpoint(
+            self.config.instance, card, &helper, lines.get_ref().get_ref(),
+        ).ok();
         self.helper_card = Some(card);
         self.card_tx.send_replace(Some(card));
         self.mode_tx.send_replace(initial_mode.map(|(mode, _)| mode));
@@ -2525,9 +2601,16 @@ mod helper_snapshot_tests {
             assert_eq!(manager.active_mode(), (960, 600));
             managers.push(manager);
         }
+        assert!(CaptureExport::for_slots(&slots[..2]).is_err());
+        let exported = CaptureExport::for_slots(&slots)?.into_inherited()?;
+        for entry in exported {
+            verify_helper_pipe(entry.identity.pid, 0, &entry.control)?;
+            verify_helper_pipe(entry.identity.pid, 1, &entry.events)?;
+        }
         for manager in &mut managers {
             manager.shutdown().await;
         }
+        assert!(CaptureExport::for_slots(&slots).is_err());
         Ok(())
     }
 }
