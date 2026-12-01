@@ -43,14 +43,8 @@ install -Dm644 packaging/uscreen-modules.conf %{buildroot}%{_modulesloaddir}/usc
 install -Dm644 packaging/60-uscreen-uinput.rules %{buildroot}%{_udevrulesdir}/60-uscreen-uinput.rules
 
 %post
-# initial_device_count is only read when evdi loads. Reload it so a device
-# exists now, not only after the next reboot.
-if lsmod | grep -q '^evdi'; then
-    modprobe -r evdi 2>/dev/null && modprobe evdi 2>/dev/null || \
-        echo "uscreen: evdi is in use; reboot for the virtual display device to appear."
-else
-    modprobe evdi 2>/dev/null || true
-fi
+# Leave an active display driver attached during package upgrades.
+modprobe evdi 2>/dev/null || true
 # Icon caches go by directory mtime; touch the theme so menus pick the
 # icon up without a logout.
 touch /usr/share/icons/hicolor 2>/dev/null || true
