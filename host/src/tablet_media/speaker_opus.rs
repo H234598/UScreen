@@ -1,7 +1,6 @@
 use std::ffi::{c_int, c_void};
 use std::mem::size_of;
 use std::ptr::NonNull;
-use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
@@ -18,7 +17,6 @@ const OPUS_SET_VBR_REQUEST: c_int = 4006;
 
 pub(super) const PCM_BYTES: usize = SAMPLE_COUNT * size_of::<i16>();
 pub(super) const PACKET_BYTES: usize = 120;
-pub(super) const FRAME_DURATION: Duration = Duration::from_millis(10);
 
 type CreateEncoder = unsafe extern "C" fn(i32, c_int, c_int, *mut c_int) -> *mut c_void;
 type ConfigureEncoder = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;

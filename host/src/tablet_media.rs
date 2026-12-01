@@ -349,14 +349,18 @@ async fn capture_speaker_opus(
 ) -> Result<()> {
     let mut pcm = [0; speaker_opus::PCM_BYTES];
     const SILENT_TAIL_BYTES: usize = 10 * speaker_opus::PCM_BYTES; // 100 ms of source PCM
+    // PipeWire delivers PCM in graph quanta, which can arrive more than one
+    // Opus frame apart. Only pad after a gap in input, restarting the timeout
+    // on every successful read so normal quanta form a continuous sample stream.
+    const CAPTURE_IDLE: Duration = Duration::from_millis(40);
     let mut buffered = 0;
     let mut silent_bytes = 0;
-    let mut deadline = None;
     let mut flush_lookahead = false;
     loop {
         let read = if buffered >= PCM_FRAME_BYTES || flush_lookahead {
-            let until = *deadline.get_or_insert_with(|| Instant::now() + speaker_opus::FRAME_DURATION);
-            tokio::time::timeout_at(until, stdout.read(&mut pcm[buffered..])).await.ok()
+            tokio::time::timeout(CAPTURE_IDLE, stdout.read(&mut pcm[buffered..]))
+                .await
+                .ok()
         } else {
             Some(stdout.read(&mut pcm[buffered..]).await)
         };
@@ -389,7 +393,6 @@ async fn capture_speaker_opus(
         // The encoder retains some of the last samples even after an exact
         // 10 ms input packet. Send one silent packet when capture goes idle.
         flush_lookahead = complete != 0;
-        deadline = None;
         tokio::task::yield_now().await;
     }
 }
@@ -741,6 +744,51 @@ mod tests {
             };
             tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(host, tablet) })
                 .await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opus_preserves_pipewire_sample_count_across_normal_capture_quanta() {
+        for quantum_frames in [512usize, 1024] {
+            let block = vec![27; quantum_frames * PCM_FRAME_BYTES];
+            let (mut writer, reader) = tokio::io::duplex(block.len() * 2);
+            let packets = Arc::new(SpeakerQueue::new(0));
+            let audio = packets.clone();
+            let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
+            let mut capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
+
+            // Both inputs contain a whole number of 480-sample Opus frames.
+            let blocks = 15;
+            let source_packets = blocks * block.len() / speaker_opus::PCM_BYTES;
+            let period = Duration::from_secs_f64(quantum_frames as f64 / 48_000.0);
+            let source = tokio::spawn(async move {
+                let start = Instant::now();
+                for index in 0..blocks {
+                    tokio::time::sleep_until(start + period * index as u32).await;
+                    writer.write_all(&block).await.unwrap();
+                }
+                // Leave the source open long enough to flush the codec
+                // lookahead without treating PipeWire shutdown as inactivity.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(writer);
+            });
+
+            let mut count = 0;
+            loop {
+                tokio::select! {
+                    biased;
+                    packet = packets.recv() => {
+                        assert_eq!(packet.len(), speaker_opus::PACKET_BYTES);
+                        count += 1;
+                    }
+                    result = &mut capture => {
+                        assert_eq!(result.unwrap().unwrap_err().to_string(), "Linux speaker sink closed");
+                        break;
+                    }
+                }
+            }
+            source.await.unwrap();
+            assert_eq!(count, source_packets + 1, "quantum size: {quantum_frames}");
         }
     }
 
