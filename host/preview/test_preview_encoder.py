@@ -68,7 +68,7 @@ def sample_frames():
     return [base, base, changed, changed, base, base, changed, changed, changed]
 
 
-def check_stream(command):
+def check_stream(command, visible_height):
     probe = subprocess.run([*command, "--check"], capture_output=True, check=True, timeout=5)
     assert probe.stdout == b"static-resume-v1\n", "expected the existing static-resume capability"
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
@@ -77,7 +77,15 @@ def check_stream(command):
             for index, frame in enumerate(sample_frames()):
                 child.stdin.write(frame)
                 child.stdin.flush()
-                nals = nal_types(next_picture(child, reader))
+                packet = next_picture(child, reader)
+                nals = nal_types(packet)
+                if index == 0:
+                    geometry = subprocess.check_output(
+                        ["ffprobe", "-v", "error", "-f", "h264", "-i", "pipe:0",
+                         "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"],
+                        input=packet, timeout=5,
+                    )
+                    assert geometry.strip() == f"{WIDTH}x{visible_height}".encode(), geometry
                 if index in (0, 8):
                     assert {5, 7, 8} <= nals, f"IDR {index} is missing the decoder parameter sets"
                 else:
@@ -98,9 +106,9 @@ def check_stream(command):
 
 
 def main(encoder):
-    check_stream([encoder])
-    check_stream([encoder, "--high-quality"])
-    print("Both AVC preview profiles emit one AVI frame per input and preserve IDR and EOF handling")
+    check_stream([encoder], HEIGHT)
+    check_stream([encoder, "--high-quality"], 608)
+    print("Both AVC preview profiles preserve visible size, streaming, IDR and EOF handling")
 
 
 if __name__ == "__main__":

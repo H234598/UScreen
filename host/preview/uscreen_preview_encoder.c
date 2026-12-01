@@ -1,4 +1,4 @@
-/* Optional AVC encoder for the 960x600 EVDI Bluetooth mirror rendition. */
+/* Optional AVC encoder for 960x600 EVDI mirror captures. */
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
@@ -14,6 +14,7 @@
 enum {
     WIDTH = 960,
     HEIGHT = 600,
+    ALIGNED_HEIGHT = (HEIGHT + 15) / 16 * 16,
     LUMA_BYTES = WIDTH * HEIGHT,
     FRAME_BYTES = LUMA_BYTES * 3 / 2,
     FPS = 9,
@@ -53,7 +54,9 @@ static bool open_codec(AVCodecContext **out, bool high_quality)
     }
     *out = codec;
     codec->width = WIDTH;
-    codec->height = HEIGHT;
+    /* Legacy Mali-400 native windows import YV12 chroma using a 16-row
+       aligned height. Expose that height in the wired rendition's SPS. */
+    codec->height = high_quality ? ALIGNED_HEIGHT : HEIGHT;
     codec->pix_fmt = AV_PIX_FMT_NV12;
     codec->framerate = (AVRational){FPS, 1};
     codec->time_base = (AVRational){1, FPS};
@@ -144,6 +147,10 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
         memcpy(frame->data[0] + y * frame->linesize[0], pixels + y * WIDTH, WIDTH);
     for (int y = 0; y < HEIGHT / 2; ++y)
         memcpy(frame->data[1] + y * frame->linesize[1], pixels + LUMA_BYTES + y * WIDTH, WIDTH);
+    for (int y = HEIGHT; y < frame->height; ++y)
+        memset(frame->data[0] + y * frame->linesize[0], 16, WIDTH);
+    for (int y = HEIGHT / 2; y < frame->height / 2; ++y)
+        memset(frame->data[1] + y * frame->linesize[1], 128, WIDTH);
 
     av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
     if (!previous || memcmp(previous, pixels, LUMA_BYTES) == 0)
