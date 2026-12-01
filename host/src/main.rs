@@ -673,6 +673,8 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                 speaker_pan,
                 video_switch: video_switch.clone(),
                 video_relay,
+                #[cfg(not(feature = "inproc-encoder"))]
+                prefer_preview: file_cfg.tablets[hardware].mirror_preview.unwrap_or(false),
                 restart_pending: std::sync::atomic::AtomicBool::new(false),
             });
             let shutdown = shutdown_tx.subscribe();
@@ -987,6 +989,8 @@ struct MirrorControl {
     speaker_pan: watch::Sender<bool>,
     video_switch: Arc<input::MirrorVideoSwitch>,
     video_relay: Option<mirror_video::MirrorVideoRelay>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    prefer_preview: bool,
     // A failed ADB operation after force-stop must not strand a manually opened
     // mirror. MirrorControl is keyed by hardware, including across handoffs.
     restart_pending: std::sync::atomic::AtomicBool,
@@ -1957,17 +1961,17 @@ async fn adb_monitor(
             }));
             sources.sort_unstable_by_key(|(_, number)| *number);
             let sources: std::sync::Arc<[_]> = sources.into();
-            let mut network_mirrors: Vec<_> = mirrors.iter().filter(|serial| is_network_serial(serial)).collect();
-            network_mirrors.sort_unstable_by(|a, b| hardware_id(a, &hardware_ids).cmp(hardware_id(b, &hardware_ids)));
+            let mut mirror_devices: Vec<_> = mirrors.iter().collect();
+            mirror_devices.sort_unstable_by(|a, b| hardware_id(a, &hardware_ids).cmp(hardware_id(b, &hardware_ids)));
             for (hardware, control) in &extra.mirror_controls {
-                if !network_mirrors.iter().any(|serial| hardware_id(serial, &hardware_ids) == hardware) {
+                if !mirror_devices.iter().any(|serial| hardware_id(serial, &hardware_ids) == hardware) {
                     control.target.send_if_modified(|target| target.take().is_some());
                     control.monitors.send_if_modified(|state| state.update(sources.clone(), None));
                 }
             }
             let reconnect_state = &mirror_reconnect.shared;
             let device_events = &adb_events;
-            let reconciles: Vec<_> = network_mirrors.into_iter().map(|serial| {
+            let reconciles: Vec<_> = mirror_devices.into_iter().map(|serial| {
                 let hardware = hardware_id(serial, &hardware_ids);
                 let preferred = &extra.mirror_sources[hardware];
                 let control = &extra.mirror_controls[hardware];
@@ -1992,7 +1996,7 @@ async fn adb_monitor(
                     }).flatten();
                 let on_pan = bluetooth_routes.get(serial).is_some_and(Option::is_some);
                 #[cfg(not(feature = "inproc-encoder"))]
-                let use_preview = can_preview && on_pan;
+                let use_preview = can_preview && (on_pan || control.prefer_preview);
                 #[cfg(feature = "inproc-encoder")]
                 let use_preview = false;
                 let source = chosen.and_then(|(source, number)| {
@@ -2031,7 +2035,7 @@ async fn adb_monitor(
                 let requested = source.as_ref().map(|source| control.route(source, transport_id, on_pan));
                 let available = sources.clone();
                 async move {
-                    let mut fallback = (!on_pan && previous.is_none()).then_some(WlanFallback {
+                    let mut fallback = (is_network_serial(serial) && !on_pan && previous.is_none()).then_some(WlanFallback {
                         reconnect_state, device_events, generation, hardware, serial, listing_started, deferred: false,
                     });
                     let (route, app_started) = reconcile_mirror(serial, transport_id,
@@ -4799,6 +4803,8 @@ esac
             target,
             video_switch: Arc::default(),
             video_relay: None,
+            #[cfg(not(feature = "inproc-encoder"))]
+            prefer_preview: false,
             restart_pending: std::sync::atomic::AtomicBool::new(false),
         };
         let mapped = input::MirrorTarget::Card(3);

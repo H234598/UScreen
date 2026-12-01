@@ -72,10 +72,13 @@ pub struct TabletProfile {
     pub height_mm: u32,
     /// Preferred virtual output index. Its EDID is tied to the index.
     pub display_slot: Option<u32>,
-    /// Mirror this tablet's display over Wi-Fi ADB. Use another active
+    /// Mirror this tablet's display over ADB. Use another active
     /// display if the preferred source is absent. The mirror uses no slot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror_source: Option<String>,
+    /// Prefer the reduced H.264 rendition for devices with a limited decoder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mirror_preview: Option<bool>,
     /// Last explicit monitor choice, independent of its current display number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror_selection: Option<MirrorSourceId>,
@@ -394,6 +397,7 @@ height = 1200
 future_profile_option = 7
 [tablets.mirror]
 mirror_source = "Pad200"
+mirror_preview = true
 "#).unwrap();
 
         std::thread::scope(|scope| {
@@ -437,6 +441,7 @@ mirror_source = "Pad200"
         assert_eq!(tablet["future_profile_option"].as_integer(), Some(7));
         let cfg: FileConfig = disk.try_into().unwrap();
         assert_eq!(cfg.tablets["mirror"].mirror_source.as_deref(), Some("Pad200"));
+        assert_eq!(cfg.tablets["mirror"].mirror_preview, Some(true));
         assert_eq!(cfg.tablets["mirror"].mirror_selection, Some(MirrorSourceId::X11Output("DP-3-1".into())));
     }
 
