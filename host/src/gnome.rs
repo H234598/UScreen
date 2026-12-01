@@ -15,7 +15,10 @@
 //! GNOME session to run it in; every step is logged, and the setting is read
 //! back like the KWin mapping is.
 
+use std::time::Duration;
 use tracing::{info, warn};
+
+const CINNAMON_MONITOR_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn command_exists(name: &str) -> bool {
     std::env::var("PATH")
@@ -33,7 +36,7 @@ pub fn active() -> bool {
 }
 
 async fn output_of(program: &str, args: &[&str]) -> Option<String> {
-    let out = tokio::process::Command::new(program).args(args).output().await.ok()?;
+    let out = tokio::process::Command::new(program).args(args).kill_on_drop(true).output().await.ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -134,7 +137,14 @@ fn unique_monitor<'a>(monitors: &'a [[String; 4]], connector: &str) -> Option<&'
 /// clears it before the X11 path maps onto the physical primary output.
 pub async fn map_cinnamon_devices(vendor: u16, touch_product: u16, pen_product: u16, output: Option<&str>) -> bool {
     let text = if let Some(output) = output {
-        let Some(monitors) = monitors_from("org.cinnamon.Muffin.DisplayConfig", "/org/cinnamon/Muffin/DisplayConfig").await else {
+        let lookup = monitors_from("org.cinnamon.Muffin.DisplayConfig", "/org/cinnamon/Muffin/DisplayConfig");
+        // The native identity is optional on X11. During layout restore a
+        // stalled Muffin call must not keep input and render ACKs queued.
+        let Ok(monitors) = tokio::time::timeout(CINNAMON_MONITOR_TIMEOUT, lookup).await else {
+            warn!("Cinnamon did not report its monitor identities within one second");
+            return false;
+        };
+        let Some(monitors) = monitors else {
             warn!("Cinnamon did not report its monitor identities");
             return false;
         };
@@ -200,6 +210,44 @@ pub(crate) async fn map_devices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cinnamon_falls_back_when_monitor_lookup_stalls() {
+        const PID_FILE: &str = "USCREEN_TEST_STALLED_CINNAMON_PID_FILE";
+        const CASE: &str = "gnome::tests::cinnamon_falls_back_when_monitor_lookup_stalls";
+        let Some(pid_file) = std::env::var_os(PID_FILE) else {
+            use std::os::unix::fs::PermissionsExt;
+
+            let directory = tempfile::tempdir().unwrap();
+            let lookup = directory.path().join("busctl");
+            std::fs::write(&lookup, r#"#!/bin/sh
+printf '%s\n' "$$" > "$USCREEN_TEST_STALLED_CINNAMON_PID_FILE"
+exec sleep 5
+"#).unwrap();
+            std::fs::set_permissions(&lookup, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = std::env::join_paths(std::iter::once(directory.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+            let test = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CASE]).env("PATH", path)
+                .env(PID_FILE, directory.path().join("lookup.pid")).output().unwrap();
+            assert!(test.status.success(), "{}", String::from_utf8_lossy(&test.stdout));
+            return;
+        };
+
+        let started = tokio::time::Instant::now();
+        let mapped = tokio::time::timeout(Duration::from_secs(3),
+            map_cinnamon_devices(0x4553, 0x11, 0x12, Some("DVI-I-1")))
+            .await.expect("the optional lookup must fall back promptly");
+        assert!(!mapped);
+        assert!(started.elapsed() >= CINNAMON_MONITOR_TIMEOUT);
+        let pid = std::fs::read_to_string(pid_file).unwrap().trim().parse::<u32>().unwrap();
+        let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while process.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the timed-out lookup process must be reaped");
+    }
 
     #[test]
     fn reads_the_edid_triple_from_getcurrentstate_json() {
