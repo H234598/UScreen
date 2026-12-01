@@ -95,6 +95,12 @@ pub async fn ensure_vaapi_device(configured: &str, encoder: &str) {
         }).await;
 }
 
+pub(crate) async fn ensure_configured_vaapi(encoder: &str) {
+    if vaapi_render_node(encoder).1.get().is_none() {
+        ensure_vaapi_device(&crate::config::FileConfig::load().vaapi_device, encoder).await;
+    }
+}
+
 /// Extra ffmpeg arguments an encoder needs before it will accept a frame.
 fn setup_args(encoder: &str, vaapi_device: &str) -> Vec<String> {
     match encoder {
@@ -114,7 +120,7 @@ fn setup_args(encoder: &str, vaapi_device: &str) -> Vec<String> {
 /// or the ffmpeg build is at fault.
 pub async fn probe(encoder: &str) -> Result<(), String> {
     if encoder.contains("vaapi") {
-        ensure_vaapi_device(&crate::config::FileConfig::load().vaapi_device, encoder).await;
+        ensure_configured_vaapi(encoder).await;
     }
     probe_with(encoder, None).await
 }

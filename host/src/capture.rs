@@ -1117,6 +1117,9 @@ impl CaptureManager {
         let encoder = if config.encoder == "vaapih264enc" { "h264_vaapi" } else { &config.encoder };
         let vaapi = is_vaapi(encoder);
         let codec = Codec::from_encoder(encoder);
+        if vaapi {
+            crate::encoders::ensure_configured_vaapi(encoder).await;
+        }
         // The default depth of 2 delays each frame until the next arrives.
         let vaapi_async_depth = vaapi && vaapi_async_depth_supported(codec).await;
         let fps = config.fps;
@@ -1702,17 +1705,23 @@ impl CaptureManager {
                         if stalled.is_none() || stalled != current {
                             // A planned restart may already have replaced this inode.
                             resume_same_encoder = true;
-                        } else if last_fifo_repair.is_some_and(|last| last.elapsed().as_millis() < u128::from(RECONNECT_DELAY_MS)) {
-                            warn!("Replacement capture FIFO stalled again — restarting the pipeline");
                         } else {
-                            match Self::rotate_fifo(&fifo) {
-                                Ok(()) => {
-                                    info!("Capture FIFO stopped draining — restarting encoder on a new FIFO");
-                                    last_fifo_repair = Some(Instant::now());
-                                    sessions.close_generation();
-                                    replace_encoder = true;
+                            #[cfg(not(feature = "inproc-encoder"))]
+                            let changed_profile = self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire));
+                            #[cfg(feature = "inproc-encoder")]
+                            let changed_profile = false;
+                            if !changed_profile && last_fifo_repair.is_some_and(|last| last.elapsed().as_millis() < u128::from(RECONNECT_DELAY_MS)) {
+                                warn!("Replacement capture FIFO stalled again — restarting the pipeline");
+                            } else {
+                                match Self::rotate_fifo(&fifo) {
+                                    Ok(()) => {
+                                        info!("Capture FIFO stopped draining — restarting encoder on a new FIFO");
+                                        last_fifo_repair = Some(Instant::now());
+                                        sessions.close_generation();
+                                        replace_encoder = true;
+                                    }
+                                    Err(error) => warn!("Could not replace stalled capture FIFO: {error}"),
                                 }
-                                Err(error) => warn!("Could not replace stalled capture FIFO: {error}"),
                             }
                         }
                     }
