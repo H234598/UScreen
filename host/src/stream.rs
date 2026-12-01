@@ -15,6 +15,8 @@ use tracing::{error, info, info_span, warn, Instrument};
 
 const PACKET_TYPE_CONFIG: u8 = 0;
 const PACKET_TYPE_FRAME: u8 = 1;
+pub(crate) const CONFIG_HEADER_BYTES: usize = 5;
+pub(crate) const FRAME_HEADER_BYTES: usize = 9;
 
 /// If more than this many frames are queued for a client, skip ahead to the
 /// most recent IDR instead of letting latency accumulate.
@@ -682,12 +684,12 @@ impl StreamServer {
         payload: &[u8],
         config: Option<&[u8]>,
     ) -> Result<()> {
-        let mut frame_header = [0; 9];
+        let mut frame_header = [0; FRAME_HEADER_BYTES];
         frame_header[..4].copy_from_slice(&((payload.len() + 5) as u32).to_be_bytes());
         frame_header[4] = PACKET_TYPE_FRAME;
         frame_header[5..].copy_from_slice(&seq.to_be_bytes());
 
-        let mut config_header = [0; 5];
+        let mut config_header = [0; CONFIG_HEADER_BYTES];
         let config_prefix: &[u8] = if let Some(config) = config {
             config_header[..4].copy_from_slice(&((config.len() + 1) as u32).to_be_bytes());
             config_header[4] = PACKET_TYPE_CONFIG;

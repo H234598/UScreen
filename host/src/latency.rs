@@ -14,9 +14,10 @@
 //! delay between surface and callback from the host measurement. The
 //! estimate still includes ACK transit. The helper reports capture→FIFO separately.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use tokio::sync::Notify;
 use tracing::info;
 
 /// How many in-flight frames to remember. At 60 fps this is ~4s of history,
@@ -35,12 +36,61 @@ struct PendingFrame {
 }
 
 #[derive(Default)]
+struct PreviewWindow {
+    has_rendered: bool,
+    sent: VecDeque<(u32, usize)>,
+    room_changed: Arc<Notify>,
+}
+
+impl PreviewWindow {
+    fn track(&mut self, seq: u32, wire_bytes: usize) {
+        self.sent.push_back((seq, wire_bytes));
+        // Old clients may never acknowledge video. Keep enough history to
+        // recognize their first ACK without growing the queue indefinitely.
+        if !self.has_rendered && self.sent.len() > MAX_TRACKED {
+            self.sent.pop_front();
+        }
+    }
+
+    fn acknowledge(&mut self, seq: u32) -> bool {
+        let Some(position) = self.sent.iter().position(|&(pending, _)| pending == seq) else {
+            return false;
+        };
+        self.has_rendered = true;
+        self.sent.drain(..=position);
+        self.room_changed.notify_waiters();
+        true
+    }
+
+    fn has_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) -> bool {
+        // Once the tablet acknowledges frames, bound all later writes. An
+        // empty window still admits one frame so even a large IDR can progress.
+        if !self.has_rendered || self.sent.is_empty() {
+            return true;
+        }
+        let Some(remaining_bytes) = max_bytes.checked_sub(wire_bytes) else {
+            return false;
+        };
+        self.sent.len() < max_frames
+            && self
+                .sent
+                .iter()
+                .try_fold(remaining_bytes, |remaining, &(_, bytes)| {
+                    remaining.checked_sub(bytes)
+                })
+                .is_some()
+    }
+}
+
+#[derive(Default)]
 struct Inner {
     /// The wire sequence belongs to the display, including encoder restarts.
     next_seq: u32,
     /// Access units awaiting acknowledgement, oldest first.
     sent: VecDeque<PendingFrame>,
     video_generation: u64,
+    /// Flow control must survive eviction from the separate telemetry history.
+    preview_windows: HashMap<u64, PreviewWindow>,
     /// Round-trip latencies in microseconds, for the current report window.
     samples: Vec<u32>,
     /// Paired tablet and remainder samples, calculated from the same ACK.
@@ -112,9 +162,24 @@ impl LatencyTracker {
     }
 
     pub fn begin_mirror_video(&self) -> MirrorVideoTiming {
+        self.begin_mirror(false)
+    }
+
+    pub fn begin_mirror_preview(&self) -> MirrorVideoTiming {
+        self.begin_mirror(true)
+    }
+
+    fn begin_mirror(&self, preview: bool) -> MirrorVideoTiming {
         let mut g = self.inner.lock().unwrap();
         g.video_generation = g.video_generation.wrapping_add(1);
-        MirrorVideoTiming { tracker: self.clone(), generation: g.video_generation }
+        let generation = g.video_generation;
+        let preview_room = preview.then(|| {
+            let window = PreviewWindow::default();
+            let room_changed = Arc::clone(&window.room_changed);
+            g.preview_windows.insert(generation, window);
+            room_changed
+        });
+        MirrorVideoTiming { tracker: self.clone(), generation, preview_room }
     }
 
     /// An access unit just left the encoder.
@@ -128,6 +193,11 @@ impl LatencyTracker {
     /// The tablet reports that this frame is on screen.
     pub fn on_rendered(&self, seq: u32, decode_us: i64, surface_us: Option<i64>) {
         let Ok(mut g) = self.inner.lock() else { return };
+        for window in g.preview_windows.values_mut() {
+            if window.acknowledge(seq) {
+                break;
+            }
+        }
         // Everything queued before this frame is now known to be behind it;
         // drop it so the deque tracks only genuinely in-flight frames.
         let Some(pos) = g.sent.iter().position(|frame| frame.seq == seq) else {
@@ -250,11 +320,47 @@ impl LatencyTracker {
 pub struct MirrorVideoTiming {
     tracker: LatencyTracker,
     generation: u64,
+    preview_room: Option<Arc<Notify>>,
 }
 
 impl MirrorVideoTiming {
     pub fn frame_sequence(&self, encoded_at: Option<Instant>) -> u32 {
         let mut g = self.tracker.inner.lock().unwrap();
+        self.track_frame(&mut g, encoded_at)
+    }
+
+    pub fn frame_sequence_for_preview(&self, encoded_at: Instant, wire_bytes: usize) -> u32 {
+        let mut g = self.tracker.inner.lock().unwrap();
+        let seq = self.track_frame(&mut g, Some(encoded_at));
+        if let Some(window) = g.preview_windows.get_mut(&self.generation) {
+            window.track(seq, wire_bytes);
+        }
+        seq
+    }
+
+    /// The connection's single writer waits before recording and sending a frame.
+    pub async fn wait_for_preview_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) {
+        let Some(room_changed) = &self.preview_room else {
+            return;
+        };
+        loop {
+            // notify_waiters() also wakes a Notified made before it was called
+            // but not yet polled. Create it before checking the window.
+            let changed = room_changed.notified();
+            let has_room = {
+                let g = self.tracker.inner.lock().unwrap();
+                g.preview_windows.get(&self.generation).is_none_or(|window| {
+                    window.has_room(wire_bytes, max_frames, max_bytes)
+                })
+            };
+            if has_room {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    fn track_frame(&self, g: &mut Inner, encoded_at: Option<Instant>) -> u32 {
         let seq = g.next_sequence();
         if let Some(encoded_at) = encoded_at {
             g.track(PendingFrame {
@@ -272,6 +378,7 @@ impl MirrorVideoTiming {
 impl Drop for MirrorVideoTiming {
     fn drop(&mut self) {
         let mut g = self.tracker.inner.lock().unwrap();
+        g.preview_windows.remove(&self.generation);
         let before = g.sent.len();
         g.sent.retain(|frame| frame.stream != Some(self.generation));
         g.lost += (before - g.sent.len()) as u64;
@@ -328,6 +435,69 @@ mod tests {
         drop(current);
         first.on_rendered(abandoned, -1, None);
         assert!(first.inner.lock().unwrap().samples.is_empty());
+    }
+
+    #[tokio::test]
+    async fn preview_room_only_uses_acks_from_its_own_connection() {
+        let tracker = LatencyTracker::for_mirror(0);
+        let preview = tracker.begin_mirror_preview();
+        let other = tracker.begin_mirror_preview();
+        let normal = tracker.begin_mirror_video();
+        let encoded_at = Instant::now();
+
+        let first = preview.frame_sequence_for_preview(encoded_at, 150);
+        // The large outstanding frame does not gate an older client yet.
+        assert!(futures_util::poll!(std::pin::pin!(
+            preview.wait_for_preview_room(100, 1, 100)
+        ))
+        .is_ready());
+        let other_seq = other.frame_sequence_for_preview(encoded_at, 50);
+        tracker.on_rendered(other_seq, -1, None);
+        assert!(futures_util::poll!(std::pin::pin!(
+            preview.wait_for_preview_room(100, 1, 100)
+        ))
+        .is_ready());
+
+        tracker.on_rendered(first, -1, None);
+        preview.wait_for_preview_room(150, 2, 100).await;
+        let large = preview.frame_sequence_for_preview(encoded_at, 150);
+        assert!(futures_util::poll!(std::pin::pin!(
+            preview.wait_for_preview_room(1, 2, 100)
+        ))
+        .is_pending());
+        tracker.on_rendered(large, -1, None);
+
+        let earlier = preview.frame_sequence_for_preview(encoded_at, 40);
+        let later = preview.frame_sequence_for_preview(encoded_at, 60);
+        let mut waiting = Box::pin(preview.wait_for_preview_room(100, 2, 100));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        let other_later = other.frame_sequence_for_preview(encoded_at, 50);
+        tracker.on_rendered(other_later, -1, None);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        // Eviction from latency telemetry cannot discard or stall the window.
+        for _ in 0..MAX_TRACKED {
+            normal.frame_sequence(Some(encoded_at));
+        }
+        tracker.on_rendered(later, -1, None);
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
+        assert!(futures_util::poll!(std::pin::pin!(
+            preview.wait_for_preview_room(100, 2, 100)
+        ))
+        .is_ready());
+        {
+            let g = tracker.inner.lock().unwrap();
+            assert!(!g.sent.iter().any(|frame| frame.seq == earlier));
+            assert!(g.preview_windows.get(&preview.generation).unwrap().sent.is_empty());
+        }
+
+        let generation = preview.generation;
+        drop(preview);
+        let g = tracker.inner.lock().unwrap();
+        assert!(!g.preview_windows.contains_key(&generation));
+        assert!(g.preview_windows.contains_key(&other.generation));
     }
 
     #[test]

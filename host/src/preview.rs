@@ -24,6 +24,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(8);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const PREVIEW_QUEUE: usize = 4;
 const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
+const MAX_UNACKNOWLEDGED_FRAMES: usize = 4;
+const MAX_UNACKNOWLEDGED_BYTES: usize = 16 * 1024;
 const PREVIEW_FPS: u32 = 8;
 // Leave bandwidth for ADB control traffic without shrinking the buffer that
 // preserves small text in keyframes. Keep a closed GOP for quick recovery.
@@ -339,12 +341,12 @@ fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
     ].into_iter().map(str::to_owned).collect()
 }
 
-async fn authenticate(socket: &mut (impl AsyncRead + Unpin), mirrors: &MirrorViewers) -> Result<MirrorVideoTiming> {
+async fn authenticate(socket: &mut (impl AsyncRead + Unpin), mirrors: &MirrorViewers, preview: bool) -> Result<MirrorVideoTiming> {
     let mut presented = [0u8; 64];
     tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut presented)).await??;
     let claimed = std::str::from_utf8(&presented).unwrap_or("");
     let viewer = mirrors.authenticate(claimed).context("invalid mirror video credential")?;
-    Ok(viewer.latency.begin_mirror_video())
+    Ok(if preview { viewer.latency.begin_mirror_preview() } else { viewer.latency.begin_mirror_video() })
 }
 
 fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, deduplicate: bool,
@@ -409,7 +411,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     encoder: &SharedEncoder,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let timing = authenticate(&mut socket, mirrors).await?;
+    let preview = matches!(&*encoder.source, Source::Evdi { .. } | Source::Desktop { preview: true, .. });
+    let timing = authenticate(&mut socket, mirrors, preview).await?;
     let (mut read, write) = tokio::io::split(socket);
     let mut peer_read = [0; 1];
     tokio::select! {
@@ -534,15 +537,27 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             dropped += 1;
             continue;
         }
+        // Every IDR already carries SPS/PPS. A separate copy is only needed
+        // when initializing or changing the decoder.
+        let config = packet.codec_config.filter(|config| last_sent_config.as_ref() != Some(config));
+        let wire_bytes = packet.data.len() + crate::stream::FRAME_HEADER_BYTES
+            + config.as_ref().map_or(0, |set| set.len() + crate::stream::CONFIG_HEADER_BYTES);
+        // ADB can immediately accept local writes while its Bluetooth transport
+        // queues them. Wait for room reported by the tablet before adding more.
+        tokio::time::timeout_at(frame_deadline,
+            timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES)).await
+            .context("mirror tablet stopped acknowledging preview video")?;
+        if encoded_at.elapsed() > MAX_PENDING_AGE {
+            need_idr = true;
+            dropped += 1;
+            continue;
+        }
         need_idr = false;
         if dropped > 0 {
             debug!(dropped, seq = packet.seq, "Resumed mirror at a fresh IDR");
             dropped = 0;
         }
-        // Every IDR already carries SPS/PPS. A separate copy is only needed
-        // when initializing or changing the decoder.
-        let config = packet.codec_config.filter(|config| last_sent_config.as_ref() != Some(config));
-        let seq = timing.frame_sequence(Some(encoded_at.into_std()));
+        let seq = timing.frame_sequence_for_preview(encoded_at.into_std(), wire_bytes);
         tokio::time::timeout(Duration::from_secs(3),
             crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data, config.as_deref())).await
             .context("preview client held a frame for over 3 seconds")??;
@@ -593,6 +608,43 @@ mod tests {
                 }
             }
         }).await?.map_err(Into::into)
+    }
+
+    #[tokio::test]
+    async fn writable_adb_preview_waits_for_tablet_render_ack_before_piling_up_frames() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let (mut client, server) = tokio::io::duplex(128 * 1024);
+            let latency = crate::latency::LatencyTracker::for_mirror(3);
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let publish = |seq: u32, encoded_at| {
+                let packet = VideoPacket {
+                    data: bytes::Bytes::from(vec![seq as u8; 128]),
+                    is_idr: seq == 0 || seq == 8,
+                    generation: 0,
+                    codec_config: (seq == 0 || seq == 8).then(|| bytes::Bytes::from_static(b"sps-pps")),
+                    seq,
+                };
+                assert!(frames.send(EncodedFrame { packet, encoded_at }).is_ok());
+            };
+            publish(0, Instant::now());
+            assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            let first = read_packet(&mut client).await.unwrap();
+            assert_eq!(first[5], 0);
+            latency.on_rendered(0, -1, None);
+
+            for seq in 1..=MAX_UNACKNOWLEDGED_FRAMES as u32 {
+                publish(seq, Instant::now());
+                assert_eq!(read_packet(&mut client).await.unwrap()[5], seq as u8);
+            }
+            publish(5, Instant::now() - MAX_PENDING_AGE + Duration::from_millis(20));
+            assert!(tokio::time::timeout(Duration::from_millis(60), read_packet(&mut client)).await.is_err());
+            latency.on_rendered(2, -1, None);
+            publish(6, Instant::now());
+            publish(8, Instant::now());
+            assert_eq!(read_packet(&mut client).await.unwrap()[5], 8);
+            writer.abort();
+        }).await.unwrap();
     }
 
     #[tokio::test]
