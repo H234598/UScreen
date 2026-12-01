@@ -125,7 +125,11 @@ internal class TabletMediaUpload(
     }
 
     private class MediaConnectionLost(message: String, val publisherFailed: Boolean = false) : IOException(message)
-    private data class Ready(val device: String, val speakerOpus: Boolean)
+    private data class Ready(
+        val device: String,
+        val speakerOpus: Boolean,
+        val speakerBuffer: SpeakerBufferProfile,
+    )
 
     private suspend fun shareOnce(offerOpus: Boolean, onActive: (String) -> Unit) {
         val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
@@ -133,7 +137,7 @@ internal class TabletMediaUpload(
         val ready = CompletableDeferred<Ready>()
         val disconnected = CompletableDeferred<Throwable>()
         val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
-            SpeakerPcmQueue(SPEAKER_RECEIVE_PACKETS * SPEAKER_PACKET_BYTES)
+            SpeakerPcmQueue()
         } else {
             null
         }
@@ -184,7 +188,6 @@ internal class TabletMediaUpload(
                             hostVerified = true
                             speakerChunks = chunks
                             speakerOpus = opus
-                            if (opus) checkNotNull(speakerFrames).setFixedDecodedSize(SpeakerOpusDecoder.PCM_BYTES)
                             val rotation = camera?.rotation ?: 0
                             val auth = JSONObject().put("type", "auth").put("rotation", rotation)
                                 .put("proof", mac(secret, "$challenge:tablet:$rotation"))
@@ -194,7 +197,16 @@ internal class TabletMediaUpload(
                         }
                         "ready" -> {
                             if (hostVerified) {
-                                if (ready.complete(Ready(reply.optString("device", kind.title), speakerOpus))) {
+                                if (ready.isCompleted) return
+                                val profile = speakerFrames?.let {
+                                    SpeakerBufferProfile.fromReady(reply.opt("speaker_buffer_ms"))
+                                } ?: SpeakerBufferProfile.STANDARD
+                                // Publish the authenticated limits before the playback coroutine can resume.
+                                speakerFrames?.configure(
+                                    profile,
+                                    if (speakerOpus) SpeakerOpusDecoder.PCM_BYTES else null,
+                                )
+                                if (ready.complete(Ready(reply.optString("device", kind.title), speakerOpus, profile))) {
                                     speakerReady = speakerFrames != null
                                 }
                             } else {
@@ -255,12 +267,12 @@ internal class TabletMediaUpload(
         connection = socket
         try {
             currentCoroutineContext().ensureActive()
-            val (device, speakerOpus) = withTimeout(6000) { ready.await() }
+            val (device, speakerOpus, speakerBuffer) = withTimeout(6000) { ready.await() }
             if (speakerFrames != null) {
                 val decoder = if (speakerOpus) SpeakerOpusDecoder.open() else null
                 decoder.use {
                     Log.i("UScreenMedia", "Tablet speaker ready, mode=${if (speakerOpus) "opus" else "pcm"}")
-                    streamSpeaker(speakerFrames, decoder) { onActive(device) }
+                    streamSpeaker(speakerFrames, decoder, speakerBuffer) { onActive(device) }
                 }
                 return
             }
@@ -291,7 +303,12 @@ internal class TabletMediaUpload(
         upload = null
     }
 
-    private suspend fun streamSpeaker(frames: SpeakerPcmQueue, opus: SpeakerOpusDecoder?, onActive: () -> Unit) {
+    private suspend fun streamSpeaker(
+        frames: SpeakerPcmQueue,
+        opus: SpeakerOpusDecoder?,
+        profile: SpeakerBufferProfile,
+        onActive: () -> Unit,
+    ) {
         val format = AudioFormat.Builder()
             .setSampleRate(SPEAKER_RATE)
             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
@@ -304,7 +321,7 @@ internal class TabletMediaUpload(
             .setAudioFormat(format)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(maxOf(minimum, SPEAKER_TRACK_PACKETS * SPEAKER_PACKET_BYTES))
+            .setBufferSizeInBytes(maxOf(minimum, profile.trackFrames * SPEAKER_FRAME_BYTES))
             .build()
         try {
             check(playback.state == AudioTrack.STATE_INITIALIZED) { "Could not initialize tablet speaker" }
@@ -314,13 +331,13 @@ internal class TabletMediaUpload(
                 ?.let { playback.setPreferredDevice(it) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 // Use the same nominal reservoir across devices even if the native capacity is larger.
-                playback.setStartThresholdInFrames(SPEAKER_TRACK_PACKETS * SPEAKER_PACKET_FRAMES)
+                playback.setStartThresholdInFrames(profile.trackFrames)
             }
             onActive()
             val startFrames = speakerStartFrames(playback)
             val decode: (ByteString) -> ByteArray = { packet -> opus?.decode(packet) ?: packet.toByteArray() }
             Log.i("UScreenMedia", "Tablet speaker buffering: startFrames=$startFrames, " +
-                "trackFrames=${playback.bufferSizeInFrames}, receiveMs=${SPEAKER_RECEIVE_PACKETS * 20}")
+                "trackFrames=${playback.bufferSizeInFrames}, receiveMs=${profile.receiveMs}")
             var writtenFrames = primeSpeakerBuffer(
                 frames,
                 startFrames * SPEAKER_FRAME_BYTES,
@@ -577,12 +594,6 @@ internal class TabletMediaUpload(
         }
 
     companion object {
-        private const val SPEAKER_RATE = 48_000
-        private const val SPEAKER_FRAME_BYTES = 2 * 2
-        private const val SPEAKER_PACKET_FRAMES = SPEAKER_RATE / 50
-        private const val SPEAKER_PACKET_BYTES = SPEAKER_PACKET_FRAMES * SPEAKER_FRAME_BYTES
-        private const val SPEAKER_TRACK_PACKETS = 8 // 160 ms in AudioTrack
-        private const val SPEAKER_RECEIVE_PACKETS = 16 // 320 ms of decoded PCM
         private const val SPEAKER_BUFFER_REPORT_NS = 5_000_000_000L
         private const val SPEAKER_INITIAL_RETRY_MS = 500L
         private const val SPEAKER_MAX_RETRY_MS = 15_000L

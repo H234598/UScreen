@@ -4,15 +4,40 @@ import kotlinx.coroutines.runBlocking
 import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class SpeakerPcmQueueTest {
-    private val byteLimit = 4 * 3840
+    @Test fun onlyTheExplicitNumericHighJitterProfileIsAccepted() {
+        val standard = SpeakerBufferProfile.STANDARD
+        val highJitter = SpeakerBufferProfile.HIGH_JITTER
+        for (request in listOf(null, "680", 680.0, 680.5, 679, 681, -680, true)) {
+            assertEquals(standard, SpeakerBufferProfile.fromReady(request))
+        }
+        assertEquals(highJitter, SpeakerBufferProfile.fromReady(680))
+        assertEquals(highJitter, SpeakerBufferProfile.fromReady(680L))
+        assertEquals(7680, standard.trackFrames)
+        assertEquals(61_440, standard.receiveBytes)
+        assertEquals(32_640, highJitter.trackFrames)
+        assertEquals(172_800, highJitter.receiveBytes)
+    }
+
+    @Test fun queueRequiresItsProfileBeforeTheFirstPacket() = runBlocking {
+        val queue = SpeakerPcmQueue()
+        val packet = ByteArray(1024).toByteString()
+
+        assertThrows(IllegalStateException::class.java) { queue.offer(packet) }
+        queue.configure(SpeakerBufferProfile.HIGH_JITTER)
+        queue.offer(packet)
+        assertThrows(IllegalStateException::class.java) { queue.configure(SpeakerBufferProfile.STANDARD) }
+
+        assertEquals(packet, queue.receiveWithin(50))
+    }
 
     @Test fun shortPacketsKeepTheSameAudioBudget() = runBlocking {
-        val queue = SpeakerPcmQueue(byteLimit)
-        val chunks = (0..15).map { id -> ByteArray(1024) { id.toByte() }.toByteString() }
+        val queue = standardQueue()
+        val chunks = (0..60).map { id -> ByteArray(1024) { id.toByte() }.toByteString() }
 
         chunks.forEach(queue::offer)
 
@@ -20,9 +45,9 @@ class SpeakerPcmQueueTest {
         assertNull(queue.receiveWithin(0))
     }
 
-    @Test fun legacyPacketsKeepTheLatestFour() = runBlocking {
-        val queue = SpeakerPcmQueue(byteLimit)
-        val chunks = (0..4).map { id -> ByteArray(3840) { id.toByte() }.toByteString() }
+    @Test fun legacyPacketsKeepTheLatestSixteen() = runBlocking {
+        val queue = standardQueue()
+        val chunks = (0..16).map { id -> ByteArray(SPEAKER_PACKET_BYTES) { id.toByte() }.toByteString() }
 
         chunks.forEach(queue::offer)
 
@@ -31,7 +56,7 @@ class SpeakerPcmQueueTest {
     }
 
     @Test fun connectionErrorArrivesAfterBufferedAudio() = runBlocking {
-        val queue = SpeakerPcmQueue(byteLimit)
+        val queue = standardQueue()
         val packet = ByteArray(1024).toByteString()
         val failure = IllegalStateException("connection lost")
 
@@ -46,10 +71,9 @@ class SpeakerPcmQueueTest {
         assertEquals(failure.message, received?.message)
     }
 
-    @Test fun compressedPacketsStillKeepOnlyEightyMilliseconds() = runBlocking {
-        val queue = SpeakerPcmQueue(byteLimit)
-        queue.setFixedDecodedSize(SpeakerOpusDecoder.PCM_BYTES)
-        val packets = (0..8).map { id -> ByteArray(SpeakerOpusDecoder.PACKET_BYTES) { id.toByte() }.toByteString() }
+    @Test fun compressedPacketsAreLimitedByDecodedDuration() = runBlocking {
+        val queue = standardQueue(SpeakerOpusDecoder.PCM_BYTES)
+        val packets = (0..32).map { id -> ByteArray(SpeakerOpusDecoder.PACKET_BYTES) { id.toByte() }.toByteString() }
 
         packets.forEach(queue::offer)
 
@@ -66,7 +90,7 @@ class SpeakerPcmQueueTest {
     }
 
     @Test fun fragmentedPcmCanUseTheFullJitterBudget() = runBlocking {
-        val queue = SpeakerPcmQueue(320 * 192)
+        val queue = standardQueue()
         val chunks = (0 until 120).map { id -> ByteArray(512) { id.toByte() }.toByteString() }
 
         chunks.forEach(queue::offer)
@@ -76,8 +100,20 @@ class SpeakerPcmQueueTest {
         assertNull(queue.receiveWithin(0))
     }
 
+    @Test fun negotiatedHighJitterProfileKeepsFullBudgetEvenWithShortChunks() = runBlocking {
+        val queue = SpeakerPcmQueue().apply { configure(SpeakerBufferProfile.fromReady(680)) }
+        val chunks = (0 until 337).map { id -> ByteArray(512) { id.toByte() }.toByteString() } +
+            ByteArray(256).toByteString()
+
+        chunks.forEach(queue::offer)
+
+        assertEquals(0L, queue.takeArrivalStats().discardedPcmBytes)
+        for (packet in chunks) assertEquals(packet, queue.receiveWithin(50))
+        assertNull(queue.receiveWithin(0))
+    }
+
     @Test fun playbackStartsWithTheConfiguredReservoirAndPreservesTheSplitPacket() = runBlocking {
-        val queue = SpeakerPcmQueue(3840)
+        val queue = standardQueue()
         val first = ByteArray(512) { 1 }
         val second = ByteArray(1032) { 2 }
         queue.offer(first.toByteString())
@@ -96,7 +132,7 @@ class SpeakerPcmQueueTest {
     }
 
     @Test fun shortSoundStartsAfterPaddingOnlyItsTail() = runBlocking {
-        val queue = SpeakerPcmQueue(3840)
+        val queue = standardQueue()
         val short = ByteArray(320) { 7 }
         queue.offer(short.toByteString())
         val pcm = ByteArrayOutputStream()
@@ -111,4 +147,7 @@ class SpeakerPcmQueueTest {
         assertEquals(1200, written)
         assertEquals(short.copyOf(1200).toList(), pcm.toByteArray().toList())
     }
+
+    private fun standardQueue(decodedPacketBytes: Int? = null) =
+        SpeakerPcmQueue().apply { configure(SpeakerBufferProfile.STANDARD, decodedPacketBytes) }
 }

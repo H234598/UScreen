@@ -7,14 +7,41 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import okio.ByteString
 
+internal const val SPEAKER_RATE = 48_000
+internal const val SPEAKER_FRAME_BYTES = 2 * 2
+internal const val SPEAKER_PACKET_BYTES = SPEAKER_RATE / 50 * SPEAKER_FRAME_BYTES
+
+internal enum class SpeakerBufferProfile(
+    val trackMs: Int,
+    val receiveMs: Int,
+    val packetLimit: Int,
+) {
+    STANDARD(160, 320, 256),
+    HIGH_JITTER(680, 900, 512);
+
+    val trackFrames = trackMs * SPEAKER_RATE / 1000
+    val receiveBytes = receiveMs * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES
+
+    companion object {
+        fun fromReady(requestedTrackMs: Any?): SpeakerBufferProfile = when (requestedTrackMs) {
+            HIGH_JITTER.trackMs, HIGH_JITTER.trackMs.toLong() -> HIGH_JITTER
+            else -> STANDARD
+        }
+    }
+}
+
 /** Buffers one WebSocket's speaker packets by their decoded PCM size. */
-internal class SpeakerPcmQueue(private val byteLimit: Int) {
+internal class SpeakerPcmQueue {
     data class ArrivalStats(
         val packets: Int,
         val pcmBytes: Long,
         val maxGapNs: Long,
         val discardedPcmBytes: Long,
     )
+
+    private data class Configuration(val profile: SpeakerBufferProfile, val decodedPacketBytes: Int?) {
+        fun decodedSize(packet: ByteString) = decodedPacketBytes ?: packet.size
+    }
 
     private val packets = ArrayDeque<ByteString>()
     private val ready = Channel<Unit>(Channel.CONFLATED)
@@ -24,30 +51,32 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
     private var receivedPackets = 0
     private var receivedBytes = 0L
     private var maxArrivalGapNs = 0L
-    private var bytesPerPacket: Int? = null
+    private var configuration: Configuration? = null
     private var failure: Throwable? = null
 
     @Synchronized
-    fun setFixedDecodedSize(bytes: Int) {
-        check(packets.isEmpty())
-        require(bytes in 1..byteLimit)
-        bytesPerPacket = bytes
+    fun configure(profile: SpeakerBufferProfile, decodedPacketBytes: Int? = null) {
+        check(configuration == null)
+        require(decodedPacketBytes == null || decodedPacketBytes in 1..profile.receiveBytes)
+        configuration = Configuration(profile, decodedPacketBytes)
     }
 
     @Synchronized
     fun offer(packet: ByteString) {
         if (failure != null) return
-        require(packet.size in 1..byteLimit)
+        val config = checkNotNull(configuration)
+        val profile = config.profile
+        require(packet.size in 1..profile.receiveBytes)
         val wasEmpty = packets.isEmpty()
         // Bound both the playback backlog and entries for highly fragmented PCM.
-        val decodedBytes = decodedSize(packet)
+        val decodedBytes = config.decodedSize(packet)
         val now = System.nanoTime()
         if (lastArrivalNs != 0L) maxArrivalGapNs = maxOf(maxArrivalGapNs, now - lastArrivalNs)
         lastArrivalNs = now
         receivedPackets++
         receivedBytes += decodedBytes
-        while (bufferedBytes + decodedBytes > byteLimit || packets.size >= MAX_PACKETS) {
-            val removed = decodedSize(packets.removeFirst())
+        while (bufferedBytes + decodedBytes > profile.receiveBytes || packets.size >= profile.packetLimit) {
+            val removed = config.decodedSize(packets.removeFirst())
             bufferedBytes -= removed
             discardedBytes += removed
         }
@@ -80,13 +109,11 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
     @Synchronized
     private fun dequeue(): ByteString {
         val packet = packets.removeFirst()
-        bufferedBytes -= decodedSize(packet)
+        bufferedBytes -= checkNotNull(configuration).decodedSize(packet)
         if (packets.isNotEmpty()) ready.trySend(Unit)
         else failure?.let { ready.close(it) }
         return packet
     }
-
-    private fun decodedSize(packet: ByteString) = bytesPerPacket ?: packet.size
 
     @Synchronized
     fun close(error: Throwable) {
@@ -101,10 +128,6 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
         packets.clear()
         bufferedBytes = 0
         ready.cancel()
-    }
-
-    private companion object {
-        const val MAX_PACKETS = 256
     }
 }
 
