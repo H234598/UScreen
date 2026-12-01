@@ -252,7 +252,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             outputsSinceStall = 0
 
             val codec = try {
-                if (decoderTier >= 2) MediaCodec.createByCodecName(softwareDecoderName())
+                if (mimeType == MIME_TYPE && Build.MODEL == "GT-I9300" && Build.VERSION.SDK_INT <= 28) {
+                    MediaCodec.createByCodecName("OMX.google.h264.decoder")
+                } else if (decoderTier >= 2) MediaCodec.createByCodecName(softwareDecoderName())
                 else MediaCodec.createDecoderByType(mimeType)
             } catch (e: Exception) {
                 Log.w(TAG, "Software decoder unavailable, using the device default", e)
