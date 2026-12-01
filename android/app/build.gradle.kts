@@ -25,7 +25,7 @@ android {
         applicationId = providers.gradleProperty("uscreenApplicationId").getOrElse("com.uscreen")
         manifestPlaceholders["uscreenAppLabel"] =
             if (applicationId == "com.uscreen") "UScreen Display" else "UScreen Media"
-        minSdk = 27
+        minSdk = if (providers.gradleProperty("uscreenLegacyAndroid").orNull == "true") 23 else 27
         targetSdk = 34
         versionCode = 24
         versionName = "1.2.15"
