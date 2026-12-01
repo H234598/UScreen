@@ -29,9 +29,21 @@ const VAAPI_LOW_BITRATE_KBPS: u32 = 4_000;
 static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
 
 #[cfg(not(feature = "inproc-encoder"))]
-async fn vaapi_async_depth_supported() -> bool {
-    *ASYNC_DEPTH_SUPPORTED
-        .get_or_init(|| crate::encoders::has_option("h264_vaapi", "async_depth"))
+static HEVC_ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
+
+#[cfg(not(feature = "inproc-encoder"))]
+fn is_vaapi(encoder: &str) -> bool {
+    matches!(encoder, "h264_vaapi" | "vaapih264enc" | "hevc_vaapi")
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+async fn vaapi_async_depth_supported(codec: Codec) -> bool {
+    let (encoder, supported) = match codec {
+        Codec::H264 => ("h264_vaapi", &ASYNC_DEPTH_SUPPORTED),
+        Codec::Hevc => ("hevc_vaapi", &HEVC_ASYNC_DEPTH_SUPPORTED),
+    };
+    *supported
+        .get_or_init(|| crate::encoders::has_option(encoder, "async_depth"))
         .await
 }
 
@@ -48,6 +60,54 @@ fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     // Scale it down at higher refresh rates to limit bursts per frame.
     let text_window = (bitrate_kbps / 8).clamp(800, 1_000).min(bitrate_kbps / 5) * 30 / fps.max(30);
     two_frames.max(standard_window).max(text_window).max(200)
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+fn vaapi_output_args(
+    codec: Codec, fps: u32, bitrate: u32, quality: u32,
+    async_depth: bool, ten_bit: bool, low_power: bool,
+) -> Vec<String> {
+    // With bitrate and quality configured FFmpeg prefers QVBR when the driver
+    // supports it. A low-rate AVC stream needs extra time between intra pictures.
+    let gop = fps.max(1);
+    let (gop, idr_interval) = if codec == Codec::H264 && bitrate <= VAAPI_LOW_BITRATE_KBPS {
+        (gop.saturating_mul(2), "0")
+    } else {
+        (gop, "1")
+    };
+    let mut args = vec![
+        "-global_quality".into(), quality.to_string(),
+        "-b:v".into(), format!("{bitrate}k"),
+        "-maxrate".into(), format!("{bitrate}k"),
+        "-bufsize".into(), format!("{}k", vaapi_buffer_kbits(bitrate, fps)),
+        "-bf".into(), "0".into(),
+        "-g".into(), gop.to_string(),
+        "-idr_interval".into(), idr_interval.into(),
+    ];
+    if async_depth {
+        args.extend(["-async_depth", "1"].map(String::from));
+    }
+    if codec == Codec::Hevc {
+        let profile = if ten_bit { "main10" } else { "main" };
+        // The default AVI tag for HEVC can be interpreted as raw video.
+        args.extend(["-profile:v", profile, "-tag:v", "HEVC"].map(String::from));
+        if bitrate > 40_000 {
+            args.extend(["-tier", "high"].map(String::from));
+        }
+        if low_power {
+            args.extend(["-low_power", "1"].map(String::from));
+        }
+    }
+    args
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VaapiMode {
+    size: (u32, u32),
+    fps: u32,
+    bitrate: u32,
+    quality: u32,
 }
 
 /// Capture FIFO, in the per-user runtime directory. It used to be
@@ -347,6 +407,8 @@ pub struct CaptureManager {
     assigned_tablets: watch::Receiver<Vec<u32>>,
     helper_child: Option<Child>,
     encoder_child: Option<Child>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    hevc_low_power: Option<(VaapiMode, bool)>,
     fifo_size_link: Option<String>,
     video_sessions: Arc<crate::stream::VideoSessions>,
     /// `None` until the running helper reports a mode.
@@ -395,6 +457,8 @@ impl CaptureManager {
             assigned_tablets,
             helper_child: None,
             encoder_child: None,
+            #[cfg(not(feature = "inproc-encoder"))]
+            hevc_low_power: None,
             fifo_size_link: None,
             video_sessions: Arc::new(crate::stream::VideoSessions::default()),
             mode_tx,
@@ -1003,16 +1067,6 @@ impl CaptureManager {
 
     #[cfg(not(feature = "inproc-encoder"))]
     async fn start_encoder(&mut self) -> Result<(u32, u32)> {
-        // Accept the old gstreamer-style name as an alias
-        let encoder = if self.config.encoder == "vaapih264enc" {
-            "h264_vaapi".to_string()
-        } else {
-            self.config.encoder.clone()
-        };
-        // The default depth of 2 delays each frame until the next arrives.
-        // The helper may report a new size while FFmpeg is answering.
-        let vaapi_async_depth = encoder == "h264_vaapi" && vaapi_async_depth_supported().await;
-
         // Always the size the helper really emits, never the one we asked for:
         // a mismatch here shows up as a permanently skewed picture.
         let (w, h) = self.active_mode();
@@ -1032,13 +1086,29 @@ impl CaptureManager {
             info!("Encoding at {}x{} (desktop {}x{}, stream scale {})",
                   w, h, self.config.width, self.config.height, n);
         }
-        let fps = self.config.fps;
-        let bitrate = self.config.bitrate;
-        let codec = Codec::from_encoder(&encoder);
-        // 10-bit only makes sense on HEVC here: NVENC's H.264 encoder is
-        // 8-bit, so asking for it there would silently do nothing.
-        let ten_bit = self.config.ten_bit && codec == Codec::Hevc;
-        if self.config.ten_bit && !ten_bit {
+        let fifo = fifo_path_for(self.config.instance);
+        let child = Self::spawn_external_encoder(&self.config, (w, h), fifo, &mut self.hevc_low_power).await?;
+        info!("Encoder started (PID: {})", child.id().unwrap_or(0));
+        self.encoder_child = Some(child);
+        Ok((w, h))
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    async fn spawn_external_encoder(
+        config: &CaptureConfig, (w, h): (u32, u32), source: String,
+        hevc_low_power: &mut Option<(VaapiMode, bool)>,
+    ) -> Result<Child> {
+        // Accept the old GStreamer-style name as an alias.
+        let encoder = if config.encoder == "vaapih264enc" { "h264_vaapi" } else { &config.encoder };
+        let vaapi = is_vaapi(encoder);
+        let codec = Codec::from_encoder(encoder);
+        // The default depth of 2 delays each frame until the next arrives.
+        let vaapi_async_depth = vaapi && vaapi_async_depth_supported(codec).await;
+        let fps = config.fps;
+        let bitrate = config.bitrate;
+        // Both HEVC encoders can widen the helper's 8-bit input to P010.
+        let ten_bit = config.ten_bit && codec == Codec::Hevc;
+        if config.ten_bit && !ten_bit {
             warn!("10-bit was asked for but {} is 8-bit only — ignoring", encoder);
         }
         // Keyframe every second: enough for fast client joins without
@@ -1047,7 +1117,7 @@ impl CaptureManager {
 
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
 
-        if encoder == "h264_vaapi" {
+        if vaapi {
             encoder_args.extend_from_slice(&[
                 "-vaapi_device".into(),
                 crate::encoders::vaapi_device(),
@@ -1094,25 +1164,24 @@ impl CaptureManager {
             "-framerate".into(),
             fps.to_string(),
             "-i".into(),
-            fifo_path_for(self.config.instance),
+            source,
         ]);
-
-        if encoder == "h264_vaapi" {
-            encoder_args.extend_from_slice(&[
-                "-vf".into(),
-                "format=nv12,hwupload".into(),
-            ]);
-        }
 
         // The FIFO carries 8-bit NV12, so 10-bit encoding needs a conversion
         // first. Done here rather than in the helper to keep the FIFO format
         // single: the helper stays the one thing that never has to know which
         // codec is in use.
-        if ten_bit {
-            encoder_args.extend_from_slice(&["-vf".into(), "format=p010le".into()]);
+        let filter = match (vaapi, ten_bit) {
+            (true, false) => Some("format=nv12,hwupload"),
+            (true, true) => Some("format=p010le,hwupload"),
+            (false, true) => Some("format=p010le"),
+            (false, false) => None,
+        };
+        if let Some(filter) = filter {
+            encoder_args.extend(["-vf", filter].map(String::from));
         }
 
-        encoder_args.extend_from_slice(&["-c:v".into(), encoder.clone()]);
+        encoder_args.extend(["-c:v", encoder].map(String::from));
 
         if encoder.ends_with("_nvenc") {
             let bitrate_m = bitrate as f64 / 1000.0;
@@ -1145,7 +1214,7 @@ impl CaptureManager {
                 "-rc".into(),
                 "vbr".into(),
                 "-cq".into(),
-                self.config.quality.to_string(),
+                config.quality.to_string(),
                 "-b:v".into(),
                 "0".into(),
                 "-maxrate".into(),
@@ -1169,35 +1238,28 @@ impl CaptureManager {
                     "main10".into(),
                 ]);
             }
-        } else if encoder == "h264_vaapi" {
-            // CQP ignores maxrate. With quality and bitrate set, FFmpeg
-            // prefers QVBR and falls back to modes the driver supports.
-            // Keep the closed GOP so recovery still gets a complete IDR.
-            let low_bitrate = bitrate <= VAAPI_LOW_BITRATE_KBPS;
-            let bufsize_k = vaapi_buffer_kbits(bitrate, fps);
-            let (gop, idr_interval) = if low_bitrate {
-                (gop.saturating_mul(2), "0")
+        } else if vaapi {
+            let quality = config.quality;
+            let normal = vaapi_output_args(codec, fps, bitrate, quality, vaapi_async_depth, ten_bit, false);
+            // Some Intel drivers can reach native 120 fps only through their
+            // dedicated encode entrypoint. Test this exact mode once per change.
+            if codec == Codec::Hevc && fps >= 120 && !ten_bit {
+                let mode = VaapiMode { size: (w, h), fps, bitrate, quality };
+                let low_power = vaapi_output_args(codec, fps, bitrate, quality, vaapi_async_depth, false, true);
+                if hevc_low_power.is_none_or(|(tested, _)| tested != mode) {
+                    let result = crate::encoders::probe_hevc_mode(mode.size, fps, &low_power).await;
+                    if let Err(error) = &result {
+                        info!(%error, "HEVC low-power mode unavailable, using the regular VAAPI encoder");
+                    }
+                    *hevc_low_power = Some((mode, result.is_ok()));
+                }
+                encoder_args.extend(if hevc_low_power.is_some_and(|(_, supported)| supported) {
+                    low_power
+                } else {
+                    normal
+                });
             } else {
-                (gop, "1")
-            };
-            encoder_args.extend_from_slice(&[
-                "-global_quality".into(),
-                self.config.quality.to_string(),
-                "-b:v".into(),
-                format!("{}k", bitrate),
-                "-maxrate".into(),
-                format!("{}k", bitrate),
-                "-bufsize".into(),
-                format!("{}k", bufsize_k),
-                "-bf".into(),
-                "0".into(),
-                "-g".into(),
-                gop.to_string(),
-                "-idr_interval".into(),
-                idr_interval.into(),
-            ]);
-            if vaapi_async_depth {
-                encoder_args.extend_from_slice(&["-async_depth".into(), "1".into()]);
+                encoder_args.extend(normal);
             }
         } else if encoder == "libx264" {
             let bufsize_k = (bitrate * 2 / fps.max(1)).max(200);
@@ -1207,7 +1269,7 @@ impl CaptureManager {
                 "-tune".into(),
                 "zerolatency".into(),
                 "-crf".into(),
-                self.config.quality.to_string(),
+                config.quality.to_string(),
                 "-maxrate".into(),
                 format!("{}k", bitrate),
                 "-bufsize".into(),
@@ -1219,7 +1281,7 @@ impl CaptureManager {
             ]);
         } else {
             anyhow::bail!(
-                "Unknown encoder: {}. Use h264_nvenc, hevc_nvenc, h264_vaapi, or libx264",
+                "Unknown encoder: {}. Use h264_nvenc, hevc_nvenc, h264_vaapi, hevc_vaapi, or libx264",
                 encoder
             );
         }
@@ -1240,10 +1302,7 @@ impl CaptureManager {
             .stdin(Stdio::null())
             .kill_on_drop(true);
 
-        let child = cmd.spawn().context("Failed to spawn ffmpeg encoder")?;
-        info!("Encoder started (PID: {})", child.id().unwrap_or(0));
-        self.encoder_child = Some(child);
-        Ok((w, h))
+        cmd.spawn().context("Failed to spawn ffmpeg encoder")
     }
 
     async fn wait_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) {
@@ -1365,11 +1424,9 @@ impl CaptureManager {
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
                 #[cfg(not(feature = "inproc-encoder"))]
-                if matches!(self.config.encoder.as_str(), "h264_vaapi" | "vaapih264enc")
-                    && ASYNC_DEPTH_SUPPORTED.get().is_none()
-                {
+                if is_vaapi(&self.config.encoder) {
                     // Overlap the shared FFmpeg help probe with display setup.
-                    tokio::spawn(vaapi_async_depth_supported());
+                    tokio::spawn(vaapi_async_depth_supported(Codec::from_encoder(&self.config.encoder)));
                 }
 
                 // A simultaneous settings change can replace the helper even
@@ -1453,7 +1510,7 @@ impl CaptureManager {
             // Start encoder if not running
             if self.encoder_child.is_none() {
                 #[cfg(not(feature = "inproc-encoder"))]
-                if matches!(self.config.encoder.as_str(), "h264_vaapi" | "vaapih264enc") {
+                if is_vaapi(&self.config.encoder) {
                     // FFmpeg cannot be asked for an IDR on demand. Start it
                     // once an admitted reader can receive its initial IDR.
                     let mut pending_settings = settings_rx.clone();
@@ -1514,7 +1571,7 @@ impl CaptureManager {
                     let (tx2, sessions, lat) =
                         (tx.clone(), self.video_sessions.clone(), self.latency.clone());
                     let codec = Codec::from_encoder(&self.config.encoder);
-                    let vaapi = matches!(self.config.encoder.as_str(), "h264_vaapi" | "vaapih264enc");
+                    let vaapi = is_vaapi(&self.config.encoder);
                     let output_ready = output_ready.clone();
                     tokio::spawn(async move {
                         Self::read_loop(stdout, tx2, sessions, lat, codec, generation, vaapi, output_ready).await
@@ -2212,6 +2269,79 @@ mod tests {
         assert_eq!(super::vaapi_buffer_kbits(20_000, 60), 666);
         assert_eq!(super::vaapi_buffer_kbits(44_000, 60), 1_466);
         assert_eq!(super::vaapi_buffer_kbits(60_000, 90), 1_333);
+    }
+
+    #[test]
+    fn vaapi_output_uses_the_matching_avi_codec_and_keeps_avc_profiles() {
+        fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+            args.windows(2).find(|pair| pair[0] == name).map(|pair| pair[1].as_str())
+        }
+
+        let avc = vaapi_output_args(Codec::H264, 30, 4_000, 16, true, false, false);
+        assert_eq!(option(&avc, "-g"), Some("60"));
+        assert_eq!(option(&avc, "-bufsize"), Some("800k"));
+        assert_eq!(option(&avc, "-tag:v"), None);
+        assert_eq!(option(&avc, "-low_power"), None);
+
+        let hevc = vaapi_output_args(Codec::Hevc, 120, 44_000, 16, true, false, true);
+        assert_eq!(option(&hevc, "-tag:v"), Some("HEVC"));
+        assert_eq!(option(&hevc, "-profile:v"), Some("main"));
+        assert_eq!(option(&hevc, "-tier"), Some("high"));
+        assert_eq!(option(&hevc, "-low_power"), Some("1"));
+        assert_eq!(option(&hevc, "-async_depth"), Some("1"));
+        assert_eq!(option(&hevc, "-bf"), Some("0"));
+        assert_eq!(option(&hevc, "-g"), Some("120"));
+
+        let main10 = vaapi_output_args(Codec::Hevc, 60, 12_000, 16, false, true, false);
+        assert_eq!(option(&main10, "-profile:v"), Some("main10"));
+        assert_eq!(option(&main10, "-tier"), None);
+        assert_eq!(option(&main10, "-low_power"), None);
+        assert_eq!(option(&main10, "-async_depth"), None);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and a VAAPI HEVC encoder"]
+    async fn hevc_vaapi_publishes_all_frames_and_initial_parameter_sets() -> Result<()> {
+        use std::io::Write;
+
+        let config = CaptureConfig {
+            encoder: "hevc_vaapi".into(), fps: 120, bitrate: 44_000, quality: 16,
+            width: 1920, height: 1200, ..CaptureConfig::default()
+        };
+        let size = (config.width, config.height);
+        let mode = VaapiMode { size, fps: config.fps, bitrate: config.bitrate, quality: config.quality };
+        let luma_bytes = (size.0 * size.1) as usize;
+        let mut frame = vec![128; luma_bytes * 3 / 2];
+        let mut raw = tempfile::NamedTempFile::new()?;
+        for index in 0..8 {
+            frame[..luma_bytes].fill(32 + index * 8);
+            raw.write_all(&frame)?;
+        }
+
+        // Check the probed path as well as a device whose driver rejected it.
+        for mut low_power in [None, Some((mode, false))] {
+            let mut child = CaptureManager::spawn_external_encoder(
+                &config, size, raw.path().display().to_string(), &mut low_power,
+            ).await?;
+            let stdout = child.stdout.take().context("missing encoder stdout")?;
+            let (tx, mut rx) = broadcast::channel(16);
+            let sessions = Arc::new(crate::stream::VideoSessions::default());
+            let ready = Arc::new(AtomicBool::new(false));
+            tokio::time::timeout(Duration::from_secs(10), CaptureManager::read_loop(
+                stdout, tx, sessions, crate::latency::LatencyTracker::new(0), Codec::Hevc, 0, true,
+                ready.clone(),
+            )).await??;
+            assert!(child.wait().await?.success());
+            assert!(ready.load(Ordering::Acquire));
+            let first = rx.try_recv()?;
+            assert!(first.is_idr && first.codec_config.is_some());
+            for _ in 1..8 {
+                rx.try_recv()?;
+            }
+            assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
+            println!("HEVC encoded 8/8 frames, low-power mode={}", low_power.is_some_and(|(_, supported)| supported));
+        }
+        Ok(())
     }
 
     use super::*;

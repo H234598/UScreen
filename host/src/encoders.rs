@@ -115,6 +115,20 @@ pub async fn probe(encoder: &str) -> Result<(), String> {
 
 /// `probe`, on a given VAAPI render node (`None` = the settled one).
 async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>) -> Result<(), String> {
+    probe_sample(encoder, vaapi_device_override, "color=size=256x144:rate=1", &[]).await
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+pub(crate) async fn probe_hevc_mode(
+    (width, height): (u32, u32), fps: u32, options: &[String],
+) -> Result<(), String> {
+    let sample = format!("color=size={width}x{height}:rate={fps}");
+    probe_sample("hevc_vaapi", None, &sample, options).await
+}
+
+async fn probe_sample(
+    encoder: &str, vaapi_device_override: Option<&str>, sample: &str, options: &[String],
+) -> Result<(), String> {
     let device = vaapi_device_override.map(str::to_string).unwrap_or_else(vaapi_device);
     let mut args: Vec<String> = [
         "-hide_banner",
@@ -124,7 +138,7 @@ async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>) -> Resul
         "-f",
         "lavfi",
         "-i",
-        "color=size=256x144:rate=1",
+        sample,
         // NVENC refuses anything smaller than about 145x49, and lavfi's
         // default is RGB, which no hardware encoder takes.
         "-pix_fmt",
@@ -136,7 +150,9 @@ async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>) -> Resul
     .map(|s| s.to_string())
     .collect();
     args.extend(setup_args(encoder, &device));
-    args.extend(["-c:v", encoder, "-f", "null", "-"].map(String::from));
+    args.extend(["-c:v", encoder].map(String::from));
+    args.extend_from_slice(options);
+    args.extend(["-f", "null", "-"].map(String::from));
     let run = tokio::process::Command::new("ffmpeg")
         .args(&args)
         .stdout(std::process::Stdio::null())
