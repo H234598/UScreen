@@ -776,12 +776,72 @@ static void preview_retries_at_the_pacing_deadline(void) {
     atomic_store(&g_preview_dirty, 1);
     long long stamp = now_ms();
     atomic_store(&g_preview_last_ms, stamp);
-    unsigned char *sample = NULL;
-    size_t capacity = 0, frame_size = 0;
+    struct preview_snapshot sample = {0};
+    size_t frame_size = 0;
     long long retry = -1;
     assert(preview_sample_latest(atomic_load(&g_preview_generation),
-            &sample, &capacity, &frame_size, &retry) == NULL);
-    assert(retry == stamp + PREVIEW_PERIOD_MS && sample == NULL);
+            &sample, &frame_size, &retry) == NULL);
+    assert(retry == stamp + PREVIEW_PERIOD_MS && sample.data == NULL);
+}
+
+static void check_preview_snapshot(struct preview_snapshot *sample) {
+    size_t size = 0;
+    long long retry = -1;
+    atomic_store(&g_preview_last_ms, 0);
+    unsigned char *frame = preview_sample_latest(atomic_load(&g_preview_generation),
+            sample, &size, &retry);
+    const unsigned char *expected = g_latest_valid ? g_latest : g_write;
+    assert(frame && size == (size_t)g_packed_size);
+    assert(memcmp(frame, expected, size) == 0);
+    assert(memcmp(sample->data, expected, size) == 0);
+    free(frame);
+}
+
+static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) {
+    g_preview_fifo_path = "preview-fixture";
+    atomic_store(&g_preview_reader, 1);
+    mode(8, 12, FOURCC('X','R','2','4'));
+    assert(g_preview_dirty_rows);
+    for (int i = 0; i < 3; i++) {
+        g_framebuffer[10 * g_mode_stride + g_off_r] = i % 2 == 0 ? 255 : 0;
+        grab_now();
+        consume();
+    }
+    struct preview_snapshot sample = {0};
+    check_preview_snapshot(&sample);
+
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    consume();
+    for (int i = 0; i < 3; i++) {
+        g_framebuffer[4 * g_mode_stride + g_off_g] = i % 2 == 0 ? 255 : 0;
+        if (i == 2) {
+            assert(framebuffer_changed());
+            assert(!(g_dirty_fill[0] & 1u));
+        }
+        grab_now();
+        consume();
+    }
+    assert(g_preview_dirty_rows[0] & 1u);
+    g_framebuffer[6 * g_mode_stride + g_off_b] = 255;
+    assert(framebuffer_changed());
+    /* A conversion in progress must not erase the next publication's mask. */
+    assert(!(g_preview_dirty_rows[0] & (1u << 3)));
+    check_preview_snapshot(&sample);
+    grab_now();
+    check_preview_snapshot(&sample);
+
+    atomic_store(&g_preview_reader, 0);
+    size_t previous_capacity = sample.capacity;
+    mode(12, 8, FOURCC('X','R','2','4'));
+    black_frame();
+    assert((size_t)g_packed_size == previous_capacity && g_preview_dirty_rows[0] == 0);
+    atomic_store(&g_preview_reader, 1);
+    atomic_store(&g_preview_dirty, 1);
+    check_preview_snapshot(&sample);
+    atomic_store(&g_preview_reader, 0);
+    g_preview_fifo_path = NULL;
+    free(sample.data);
 }
 
 int main(int argc, char **argv) {
@@ -825,6 +885,7 @@ int main(int argc, char **argv) {
     preview_only_reader_gets_static_frame();
     preview_can_read_an_inflight_primary_frame();
     preview_retries_at_the_pacing_deadline();
+    preview_tracks_committed_rows_across_skipped_frames_and_modes();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;
     pthread_cond_broadcast(&g_pool_go);

@@ -94,6 +94,16 @@ static int g_preview_w = 0, g_preview_h = 0;
    writer relinquishes it, so preview may copy it during the FIFO write. */
 static int g_preview_source_ready = 0;
 static const unsigned char *g_preview_in_flight = NULL;
+/* Output chroma rows changed by every publication since the last snapshot.
+   Like the snapshot source, this mask is protected by g_swap_mutex. */
+static unsigned char *g_preview_dirty_rows = NULL;
+
+struct preview_snapshot {
+    unsigned char *data;
+    size_t capacity;
+    unsigned int generation;
+    int valid;
+};
 
 /* Integer downscale applied on the way to the encoder. The desktop keeps its
    native mode — window layout and scaling are unaffected — while the stream
@@ -237,10 +247,36 @@ static void notify_event(int fd) {
     while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
 }
 
+/* Copy matching Y/UV runs from the newest complete NV12 frame. */
+static void preview_copy_rows(unsigned char *dst, const unsigned char *src, size_t width,
+                              int height, const unsigned char *dirty) {
+    int rows = height / 2;
+    size_t uv_offset = width * height;
+    int byte = 0;
+    while (byte < rows / 8 && dirty[byte] == 0xff) byte++;
+    unsigned int tail = (1u << (rows & 7)) - 1;
+    if (byte == rows / 8 && (!tail || (dirty[byte] & tail) == tail)) {
+        memcpy(dst, src, uv_offset + uv_offset / 2);
+        return;
+    }
+
+    for (int row = 0; row < rows;) {
+        while (row < rows && !(dirty[row >> 3] & (1u << (row & 7)))) row++;
+        int first = row;
+        while (row < rows && (dirty[row >> 3] & (1u << (row & 7)))) row++;
+        if (row == first) break;
+        size_t y = 2 * width * first;
+        size_t uv = uv_offset + width * first;
+        size_t bytes = width * (row - first);
+        memcpy(dst + y, src + y, 2 * bytes);
+        memcpy(dst + uv, src + uv, bytes);
+    }
+}
+
 /* Return a preview or set a finite deadline if pacing or memory pressure
    deferred the sample. Capture events wake the writer while no frame exists. */
 static unsigned char *preview_sample_latest(unsigned int generation,
-        unsigned char **sample, size_t *capacity, size_t *frame_size, long long *retry_ms) {
+        struct preview_snapshot *sample, size_t *frame_size, long long *retry_ms) {
     if (!atomic_load(&g_preview_dirty)) return NULL;
     long long now = now_ms();
     long long due = atomic_load(&g_preview_last_ms) + PREVIEW_PERIOD_MS;
@@ -262,20 +298,28 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         w = g_out_w;
         h = g_out_h;
         size_t size = (size_t)g_packed_size;
-        if (*capacity >= size) {
-            memcpy(*sample, current, size);
+        if (sample->capacity >= size) {
+            if (sample->valid && sample->generation == generation && g_preview_dirty_rows)
+                preview_copy_rows(sample->data, current, w, h, g_preview_dirty_rows);
+            else
+                memcpy(sample->data, current, size);
+            sample->valid = 1;
+            sample->generation = generation;
+            if (g_preview_dirty_rows)
+                memset(g_preview_dirty_rows, 0, (size_t)g_dirty_bytes);
             atomic_store(&g_preview_dirty, 0);
             pthread_mutex_unlock(&g_swap_mutex);
             break;
         }
         pthread_mutex_unlock(&g_swap_mutex);
-        unsigned char *resized = realloc(*sample, size);
+        unsigned char *resized = realloc(sample->data, size);
         if (!resized) {
             *retry_ms = now_ms() + 50;
             return NULL;
         }
-        *sample = resized;
-        *capacity = size;
+        sample->data = resized;
+        sample->capacity = size;
+        sample->valid = 0;
     }
 
     long long sampled_ms = now_ms();
@@ -288,7 +332,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         *retry_ms = now_ms() + 50;
         return NULL;
     }
-    preview_scale_nv12(*sample, w, h, frame, dw, dh);
+    preview_scale_nv12(sample->data, w, h, frame, dw, dh);
     pthread_mutex_lock(&g_preview_mutex);
     int current_generation = generation == atomic_load(&g_preview_generation);
     if (current_generation) atomic_store(&g_preview_last_ms, sampled_ms);
@@ -322,8 +366,7 @@ static void *preview_writer_thread(void *arg) {
     unsigned int opened_generation = 0;
     int opened_w = 0, opened_h = 0;
     unsigned char *last_frame = NULL;
-    unsigned char *sample = NULL;
-    size_t sample_capacity = 0;
+    struct preview_snapshot sample = {0};
     size_t last_size = 0;
     long long last_write_ms = 0;
     struct stat stalled_fifo = {0};
@@ -346,9 +389,8 @@ static void *preview_writer_thread(void *arg) {
             }
         }
         if (g_preview_fifo_fd < 0) {
-            free(sample);
-            sample = NULL;
-            sample_capacity = 0;
+            free(sample.data);
+            sample = (struct preview_snapshot){0};
             if (w < 2 || h < 2) { usleep(50000); continue; }
             char path[PATH_MAX];
             if (snprintf(path, sizeof(path), "%s.%dx%d", g_preview_fifo_path, w, h)
@@ -385,7 +427,7 @@ static void *preview_writer_thread(void *arg) {
         long long retry_ms = -1;
         unsigned int frame_generation = opened_generation;
         unsigned char *frame = preview_sample_latest(frame_generation,
-                &sample, &sample_capacity, &remaining, &retry_ms);
+                &sample, &remaining, &retry_ms);
         if (!frame) {
             if (last_frame) {
                 long long keepalive_ms = last_write_ms + IDLE_KEEPALIVE_MS;
@@ -449,7 +491,7 @@ static void *preview_writer_thread(void *arg) {
     }
     if (g_preview_fifo_fd >= 0) close(g_preview_fifo_fd);
     free(last_frame);
-    free(sample);
+    free(sample.data);
     atomic_store(&g_preview_reader, 0);
     return NULL;
 }
@@ -888,7 +930,6 @@ static void publish_frame(void) {
     /* Only the rows this particular buffer is missing. */
     bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill);
     g_reference_valid = g_reference_frame && g_mode_bpp == 4;
-    memset(g_dirty_fill, 0, (size_t)g_dirty_bytes);
 
     pthread_mutex_lock(&g_swap_mutex);
     unsigned char *tmp = g_latest;
@@ -901,9 +942,16 @@ static void publish_frame(void) {
     g_latest_grab_us = g_grab_us;
     g_preview_source_ready = 1;
     if (g_preview_fifo_path && atomic_load(&g_preview_reader)) {
+        /* Commit the mask together with the pixels. A preview of the old
+           frame must never acknowledge changes still being converted. */
+        if (g_preview_dirty_rows) {
+            for (int i = 0; i < g_dirty_bytes; i++)
+                g_preview_dirty_rows[i] |= g_dirty_latest[i];
+        }
         atomic_store(&g_preview_dirty, 1);
         notify_event(g_preview_event);
     }
+    memset(g_dirty_latest, 0, (size_t)g_dirty_bytes);
     if (!g_latest_valid) {
         g_latest_valid = 1;
         notify_writer();
@@ -1022,6 +1070,8 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     free(g_dirty_fill);   g_dirty_fill   = malloc((size_t)g_dirty_bytes);
     free(g_dirty_latest); g_dirty_latest = malloc((size_t)g_dirty_bytes);
     free(g_dirty_write);  g_dirty_write  = malloc((size_t)g_dirty_bytes);
+    free(g_preview_dirty_rows);
+    g_preview_dirty_rows = g_preview_fifo_path ? calloc((size_t)g_dirty_bytes, 1) : NULL;
     if (g_dirty_fill && g_dirty_latest && g_dirty_write)
         mark_all_dirty();
 
@@ -1755,6 +1805,7 @@ int main(int argc, char *argv[]) {
     free(g_dirty_fill);
     free(g_dirty_latest);
     free(g_dirty_write);
+    free(g_preview_dirty_rows);
 
     fprintf(stderr, "[evdi-helper] Disconnecting...\n");
     evdi_disconnect(handle);
