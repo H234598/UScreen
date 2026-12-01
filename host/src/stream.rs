@@ -1,4 +1,5 @@
 use crate::capture::VideoPacket;
+use crate::latency::LatencyTracker;
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
 use std::collections::{HashMap, VecDeque};
@@ -17,6 +18,8 @@ const PACKET_TYPE_CONFIG: u8 = 0;
 const PACKET_TYPE_FRAME: u8 = 1;
 pub(crate) const CONFIG_HEADER_BYTES: usize = 5;
 pub(crate) const FRAME_HEADER_BYTES: usize = 9;
+pub(crate) const KEEP_PICTURE_SEI: &[u8] = b"\0\0\0\x01\x06\x05\x10UScreenStill.v1!\x80";
+const STILL_SETTLED_FRAMES: u8 = 16;
 
 /// If more than this many frames are queued for a client, skip ahead to the
 /// most recent IDR instead of letting latency accumulate.
@@ -104,6 +107,7 @@ const JOIN_REPLAY_FRAMES: usize = 256;
 pub struct VideoSessions {
     state: Mutex<VideoSessionState>,
     restart: Notify,
+    direct_latency: Option<LatencyTracker>,
     #[cfg(not(feature = "inproc-encoder"))]
     viewer_joined: Notify,
 }
@@ -114,6 +118,8 @@ struct VideoSessionState {
     /// while it waits for a decodable keyframe.
     peers: HashMap<u64, Option<u64>>,
     next_peer: u64,
+    reader_epoch: u64,
+    readers_changed_at: Option<Instant>,
     requested: Option<u64>,
     generation: u64,
     vaapi_ready: bool,
@@ -172,6 +178,21 @@ struct VideoSession<'a> {
 }
 
 impl VideoSession<'_> {
+    fn sole_reader_epoch(&self, packet: &VideoPacket) -> Option<u64> {
+        if !self.can_restart || packet.raw_revision.is_none() {
+            return None;
+        }
+        let state = self.sessions.state.lock().unwrap();
+        // Packets encoded before the membership change may also have been
+        // written to an earlier direct connection with the same sequence.
+        (state.peers.len() == 1
+            && state.peers.contains_key(&self.id)
+            && state.requested != Some(self.id)
+            && state.generation == packet.generation
+            && state.readers_changed_at.is_some_and(|at| packet.encoded_at > at))
+            .then_some(state.reader_epoch)
+    }
+
     fn request_resync(&self, generation: u64) -> bool {
         if !self.can_restart {
             return false;
@@ -190,6 +211,7 @@ impl Drop for VideoSession<'_> {
     fn drop(&mut self) {
         let mut state = self.sessions.state.lock().unwrap();
         state.peers.remove(&self.id);
+        state.readers_changed();
         if state.requested == Some(self.id) {
             state.requested = None;
         }
@@ -197,7 +219,18 @@ impl Drop for VideoSession<'_> {
     }
 }
 
+impl VideoSessionState {
+    fn readers_changed(&mut self) {
+        self.reader_epoch = self.reader_epoch.wrapping_add(1);
+        self.readers_changed_at = Some(Instant::now());
+    }
+}
+
 impl VideoSessions {
+    pub(crate) fn with_latency(latency: LatencyTracker) -> Self {
+        Self { direct_latency: Some(latency), ..Self::default() }
+    }
+
     fn join(
         &self,
         video_rx: &broadcast::Receiver<VideoPacket>,
@@ -216,6 +249,7 @@ impl VideoSessions {
         let can_restart = viewer == Viewer::Tablet;
         let restart_generation = (can_restart && state.vaapi_ready).then_some(state.generation);
         state.peers.insert(id, restart_generation);
+        state.readers_changed();
         #[cfg(not(feature = "inproc-encoder"))]
         self.viewer_joined.notify_one();
         self.request_if_sole(&mut state);
@@ -322,6 +356,61 @@ impl VideoSessions {
         }
         state.peers.insert(id, None);
         true
+    }
+}
+
+#[derive(Default)]
+struct DirectStillPresentation {
+    source: Option<(u64, u64, u64)>,
+    frames: u8,
+    settled_seq: Option<u32>,
+    last_seq: Option<u32>,
+    retaining: bool,
+}
+
+impl DirectStillPresentation {
+    fn marker_offset(
+        &mut self,
+        packet: &VideoPacket,
+        reader_epoch: Option<u64>,
+        reset: bool,
+        latency: &LatencyTracker,
+    ) -> Option<usize> {
+        let source = reader_epoch.zip(packet.raw_revision)
+            .map(|(epoch, revision)| (packet.generation, epoch, revision));
+        if reset || self.source != source || source.is_none() {
+            *self = Self { source, ..Self::default() };
+        }
+        source?;
+
+        let start_holding = packet.is_idr && !self.retaining
+            && self.settled_seq.zip(self.last_seq)
+                .is_some_and(|(first, last)| latency.presented_directly_in(first, last));
+        self.frames = self.frames.saturating_add(1);
+        if self.frames == STILL_SETTLED_FRAMES && self.settled_seq.is_none() {
+            self.settled_seq = Some(packet.seq);
+        }
+        self.last_seq = Some(packet.seq);
+
+        if !(start_holding || self.retaining) {
+            return None;
+        }
+        let offset = if packet.is_idr {
+            // Put the SEI after the in-band SPS/PPS and before the IDR slices.
+            let Some(config) = packet.codec_config.as_deref()
+                .filter(|config| !config.is_empty() && packet.data.starts_with(config))
+            else {
+                *self = Self::default();
+                return None;
+            };
+            config.len()
+        } else {
+            0
+        };
+        if start_holding {
+            self.retaining = true;
+        }
+        Some(offset)
     }
 }
 
@@ -487,6 +576,7 @@ impl StreamServer {
         let mut dropped: u64 = 0;
         let mut resync_requested = false;
         let mut healthy_delivery = None;
+        let mut still = DirectStillPresentation::default();
 
         let mut pending = VecDeque::new();
         loop {
@@ -559,6 +649,7 @@ impl StreamServer {
                         dropped += pos as u64;
                         pending.drain(..pos);
                         healthy_delivery = None;
+                        still = DirectStillPresentation::default();
                     }
                 }
                 // Keep the private queue as shallow as the broadcast ring. If
@@ -582,6 +673,7 @@ impl StreamServer {
                 last_sent_config = None;
                 wait_for_idr = true;
             }
+            let resuming = wait_for_idr;
             if wait_for_idr {
                 healthy_delivery = None;
                 if !packet.is_idr {
@@ -606,10 +698,9 @@ impl StreamServer {
                 }
                 wait_for_idr = false;
             }
-            let config = packet
-                .codec_config
-                .filter(|config| last_sent_config.as_ref() != Some(config));
-            if let Some(config) = &config {
+            let config = packet.codec_config.as_ref()
+                .filter(|config| last_sent_config.as_ref() != Some(*config));
+            if let Some(config) = config {
                 info!("Sending codec config to client ({} bytes)", config.len());
             }
             // Once a config write starts, finish its paired IDR even if the
@@ -619,9 +710,22 @@ impl StreamServer {
             let seq = session.mirror.as_ref().map_or(packet.seq, |mirror| {
                 mirror.frame_sequence((!replayed).then_some(packet.encoded_at))
             });
-            Self::write_frame(socket, seq, &packet.data, config.as_deref()).await?;
+            let was_retaining = still.retaining;
+            let marker_offset = session.sessions.direct_latency.as_ref().and_then(|latency| {
+                let reader_epoch = (!replayed).then(|| session.sole_reader_epoch(&packet)).flatten();
+                still.marker_offset(&packet, reader_epoch, resuming || config.is_some(), latency)
+            });
+            if let Some(offset) = marker_offset {
+                Self::write_frame_parts(socket, seq, &packet.data, config.map(Bytes::as_ref), Some(offset))
+                    .await?;
+                if !was_retaining {
+                    info!(generation = packet.generation, seq, "Retaining settled direct AVC picture");
+                }
+            } else {
+                Self::write_frame(socket, seq, &packet.data, config.map(Bytes::as_ref)).await?;
+            }
             if config.is_some() {
-                last_sent_config = config;
+                last_sent_config = packet.codec_config;
             }
             socket.flush().await?;
             if let Some(mirror) = &session.mirror {
@@ -688,8 +792,22 @@ impl StreamServer {
         payload: &[u8],
         config: Option<&[u8]>,
     ) -> Result<()> {
+        Self::write_frame_parts(socket, seq, payload, config, None).await
+    }
+
+    async fn write_frame_parts(
+        socket: &mut (impl AsyncWrite + Unpin),
+        seq: u32,
+        payload: &[u8],
+        config: Option<&[u8]>,
+        marker_offset: Option<usize>,
+    ) -> Result<()> {
+        let (prefix, marker, suffix) = match marker_offset {
+            Some(offset) => (&payload[..offset], KEEP_PICTURE_SEI, &payload[offset..]),
+            None => (&[][..], &[][..], payload),
+        };
         let mut frame_header = [0; FRAME_HEADER_BYTES];
-        frame_header[..4].copy_from_slice(&((payload.len() + 5) as u32).to_be_bytes());
+        frame_header[..4].copy_from_slice(&((payload.len() + marker.len() + 5) as u32).to_be_bytes());
         frame_header[4] = PACKET_TYPE_FRAME;
         frame_header[5..].copy_from_slice(&seq.to_be_bytes());
 
@@ -706,7 +824,9 @@ impl StreamServer {
         // writes without copying the encoded frame, including under backpressure.
         let mut wire = Buf::chain(config_prefix, config.unwrap_or_default())
             .chain(frame_header.as_slice())
-            .chain(payload);
+            .chain(prefix)
+            .chain(marker)
+            .chain(suffix);
         while wire.has_remaining() {
             let written = tokio::time::timeout(VIDEO_WRITE_STALL_TIMEOUT, socket.write_buf(&mut wire))
                 .await
@@ -737,12 +857,149 @@ mod tests {
 
     fn first_packet(generation: u64) -> VideoPacket {
         VideoPacket {
+            raw_revision: None,
             data: Bytes::from_static(b"idr"),
             generation,
             is_idr: true,
             seq: 0,
             encoded_at: Instant::now(),
             codec_config: Some(Bytes::from_static(b"config")),
+        }
+    }
+
+    #[tokio::test]
+    async fn sole_tablet_holds_only_a_mature_presented_revision_and_resets_after_a_skip() {
+        fn packet(latency: &LatencyTracker, revision: Option<u64>, is_idr: bool) -> VideoPacket {
+            let encoded_at = Instant::now();
+            VideoPacket {
+                raw_revision: revision,
+                data: Bytes::from_static(if is_idr { b"spsppsidr" } else { b"delta" }),
+                generation: 0,
+                is_idr,
+                seq: latency.on_encoded(encoded_at),
+                encoded_at,
+                codec_config: is_idr.then(|| Bytes::from_static(b"spspps")),
+            }
+        }
+
+        async fn read_frame(
+            wire: &mut tokio::io::DuplexStream,
+            packet: &VideoPacket,
+            marked: bool,
+        ) {
+            let mut size = wire.read_u32().await.unwrap() as usize;
+            let mut kind = wire.read_u8().await.unwrap();
+            if kind == PACKET_TYPE_CONFIG {
+                let mut config = vec![0; size - 1];
+                wire.read_exact(&mut config).await.unwrap();
+                assert_eq!(Some(config.as_slice()), packet.codec_config.as_deref());
+                size = wire.read_u32().await.unwrap() as usize;
+                kind = wire.read_u8().await.unwrap();
+            }
+            assert_eq!(kind, PACKET_TYPE_FRAME);
+            assert_eq!(wire.read_u32().await.unwrap(), packet.seq);
+            let mut bytes = vec![0; size - 5];
+            wire.read_exact(&mut bytes).await.unwrap();
+            let mut expected = packet.data.to_vec();
+            if marked {
+                let offset = packet.codec_config.as_ref().map_or(0, Bytes::len);
+                expected.splice(offset..offset, KEEP_PICTURE_SEI.iter().copied());
+            }
+            assert_eq!(bytes, expected);
+        }
+
+        let latency = LatencyTracker::new(0);
+        let sessions = VideoSessions::with_latency(latency.clone());
+        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (session, reader) = sessions.join(&rx, Viewer::Tablet);
+        let (mut wire, mut writer) = tokio::io::duplex(16);
+        let send = StreamServer::send_video(&mut writer, reader, &session);
+        let check = async {
+            for index in 0..STILL_SETTLED_FRAMES {
+                let output = packet(&latency, Some(1), index == 0);
+                assert!(tx.send(output.clone()).is_ok());
+                read_frame(&mut wire, &output, false).await;
+                if index + 1 == STILL_SETTLED_FRAMES {
+                    latency.on_decoded(output.seq);
+                } else {
+                    latency.on_rendered(output.seq, -1, None);
+                }
+            }
+            let unconfirmed = packet(&latency, Some(1), true);
+            assert!(tx.send(unconfirmed.clone()).is_ok());
+            read_frame(&mut wire, &unconfirmed, false).await;
+            latency.on_rendered(unconfirmed.seq, -1, None);
+
+            for is_idr in [true, false] {
+                let held = packet(&latency, Some(1), is_idr);
+                assert!(tx.send(held.clone()).is_ok());
+                read_frame(&mut wire, &held, true).await;
+            }
+
+            // Catch up at a newer IDR without keeping a pre-skip picture.
+            for _ in 0..MAX_BACKLOG {
+                assert!(tx.send(packet(&latency, Some(1), false)).is_ok());
+            }
+            let catchup = packet(&latency, Some(1), true);
+            assert!(tx.send(catchup.clone()).is_ok());
+            read_frame(&mut wire, &catchup, false).await;
+            for revision in [None, Some(2)] {
+                let fresh = packet(&latency, revision, false);
+                assert!(tx.send(fresh.clone()).is_ok());
+                read_frame(&mut wire, &fresh, false).await;
+            }
+            drop(tx);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(send, check)
+        }).await.unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn sole_reader_rejects_frames_that_could_have_reached_a_previous_peer() {
+        let sessions = VideoSessions::default();
+        let (_tx, rx) = broadcast::channel(8);
+        let (tablet, _) = sessions.join(&rx, Viewer::Tablet);
+        let mut frame = first_packet(0);
+        frame.raw_revision = Some(1);
+        let original_epoch = tablet.sole_reader_epoch(&frame).expect("only the tablet has joined");
+
+        let (mirror, _) = sessions.join(&rx, Viewer::Mirror);
+        assert_eq!(tablet.sole_reader_epoch(&frame), None);
+        drop(mirror);
+        assert_eq!(tablet.sole_reader_epoch(&frame), None);
+        frame.encoded_at = Instant::now();
+        let current_epoch = tablet.sole_reader_epoch(&frame).expect("the tablet is alone again");
+        assert_ne!(original_epoch, current_epoch);
+
+        drop(tablet);
+        let (legacy, _) = sessions.join(&rx, Viewer::Legacy);
+        frame.encoded_at = Instant::now();
+        assert_eq!(legacy.sole_reader_epoch(&frame), None);
+    }
+
+    #[test]
+    fn a_still_picture_never_continues_across_a_stream_reset() {
+        let latency = LatencyTracker::new(0);
+        for (generation, epoch, revision, config_or_resync) in [
+            (1, Some(0), Some(1), false),
+            (0, Some(1), Some(1), false),
+            (0, Some(0), Some(2), false),
+            (0, None, Some(1), false),
+            (0, Some(0), None, false),
+            (0, Some(0), Some(1), true),
+        ] {
+            let mut state = DirectStillPresentation {
+                source: Some((0, 0, 1)),
+                retaining: true,
+                ..DirectStillPresentation::default()
+            };
+            let mut packet = first_packet(generation);
+            packet.raw_revision = revision;
+            packet.data = Bytes::from_static(b"configidr");
+            assert_eq!(state.marker_offset(&packet, epoch, config_or_resync, &latency), None);
+            assert!(!state.retaining);
         }
     }
 
@@ -779,6 +1036,7 @@ mod tests {
         let first = first_packet(0);
         sessions.publish_first_vaapi_idr(&tx, first.clone());
         let delta = |seq| VideoPacket {
+            raw_revision: None,
             data: Bytes::from_static(b"p"),
             is_idr: false,
             generation: 0,
@@ -1044,6 +1302,7 @@ mod tests {
 
         let encoded_age = Duration::from_millis(80);
         let live = VideoPacket {
+            raw_revision: None,
             data: Bytes::from_static(b"p"),
             generation: 0,
             is_idr: false,

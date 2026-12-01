@@ -92,6 +92,7 @@ struct Inner {
     /// Flow control must survive eviction from the separate telemetry history.
     preview_windows: HashMap<u64, PreviewWindow>,
     output: ReportWindow,
+    last_direct_rendered: Option<u32>,
     /// Two sources can overlap while a mirror switches. Keep their samples separate.
     mirror_reports: HashMap<u64, ReportWindow>,
 }
@@ -214,9 +215,18 @@ impl LatencyTracker {
         self.acknowledge_frame(seq, Some((decode_us, surface_us)));
     }
 
-    /// Return preview credits without counting a presentation that did not happen.
+    /// Record decoder progress without counting a presentation that did not happen.
     pub fn on_decoded(&self, seq: u32) {
         self.acknowledge_frame(seq, None);
+    }
+
+    /// Only actual direct presentation can justify retaining a picture.
+    /// The caller bounds this to packets it sent within one sole-reader epoch.
+    pub(crate) fn presented_directly_in(&self, first: u32, last: u32) -> bool {
+        let span = last.wrapping_sub(first);
+        span < (1 << 31)
+            && self.inner.lock().unwrap().last_direct_rendered
+                .is_some_and(|seq| seq.wrapping_sub(first) <= span)
     }
 
     fn acknowledge_frame(&self, seq: u32, presented: Option<(i64, Option<i64>)>) {
@@ -251,6 +261,7 @@ impl LatencyTracker {
                 keep
             });
         } else {
+            g.last_direct_rendered = Some(seq);
             g.sent.drain(..=pos);
         }
         let report = g.report_mut(stream);
@@ -287,8 +298,13 @@ impl LatencyTracker {
         drop(g);
 
         if retained > 0 {
+            let message = if self.mirror.is_some() {
+                "Preview retained its displayed picture"
+            } else {
+                "Direct video retained its displayed picture"
+            };
             info!(slot = self.slot, video_generation = stream, mirror = self.mirror, retained, aged_out = lost,
-                "Preview retained its displayed picture");
+                "{message}");
         }
         if samples.is_empty() {
             if retained > 0 {
@@ -449,6 +465,25 @@ fn percentile_ms(sorted: &[u32], percent: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_presentation_evidence_ignores_holds_and_mirrors_across_sequence_wrap() {
+        let tracker = LatencyTracker::new(0);
+        tracker.inner.lock().unwrap().next_seq = u32::MAX;
+        let first = tracker.on_encoded(Instant::now());
+        let mirror = tracker.begin_mirror_video();
+        let mirror_seq = mirror.frame_sequence(Some(Instant::now()));
+        tracker.on_rendered(mirror_seq, -1, None);
+        assert!(!tracker.presented_directly_in(first, mirror_seq));
+
+        let skipped = tracker.on_encoded(Instant::now());
+        tracker.on_decoded(skipped);
+        assert!(!tracker.presented_directly_in(first, skipped));
+        let shown = tracker.on_encoded(Instant::now());
+        tracker.on_rendered(shown, -1, None);
+        assert!(tracker.presented_directly_in(first, shown));
+        assert!(!tracker.presented_directly_in(first, skipped));
+    }
 
     #[test]
     fn mirror_timings_isolate_viewers_and_retire_closed_video_connections() {
