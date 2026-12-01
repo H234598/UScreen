@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.lifecycleScope
+import java.security.MessageDigest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -471,8 +472,8 @@ class MainActivity : ComponentActivity() {
     /**
      * The daemon launches us with `am start --es token <hex>`; because the
      * activity is singleTask, a running app receives that here rather than
-     * being recreated. A changed token means a new daemon run, so both
-     * connections are torn down and rebuilt with it.
+     * being recreated. A new daemon run or a verified transport change
+     * requires fresh sockets.
      */
     override fun onNewIntent(intent: android.content.Intent?) {
         super.onNewIntent(intent)
@@ -481,6 +482,14 @@ class MainActivity : ComponentActivity() {
 
     private fun applyToken(intent: android.content.Intent, restart: Boolean) {
         val fromIntent = intent.getStringExtra("token")
+        val transportChanged = restart && intent.getBooleanExtra("reconnect_transport", false)
+        if (transportChanged) {
+            // The launcher Activity is exported. Only the current video
+            // credential may request a reconnect of an existing session.
+            val current = videoReceiver?.token ?: return
+            if (fromIntent == null ||
+                !MessageDigest.isEqual(current.toByteArray(), fromIntent.toByteArray())) return
+        }
         if (fromIntent != null) {
             prefs.hostToken = fromIntent
             prefs.controlToken = intent.getStringExtra("control_token")
@@ -489,25 +498,25 @@ class MainActivity : ComponentActivity() {
         val controlToken = prefs.controlToken ?: token
         val control = touchCapture
         val changed = control?.token != controlToken || videoReceiver?.token != token
-        if (changed) {
+        val recreateSockets = changed || transportChanged
+        if (recreateSockets) {
             mirrorVideoSwitch.cancel()
             control?.failPendingMirrorVideoRestart()
             control?.cancelMirrorVideoRestart()
         }
         control?.token = controlToken
         videoReceiver?.token = token
-        if (changed) stopMedia()
+        if (recreateSockets) stopMedia()
         // A corrected token can arrive while the old control socket still
         // awaits its greeting. onStart owns connecting when backgrounded.
-        if (restart && changed && control?.wantsControlConnection() == true) {
+        if (restart && recreateSockets && control?.wantsControlConnection() == true) {
             val controlWasReady = control.isControlConnected()
-            Log.i("UScreen", "New session token — reconnecting")
+            Log.i("UScreen", if (transportChanged) "ADB transport changed — reconnecting" else "New session token — reconnecting")
+            val restartVideo = wantsVideo()
+            if (restartVideo) videoReceiver?.stop()
             control.disconnect()
             control.connect()
-            if (wantsVideo()) {
-                videoReceiver?.stop()
-                if (controlWasReady) videoReceiver?.start()
-            }
+            if (restartVideo && controlWasReady) videoReceiver?.start()
         }
     }
 

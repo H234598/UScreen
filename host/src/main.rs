@@ -1286,7 +1286,7 @@ async fn adb_monitor(
     let mut extras: std::collections::HashMap<String, ExtraSession> = std::collections::HashMap::new();
     let mut missing_since = std::collections::HashMap::new();
     let mut retry_forwarding = std::collections::HashSet::new();
-    let mut restart_after_pan_handoff = std::collections::HashSet::new();
+    let mut handoff_launches = HashMap::new();
     let mut mirror_routes: HashMap<String, (String, MirrorRoute)> = HashMap::new();
     let mut mirror_selections = std::collections::HashMap::new();
     let mut pending_mirror_selections = std::collections::HashMap::new();
@@ -1507,17 +1507,24 @@ async fn adb_monitor(
                 serial.as_str() != old && hardware_id(serial, &hardware_ids) == hardware
             }).cloned()
         };
-        let pan_handoff_with_live_source = |old: &str, new: &str| {
-            auto_launch && attached.iter().any(|serial| serial == old)
-                && (bluetooth_routes.get(old).is_some_and(Option::is_some)
-                    || bluetooth_routes.get(new).is_some_and(Option::is_some))
+        let handoff_launch = |old: &str, new: &str| {
+            if !auto_launch {
+                return None;
+            }
+            if bluetooth_routes.get(old).is_some_and(Option::is_some)
+                || bluetooth_routes.get(new).is_some_and(Option::is_some)
+            {
+                return attached.iter().any(|serial| serial == old).then_some(AppLaunch::Restart);
+            }
+            (token.is_some() && transport_of(old) != transport_of(new))
+                .then_some(AppLaunch::ReconnectTransport)
         };
         if let Some((old, hardware)) = current.as_ref().zip(primary_hardware.as_deref()) {
             if let Some(serial) = replacement(old, hardware).filter(|serial| !extras.contains_key(serial)) {
                 info!(%hardware, from = %old, to = %serial, "Changing ADB transport for tablet slot 1");
                 announce_transport(&serial);
-                if pan_handoff_with_live_source(old, &serial) {
-                    restart_after_pan_handoff.insert(serial.clone());
+                if let Some(launch) = handoff_launch(old, &serial) {
+                    handoff_launches.insert(serial.clone(), launch);
                 }
                 pending_attachments.push((serial.clone(), video_port, input_port, tablet_tx.clone()));
                 current = Some(serial);
@@ -1535,8 +1542,8 @@ async fn adb_monitor(
             let session = extras.remove(&old).expect("handoff owns an existing slot");
             info!(hardware = %session.hardware, from = %old, to = %serial,
                 "Changing ADB transport for tablet slot {}", session.instance + 1);
-            if pan_handoff_with_live_source(&old, &serial) {
-                restart_after_pan_handoff.insert(serial.clone());
+            if let Some(launch) = handoff_launch(&old, &serial) {
+                handoff_launches.insert(serial.clone(), launch);
             }
             pending_attachments.push((
                 serial.clone(), session.video_port, session.input_port, session.tablet_tx.clone(),
@@ -1552,7 +1559,7 @@ async fn adb_monitor(
         }) {
             info!(%serial, "ADB address now belongs to a different tablet");
             retry_forwarding.remove(serial);
-            restart_after_pan_handoff.remove(serial);
+            handoff_launches.remove(serial);
             current = None;
             let _ = serial_tx.send(None);
             let _ = tablet_tx.send(false);
@@ -1565,7 +1572,7 @@ async fn adb_monitor(
             let session = extras.remove(&serial).expect("replaced tablet owns an existing slot");
             info!(%serial, slot = session.instance + 1, "ADB address now belongs to a different tablet");
             retry_forwarding.remove(&serial);
-            restart_after_pan_handoff.remove(&serial);
+            handoff_launches.remove(&serial);
             stopping.push(session.stop());
         }
         let can_modify_forwarding = |serial: &str| !is_network_serial(serial) || hardware_ids.contains_key(serial);
@@ -1755,20 +1762,22 @@ async fn adb_monitor(
             let _ = capture.send(true);
         }
         let physical_attachments = pending_attachments.iter().filter(|(serial, ..)| !is_fake_serial(serial));
+        let default_launch = if auto_launch { AppLaunch::Resume } else { AppLaunch::None };
         let results = futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
-            on_tablet_connected(serial, *video, *input, capture, auto_launch, token.as_deref(),
-                extra.media_token.as_deref(), app_package, restart_after_pan_handoff.contains(serial))
+            let launch = handoff_launches.get(serial).copied().unwrap_or(default_launch);
+            on_tablet_connected(serial, *video, *input, capture, launch, token.as_deref(),
+                extra.media_token.as_deref(), app_package)
         })).await;
         for ((serial, ..), forwarded) in physical_attachments.clone().zip(results) {
             if forwarded {
                 retry_forwarding.remove(serial);
-                restart_after_pan_handoff.remove(serial);
+                handoff_launches.remove(serial);
             } else {
                 retry_forwarding.insert(serial.clone());
             }
         }
         retry_forwarding.retain(|serial| current.as_ref() == Some(serial) || extras.contains_key(serial));
-        restart_after_pan_handoff.retain(|serial| retry_forwarding.contains(serial));
+        handoff_launches.retain(|serial, _| retry_forwarding.contains(serial));
 
         let mut learned_slots = Vec::new();
         for (serial, video, _, _) in physical_attachments {
@@ -2064,7 +2073,7 @@ async fn adb_monitor(
                             "The app is not running on the tablet — launching it again (next try in {:?} if it does not stay up)",
                             delay
                         );
-                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true, None).await;
+                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, AppLaunch::Resume, None).await;
                     }
                     _ => {}
                 }
@@ -2085,7 +2094,7 @@ async fn adb_monitor(
                             );
                         }
                         info!("Delivering the session token to the app (attempt {}, next in {:?})", relaunches, delay);
-                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true, None).await;
+                        deliver_app_session(serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, AppLaunch::Resume, None).await;
                     }
                 }
             }
@@ -2096,7 +2105,7 @@ async fn adb_monitor(
                     if let Some(session) = extras.get_mut(&serial) {
                         let delay = session.relaunch_backoff.record_attempt(Instant::now());
                         info!(%serial, ?delay, "Redelivering the session token to a tablet");
-                        deliver_app_session(&serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, true, None).await;
+                        deliver_app_session(&serial, token.as_deref(), extra.media_token.as_deref(), None, app_package, AppLaunch::Resume, None).await;
                     }
                 }
             }
@@ -2602,7 +2611,7 @@ async fn reconcile_mirror(
             return (None, false);
         }
         if !deliver_app_session(serial, Some(&control.video_token), Some(&control.speaker_token),
-            Some(&control.input_token), package, true, wlan_fallback).await
+            Some(&control.input_token), package, AppLaunch::Resume, wlan_fallback).await
         {
             return (None, false);
         }
@@ -2623,17 +2632,24 @@ fn replace_if_different<T: PartialEq>(value: &mut T, next: T) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppLaunch {
+    None,
+    Resume,
+    ReconnectTransport,
+    Restart,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn on_tablet_connected(
     serial: &str,
     video_port: u16,
     input_port: u16,
     capture: &watch::Sender<bool>,
-    auto_launch: bool,
+    launch: AppLaunch,
     token: Option<&str>,
     media_token: Option<&str>,
     app_package: &str,
-    restart_app: bool,
 ) -> bool {
     let forwarding = setup_adb_forwarding(serial, video_port, input_port, "").await;
     // The capture pipeline and Android's UI startup can now run together.
@@ -2648,15 +2664,15 @@ async fn on_tablet_connected(
             // Rebinding ADB reverse changes future sockets only. When the
             // old transport remains connected, restart this tablet's app
             // so its existing video, input and media sockets use the new link.
-            if restart_app && !matches!(
+            if launch == AppLaunch::Restart && !matches!(
                 adb_shell_query(serial, &["am", "force-stop", app_package]).await,
                 Some((0, _))
             ) {
                 warn!(%serial, "Could not reopen tablet sessions after Bluetooth ADB handoff");
                 return false;
             }
-            deliver_app_session(serial, token, media_token, None, app_package, auto_launch, None).await;
-            true
+            let delivered = deliver_app_session(serial, token, media_token, None, app_package, launch, None).await;
+            delivered || launch != AppLaunch::ReconnectTransport
         }
         Err(e) => {
             warn!("ADB forwarding failed: {}", e);
@@ -2675,10 +2691,11 @@ async fn on_tablet_connected(
 /// to exactly the attacker it exists to keep out — and a failed auth on the
 /// control socket can make the daemon spawn this on demand.
 async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Option<&str>,
-    control_token: Option<&str>, app_package: &str, launch: bool,
+    control_token: Option<&str>, app_package: &str, mode: AppLaunch,
     mut wlan_fallback: Option<&mut WlanFallback<'_>>) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const SPEAKER_READY: &[u8] = b"USCREEN_SPEAKER_READY\n";
+    let launch = mode != AppLaunch::None;
     if !launch && media_token.is_none() {
         return true;
     }
@@ -2710,9 +2727,13 @@ async fn deliver_app_session(serial: &str, token: Option<&str>, media_token: Opt
             cmd.push_str(" --es control_token ");
             cmd.push_str(t);
         }
+        if mode == AppLaunch::ReconnectTransport {
+            cmd.push_str(" --ez reconnect_transport true");
+        }
         cmd.push_str(" >/dev/null 2>&1\n");
     }
-    cmd.push_str("exit\n");
+    // Transport recovery retries if Android could not start the Activity.
+    cmd.push_str(if mode == AppLaunch::ReconnectTransport { "exit $?\n" } else { "exit\n" });
 
     let child = adb_server::command()
         .args(["-s", serial, "shell"])
