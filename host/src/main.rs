@@ -603,6 +603,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let (target, target_rx) = watch::channel(None);
             let selection = Arc::new(std::sync::Mutex::new(None));
             let (monitors, monitors_rx) = watch::channel(input::MirrorMonitors::default());
+            let (speaker_pan, speaker_pan_rx) = watch::channel(false);
             let video_switch = Arc::new(input::MirrorVideoSwitch::default());
             mirror_controls.insert(hardware.clone(), MirrorControl {
                 port: listener.local_addr()?.port(),
@@ -612,6 +613,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                 selection: selection.clone(),
                 monitors,
                 target,
+                speaker_pan,
                 video_switch: video_switch.clone(),
                 restart_pending: std::sync::atomic::AtomicBool::new(false),
             });
@@ -623,7 +625,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             tokio::spawn(async move {
                 let config = input::MirrorInputConfig {
                     token, input_token, codec, instance, speaker_token, target: target_rx, selection,
-                    monitors: monitors_rx, wake, video_switch, latency,
+                    monitors: monitors_rx, speaker_pan: speaker_pan_rx, wake, video_switch, latency,
                 };
                 if let Err(error) = input::serve_mirror(listener, config, shutdown).await {
                     error!("Mirror control server failed: {error:#}");
@@ -920,6 +922,7 @@ struct MirrorControl {
     selection: Arc<std::sync::Mutex<Option<input::MirrorSelection>>>,
     monitors: watch::Sender<input::MirrorMonitors>,
     target: watch::Sender<Option<input::MirrorTarget>>,
+    speaker_pan: watch::Sender<bool>,
     video_switch: Arc<input::MirrorVideoSwitch>,
     // A failed ADB operation after force-stop must not strand a manually opened
     // mirror. MirrorControl is keyed by hardware, including across handoffs.
@@ -927,6 +930,10 @@ struct MirrorControl {
 }
 
 impl MirrorControl {
+    fn set_speaker_pan(&self, on_pan: bool) {
+        self.speaker_pan.send_if_modified(|current| replace_if_different(current, on_pan));
+    }
+
     fn restart_pending(&self) -> bool {
         self.restart_pending.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -1309,6 +1316,9 @@ async fn adb_monitor(
         if lost_server {
             network_transports.clear();
             mirror_routes.clear();
+            for control in extra.mirror_controls.values() {
+                control.set_speaker_pan(false);
+            }
             retry_forwarding.extend(current.iter().chain(extras.keys()).cloned());
             mirror_reconnect.forget_server().await;
         }
@@ -1694,6 +1704,11 @@ async fn adb_monitor(
             use config::MirrorSourceId;
             mirror_routes.retain(|serial, _| mirrors.contains(serial)
                 || attached.contains(serial) && is_network_serial(serial) && !hardware_ids.contains_key(serial));
+            for (hardware, control) in &extra.mirror_controls {
+                if !mirror_routes.values().any(|(active, _)| active == hardware) {
+                    control.set_speaker_pan(false);
+                }
+            }
             #[cfg(not(feature = "inproc-encoder"))]
             let (can_preview, can_capture_desktop) = *preview_available.borrow_and_update();
             #[cfg(not(feature = "inproc-encoder"))]
@@ -1778,6 +1793,9 @@ async fn adb_monitor(
                         source, control, previous, refresh, auto_launch, app_package, on_pan,
                         fallback.as_mut(),
                     ).await;
+                    if route.is_none() {
+                        control.set_speaker_pan(false);
+                    }
                     control.monitors.send_if_modified(|state| {
                         let displayed = if route == requested {
                             route.and(chosen)
@@ -2337,6 +2355,7 @@ async fn reconcile_mirror(
     }
     let restart_pending = control.restart_pending();
     if !rebind && !refresh && !restart_pending {
+        control.set_speaker_pan(on_pan);
         control.target.send_if_modified(|current| replace_if_different(current, target));
         return (previous, false);
     }
@@ -2416,6 +2435,7 @@ async fn reconcile_mirror(
     if let Some(paused) = paused {
         if paused.resume(first_frame_timeout).await {
             control.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+            control.set_speaker_pan(on_pan);
             control.target.send_if_modified(|current| replace_if_different(current, target));
             info!(%serial, %source, video_port, "Tablet mirror switched video source after confirming pause");
             return (Some(next), false);
@@ -2433,6 +2453,9 @@ async fn reconcile_mirror(
     }
     let start_app = repair_route || restart_pending
         || (auto_launch && app_running(serial, package).await == Some(false));
+    // Both reverse ports have now been verified or installed for this route.
+    // The tablet can start its speaker handshake as soon as the Activity opens.
+    control.set_speaker_pan(on_pan);
     if start_app {
         if defer_wlan(&mut wlan_fallback, false).await {
             return (None, false);
@@ -4221,6 +4244,7 @@ esac
             port: 39800,
             video_token: "fixture".into(),
             speaker_token: "fixture".into(),
+            speaker_pan: watch::channel(false).0,
             input_token: "fixture".into(),
             selection: Arc::default(),
             monitors,

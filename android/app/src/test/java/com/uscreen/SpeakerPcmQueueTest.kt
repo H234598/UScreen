@@ -44,4 +44,15 @@ class SpeakerPcmQueueTest {
         assertEquals(failure::class.java, received?.javaClass)
         assertEquals(failure.message, received?.message)
     }
+
+    @Test fun compressedPacketsStillKeepOnlyEightyMilliseconds() = runBlocking {
+        val queue = SpeakerPcmQueue(byteLimit)
+        queue.setFixedDecodedSize(SpeakerOpusDecoder.PCM_BYTES)
+        val packets = (0..8).map { id -> ByteArray(SpeakerOpusDecoder.PACKET_BYTES) { id.toByte() }.toByteString() }
+
+        packets.forEach(queue::offer)
+
+        for (packet in packets.drop(1)) assertEquals(packet, queue.receiveWithin(50))
+        assertNull(queue.receiveWithin(0))
+    }
 }

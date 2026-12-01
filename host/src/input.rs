@@ -1708,7 +1708,7 @@ impl InputServer {
                 let handler = async {
                     let (ws, kind) = accept_connection(socket).await?;
                     if let Some(kind) = kind {
-                        return media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref()).await;
+                        return media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(), false).await;
                     }
                     handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch).await
                 };
@@ -1758,6 +1758,7 @@ pub struct MirrorInputConfig {
     pub codec: String,
     pub instance: u32,
     pub speaker_token: String,
+    pub speaker_pan: watch::Receiver<bool>,
     pub target: watch::Receiver<Option<MirrorTarget>>,
     pub selection: Arc<Mutex<Option<MirrorSelection>>>,
     pub monitors: watch::Receiver<MirrorMonitors>,
@@ -1916,10 +1917,16 @@ pub async fn serve_mirror(
         let privileged_greeting = privileged_greeting.clone();
         let speakers = speakers.clone();
         let devices = devices.clone();
+        let mut speaker_route = config.speaker_pan.clone();
+        let prefer_opus = *speaker_route.borrow_and_update();
         clients.spawn(async move {
             let (mut ws, media) = accept_connection(socket).await?;
             if media == Some(MediaKind::Speaker) {
-                return speakers.serve(ws, MediaKind::Speaker, config.instance, Some(&config.speaker_token)).await;
+                return tokio::select! {
+                    biased;
+                    _ = speaker_route.changed() => Ok(()),
+                    result = speakers.serve(ws, MediaKind::Speaker, config.instance, Some(&config.speaker_token), prefer_opus) => result,
+                };
             }
             if media.is_some() {
                 return Ok(());
@@ -2941,6 +2948,7 @@ mod tests {
             codec: "h264".into(),
             instance: 3,
             speaker_token: "c".repeat(64),
+            speaker_pan: watch::channel(false).1,
             target,
             selection: selection.clone(),
             monitors,
@@ -3005,6 +3013,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changing_mirror_speaker_route_closes_the_old_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/media/speaker", listener.local_addr().unwrap());
+        let (stop, shutdown) = watch::channel(false);
+        let (_target_sender, target) = watch::channel(None);
+        let (route, speaker_pan) = watch::channel(true);
+        let config = MirrorInputConfig {
+            token: "a".repeat(64),
+            input_token: "b".repeat(64),
+            speaker_token: "c".repeat(64),
+            speaker_pan,
+            instance: 3,
+            codec: "h264".into(),
+            target,
+            selection: Arc::default(),
+            monitors: watch::channel(MirrorMonitors::default()).1,
+            wake: Arc::default(),
+            video_switch: Arc::default(),
+            latency: crate::latency::LatencyTracker::for_mirror(3),
+        };
+        let server = tokio::spawn(serve_mirror(listener, config, shutdown));
+        let hello = Message::Text(serde_json::json!({"type": "hello", "nonce": "a".repeat(64),
+                                                    "speaker_opus": true, "speaker_chunks": true}).to_string());
+        let (mut old, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        old.send(hello.clone()).await.unwrap();
+        assert!(old.next().await.unwrap().unwrap().is_text());
+        route.send_replace(false);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(1), old.next()).await.unwrap();
+        assert!(!matches!(closed, Some(Ok(_))));
+
+        let (mut current, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        current.send(hello).await.unwrap();
+        let response = current.next().await.unwrap().unwrap();
+        let challenge: serde_json::Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
+        assert_eq!(challenge["status"], "challenge");
+        assert_eq!(challenge["speaker_chunks"], true);
+        assert!(challenge.get("speaker_opus").is_none());
+        stop.send_replace(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn warm_mirror_switch_binds_both_acks_to_one_control_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -3015,6 +3065,7 @@ mod tests {
             token: "a".repeat(64),
             input_token: "b".repeat(64),
             speaker_token: "c".repeat(64),
+            speaker_pan: watch::channel(false).1,
             instance: 3,
             codec: "h264".into(),
             target,

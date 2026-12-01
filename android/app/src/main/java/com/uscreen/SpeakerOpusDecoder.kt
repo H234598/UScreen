@@ -1,0 +1,109 @@
+package com.uscreen
+
+import android.media.AudioFormat
+import android.media.MediaCodec
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import okio.ByteString
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** Decodes the authenticated 10 ms Opus speaker profile into stereo PCM. */
+internal class SpeakerOpusDecoder private constructor(private val codec: MediaCodec) : AutoCloseable {
+    private val info = MediaCodec.BufferInfo()
+    private val pcm = ByteArray(PCM_BYTES)
+    private var timestampUs = 0L
+
+    fun decode(packet: ByteString): ByteArray = decodeOrFail {
+        val input = codec.dequeueInputBuffer(30_000)
+        check(input >= 0) { "No Opus input buffer" }
+        checkNotNull(codec.getInputBuffer(input)).apply {
+            clear()
+            put(packet.asByteBuffer())
+        }
+        codec.queueInputBuffer(input, 0, packet.size, timestampUs, 0)
+        var output = codec.dequeueOutputBuffer(info, 50_000)
+        while (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || output == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
+            if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val format = codec.outputFormat
+                val encoding = MediaFormat.KEY_PCM_ENCODING
+                check(format.getInteger(MediaFormat.KEY_SAMPLE_RATE) == SAMPLE_RATE &&
+                    format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == CHANNELS &&
+                    (!format.containsKey(encoding) || format.getInteger(encoding) == AudioFormat.ENCODING_PCM_16BIT)) {
+                    "Unsupported Opus PCM format"
+                }
+            }
+            output = codec.dequeueOutputBuffer(info, 50_000)
+        }
+        check(output >= 0) { "No PCM from the Opus decoder" }
+        try {
+            check(info.size == PCM_BYTES && info.presentationTimeUs == timestampUs) { "Unexpected Opus PCM frame" }
+            checkNotNull(codec.getOutputBuffer(output)).apply {
+                position(info.offset)
+                limit(info.offset + info.size)
+                get(pcm)
+            }
+        } finally {
+            codec.releaseOutputBuffer(output, false)
+        }
+        timestampUs += 10_000
+        pcm
+    }
+
+    override fun close() = codec.release()
+
+    internal class Unavailable(cause: Exception) : Exception("Could not decode tablet Opus audio", cause)
+
+    companion object {
+        const val PACKET_BYTES = 120
+        const val PCM_BYTES = 1920
+        private const val MIME = "audio/opus"
+        private const val SAMPLE_RATE = 48_000
+        private const val CHANNELS = 2
+
+        val supported: Boolean by lazy {
+            runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).findDecoderForFormat(format()) != null }
+                .getOrDefault(false)
+        }
+
+        fun open(): SpeakerOpusDecoder = decodeOrFail {
+            val codec = MediaCodec.createDecoderByType(MIME)
+            try {
+                val format = format()
+                val header = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    put("OpusHead".toByteArray(Charsets.US_ASCII))
+                    put(1)
+                    put(CHANNELS.toByte())
+                    putShort(0) // Keep a full PCM frame, including the initial encoder delay.
+                    putInt(SAMPLE_RATE)
+                    putShort(0) // Output gain.
+                    put(0) // Standard mono/stereo channel mapping.
+                    flip()
+                }
+                format.setByteBuffer("csd-0", header)
+                format.setByteBuffer("csd-1", nanoseconds(0))
+                format.setByteBuffer("csd-2", nanoseconds(80_000_000))
+                codec.configure(format, null, null, 0)
+                codec.start()
+                SpeakerOpusDecoder(codec)
+            } catch (error: Exception) {
+                codec.release()
+                throw error
+            }
+        }
+
+        private fun format() = MediaFormat.createAudioFormat(MIME, SAMPLE_RATE, CHANNELS)
+
+        private fun nanoseconds(value: Long): ByteBuffer =
+            ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).apply {
+                putLong(value)
+                flip()
+            }
+
+        private inline fun <T> decodeOrFail(block: () -> T): T = try {
+            block()
+        } catch (error: Exception) {
+            throw Unavailable(error)
+        }
+    }
+}

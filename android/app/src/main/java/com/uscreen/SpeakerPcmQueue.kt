@@ -7,12 +7,20 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import okio.ByteString
 
-/** Buffers PCM from one WebSocket for one playback coroutine. */
+/** Buffers one WebSocket's speaker packets by their decoded PCM size. */
 internal class SpeakerPcmQueue(private val byteLimit: Int) {
     private val packets = ArrayDeque<ByteString>()
     private val ready = Channel<Unit>(Channel.CONFLATED)
     private var bufferedBytes = 0
+    private var bytesPerPacket: Int? = null
     private var failure: Throwable? = null
+
+    @Synchronized
+    fun setFixedDecodedSize(bytes: Int) {
+        check(packets.isEmpty())
+        require(bytes in 1..byteLimit)
+        bytesPerPacket = bytes
+    }
 
     @Synchronized
     fun offer(packet: ByteString) {
@@ -20,11 +28,12 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
         require(packet.size in 1..byteLimit)
         val wasEmpty = packets.isEmpty()
         // Bound both the playback backlog and entries for highly fragmented PCM.
-        while (bufferedBytes + packet.size > byteLimit || packets.size >= MAX_PACKETS) {
-            bufferedBytes -= packets.removeFirst().size
+        val decodedBytes = decodedSize(packet)
+        while (bufferedBytes + decodedBytes > byteLimit || packets.size >= MAX_PACKETS) {
+            bufferedBytes -= decodedSize(packets.removeFirst())
         }
         packets.addLast(packet)
-        bufferedBytes += packet.size
+        bufferedBytes += decodedBytes
         if (wasEmpty) ready.trySend(Unit)
     }
 
@@ -42,11 +51,13 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
     @Synchronized
     private fun dequeue(): ByteString {
         val packet = packets.removeFirst()
-        bufferedBytes -= packet.size
+        bufferedBytes -= decodedSize(packet)
         if (packets.isNotEmpty()) ready.trySend(Unit)
         else failure?.let { ready.close(it) }
         return packet
     }
+
+    private fun decodedSize(packet: ByteString) = bytesPerPacket ?: packet.size
 
     @Synchronized
     fun close(error: Throwable) {

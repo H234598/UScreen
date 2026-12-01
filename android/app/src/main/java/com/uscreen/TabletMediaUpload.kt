@@ -21,6 +21,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
@@ -83,16 +84,24 @@ internal class TabletMediaUpload(
         upload = CoroutineScope(Dispatchers.IO).launch {
             var nextRetryMs = SPEAKER_INITIAL_RETRY_MS
             var publisherFailures = 0
+            var offerOpus = kind == TabletMediaKind.SPEAKER && SpeakerOpusDecoder.supported
             while (true) {
                 var activeSince: Long? = null
                 val failure = try {
-                    shareOnce {
+                    shareOnce(offerOpus) {
                         activeSince = System.nanoTime()
                         onActive(it)
                     }
                     return@launch
                 } catch (_: TimeoutCancellationException) {
                     MediaConnectionLost("Timed out starting ${kind.title.lowercase()} sharing")
+                } catch (error: SpeakerOpusDecoder.Unavailable) {
+                    currentCoroutineContext().ensureActive()
+                    if (!offerOpus) throw error
+                    Log.w("UScreenMedia", "Retrying tablet speaker with PCM after Opus decoder failure", error)
+                    onFailure(error.message.orEmpty(), true)
+                    offerOpus = false
+                    continue
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -116,11 +125,12 @@ internal class TabletMediaUpload(
     }
 
     private class MediaConnectionLost(message: String, val publisherFailed: Boolean = false) : IOException(message)
+    private data class Ready(val device: String, val speakerOpus: Boolean)
 
-    private suspend fun shareOnce(onActive: (String) -> Unit) {
+    private suspend fun shareOnce(offerOpus: Boolean, onActive: (String) -> Unit) {
         val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
         currentCoroutineContext().ensureActive()
-        val ready = CompletableDeferred<String>()
+        val ready = CompletableDeferred<Ready>()
         val disconnected = CompletableDeferred<Throwable>()
         val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
             SpeakerPcmQueue(4 * SPEAKER_PACKET_BYTES)
@@ -134,10 +144,12 @@ internal class TabletMediaUpload(
                 private var hostVerified = false
                 private var speakerReady = false
                 private var speakerChunks = false
+                private var speakerOpus = false
 
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val hello = JSONObject().put("type", "hello").put("nonce", nonce)
                     if (kind == TabletMediaKind.SPEAKER) hello.put("speaker_chunks", true)
+                    if (offerOpus) hello.put("speaker_opus", true)
                     if (!webSocket.send(hello.toString())) {
                         fail(MediaConnectionLost("Could not authenticate with the host"))
                     }
@@ -149,7 +161,16 @@ internal class TabletMediaUpload(
                         "challenge" -> {
                             val hostNonce = reply.optString("nonce")
                             val chunks = kind == TabletMediaKind.SPEAKER && reply.optBoolean("speaker_chunks")
-                            val framing = if (chunks) ":speaker-chunks" else ""
+                            val opus = reply.optBoolean("speaker_opus")
+                            if (opus && (!offerOpus || chunks)) {
+                                fail(IllegalStateException("Unsupported UScreen speaker format"))
+                                return
+                            }
+                            val framing = when {
+                                opus -> ":speaker-opus-10ms"
+                                chunks -> ":speaker-chunks"
+                                else -> ""
+                            }
                             val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce$framing"
                             if (hostVerified || !hostNonce.matches(Regex("[a-f0-9]{64}")) ||
                                 !MessageDigest.isEqual(
@@ -162,6 +183,8 @@ internal class TabletMediaUpload(
                             }
                             hostVerified = true
                             speakerChunks = chunks
+                            speakerOpus = opus
+                            if (opus) checkNotNull(speakerFrames).setFixedDecodedSize(SpeakerOpusDecoder.PCM_BYTES)
                             val rotation = camera?.rotation ?: 0
                             val auth = JSONObject().put("type", "auth").put("rotation", rotation)
                                 .put("proof", mac(secret, "$challenge:tablet:$rotation"))
@@ -171,7 +194,7 @@ internal class TabletMediaUpload(
                         }
                         "ready" -> {
                             if (hostVerified) {
-                                if (ready.complete(reply.optString("device", kind.title))) {
+                                if (ready.complete(Ready(reply.optString("device", kind.title), speakerOpus))) {
                                     speakerReady = speakerFrames != null
                                 }
                             } else {
@@ -196,9 +219,11 @@ internal class TabletMediaUpload(
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    val validSize = bytes.size == SPEAKER_PACKET_BYTES ||
-                        (speakerChunks && bytes.size in SPEAKER_FRAME_BYTES until SPEAKER_PACKET_BYTES &&
-                            bytes.size % SPEAKER_FRAME_BYTES == 0)
+                    val validSize = if (speakerOpus) bytes.size == SpeakerOpusDecoder.PACKET_BYTES else {
+                        bytes.size == SPEAKER_PACKET_BYTES ||
+                            (speakerChunks && bytes.size in SPEAKER_FRAME_BYTES until SPEAKER_PACKET_BYTES &&
+                                bytes.size % SPEAKER_FRAME_BYTES == 0)
+                    }
                     if (!speakerReady || !validSize) {
                         fail(IllegalStateException("Invalid UScreen speaker data"))
                         webSocket.cancel()
@@ -230,9 +255,13 @@ internal class TabletMediaUpload(
         connection = socket
         try {
             currentCoroutineContext().ensureActive()
-            val device = withTimeout(6000) { ready.await() }
+            val (device, speakerOpus) = withTimeout(6000) { ready.await() }
             if (speakerFrames != null) {
-                streamSpeaker(speakerFrames) { onActive(device) }
+                val decoder = if (speakerOpus) SpeakerOpusDecoder.open() else null
+                decoder.use {
+                    Log.i("UScreenMedia", "Tablet speaker ready, mode=${if (speakerOpus) "opus" else "pcm"}")
+                    streamSpeaker(speakerFrames, decoder) { onActive(device) }
+                }
                 return
             }
             val send: (ByteArray, Int) -> Unit = { bytes, length ->
@@ -262,7 +291,7 @@ internal class TabletMediaUpload(
         upload = null
     }
 
-    private suspend fun streamSpeaker(frames: SpeakerPcmQueue, onActive: () -> Unit) {
+    private suspend fun streamSpeaker(frames: SpeakerPcmQueue, opus: SpeakerOpusDecoder?, onActive: () -> Unit) {
         val format = AudioFormat.Builder()
             .setSampleRate(SPEAKER_RATE)
             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
@@ -325,8 +354,9 @@ internal class TabletMediaUpload(
                     }
                 }
                 val packet = next ?: frames.receive()
-                writeSpeakerPcm(playback, packet.toByteArray())
-                writtenFrames += packet.size / SPEAKER_FRAME_BYTES
+                val pcm = opus?.decode(packet) ?: packet.toByteArray()
+                writeSpeakerPcm(playback, pcm)
+                writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
             }
         } finally {
             playback.release()

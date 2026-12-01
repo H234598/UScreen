@@ -74,6 +74,8 @@ enum Hello {
         nonce: String,
         #[serde(default)]
         speaker_chunks: bool,
+        #[serde(default)]
+        speaker_opus: bool,
     },
 }
 
@@ -89,7 +91,35 @@ enum Proof {
 
 struct AuthenticatedMedia {
     rotation: u16,
-    speaker_chunks: bool,
+    speaker: SpeakerFormat,
+}
+
+mod speaker_opus;
+use speaker_opus::SpeakerOpusEncoder;
+
+enum SpeakerFormat {
+    Pcm { chunks: bool },
+    Opus(SpeakerOpusEncoder),
+}
+
+impl SpeakerFormat {
+    fn negotiate(kind: MediaKind, chunks: bool, opus: bool, prefer_opus: bool) -> Self {
+        if kind == MediaKind::Speaker && opus && prefer_opus {
+            match SpeakerOpusEncoder::open() {
+                Ok(encoder) => return Self::Opus(encoder),
+                Err(error) => tracing::debug!("Bluetooth speaker falls back to PCM: {error:#}"),
+            }
+        }
+        Self::Pcm { chunks: kind == MediaKind::Speaker && chunks }
+    }
+
+    fn capability(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Pcm { chunks: true } => Some(("speaker_chunks", ":speaker-chunks")),
+            Self::Opus(_) => Some(("speaker_opus", ":speaker-opus-10ms")),
+            Self::Pcm { chunks: false } => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -106,8 +136,9 @@ impl MediaSessions {
         kind: MediaKind,
         instance: u32,
         token: Option<&str>,
+        prefer_opus: bool,
     ) -> Result<()> {
-        let Ok(settings) = authenticate(&mut ws, kind, token).await else {
+        let Ok(settings) = authenticate(&mut ws, kind, token, prefer_opus).await else {
             send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet", false).await;
             return Ok(());
         };
@@ -147,24 +178,26 @@ async fn authenticate(
     ws: &mut WebSocketStream<TcpStream>,
     kind: MediaKind,
     secret: Option<&str>,
+    prefer_opus: bool,
 ) -> Result<AuthenticatedMedia> {
     let secret = secret.context("Media authentication is disabled")?;
-    let Hello::Hello { nonce, speaker_chunks } = auth_message(ws).await?;
+    let Hello::Hello { nonce, speaker_chunks, speaker_opus } = auth_message(ws).await?;
     if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("Invalid media nonce");
     }
     let host_nonce = crate::runtime::random_hex()?;
-    let speaker_chunks = speaker_chunks && kind == MediaKind::Speaker;
+    let speaker = SpeakerFormat::negotiate(kind, speaker_chunks, speaker_opus, prefer_opus);
     // Bind the framing mode to both proofs while preserving the legacy transcript.
-    let framing = if speaker_chunks { ":speaker-chunks" } else { "" };
+    let capability = speaker.capability();
+    let framing = capability.map_or("", |(_, suffix)| suffix);
     let challenge = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}{framing}", kind.wire_name());
     let mut response = serde_json::json!({
         "status": "challenge",
         "nonce": host_nonce,
         "proof": mac_hex(secret, &format!("{challenge}:host")),
     });
-    if speaker_chunks {
-        response["speaker_chunks"] = true.into();
+    if let Some((key, _)) = capability {
+        response[key] = true.into();
     }
     tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await??;
     let Proof::Auth { proof, rotation } = auth_message(ws).await?;
@@ -172,7 +205,7 @@ async fn authenticate(
     if !crate::runtime::token_matches(&expected, &proof) {
         bail!("Invalid media authentication");
     }
-    Ok(AuthenticatedMedia { rotation, speaker_chunks })
+    Ok(AuthenticatedMedia { rotation, speaker })
 }
 
 async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str, retryable: bool) {
@@ -192,7 +225,7 @@ async fn publish(
     let (mut command, start_error) = match kind {
         MediaKind::Microphone => (microphone_command(instance), "Could not start pw-cat (install PipeWire tools on the host)"),
         MediaKind::Camera => (camera_command(instance, settings.rotation)?, "Could not start FFmpeg on the host"),
-        MediaKind::Speaker => return play_on_tablet(ws, instance, settings.speaker_chunks).await,
+        MediaKind::Speaker => return play_on_tablet(ws, instance, settings.speaker).await,
     };
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true)
         .spawn().context(start_error)?;
@@ -245,7 +278,7 @@ async fn send_ready(ws: &mut WebSocketStream<TcpStream>, kind: MediaKind, instan
     Ok(())
 }
 
-async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, speaker_chunks: bool) -> Result<()> {
+async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, speaker: SpeakerFormat) -> Result<()> {
     let mut child = start_speaker_capture(instance)
         .context("Could not start the PipeWire speaker capture")?;
     let stdout = child.stdout.take().context("Could not read the Linux speaker sink")?;
@@ -255,10 +288,65 @@ async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, spea
     // Keep draining PipeWire through a short TCP stall. A slow tablet keeps
     // only the latest four packets, each capped at 20 ms, in the host queue.
     let (audio, packets) = broadcast::channel(4);
+    let capture = async {
+        match speaker {
+            SpeakerFormat::Pcm { chunks } => capture_speaker_pcm(stdout, &audio, chunks).await,
+            SpeakerFormat::Opus(encoder) => capture_speaker_opus(stdout, &audio, encoder).await,
+        }
+    };
     tokio::select! {
         status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
-        result = capture_speaker_pcm(stdout, &audio, speaker_chunks) => result,
+        result = capture => result,
         result = send_speaker_pcm(ws, packets) => result,
+    }
+}
+
+async fn capture_speaker_opus(
+    mut stdout: impl AsyncRead + Unpin,
+    audio: &broadcast::Sender<Vec<u8>>,
+    mut encoder: SpeakerOpusEncoder,
+) -> Result<()> {
+    let mut pcm = [0; speaker_opus::PCM_BYTES];
+    const STEREO_FRAME_BYTES: usize = 4;
+    let mut buffered = 0;
+    let mut deadline = None;
+    let mut flush_lookahead = false;
+    loop {
+        let read = if buffered >= STEREO_FRAME_BYTES || flush_lookahead {
+            let until = *deadline.get_or_insert_with(|| Instant::now() + speaker_opus::FRAME_DURATION);
+            tokio::time::timeout_at(until, stdout.read(&mut pcm[buffered..])).await.ok()
+        } else {
+            Some(stdout.read(&mut pcm[buffered..]).await)
+        };
+        if let Some(read) = read {
+            let size = read.context("Could not read the Linux speaker sink")?;
+            if size == 0 {
+                bail!("Linux speaker sink closed");
+            }
+            buffered += size;
+            if buffered < pcm.len() {
+                continue;
+            }
+        }
+        // A short final PCM burst must be audible when PipeWire goes idle.
+        // Pad whole stereo samples, carrying any partial sample to the next packet.
+        let complete = buffered - buffered % STEREO_FRAME_BYTES;
+        let remainder = buffered - complete;
+        let mut tail = [0; STEREO_FRAME_BYTES - 1];
+        tail[..remainder].copy_from_slice(&pcm[complete..buffered]);
+        pcm[complete..].fill(0);
+        let packet = encoder.encode(&pcm)?;
+        debug_assert_eq!(packet.len(), speaker_opus::PACKET_BYTES);
+        if audio.send(packet).is_err() {
+            return Ok(());
+        }
+        pcm[..remainder].copy_from_slice(&tail[..remainder]);
+        buffered = remainder;
+        // The encoder retains some of the last samples even after an exact
+        // 10 ms input packet. Send one silent packet when capture goes idle.
+        flush_lookahead = complete != 0;
+        deadline = None;
+        tokio::task::yield_now().await;
     }
 }
 
@@ -548,10 +636,13 @@ mod tests {
         let sessions = MediaSessions::default();
         let _speaker = sessions.speaker.lock().await;
         let _microphone = sessions.microphone.lock().await;
-        for (kind, valid_proof, retryable) in [
-            (MediaKind::Speaker, false, false),
-            (MediaKind::Speaker, true, true),
-            (MediaKind::Microphone, true, false),
+        let opus_available = SpeakerOpusEncoder::open().is_ok();
+        for (kind, valid_proof, retryable, pan, chunks, opus) in [
+            (MediaKind::Speaker, false, false, true, true, true),
+            (MediaKind::Speaker, true, true, true, false, false),
+            (MediaKind::Speaker, true, true, false, true, true),
+            (MediaKind::Speaker, true, true, true, true, true),
+            (MediaKind::Microphone, true, false, true, true, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -559,19 +650,29 @@ mod tests {
             let host = async {
                 let (socket, _) = listener.accept().await.unwrap();
                 let ws = accept_async(socket).await.unwrap();
-                sessions.serve(ws, kind, 0, Some(secret)).await.unwrap();
+                sessions.serve(ws, kind, 0, Some(secret), pan).await.unwrap();
             };
             let tablet = async {
                 let socket = TcpStream::connect(address).await.unwrap();
                 let (mut ws, _) = client_async(format!("ws://{address}"), socket).await.unwrap();
                 let nonce = "a".repeat(64);
-                let hello = serde_json::json!({"type": "hello", "nonce": nonce});
+                let mut hello = serde_json::json!({"type": "hello", "nonce": nonce});
+                if chunks { hello["speaker_chunks"] = true.into(); }
+                if opus { hello["speaker_opus"] = true.into(); }
                 ws.send(Message::Text(hello.to_string())).await.unwrap();
                 let challenge: serde_json::Value = auth_message(&mut ws).await.unwrap();
                 assert_eq!(challenge["status"], "challenge");
                 let host_nonce = challenge["nonce"].as_str().unwrap();
+                let agreed_opus = opus_available && kind == MediaKind::Speaker && pan && opus;
+                let agreed_chunks = kind == MediaKind::Speaker && chunks && !agreed_opus;
+                assert_eq!(challenge["speaker_opus"].as_bool(), agreed_opus.then_some(true));
+                assert_eq!(challenge["speaker_chunks"].as_bool(), agreed_chunks.then_some(true));
+                let framing = if agreed_opus { ":speaker-opus-10ms" }
+                    else if agreed_chunks { ":speaker-chunks" } else { "" };
+                let transcript = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}{framing}", kind.wire_name());
+                assert_eq!(challenge["proof"], mac_hex(secret, &format!("{transcript}:host")));
                 let proof = if valid_proof {
-                    mac_hex(secret, &format!("uscreen-media-v1:{}:{nonce}:{host_nonce}:tablet:0", kind.wire_name()))
+                    mac_hex(secret, &format!("{transcript}:tablet:0"))
                 } else {
                     "0".repeat(64)
                 };
@@ -584,6 +685,25 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(host, tablet) })
                 .await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn opus_sends_a_short_speaker_burst_when_pipewire_goes_idle() {
+        let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let (audio, mut packets) = broadcast::channel(4);
+        let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
+        writer.write_all(&[1, 2, 3, 4, 5]).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap();
+        assert_eq!(first.len(), speaker_opus::PACKET_BYTES);
+        writer.write_all(&[6, 7, 8]).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap();
+        assert_eq!(second.len(), speaker_opus::PACKET_BYTES);
+        let lookahead = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap();
+        assert_eq!(lookahead.len(), speaker_opus::PACKET_BYTES);
+        assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
+        drop(writer);
+        assert!(capture.await.unwrap().is_err());
     }
 
     #[tokio::test]

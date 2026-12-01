@@ -3731,6 +3731,7 @@ dependencies = [
  "hmac",
  "ksni",
  "libc",
+ "libloading",
  "memchr",
  "quick-xml",
  "serde",
