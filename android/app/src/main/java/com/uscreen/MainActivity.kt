@@ -198,9 +198,11 @@ class MainActivity : ComponentActivity() {
         // change there. The settings sheet shows these, and nothing is sent
         // back until the user presses Apply: the tablet used to re-send its
         // remembered copy on every connect and overwrite config.toml (#37).
-        touchCapture?.onSettingsKnown = { fps, kbps ->
+        touchCapture?.onSettingsKnown = { fps, kbps, choice, globalAuto ->
             prefs.fps = fps
             prefs.bitrateKbps = kbps
+            prefs.fpsChoice = choice
+            prefs.fpsGlobalAuto = globalAuto
             videoReceiver?.streamFps = fps
         }
         touchCapture?.onCodecKnown = { codec ->
@@ -247,7 +249,10 @@ class MainActivity : ComponentActivity() {
             val mmB = if (dm.ydpi > 1f) size.y / dm.ydpi * 25.4f else 0f
             val wMm = maxOf(mmA, mmB).roundToInt()
             val hMm = minOf(mmA, mmB).roundToInt()
-            touchCapture?.setNativeResolution(w, h, wMm, hMm)
+            val panelMode = fastestModeAtCurrentResolution()
+            val panelFps = panelMode?.refreshRate?.roundToInt()?.coerceAtMost(Prefs.MAX_FPS) ?: 0
+            if (panelFps > 0) prefs.panelFps = panelFps
+            touchCapture?.setNativeResolution(w, h, wMm, hMm, panelFps)
             videoReceiver?.formatWidth = w
             videoReceiver?.formatHeight = h
         }
@@ -361,10 +366,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun requestHighestRefreshRate() {
         try {
-            @Suppress("DEPRECATION")
-            val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display
-                else windowManager.defaultDisplay
-            val best = disp?.supportedModes?.maxByOrNull { it.refreshRate } ?: return
+            val best = fastestModeAtCurrentResolution() ?: return
 
             // Reassigning the same LayoutParams instance can be ignored, so
             // apply the change through an explicit set.
@@ -377,12 +379,21 @@ class MainActivity : ComponentActivity() {
 
             android.util.Log.i(
                 "UScreen",
-                "Requested display mode ${best.modeId} @ ${best.refreshRate}Hz " +
-                    "(current ${disp.refreshRate}Hz)"
+                "Requested display mode ${best.modeId} @ ${best.refreshRate}Hz"
             )
         } catch (e: Exception) {
             android.util.Log.w("UScreen", "Could not request a refresh rate: ${e.message}")
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun fastestModeAtCurrentResolution(): android.view.Display.Mode? {
+        val panel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display
+            else windowManager.defaultDisplay
+        val current = panel?.mode ?: return null
+        return panel.supportedModes.filter {
+            it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+        }.maxByOrNull { it.refreshRate } ?: current
     }
 
     /**
@@ -1267,7 +1278,6 @@ internal fun UScreenMain(
                         },
                         onApply = { bitrateKbps, newFps ->
                             prefs?.bitrateKbps = bitrateKbps
-                            prefs?.fps = newFps
                             // Send the host configuration only after explicit Apply.
                             touchCapture?.sendConfig(bitrateKbps, newFps)
                             showSettings = false

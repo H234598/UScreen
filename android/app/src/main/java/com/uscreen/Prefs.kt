@@ -47,10 +47,12 @@ class Prefs(context: Context) {
          */
         const val DEFAULT_BITRATE_KBPS = 20_000
         const val DEFAULT_FPS = 60
+        const val AUTO_FPS = 0
+        const val MAX_FPS = 120
 
         /** Kept in sync with `config::MAX_BITRATE_KBPS` on the host. */
         const val MAX_BITRATE_KBPS = 60_000
-        const val MIN_BITRATE_KBPS = 5_000
+        const val MIN_BITRATE_KBPS = 1_000
 
         /** Values of [orientation]. */
         const val ORIENTATION_AUTO = 0
@@ -69,6 +71,10 @@ class Prefs(context: Context) {
     var fps: Int
         get() = sp.getInt("fps", DEFAULT_FPS)
         set(v) = sp.edit().putInt("fps", v).apply()
+
+    @Volatile var fpsChoice: Int? = null
+    @Volatile var fpsGlobalAuto: Boolean = false
+    var panelFps: Int = DEFAULT_FPS
 
     var showStats: Boolean
         get() = sp.getBoolean("show_stats", false)

@@ -84,7 +84,7 @@ class TouchCapture {
     var onModeKnown: ((penOnly: Boolean) -> Unit)? = null
     var onCodecKnown: ((codec: String) -> Unit)? = null
     /** The computer's fps and bitrate, on connect and whenever they change there. */
-    var onSettingsKnown: ((fps: Int, bitrateKbps: Int) -> Unit)? = null
+    var onSettingsKnown: ((fps: Int, bitrateKbps: Int, fpsChoice: Int?, globalAuto: Boolean) -> Unit)? = null
 
     /// Session token from the host, delivered as an intent extra when the
     /// daemon launches us over adb. Must be the first thing sent on the
@@ -104,12 +104,15 @@ class TouchCapture {
      *  reports the true DPI and the desktop comes up at a sane scale. */
     @Volatile private var nativeWidthMm = 0
     @Volatile private var nativeHeightMm = 0
+    @Volatile private var nativePanelFps = 0
 
-    fun setNativeResolution(width: Int, height: Int, widthMm: Int = 0, heightMm: Int = 0) {
+    @JvmOverloads
+    fun setNativeResolution(width: Int, height: Int, widthMm: Int = 0, heightMm: Int = 0, panelFps: Int = 0) {
         nativeWidth = width
         nativeHeight = height
         nativeWidthMm = widthMm
         nativeHeightMm = heightMm
+        nativePanelFps = panelFps
     }
 
     private object ControlSocketFactory : SocketFactory() {
@@ -165,6 +168,7 @@ class TouchCapture {
                             put("width_mm", nativeWidthMm)
                             put("height_mm", nativeHeightMm)
                         }
+                        if (nativePanelFps > 0) put("panel_fps", nativePanelFps)
                     }
                     if (!sendControlMessage(webSocket, res)) return
                     Log.i(TAG, "Reported native resolution: ${nativeWidth}x${nativeHeight} " +
@@ -279,7 +283,11 @@ class TouchCapture {
                     onCodecKnown?.invoke(o.getString("codec"))
                 }
                 if (o.has("fps") && o.has("bitrate_kbps")) {
-                    onSettingsKnown?.invoke(o.getInt("fps"), o.getInt("bitrate_kbps"))
+                    onSettingsKnown?.invoke(
+                        o.getInt("fps"), o.getInt("bitrate_kbps"),
+                        o.optInt("fps_choice", -1).takeIf { it >= 0 },
+                        o.optBoolean("fps_global_auto", false),
+                    )
                 }
                 if (o.has("pen_only")) {
                     val pen = o.getBoolean("pen_only")
@@ -913,7 +921,8 @@ class TouchCapture {
         val msg = JSONObject().apply {
             put("type", "config")
             put("bitrate", bitrateKbps)
-            put("fps", fps)
+            if (fps == Prefs.AUTO_FPS) put("fps_choice", fps)
+            else put("fps", fps)
         }
         pendingConfig = msg
         if (isConnected) {

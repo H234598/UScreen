@@ -850,7 +850,8 @@ fn check_config(r: &mut Report, cfg: &FileConfig) {
             "fps on disk",
             &format!("{} — clamped to {} at runtime", raw_fps, cfg.fps),
         );
-        r.hint("the generated EDID is capped at 90 Hz, so anything above is duplicate frames");
+    } else if raw_fps == config::AUTO_FPS {
+        r.line(Level::Ok, "fps", "auto per tablet");
     } else {
         r.line(Level::Ok, "fps", &format!("{}", cfg.fps));
     }

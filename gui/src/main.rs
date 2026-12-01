@@ -98,8 +98,9 @@ fn config_path() -> PathBuf {
 // mirroring it here — the duplication is what let these drift in the first place.
 const MAX_BITRATE_KBPS: u32 = 60_000;
 const MIN_BITRATE_KBPS: u32 = 1_000;
-const MAX_FPS: u32 = 90;
+const MAX_FPS: u32 = 120;
 const MIN_FPS: u32 = 10;
+const AUTO_FPS: u32 = 0;
 const DEFAULT_QUALITY: u32 = 18;
 const MIN_QUALITY: u32 = 12;
 const MAX_QUALITY: u32 = 32;
@@ -119,7 +120,9 @@ impl FileConfig {
         // Without this the GUI would display that value and write it straight
         // back on the next save.
         self.bitrate = self.bitrate.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
-        self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
+        if self.fps != AUTO_FPS {
+            self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
+        }
         self.quality = self.quality.clamp(MIN_QUALITY, MAX_QUALITY);
         self.stream_scale = self.stream_scale.clamp(1, 4);
         self.max_tablets.sanitize();
@@ -891,13 +894,16 @@ impl eframe::App for App {
                     ui.end_row();
 
                     ui.label("Frame rate");
-                    // 120 is not offered: EDID 1.4 stores the pixel clock in 16
-                    // bits and 2960x1848@120 overflows it, so the virtual mode
-                    // is capped at 90 Hz.
+                    let frame_rate = if self.cfg.fps == AUTO_FPS {
+                        "Auto for all tablets".to_owned()
+                    } else {
+                        format!("{} fps", self.cfg.fps)
+                    };
                     egui::ComboBox::from_id_salt("fps")
-                        .selected_text(format!("{} fps", self.cfg.fps))
+                        .selected_text(frame_rate)
                         .show_ui(ui, |ui| {
-                            for f in [30u32, 60, 90] {
+                            ui.selectable_value(&mut self.cfg.fps, AUTO_FPS, "Auto for all tablets");
+                            for f in [30u32, 60, 90, 120] {
                                 ui.selectable_value(&mut self.cfg.fps, f, format!("{} fps", f));
                             }
                         });

@@ -574,7 +574,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
                 // With another viewer, VAAPI keeps running. Each idle frame
                 // takes 200 ms and an IDR can be two GOPs apart (12 s at 30).
-                val idleIdrMs = 2 * streamFps.coerceIn(1, 90) * 200
+                val idleIdrMs = 2 * streamFps.coerceIn(1, Prefs.MAX_FPS) * 200
                 val startupTimeoutMs = STREAM_TIMEOUT_MS + if (mimeType == MIME_TYPE) idleIdrMs else 0
                 val connectedNanos = openedAhead ?: openVideoConnection(connection, token)
                 val inputStream = connection.getInputStream()

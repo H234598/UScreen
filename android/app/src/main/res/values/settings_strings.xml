@@ -98,6 +98,8 @@
     <string name="settings_bitrate_detail">A higher limit can improve image detail. Lower it if the connection starts to lag.</string>
     <string name="settings_frame_rate">Target frame rate</string>
     <string name="settings_fps">%1$d fps</string>
+    <string name="settings_fps_auto">Automatic</string>
+    <string name="settings_fps_global_auto">The computer selects the highest rate for every tablet. Current target: %1$d fps.</string>
     <string name="settings_apply_video">Apply video settings</string>
     <string name="settings_apply_video_detail">Applying changes briefly restarts the video stream.</string>
     <string name="settings_diagnostics">Diagnostics</string>

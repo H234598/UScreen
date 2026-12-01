@@ -97,6 +97,8 @@
     <string name="settings_bitrate_detail">Eine höhere Grenze kann mehr Details erhalten. Senke sie, wenn das Bild verzögert ankommt.</string>
     <string name="settings_frame_rate">Zielbildrate</string>
     <string name="settings_fps">%1$d fps</string>
+    <string name="settings_fps_auto">Automatisch</string>
+    <string name="settings_fps_global_auto">Der Computer wählt für jedes Tablet die höchste Rate. Aktuell sind %1$d fps eingestellt.</string>
     <string name="settings_apply_video">Videoeinstellungen übernehmen</string>
     <string name="settings_apply_video_detail">Beim Übernehmen startet der Videostream kurz neu.</string>
     <string name="settings_diagnostics">Diagnose</string>

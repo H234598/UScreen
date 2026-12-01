@@ -16,11 +16,14 @@ pub use tablet_limit::TabletLimit;
 pub const MAX_BITRATE_KBPS: u32 = 60_000;
 pub const MIN_BITRATE_KBPS: u32 = 1_000;
 
-/// The generated EDID caps the virtual mode at 90 Hz (EDID 1.4 stores the pixel
-/// clock in 16 bits, and 2960x1848@120 overflows it), so anything above 90
-/// would only ever produce duplicate frames.
-pub const MAX_FPS: u32 = 90;
+pub const AUTO_FPS: u32 = 0;
+pub const DEFAULT_FPS: u32 = 60;
+pub const MAX_FPS: u32 = 120;
 pub const MIN_FPS: u32 = 10;
+
+pub fn sanitize_fps(fps: u32) -> u32 {
+    if fps == AUTO_FPS { AUTO_FPS } else { fps.clamp(MIN_FPS, MAX_FPS) }
+}
 
 /// Constant-quality target for the encoder (lower = sharper, more bits).
 ///
@@ -78,6 +81,9 @@ pub struct TabletProfile {
     pub mirror_selection: Option<MirrorSourceId>,
     /// Set only where this tablet should differ from the global settings.
     pub fps: Option<u32>,
+    /// Highest refresh reported by the authenticated tablet at its native size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_fps: Option<u32>,
     pub bitrate: Option<u32>,
     pub quality: Option<u32>,
     pub stream_scale: Option<u32>,
@@ -105,6 +111,7 @@ impl TabletProfile {
             profile.label.clone_from(&legacy.label);
         }
         profile.fps = profile.fps.or(legacy.fps);
+        profile.panel_fps = profile.panel_fps.or(legacy.panel_fps);
         profile.bitrate = profile.bitrate.or(legacy.bitrate);
         profile.quality = profile.quality.or(legacy.quality);
         profile.stream_scale = profile.stream_scale.or(legacy.stream_scale);
@@ -306,7 +313,7 @@ impl FileConfig {
             self.bitrate = bitrate;
         }
 
-        let fps = self.fps.clamp(MIN_FPS, MAX_FPS);
+        let fps = sanitize_fps(self.fps);
         if fps != self.fps {
             tracing::warn!("fps {} out of range — clamped to {}", self.fps, fps);
             self.fps = fps;

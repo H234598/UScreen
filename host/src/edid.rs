@@ -19,6 +19,13 @@ fn encode_manufacturer_id(s: &[u8; 3]) -> (u8, u8) {
 pub const DEFAULT_WIDTH_MM: u32 = 310;
 pub const DEFAULT_HEIGHT_MM: u32 = 194;
 
+/// Greatest integer refresh whose rounded clock fits in the EDID base block.
+pub fn max_refresh(width: u32, height: u32) -> u32 {
+    let pixels = (u64::from(width) + 160).saturating_mul(u64::from(height) + 38);
+    (((u64::from(u16::MAX) * 10_000 + 4_999) / pixels) as u32)
+        .clamp(1, crate::config::MAX_FPS)
+}
+
 /// Build a 128-byte EDID with a single detailed timing descriptor.
 ///
 /// `width_mm`/`height_mm` are the panel's real physical size. They matter more
@@ -80,6 +87,7 @@ pub fn make_edid_sized(
 
     let h_total = h_active + h_blank;
     let v_total = v_active + v_blank;
+    let refresh = refresh.min(max_refresh(width, height));
     let pixel_clock_10khz = ((h_total as u64 * v_total as u64 * refresh as u64 + 5000) / 10000)
         .min(u16::MAX as u64) as u16;
 
@@ -193,6 +201,18 @@ pub fn ensure_edid(width: u32, height: u32, refresh: u32) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fits_120_hz_at_pad200_resolution_without_overflowing_larger_modes() {
+        assert_eq!(max_refresh(1920, 1200), 120);
+        assert_eq!(max_refresh(2960, 1848), 111);
+        let pad = make_edid(1920, 1200, 120);
+        let clock = u16::from_le_bytes([pad[54], pad[55]]);
+        assert_eq!(clock, 30_900);
+        let large = make_edid(2960, 1848, 120);
+        let clock = u16::from_le_bytes([large[54], large[55]]);
+        assert_eq!(clock, 65_316);
+    }
 
     #[test]
     fn detailed_timing_preserves_physical_size() {

@@ -359,8 +359,10 @@ internal fun StreamSettings(
     } else {
         val savedBitrate = prefs?.bitrateKbps ?: Prefs.DEFAULT_BITRATE_KBPS
         val savedFps = prefs?.fps ?: Prefs.DEFAULT_FPS
+        val savedChoice = prefs?.fpsChoice
+        val globalAuto = prefs?.fpsGlobalAuto == true
         var bitrateMbps by remember { mutableFloatStateOf(savedBitrate / 1000f) }
-        var fps by remember { mutableIntStateOf(savedFps) }
+        var fps by remember { mutableIntStateOf(savedChoice ?: savedFps) }
         val bitrateKbps = (bitrateMbps * 1000).roundToInt()
         SettingsGroup(stringResource(R.string.settings_video_quality)) {
             val bitrateTitle = stringResource(R.string.settings_bitrate, bitrateMbps.roundToInt())
@@ -370,11 +372,22 @@ internal fun StreamSettings(
                 value = bitrateMbps,
                 onValueChange = { bitrateMbps = it },
                 valueRange = (Prefs.MIN_BITRATE_KBPS / 1000f)..(Prefs.MAX_BITRATE_KBPS / 1000f),
-                steps = 10,
                 modifier = Modifier.semantics { contentDescription = bitrateTitle },
             )
             Text(stringResource(R.string.settings_frame_rate), style = MaterialTheme.typography.titleSmall)
-            SettingChoices(fps, listOf(30, 60, 90).map { it to stringResource(R.string.settings_fps, it) }) { fps = it }
+            if (globalAuto) {
+                SettingDetail(stringResource(R.string.settings_fps_global_auto, savedFps))
+            } else {
+                val panelFps = prefs?.panelFps ?: Prefs.DEFAULT_FPS
+                val maxChoice = if (savedChoice == null) minOf(panelFps, 90) else panelFps
+                val manual = (listOf(30, 60, 90, 120).filter { it <= maxChoice } +
+                    listOfNotNull(savedChoice?.takeIf { it > 0 } ?: savedFps)).distinct().sorted()
+                val choices = manual.map { it to stringResource(R.string.settings_fps, it) }
+                val auto = if (savedChoice != null) {
+                    listOf(Prefs.AUTO_FPS to stringResource(R.string.settings_fps_auto))
+                } else emptyList()
+                SettingChoices(fps, auto + choices) { fps = it }
+            }
             Button(
                 onClick = { onApply(bitrateKbps, fps) },
                 modifier = Modifier.fillMaxWidth().padding(top = 6.dp),

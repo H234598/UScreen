@@ -159,6 +159,9 @@ pub struct VideoPacket {
 pub struct EncoderSettings {
     pub encoder: String,
     pub fps: u32,
+    pub(crate) fps_choice: u32,
+    pub(crate) fps_global_auto: bool,
+    pub(crate) panel_fps: Option<u32>,
     pub bitrate: u32,
     pub width: u32,
     pub height: u32,
@@ -188,12 +191,31 @@ impl RateRequest {
 }
 
 impl EncoderSettings {
+    pub(crate) fn frame_rate_choice(&self) -> u32 {
+        if self.fps_global_auto { crate::config::AUTO_FPS } else { self.fps_choice }
+    }
+
+    pub(crate) fn refresh_fps(&mut self) {
+        let target = match self.frame_rate_choice() {
+            crate::config::AUTO_FPS => self.panel_fps.unwrap_or(crate::config::DEFAULT_FPS),
+            manual => manual,
+        };
+        let virtual_limit = crate::edid::max_refresh(self.width, self.height);
+        self.fps = target.min(virtual_limit).min(self.panel_fps.unwrap_or(virtual_limit));
+    }
+
     fn changes_capture_mode(&self, config: &CaptureConfig) -> bool {
         self.width != config.width
             || self.height != config.height
             || self.width_mm != config.width_mm
             || self.height_mm != config.height_mm
             || self.stream_scale != config.stream_scale
+    }
+
+    fn changes_encoder(&self, config: &CaptureConfig) -> bool {
+        self.encoder != config.encoder || self.fps != config.fps
+            || self.bitrate != config.bitrate || self.quality != config.quality
+            || self.changes_capture_mode(config)
     }
 
     /// Apply a partial update to the current settings and notify only on change.
@@ -205,6 +227,7 @@ impl EncoderSettings {
         sender.send_if_modified(|current| {
             let mut next = current.clone();
             apply(&mut next);
+            next.refresh_fps();
             if *current == next {
                 return false;
             }
@@ -266,6 +289,7 @@ pub struct CaptureConfig {
     pub edid_path: Option<PathBuf>,
     pub encoder: String,
     pub fps: u32,
+    pub(crate) panel_fps: Option<u32>,
     pub bitrate: u32,
     pub width: u32,
     pub height: u32,
@@ -293,6 +317,7 @@ impl Default for CaptureConfig {
             edid_path: None,
             encoder: String::from("h264_nvenc"),
             fps: 60,
+            panel_fps: None,
             bitrate: 20000,
             width: 2960,
             height: 1848,
@@ -802,11 +827,10 @@ impl CaptureManager {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
 
-        // EDID 1.4 pixel-clock field is 16-bit (max 655 MHz).
-        // 2960×1848 @120 Hz needs ~706 MHz which overflows.
-        // Cap the EDID at 90 Hz so KDE can render at 90 fps; the helper
-        // captures at the configured fps independently via clock_nanosleep.
-        let edid_fps = self.config.fps.min(90);
+        // Keep the advertised mode stable when the encoder rate changes.
+        // An unknown panel starts with headroom for its first capability report.
+        let edid_limit = crate::edid::max_refresh(self.config.width, self.config.height);
+        let edid_fps = self.config.panel_fps.unwrap_or(edid_limit).min(edid_limit);
         let edid_path = match &self.config.edid_path {
             Some(p) => p.clone(),
             None => crate::edid::ensure_edid_sized(
@@ -1298,6 +1322,7 @@ impl CaptureManager {
                 }
                 self.config.encoder = s.encoder;
                 self.config.fps = s.fps;
+                self.config.panel_fps = s.panel_fps;
                 self.config.bitrate = s.bitrate;
                 self.config.width = s.width;
                 self.config.height = s.height;
@@ -1621,8 +1646,12 @@ impl CaptureManager {
                     }
                 }
                 _ = settings_rx.changed() => {
-                    info!("Settings changed — restarting encoder");
-                    reconfigure_encoder = true;
+                    if settings_rx.borrow().changes_encoder(&self.config) {
+                        info!("Settings changed — restarting encoder");
+                        reconfigure_encoder = true;
+                    } else {
+                        resume_same_encoder = true;
+                    }
                 }
                 _ = stream_rx.changed() => {
                     let now = self.active_mode();

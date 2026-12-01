@@ -208,12 +208,14 @@ pub enum InputEvent {
         width_mm: u32,
         #[serde(default)]
         height_mm: u32,
+        panel_fps: Option<u32>,
     },
     /// Settings pushed from the tablet app's settings UI
     #[serde(rename = "config")]
     Config {
         bitrate: Option<u32>,
         fps: Option<u32>,
+        fps_choice: Option<u32>,
         encoder: Option<String>,
     },
     /// The tablet asking to switch between being a second screen and being a
@@ -314,6 +316,10 @@ pub struct InputResponse {
     /// from a daemon that does not know about them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps_choice: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps_global_auto: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bitrate_kbps: Option<u32>,
 }
@@ -2429,6 +2435,7 @@ struct ReportedResolution {
     height: u32,
     width_mm: u32,
     height_mm: u32,
+    panel_fps: Option<u32>,
 }
 
 impl ReportedResolution {
@@ -2440,20 +2447,20 @@ impl ReportedResolution {
     ) {
         // The authenticated connection might have been replaced during I/O.
         let Some(guard) = input_session.lock_current() else { return };
-        if !enabled {
-            drop(guard);
-            info!("auto_resolution is off — keeping configured resolution");
-            return;
-        }
-        let Self { width, height, width_mm, height_mm } = self;
+        let Self { width, height, width_mm, height_mm, panel_fps } = self;
         let applied = EncoderSettings::update(settings_tx, |settings| {
-            settings.width = width;
-            settings.height = height;
-            settings.width_mm = width_mm;
-            settings.height_mm = height_mm;
+            if let Some(panel_fps) = panel_fps {
+                settings.panel_fps = Some(panel_fps);
+            }
+            if enabled {
+                settings.width = width;
+                settings.height = height;
+                settings.width_mm = width_mm;
+                settings.height_mm = height_mm;
+            }
         });
         drop(guard);
-        if applied.is_some() {
+        if enabled && applied.is_some() {
             info!(
                 "Auto-resolution: switching virtual display to {}x{} ({}x{} mm)",
                 width, height, width_mm, height_mm
@@ -2478,7 +2485,7 @@ async fn handle_connection(
     let current_settings = |tx: &Option<watch::Sender<EncoderSettings>>| {
         tx.as_ref().map(|t| {
             let s = t.borrow();
-            (s.fps, s.bitrate)
+            (s.fps, s.bitrate, s.frame_rate_choice(), s.fps_global_auto)
         })
     };
     let mut last_sent = current_settings(&settings_tx);
@@ -2517,8 +2524,10 @@ async fn handle_connection(
         external_input: supports_external,
         text_input: supports_external,
         text_monitor_picker: supports_text_monitor,
-        fps: last_sent.map(|(f, _)| f),
-        bitrate_kbps: last_sent.map(|(_, b)| b),
+        fps: last_sent.map(|s| s.0),
+        bitrate_kbps: last_sent.map(|s| s.1),
+        fps_choice: last_sent.map(|s| s.2),
+        fps_global_auto: last_sent.map(|s| s.3),
     };
 
     ws_sender
@@ -2599,8 +2608,10 @@ async fn handle_connection(
                     external_input: supports_external,
                     text_input: supports_external,
                     text_monitor_picker: supports_text_monitor,
-                    fps: now.map(|(f, _)| f),
-                    bitrate_kbps: now.map(|(_, b)| b),
+                    fps: now.map(|s| s.0),
+                    bitrate_kbps: now.map(|s| s.1),
+                    fps_choice: now.map(|s| s.2),
+                    fps_global_auto: now.map(|s| s.3),
                 };
                 last_sent = now;
                 if ws_sender
@@ -2642,8 +2653,10 @@ async fn handle_connection(
                     external_input: supports_external,
                     text_input: supports_external,
                     text_monitor_picker: supports_text_monitor,
-                    fps: now.map(|(f, _)| f),
-                    bitrate_kbps: now.map(|(_, b)| b),
+                    fps: now.map(|s| s.0),
+                    bitrate_kbps: now.map(|s| s.1),
+                    fps_choice: now.map(|s| s.2),
+                    fps_global_auto: now.map(|s| s.3),
                 };
                 if ws_sender
                     .send(Message::Text(serde_json::to_string(&resp)?))
@@ -2692,7 +2705,7 @@ async fn handle_connection(
                         external_setup.spawn(ensure_external_devices(devices, instance));
                     }
                 }
-                Ok(InputEvent::Resolution { width, height, width_mm, height_mm }) => {
+                Ok(InputEvent::Resolution { width, height, width_mm, height_mm, panel_fps }) => {
                     if settings_tx.is_none() || input_session.lock_current().is_none() {
                         continue;
                     }
@@ -2715,6 +2728,8 @@ async fn handle_connection(
                         height,
                         width_mm,
                         height_mm,
+                        panel_fps: panel_fps.filter(|&fps| fps >= crate::config::MIN_FPS)
+                            .map(|fps| fps.min(crate::config::MAX_FPS)),
                     });
                 }
                 Ok(event) => {
@@ -2917,6 +2932,7 @@ fn handle_event(
         InputEvent::Config {
             bitrate,
             fps,
+            fps_choice,
             encoder,
         } => {
             drop(guard);
@@ -2943,9 +2959,10 @@ fn handle_event(
                     settings.bitrate = bitrate;
                     settings.requested_bitrate.record(bitrate);
                 }
-                let fps = fps.map(|fps| fps.clamp(crate::config::MIN_FPS, crate::config::MAX_FPS));
-                if let Some(fps) = fps.filter(|&fps| fps != settings.fps) {
-                    settings.fps = fps;
+                let fps = fps_choice.map(crate::config::sanitize_fps)
+                    .or_else(|| fps.map(|fps| fps.clamp(crate::config::MIN_FPS, crate::config::MAX_FPS)));
+                if let Some(fps) = fps.filter(|&fps| !settings.fps_global_auto && fps != settings.fps_choice) {
+                    settings.fps_choice = fps;
                     settings.requested_fps.record(fps);
                 }
                 if let Some(encoder) = encoder {
@@ -3719,6 +3736,8 @@ mod tests {
             text_input: true,
             text_monitor_picker: true,
             fps: Some(90),
+            fps_choice: Some(0),
+            fps_global_auto: Some(false),
             bitrate_kbps: Some(30000),
         };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
@@ -3727,7 +3746,7 @@ mod tests {
         assert_eq!(v["media_speaker"], true);
         assert_eq!(v["external_input"], true);
         // An older tablet app, or a session without settings, sees no new keys.
-        let without = InputResponse { fps: None, bitrate_kbps: None, ..with };
+        let without = InputResponse { fps: None, bitrate_kbps: None, fps_choice: None, fps_global_auto: None, ..with };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&without).unwrap()).unwrap();
         assert!(v.get("fps").is_none() && v.get("bitrate_kbps").is_none());
     }
@@ -3737,6 +3756,9 @@ mod tests {
         let (settings_tx, mut settings_rx) = watch::channel(EncoderSettings {
             encoder: "h264_vaapi".into(),
             fps: 30,
+            fps_choice: 30,
+            fps_global_auto: false,
+            panel_fps: None,
             bitrate: 10_000,
             width: 1920,
             height: 1200,
@@ -3766,7 +3788,7 @@ mod tests {
                         std::thread::scope(|scope| {
                             scope.spawn(|| {
                                 handle_event(
-                                    InputEvent::Config { bitrate: Some(16_000), fps: None, encoder: None },
+                                    InputEvent::Config { bitrate: Some(16_000), fps: None, fps_choice: None, encoder: None },
                                     &session, &settings, &mode, &latency,
                                 );
                             });
@@ -3778,7 +3800,7 @@ mod tests {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             handle_event(
-                InputEvent::Config { bitrate: None, fps: Some(60), encoder: None },
+                InputEvent::Config { bitrate: None, fps: Some(60), fps_choice: None, encoder: None },
                 &session, &settings, &mode, &latency,
             );
         });
@@ -3789,7 +3811,7 @@ mod tests {
         assert_eq!(applied.requested_bitrate.value, Some(16_000));
 
         handle_event(
-            InputEvent::Config { bitrate: Some(16_000), fps: Some(60), encoder: None },
+            InputEvent::Config { bitrate: Some(16_000), fps: Some(60), fps_choice: None, encoder: None },
             &session, &settings, &mode, &latency,
         );
         assert!(!settings_rx.has_changed().unwrap(), "unchanged settings woke the encoder");
