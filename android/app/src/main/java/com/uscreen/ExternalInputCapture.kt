@@ -36,11 +36,17 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
 
     fun attach(view: SurfaceView?) {
         if (surface === view) return
-        surface?.releasePointerCapture()
-        surface?.setOnCapturedPointerListener(null)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            surface?.releasePointerCapture()
+            surface?.setOnCapturedPointerListener(null)
+            view?.setOnCapturedPointerListener { _, event -> capturedMouse(event) }
+        }
         surface = view
-        view?.setOnCapturedPointerListener { _, event -> capturedMouse(event) }
         updateScope()
+    }
+
+    private fun releasePointerCapture() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) surface?.releasePointerCapture()
     }
 
     fun allow(value: Boolean) {
@@ -74,7 +80,7 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
         escapeReleaseDevice = null
         mouseButtons.clear()
         activationPresses.clear()
-        surface?.releasePointerCapture()
+        releasePointerCapture()
     }
 
     fun key(event: KeyEvent): Boolean {
@@ -87,10 +93,11 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
             event.device?.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC ||
             !isExternal(event.device)) return false
 
-        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
             event.isCtrlPressed && event.isAltPressed && surface?.hasPointerCapture() == true) {
             escapeReleaseDevice = event.deviceId
-            surface?.releasePointerCapture()
+            releasePointerCapture()
             return true
         }
 
@@ -118,7 +125,8 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
         control.sendExternalEvent(JSONObject().put("kind", "key").put("code", code).put("down", down))
 
     fun mouseClick(event: MotionEvent): Boolean {
-        if (control.externalInputState != ExternalInputState.READY ||
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            control.externalInputState != ExternalInputState.READY ||
             !event.isFromSource(InputDevice.SOURCE_MOUSE) || !isExternal(event.device)) return false
         val view = surface ?: return false
         if (event.actionMasked == MotionEvent.ACTION_DOWN && !view.hasPointerCapture()) {
@@ -134,7 +142,7 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
 
     fun pointerCaptureChanged(captured: Boolean) {
         if (captured) {
-            if (control.externalInputState != ExternalInputState.READY) surface?.releasePointerCapture()
+            if (control.externalInputState != ExternalInputState.READY) releasePointerCapture()
             return
         }
         if (mouseButtons.size() == 0) return
@@ -148,7 +156,7 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
             (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) &&
                 event.device?.supportsSource(InputDevice.SOURCE_MOUSE) != true)) return false
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            surface?.releasePointerCapture()
+            releasePointerCapture()
             pointerCaptureChanged(false)
             return true
         }
@@ -237,7 +245,7 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
         mouseButtons.removeAt(index)
         activationPresses.delete(deviceId)
         sendMouse(buttons = combinedMouseButtons())
-        if (mouseButtons.size() == 0) surface?.releasePointerCapture()
+        if (mouseButtons.size() == 0) releasePointerCapture()
     }
 
     private fun isExternal(device: InputDevice?): Boolean =
