@@ -72,6 +72,7 @@ pub(crate) struct Startup<'a> {
     pub(crate) cards: &'a [u32],
     pub(crate) helper: &'a Path,
     pub(crate) input_owners: &'a [input::Owner],
+    pub(crate) new_mirrors: usize,
 }
 
 pub(crate) struct ActiveDisplay {
@@ -88,6 +89,29 @@ pub(crate) struct Prepared {
 }
 
 impl Snapshot {
+    /// Keep the inherited slot indices even when a new mirror's hardware ID
+    /// sorts before an established one. A rollback restores the old roster.
+    pub(crate) fn mirror_order(&self, desired: Vec<String>, rollback: bool) -> Result<(Vec<String>, usize)> {
+        let mut existing: Vec<_> = self.inputs.iter().filter_map(|record| match &record.owner {
+            input::Owner::Mirror { hardware, instance } => Some((*instance, hardware.clone())),
+            input::Owner::Display { .. } => None,
+        }).collect();
+        existing.sort_unstable_by_key(|(instance, _)| *instance);
+        let first = self.server.slots.max(1) as usize;
+        let mut unassigned: HashSet<_> = desired.iter().collect();
+        for (index, (instance, hardware)) in existing.iter().enumerate() {
+            ensure!(*instance as usize == first + index && unassigned.remove(hardware),
+                "Invalid inherited mirror inventory");
+        }
+        let added: Vec<_> = if rollback {
+            Vec::new()
+        } else {
+            desired.iter().filter(|hardware| unassigned.contains(hardware)).cloned().collect()
+        };
+        let new_mirrors = added.len();
+        Ok((existing.into_iter().map(|(_, hardware)| hardware).chain(added).collect(), new_mirrors))
+    }
+
     /// Validate the complete inventory before any helper or input device gets
     /// an active owner. The inherited envelope keeps custody through rollback.
     pub(crate) async fn prepare(self, startup: Startup<'_>, descriptors: &[OwnedFd]) -> Result<Prepared> {
@@ -102,7 +126,15 @@ impl Snapshot {
         let count = self.captures.len() * 2;
         ensure!(count <= descriptors.len(), "Incomplete capture descriptors");
         let (capture_fds, input_fds) = descriptors.split_at(count);
-        let inputs = input::Prepared::validate(startup.input_owners, &self.inputs, input_fds)
+        let retained = startup.input_owners.len().checked_sub(startup.new_mirrors)
+            .context("New mirrors exceed the input inventory")?;
+        let (retained, added) = startup.input_owners.split_at(retained);
+        ensure!(added.iter().all(|owner| matches!(owner, input::Owner::Mirror { .. })),
+            "Only a mirror can be added to the inherited input inventory");
+        if !added.is_empty() {
+            input::validate_owners(startup.input_owners)?;
+        }
+        let inputs = input::Prepared::validate(retained, &self.inputs, input_fds)
             .context("Validate the inherited input inventory")?;
         let inherited = CaptureExport {
             records: self.captures,
@@ -271,6 +303,7 @@ mod tests {
         let wire = serde_json::to_value(snapshot)?;
         let startup = || Startup {
             server, app_package: "com.uscreen.media", helper, cards: &cards, input_owners: &owners,
+            new_mirrors: 0,
         };
 
         let mut duplicate: Snapshot = serde_json::from_value(wire.clone())?;
@@ -282,6 +315,21 @@ mod tests {
         let incomplete = Startup { input_owners: &owners[..3], ..startup() };
         let snapshot: Snapshot = serde_json::from_value(wire.clone())?;
         assert!(snapshot.prepare(incomplete, &fds).await.is_err());
+        let snapshot: Snapshot = serde_json::from_value(wire.clone())?;
+        let configured = vec!["earlier".to_owned(), "mirror".to_owned()];
+        assert!(snapshot.mirror_order(vec!["earlier".to_owned()], false).is_err());
+        assert_eq!(snapshot.mirror_order(configured.clone(), true)?, (vec!["mirror".to_owned()], 0));
+        let (ordered, new_mirrors) = snapshot.mirror_order(configured, false)?;
+        assert_eq!(ordered, ["mirror", "earlier"]);
+        let expanded = crate::handover_input_owners(3, &ordered);
+        assert_eq!(&expanded[..owners.len()], owners);
+        let added = Startup { input_owners: &expanded, new_mirrors, ..startup() };
+        let adopted = snapshot.prepare(added, &fds).await?;
+        assert_eq!(adopted.inputs.into_slots().len(), owners.len());
+        let conflicting = crate::handover_input_owners(3, &["mirror".to_owned(), "tablet-0".to_owned()]);
+        let added = Startup { input_owners: &conflicting, new_mirrors, ..startup() };
+        let snapshot: Snapshot = serde_json::from_value(wire.clone())?;
+        assert!(snapshot.prepare(added, &fds).await.is_err());
         for (child, record) in children.iter().zip(records) {
             assert_eq!(HelperIdentity::for_parent(child.0.id(), std::process::id())?, record.helper);
         }

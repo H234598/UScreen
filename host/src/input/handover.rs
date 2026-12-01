@@ -57,7 +57,7 @@ impl Role {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SlotRecord {
-    owner: Owner,
+    pub(crate) owner: Owner,
     devices: Vec<DeviceRecord>,
 }
 
@@ -244,7 +244,7 @@ impl Prepared {
     }
 }
 
-fn validate_owners<'a>(owners: impl IntoIterator<Item = &'a Owner>) -> Result<()> {
+pub(crate) fn validate_owners<'a>(owners: impl IntoIterator<Item = &'a Owner>) -> Result<()> {
     let mut instances = HashSet::new();
     let mut mirrors = HashSet::new();
     for owner in owners {

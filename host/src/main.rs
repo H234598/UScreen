@@ -375,7 +375,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         card: if slot_count > 1 { evdi_cards.first().copied() } else { None },
     };
 
-    let mirror_sources: HashMap<_, _> = file_cfg.tablets.iter()
+    let mut mirror_sources: HashMap<_, _> = file_cfg.tablets.iter()
         .filter_map(|(tablet, profile)| Some((tablet.clone(), profile.mirror_source.clone()?)))
         .collect();
     let mut mirror_hardware: Vec<_> = if file_cfg.require_token {
@@ -384,16 +384,23 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         Vec::new()
     };
     mirror_hardware.sort_unstable();
-    let input_owners = handover_input_owners(slot_count, &mirror_hardware);
     let prepared = if let Some(inherited) = incoming.as_ref() {
         let snapshot: daemon_handover::Snapshot = serde_json::from_value(inherited.payload().clone())
             .map_err(|_| anyhow::anyhow!("Cannot decode host state from the handover"))?;
+        let is_rollback = inherited.is_rollback();
+        let (ordered, new_mirrors) = snapshot.mirror_order(mirror_hardware, is_rollback)?;
+        mirror_hardware = ordered;
+        if is_rollback {
+            mirror_sources.retain(|hardware, _| mirror_hardware.contains(hardware));
+        }
+        let input_owners = handover_input_owners(slot_count, &mirror_hardware);
         Some(snapshot.prepare(daemon_handover::Startup {
             server: server_settings,
             app_package: &app_package,
             cards: &evdi_cards,
             helper: &cap_config.helper_path,
             input_owners: &input_owners,
+            new_mirrors,
         }, inherited.fds()).await?)
     } else {
         None
@@ -2672,7 +2679,7 @@ async fn reload_host(
     let image = daemon_handover::replacement_image()?;
     image.check_protocol().await?;
     let previous = reexec::Executable::current().context("Pin the current UScreen executable")?;
-    let read_server = || -> Result<daemon_handover::ServerSettings> {
+    let read_server = || -> Result<_> {
         let mut config: config::FileConfig = match std::fs::read_to_string(config::config_path()) {
             Ok(text) => toml::from_str(&text).context("Read the host configuration")?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => config::FileConfig::default(),
@@ -2681,7 +2688,14 @@ async fn reload_host(
         config.sanitize();
         let mirrors: HashMap<_, _> = config.tablets.iter()
             .filter_map(|(id, profile)| Some((id.clone(), profile.mirror_source.clone()?))).collect();
-        anyhow::ensure!(mirrors == extra.mirror_sources, "The configured mirror inventory changed");
+        anyhow::ensure!(extra.mirror_sources.iter().all(|(hardware, source)| mirrors.get(hardware) == Some(source)),
+            "An existing mirror was removed or its configured source changed");
+        anyhow::ensure!(extra.server_settings.require_token || mirrors == extra.mirror_sources,
+            "Enrolling a mirror requires tablet authentication");
+        let primary_hardware = primary_hardware.borrow();
+        let direct = primary_hardware.iter().chain(sessions.values().map(|session| &session.hardware));
+        anyhow::ensure!(direct.into_iter().all(|hardware| !mirrors.contains_key(hardware)),
+            "An active extended display cannot become a mirror during reload");
         let cards = vdisplay::evdi_cards();
         anyhow::ensure!(cards == extra.evdi_cards, "The EVDI card inventory changed");
         let on_disk = extra.server_options.resolve(&config, cards.len());
@@ -2689,9 +2703,9 @@ async fn reload_host(
             pen_only: *extra.mode_tx.borrow(), ..extra.server_settings
         };
         anyhow::ensure!(running == on_disk, "The host configuration differs from the running session");
-        Ok(running)
+        Ok((running, mirrors))
     };
-    let server = read_server()?;
+    let (server, configured_mirrors) = read_server()?;
 
     let inventory = || -> Result<Vec<daemon_handover::Display>> {
         let mut displays = Vec::new();
@@ -2727,7 +2741,9 @@ async fn reload_host(
     let before = capture::CaptureExport::for_slots(&capture_slots(&inventory()?))?;
     let _paused = tokio::time::timeout(Duration::from_secs(8), extra.admission.pause())
         .await.context("Timed out draining input and encoder operations")?;
-    anyhow::ensure!(server == read_server()?, "The host configuration changed while draining");
+    let (current_server, current_mirrors) = read_server()?;
+    anyhow::ensure!(server == current_server && configured_mirrors == current_mirrors,
+        "The host configuration changed while draining");
     let displays = inventory()?;
     let captures = capture::CaptureExport::for_slots(&capture_slots(&displays))?;
     anyhow::ensure!(before.records == captures.records, "Capture helpers changed while draining");
@@ -2736,8 +2752,9 @@ async fn reload_host(
     }
     drop(before);
 
-    let mut mirrors: Vec<_> = extra.mirror_controls.keys().cloned().collect();
-    mirrors.sort_unstable();
+    let mut mirrors: Vec<_> = extra.mirrors.iter().collect();
+    mirrors.sort_unstable_by_key(|(_, viewer)| viewer.instance);
+    let mirrors: Vec<_> = mirrors.into_iter().map(|(hardware, _)| hardware.clone()).collect();
     let owners = handover_input_owners(extra.slot_count, &mirrors);
     let slots: Vec<_> = owners.iter().map(|owner| {
         let slot = match owner {
