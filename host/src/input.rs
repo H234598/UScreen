@@ -904,6 +904,13 @@ impl InjectDevices {
     }
 
     fn ensure_devices(&mut self, ident: &DeviceIdentity, pointer_handoff: bool) {
+        if self.create_devices(ident, pointer_handoff) {
+            // Let udev discover the new devices before accepting input.
+            std::thread::sleep(UINPUT_DISCOVERY_DELAY);
+        }
+    }
+
+    fn create_devices(&mut self, ident: &DeviceIdentity, pointer_handoff: bool) -> bool {
         let mut created = false;
         if self.touch.is_none() {
             match UInputDevice::new_touch(&ident.touch, ident.product_touch) {
@@ -935,10 +942,7 @@ impl InjectDevices {
         // Register the touchpad with the other devices so the desktop can
         // configure it before the tablet sends its first gesture.
         created |= self.create_mouse();
-        if created {
-            // Let udev discover the new devices before accepting input.
-            std::thread::sleep(UINPUT_DISCOVERY_DELAY);
-        }
+        created
     }
 
     fn replace_session(&mut self) -> u64 {
@@ -1130,16 +1134,31 @@ impl MappingTarget {
     }
 }
 
+#[derive(Clone)]
+struct MappingOwner {
+    devices: Arc<Mutex<InjectDevices>>,
+    generation: u64,
+}
+
+impl MappingOwner {
+    fn current(&self) -> bool {
+        self.devices.lock().ok().is_some_and(|state| state.session_generation == self.generation)
+    }
+}
+
 /// The last mode and destination read for a mapping attempt.
+#[derive(Clone)]
 pub(crate) struct MappingUpdates {
     mode: watch::Receiver<bool>,
     target: MappingTarget,
     require_all: bool,
+    owner: Option<MappingOwner>,
 }
 
 impl MappingUpdates {
     pub(crate) fn pending(&self) -> bool {
         self.mode.has_changed().unwrap_or(true) || self.target.pending()
+            || self.owner.as_ref().is_some_and(|owner| !owner.current())
     }
 
     pub(crate) async fn retry(&self) -> bool {
@@ -1636,6 +1655,7 @@ impl InputServer {
                 require_all: false,
                 mode: self.mode_tx.subscribe(),
                 target: MappingTarget::Card(self.card_rx.clone()),
+                owner: None,
             };
             let devices = uinput.clone();
             let ident_map = ident.clone();
@@ -1916,6 +1936,7 @@ pub async fn serve_mirror(
 ) -> Result<()> {
     let ident = DeviceIdentity::for_instance(config.instance);
     let devices = Arc::new(Mutex::new(InjectDevices::new(&ident)));
+    let mapping_serial = Arc::new(tokio::sync::Mutex::new(()));
     let greeting = Message::Text(serde_json::to_string(&serde_json::json!({
         "status": "connected",
         "codec": config.codec,
@@ -1944,6 +1965,7 @@ pub async fn serve_mirror(
         let privileged_greeting = privileged_greeting.clone();
         let speakers = speakers.clone();
         let devices = devices.clone();
+        let mapping_serial = mapping_serial.clone();
         let mut speaker_route = config.speaker_pan.clone();
         let prefer_opus = *speaker_route.borrow_and_update();
         clients.spawn(async move {
@@ -1961,7 +1983,8 @@ pub async fn serve_mirror(
             let Some(auth) = receive_input_auth(&mut ws).await else { return Ok(()) };
             if crate::runtime::token_matches(&config.input_token, &auth.token) {
                 ws.send(privileged_greeting).await?;
-                return handle_mirror_input(ws, config, devices, auth.mirror_video_pause, auth.mirror_video_restart).await;
+                return handle_mirror_input(ws, config, devices, mapping_serial,
+                    auth.mirror_video_pause, auth.mirror_video_restart, apply_mirror_mapping).await;
             }
             // An older Android client uses its video credential here. It
             // can still start its decoder, with no access to mirror controls.
@@ -1978,33 +2001,73 @@ pub async fn serve_mirror(
     }
 }
 
-async fn handle_mirror_input(
+async fn handle_mirror_input<Apply, Applied>(
     mut ws: WebSocketStream<tokio::net::TcpStream>,
     config: MirrorInputConfig,
     devices: Arc<Mutex<InjectDevices>>,
+    mapping_serial: Arc<tokio::sync::Mutex<()>>,
     supports_video_pause: bool,
     supports_video_restart: bool,
-) -> Result<()> {
+    apply_mapping: Apply,
+) -> Result<()>
+where
+    Apply: Fn(MirrorMappingRequest) -> Applied + Send,
+    Applied: std::future::Future<Output = Result<Option<String>>> + Send + 'static,
+{
     let session = InputSession::claim(devices)?;
     let mut switches = config.video_switch.attach(supports_video_pause, supports_video_restart);
     let mut pending_video: Option<MirrorVideoRequest> = None;
-    let (mode, mode_rx) = watch::channel(false);
-    let mut mapping = MappingUpdates { mode: mode_rx, target: MappingTarget::Mirror(config.target), require_all: true };
+    let (mode, _) = watch::channel(false);
+    let (input_enabled, input_rx) = watch::channel(false);
+    let mut mapping = MappingUpdates {
+        mode: input_rx, target: MappingTarget::Mirror(config.target), require_all: true,
+        owner: Some(MappingOwner { devices: session.devices.clone(), generation: session.generation }),
+    };
     let latency = config.latency;
     let mut ident = DeviceIdentity::for_instance(config.instance);
     ident.device_count = 2;
-    let mut enabled = false;
     let mut mapped = false;
+    let mut remap = false;
+    let mut mapping_task: Option<tokio::task::JoinHandle<Result<Option<String>>>> = None;
     let mut external_request = None;
     let mut text_override: Option<(u64, String)> = None;
     let mut offered_monitors = None;
     loop {
+        if remap && mapping_task.is_none() {
+            remap = false;
+            let enabled = *mapping.mode.borrow_and_update();
+            if let Some(target) = mapping.target.snapshot().filter(|_| enabled) {
+                mapping_task = Some(tokio::spawn(apply_mapping(MirrorMappingRequest {
+                    updates: mapping.clone(), target, ident: ident.clone(), serial: mapping_serial.clone(),
+                })));
+            }
+        }
         let message = tokio::select! {
             biased;
             result = mapping.target.changed() => {
                 result?;
-                mapped = configure_mirror_input(&session, &ident, &mut mapping, enabled).await?;
-                restore_mirror_external(&mut ws, &session, config.instance, external_request, mapped).await?;
+                mapped = false;
+                suspend_mirror_input(&session);
+                remap = true;
+                continue;
+            }
+            result = async {
+                match mapping_task.as_mut() {
+                    Some(task) => task.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                mapping_task = None;
+                if remap || mapping.pending() {
+                    continue;
+                }
+                let output = result??;
+                {
+                    let Some(mut state) = session.lock_current() else { return Ok(()) };
+                    mapped = output.is_some();
+                    state.mapped_output = output;
+                }
+                restore_mirror_external(&mut ws, &session, &mapping, config.instance, external_request, mapped).await?;
                 continue;
             }
             request = async {
@@ -2079,14 +2142,15 @@ async fn handle_mirror_input(
                 }
             }
             InputEvent::MirrorInput { enabled: next } => {
-                enabled = next;
-                mapped = configure_mirror_input(&session, &ident, &mut mapping, enabled).await?;
-                restore_mirror_external(&mut ws, &session, config.instance, external_request, mapped).await?;
+                mapped = false;
+                suspend_mirror_input(&session);
+                input_enabled.send_replace(next);
+                remap = true;
             }
             InputEvent::ExternalControl { request, enabled: external_enabled } => {
                 external_request = external_enabled.then_some(request);
                 if external_enabled {
-                    restore_mirror_external(&mut ws, &session, config.instance, external_request, mapped).await?;
+                    restore_mirror_external(&mut ws, &session, &mapping, config.instance, external_request, mapped).await?;
                 } else if let Some(mut state) = session.lock_current() {
                     state.external.disable();
                 }
@@ -2133,12 +2197,16 @@ async fn handle_mirror_input(
 async fn restore_mirror_external(
     ws: &mut WebSocketStream<tokio::net::TcpStream>,
     session: &InputSession,
+    mapping: &MappingUpdates,
     instance: u32,
     request: Option<i32>,
     mapped: bool,
 ) -> Result<()> {
-    let Some(request) = request.filter(|_| mapped) else { return Ok(()) };
+    let Some(request) = request.filter(|_| mapped && !mapping.pending()) else { return Ok(()) };
     ensure_external_devices(session.devices.clone(), instance).await?;
+    if mapping.pending() {
+        return Ok(());
+    }
     let Some(ready) = session.lock_current().map(|mut state| {
         state.external.enabled = state.external.devices.is_some();
         state.external.enabled
@@ -2147,40 +2215,60 @@ async fn restore_mirror_external(
     Ok(())
 }
 
-async fn configure_mirror_input(
-    session: &InputSession,
-    ident: &DeviceIdentity,
-    mapping: &mut MappingUpdates,
-    enabled: bool,
-) -> Result<bool> {
-    let target = mapping.target.snapshot();
-    {
-        let Some(mut state) = session.lock_current() else { return Ok(false) };
+fn suspend_mirror_input(session: &InputSession) {
+    if let Some(mut state) = session.lock_current() {
         state.external.disable();
         state.release_all();
         state.mapped_output = None;
     }
-    let Some(target) = target.filter(|_| enabled) else { return Ok(false) };
-    let devices = session.devices.clone();
-    let generation = session.generation;
-    let ident_owned = ident.clone();
-    let initialized = tokio::task::spawn_blocking(move || {
-        let mut state = devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
-        if state.session_generation != generation { return Ok(false); }
-        state.ensure_devices(&ident_owned, false);
-        Ok::<_, anyhow::Error>(true)
-    }).await??;
-    if !initialized { return Ok(false); }
-    let output = match target {
-        MirrorTarget::Card(card) => map_devices_to_output(false, ident, Some(card), mapping).await,
-        MirrorTarget::X11Output(name) => map_x11_output(false, ident, name, mapping).await,
+}
+
+struct MirrorMappingRequest {
+    updates: MappingUpdates,
+    target: MirrorTarget,
+    ident: DeviceIdentity,
+    serial: Arc<tokio::sync::Mutex<()>>,
+}
+
+async fn apply_mirror_mapping(request: MirrorMappingRequest) -> Result<Option<String>> {
+    let MirrorMappingRequest { updates, target, ident, serial } = request;
+    // Let an in-flight native operation finish even after its socket closes.
+    // Drop queued work as soon as its request stops being current.
+    let mut enabled = updates.mode.clone();
+    let mut destination = updates.target.clone();
+    let _operation = tokio::select! {
+        biased;
+        _ = enabled.changed() => return Ok(None),
+        _ = destination.changed() => return Ok(None),
+        operation = serial.lock() => operation,
     };
-    if mapping.pending() { return Ok(false); }
-    let ready = output.is_some();
-    if let Some(mut state) = session.lock_current() {
-        state.mapped_output = output;
+    if updates.pending() {
+        return Ok(None);
     }
-    Ok(ready)
+    let owner = updates.owner.clone().context("missing mirror input owner")?;
+    let ident_for_setup = ident.clone();
+    let live_setup = updates.clone();
+    let created = tokio::task::spawn_blocking(move || {
+        if live_setup.pending() {
+            return Ok(false);
+        }
+        let mut state = owner.devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
+        if state.session_generation != owner.generation {
+            return Ok(false);
+        }
+        Ok::<_, anyhow::Error>(state.create_devices(&ident_for_setup, false))
+    }).await??;
+    if created {
+        // Discovery must not suspend the WebSocket while it holds the device lock.
+        tokio::time::sleep(UINPUT_DISCOVERY_DELAY).await;
+    }
+    if updates.pending() {
+        return Ok(None);
+    }
+    Ok(match target {
+        MirrorTarget::Card(card) => map_devices_to_output(false, &ident, Some(card), &updates).await,
+        MirrorTarget::X11Output(name) => map_x11_output(false, &ident, name, &updates).await,
+    })
 }
 
 async fn authenticate_input(
@@ -3083,6 +3171,117 @@ mod tests {
         assert!(challenge.get("speaker_opus").is_none());
         stop.send_replace(true);
         server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn mirror_acknowledgements_keep_flowing_during_input_mapping() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (target, target_rx) = watch::channel(Some(MirrorTarget::X11Output("first".into())));
+            let video_switch = Arc::new(MirrorVideoSwitch::default());
+            let latency = crate::latency::LatencyTracker::for_mirror(3);
+            let config = MirrorInputConfig {
+                token: "a".repeat(64), input_token: "b".repeat(64), speaker_token: "c".repeat(64),
+                speaker_pan: watch::channel(false).1, instance: 3, codec: "h264".into(),
+                target: target_rx, selection: Arc::default(), monitors: watch::channel(MirrorMonitors::default()).1,
+                wake: Arc::default(), video_switch: video_switch.clone(), latency: latency.clone(),
+            };
+            let devices = Arc::new(Mutex::new(InjectDevices::new(&DeviceIdentity::for_instance(3))));
+            let owned_devices = devices.clone();
+            let (started, mut assignments) = tokio::sync::mpsc::channel(2);
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                handle_mirror_input(ws, config, owned_devices, Arc::default(), true, true,
+                    |request| {
+                        let started = started.clone();
+                        async move {
+                            let MirrorTarget::X11Output(output) = request.target else { unreachable!() };
+                            let (release, resumed) = tokio::sync::oneshot::channel::<()>();
+                            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+                            started.send((output.clone(), release, finished)).await.unwrap();
+                            resumed.await.unwrap();
+                            finish.send(()).unwrap();
+                            Ok(Some(output))
+                        }
+                    }).await
+            });
+            let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            client.send(Message::Text(r#"{"type":"mirror_input","enabled":true}"#.into())).await.unwrap();
+            let (output, release_first, finished) = assignments.recv().await.unwrap();
+            assert_eq!(output, "first");
+
+            let preview = latency.begin_mirror_preview();
+            let now = std::time::Instant::now;
+            let first = preview.frame_sequence_for_preview(now(), 1024);
+            latency.on_rendered(first, 0, None);
+            let pending = preview.frame_sequence_for_preview(now(), 1024);
+            let credit = preview.wait_for_preview_room(1024, 1, 1024);
+            tokio::pin!(credit);
+            assert!(futures_util::poll!(&mut credit).is_pending());
+            client.send(Message::Text(serde_json::json!({
+                "type": "rendered", "seq": pending,
+            }).to_string())).await.unwrap();
+            credit.await;
+
+            let switch = tokio::spawn(async move { video_switch.restart(std::time::Duration::from_secs(2)).await });
+            let restart = client.next().await.unwrap().unwrap();
+            let message: serde_json::Value = serde_json::from_str(restart.to_text().unwrap()).unwrap();
+            assert_eq!(message["status"], "mirror_video_restart");
+            client.send(Message::Text(serde_json::json!({
+                "type": "mirror_video_ready", "request": message["request"], "ready": true,
+            }).to_string())).await.unwrap();
+            assert!(switch.await.unwrap());
+            assert!(devices.lock().unwrap().mapped_output.is_none());
+
+            target.send_replace(Some(MirrorTarget::X11Output("second".into())));
+            release_first.send(()).unwrap();
+            finished.await.unwrap();
+            let (output, release_second, finished) = assignments.recv().await.unwrap();
+            assert_eq!(output, "second");
+            assert!(devices.lock().unwrap().mapped_output.is_none());
+            release_second.send(()).unwrap();
+            finished.await.unwrap();
+            client.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+            assert!(client.next().await.unwrap().unwrap().is_text());
+            assert_eq!(devices.lock().unwrap().mapped_output.as_deref(), Some("second"));
+
+            target.send_replace(Some(MirrorTarget::X11Output("third".into())));
+            let (output, release_third, finished) = assignments.recv().await.unwrap();
+            assert_eq!(output, "third");
+            client.send(Message::Text(r#"{"type":"mirror_input","enabled":false}"#.into())).await.unwrap();
+            client.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+            assert!(client.next().await.unwrap().unwrap().is_text());
+            release_third.send(()).unwrap();
+            finished.await.unwrap();
+            client.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+            assert!(client.next().await.unwrap().unwrap().is_text());
+            assert!(devices.lock().unwrap().mapped_output.is_none());
+            client.close(None).await.unwrap();
+            server.await.unwrap().unwrap();
+        }).await.expect("mirror controls must respond while mapping is blocked");
+    }
+
+    #[tokio::test]
+    async fn disconnected_mirror_does_not_wait_behind_a_native_mapping() {
+        let ident = DeviceIdentity::for_instance(3);
+        let session = InputSession::claim(Arc::new(Mutex::new(InjectDevices::new(&ident)))).unwrap();
+        let (enabled, mode) = watch::channel(true);
+        let target = MirrorTarget::X11Output("test".into());
+        let (_target, target_rx) = watch::channel(Some(target.clone()));
+        let serial = Arc::new(tokio::sync::Mutex::new(()));
+        let earlier_mapping = serial.lock().await;
+        let updates = MappingUpdates {
+            mode, target: MappingTarget::Mirror(target_rx), require_all: true,
+            owner: Some(MappingOwner { devices: session.devices.clone(), generation: session.generation }),
+        };
+        let queued = apply_mirror_mapping(MirrorMappingRequest { updates, target, ident, serial: serial.clone() });
+        tokio::pin!(queued);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        drop(enabled);
+        assert!(matches!(futures_util::poll!(&mut queued), std::task::Poll::Ready(Ok(None))));
+        drop(earlier_mapping);
     }
 
     #[tokio::test]
