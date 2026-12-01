@@ -24,6 +24,7 @@ mod hyprland;
 mod kwin;
 mod input;
 mod latency;
+mod mirror_video;
 mod osk;
 #[cfg(not(feature = "inproc-encoder"))]
 mod preview;
@@ -583,17 +584,23 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let mut mirror_controls = std::collections::HashMap::new();
     let mirror_wake = Arc::new(tokio::sync::Notify::new());
     if !mirrors.is_empty() {
+        let codec = capture::Codec::from_encoder(&encoder).name();
         for (hardware, viewer) in mirrors.iter() {
-            let listener = loop {
-                let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-                let port = listener.local_addr()?.port();
-                if !(0..slot_count.max(1)).any(|slot| {
-                    let offset = 2 * slot as u16;
-                    port == video_port + offset || port == input_port + offset
-                }) {
-                    break listener;
+            let listener = bind_mirror_listener(video_port, input_port, slot_count).await?;
+            let mut video_relay = None;
+            // A stable forward is reusable across switches only while the
+            // managed ADB watch can invalidate it on a server replacement.
+            if cfg!(not(feature = "inproc-encoder")) && codec == capture::Codec::H264.name()
+                && adb_server::managed_default()
+            {
+                match bind_mirror_listener(video_port, input_port, slot_count).await
+                    .and_then(|listener| mirror_video::MirrorVideoRelay::start(
+                        listener, viewer.token.clone(), shutdown_tx.subscribe()))
+                {
+                    Ok(relay) => video_relay = Some(relay),
+                    Err(error) => warn!(%hardware, "Could not bind a fixed mirror video port: {error:#}"),
                 }
-            };
+            }
             // Reserve separate audio identities beyond the display slots.
             // A mirror cannot use its speaker credential against any other port.
             let instance = viewer.instance;
@@ -615,9 +622,10 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                 target,
                 speaker_pan,
                 video_switch: video_switch.clone(),
+                video_relay,
                 restart_pending: std::sync::atomic::AtomicBool::new(false),
             });
-            let codec = capture::Codec::from_encoder(&encoder).name().to_string();
+            let codec = codec.to_owned();
             let shutdown = shutdown_tx.subscribe();
             let token = viewer.token.clone();
             let latency = viewer.latency.clone();
@@ -924,12 +932,32 @@ struct MirrorControl {
     target: watch::Sender<Option<input::MirrorTarget>>,
     speaker_pan: watch::Sender<bool>,
     video_switch: Arc<input::MirrorVideoSwitch>,
+    video_relay: Option<mirror_video::MirrorVideoRelay>,
     // A failed ADB operation after force-stop must not strand a manually opened
     // mirror. MirrorControl is keyed by hardware, including across handoffs.
     restart_pending: std::sync::atomic::AtomicBool,
 }
 
 impl MirrorControl {
+    fn route(&self, port: u16, transport_id: Option<u64>, use_relay: bool) -> MirrorRoute {
+        let forward_port = self.video_relay.as_ref()
+            .filter(|relay| use_relay && transport_id.is_some() && relay.available())
+            .map_or(port, |relay| relay.port);
+        MirrorRoute { video_port: port, forward_port, transport_id }
+    }
+
+    fn clear_video_relay(&self) {
+        if let Some(relay) = &self.video_relay {
+            relay.clear();
+        }
+    }
+
+    fn finish_warm_switch(&self, on_pan: bool, target: Option<input::MirrorTarget>) {
+        self.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.set_speaker_pan(on_pan);
+        self.target.send_if_modified(|current| replace_if_different(current, target));
+    }
+
     fn set_speaker_pan(&self, on_pan: bool) {
         self.speaker_pan.send_if_modified(|current| replace_if_different(current, on_pan));
     }
@@ -966,12 +994,26 @@ impl MirrorControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MirrorRoute {
     video_port: u16,
+    forward_port: u16,
     transport_id: Option<u64>,
 }
 
 impl MirrorRoute {
     fn same_transport(self, other: Self) -> bool {
         self.transport_id.is_some() && self.transport_id == other.transport_id
+    }
+}
+
+async fn bind_mirror_listener(video_port: u16, input_port: u16, slot_count: u32) -> Result<tokio::net::TcpListener> {
+    loop {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        if !(0..slot_count.max(1)).any(|slot| {
+            let offset = 2 * slot as u16;
+            port == video_port + offset || port == input_port + offset
+        }) {
+            return Ok(listener);
+        }
     }
 }
 
@@ -1336,6 +1378,7 @@ async fn adb_monitor(
             mirror_routes.clear();
             for control in extra.mirror_controls.values() {
                 control.set_speaker_pan(false);
+                control.clear_video_relay();
             }
             retry_forwarding.extend(current.iter().chain(extras.keys()).cloned());
             mirror_reconnect.forget_server().await;
@@ -1756,6 +1799,7 @@ async fn adb_monitor(
             for (hardware, control) in &extra.mirror_controls {
                 if !mirror_routes.values().any(|(active, _)| active == hardware) {
                     control.set_speaker_pan(false);
+                    control.clear_video_relay();
                 }
             }
             #[cfg(not(feature = "inproc-encoder"))]
@@ -1832,7 +1876,9 @@ async fn adb_monitor(
                     Some((source.name(), port, card.map(input::MirrorTarget::Card), port != full_port))
                 });
                 let transport_id = transport_ids.get(serial.as_str()).copied();
-                let requested = source.as_ref().map(|(_, port, _, _)| MirrorRoute { video_port: *port, transport_id });
+                let requested = source.as_ref().map(|(_, port, _, on_demand)| {
+                    control.route(*port, transport_id, on_pan && *on_demand)
+                });
                 let available = sources.clone();
                 async move {
                     let mut fallback = (!on_pan && previous.is_none()).then_some(WlanFallback {
@@ -1844,6 +1890,7 @@ async fn adb_monitor(
                     ).await;
                     if route.is_none() {
                         control.set_speaker_pan(false);
+                        control.clear_video_relay();
                     }
                     control.monitors.send_if_modified(|state| {
                         let displayed = if route == requested {
@@ -2394,21 +2441,24 @@ async fn reconcile_mirror(
 ) -> (Option<MirrorRoute>, bool) {
     let control_port = control.port;
     let Some((source, video_port, target, on_demand)) = source else {
+        control.clear_video_relay();
         control.target.send_if_modified(|target| target.take().is_some());
         if let Some(old) = previous {
-            if !release_forwarding(serial, transport_id, old.video_port, control_port).await {
+            if !release_forwarding(serial, transport_id, old.forward_port, control_port).await {
                 return (previous, false);
             }
         }
         return (None, false);
     };
-    let next = MirrorRoute { video_port, transport_id };
+    let next = control.route(video_port, transport_id, on_pan && on_demand);
     let rebind = previous != Some(next);
     if rebind && defer_wlan(&mut wlan_fallback, false).await {
         return (previous, false);
     }
     let restart_pending = control.restart_pending();
-    if !rebind && !refresh && !restart_pending {
+    let relay = control.video_relay.as_ref().filter(|relay| relay.port == next.forward_port);
+    let relay_ready = relay.is_none_or(|relay| relay.is_selected(video_port));
+    if !rebind && !refresh && !restart_pending && relay_ready {
         control.set_speaker_pan(on_pan);
         control.target.send_if_modified(|current| replace_if_different(current, target));
         return (previous, false);
@@ -2417,20 +2467,53 @@ async fn reconcile_mirror(
     if rebind {
         control.target.send_if_modified(|target| target.take().is_some());
     }
+    // An on-demand encoder and a Bluetooth delivery may need more time for
+    // the first presented frame than joining an already shared full stream.
+    let first_frame_timeout = if on_demand && on_pan {
+        // The preview writer allows eight seconds for the first IDR. Leave
+        // time for the tablet to render it and send the control response.
+        Duration::from_secs(9)
+    } else {
+        Duration::from_secs(if on_demand { 5 } else { 3 })
+    };
+    let current_relay = relay.filter(|relay| previous.is_some_and(|old| {
+        old.same_transport(next) && old.forward_port == next.forward_port && relay.is_selected(old.video_port)
+    }));
+    let fast_switch_failed = if let Some(relay) = current_relay.filter(|_| {
+        rebind && !restart_pending && control.video_switch.can_restart()
+    }) {
+        // The saved forward still points to this mirror's relay. The old
+        // video socket keeps its source. The restarted one may open the new
+        // source only with this mirror's credential, on this route revision.
+        control.restart_pending.store(true, std::sync::atomic::Ordering::Relaxed);
+        let destination = relay.select(video_port);
+        if control.video_switch.restart(first_frame_timeout).await && destination.connected() {
+            control.finish_warm_switch(on_pan, target);
+            info!(%serial, %source, video_port, forward_port = next.forward_port,
+                "Tablet mirror switched video source on its fixed ADB port");
+            return (Some(next), false);
+        }
+        relay.clear();
+        warn!(%serial, %source, "Tablet mirror did not confirm presentation on its fixed ADB port");
+        true
+    } else {
+        false
+    };
+
     let Some(list) = adb_reverse_list(serial, transport_id).await else {
         // A failed read cannot tell us whether the forwards still exist.
         // Forgetting a confirmed route here forces a rebind and app restart
         // on the next successful check, even when neither forward changed.
-        return (previous.filter(|route| *route == next || route.same_transport(next)), false);
+        return (previous.filter(|route| !fast_switch_failed && (*route == next || route.same_transport(next))), false);
     };
-    let repair = !reverse_present(&list, video_port, control_port);
+    let repair = fast_switch_failed || !relay_ready || !reverse_present(&list, next.forward_port, control_port);
     if repair {
         control.target.send_if_modified(|target| target.take().is_some());
     }
     let can_pause = previous.is_some_and(|old| {
         old.video_port != video_port && old.same_transport(next)
-            && reverse_present(&list, old.video_port, control_port)
-    }) && !restart_pending && control.video_switch.available();
+            && reverse_present(&list, old.forward_port, control_port)
+    }) && !restart_pending && !fast_switch_failed && control.video_switch.available();
     // ADB multiplexes video and control over one PAN link. Allow time for
     // queued video to clear before restarting an otherwise healthy Activity.
     let switch_timeout = if on_pan { Duration::from_secs(4) } else { ADB_COMMAND_TIMEOUT };
@@ -2447,15 +2530,19 @@ async fn reconcile_mirror(
         None
     };
     let repair_route = rebind || repair;
-    if repair_route {
+    let destination = if repair_route {
         // ADB replaces its host allowlist before Android applies the reverse.
         // Stop a cold client before replacing that pair so its old video or
         // control sockets cannot race the update with their reconnect loop.
-        let forwarding = if paused.is_some() {
+        let forwarding = if let Some(old) = previous.filter(|_| paused.is_some()) {
             // Pause was confirmed on the control connection and both old
-            // forwards were present. Only the video port needs replacing.
-            let (device, host) = reverse_ports(video_port, control_port)[0];
-            set_adb_reverse(serial, device, host, switch_timeout).await
+            // forwards were present. Replace only the video port if needed.
+            if old.forward_port == next.forward_port {
+                Ok(())
+            } else {
+                let (device, host) = reverse_ports(next.forward_port, control_port)[0];
+                set_adb_reverse(serial, device, host, switch_timeout).await
+            }
         } else {
             if defer_wlan(&mut wlan_fallback, false).await {
                 return (previous, false);
@@ -2463,12 +2550,13 @@ async fn reconcile_mirror(
             if !control.stop_for_rebind(serial, package).await {
                 return (None, false);
             }
+            control.clear_video_relay();
             if defer_wlan(&mut wlan_fallback, false).await {
                 return (None, false);
             }
             // Android lists listeners from all transports using its own IDs.
             // Reassert both forwards on the selected transport when repairing cold.
-            setup_cold_mirror_forwarding(serial, transport_id, video_port, control_port, on_pan).await
+            setup_cold_mirror_forwarding(serial, transport_id, next.forward_port, control_port, on_pan).await
         };
         if let Err(error) = forwarding {
             warn!(%serial, %source, warm = paused.is_some(), "Could not route tablet mirror: {error:#}");
@@ -2476,21 +2564,16 @@ async fn reconcile_mirror(
             // control port failed. Force the next poll to verify both again.
             return (None, false);
         }
-    }
-    // An on-demand encoder and a Bluetooth delivery may need more time for
-    // the first presented frame than joining an already shared full stream.
-    let first_frame_timeout = if on_demand && on_pan {
-        // The preview writer allows eight seconds for the first IDR. Leave
-        // time for the tablet to render it and send the control response.
-        Duration::from_secs(9)
+        if relay.is_none() {
+            control.clear_video_relay();
+        }
+        relay.map(|relay| relay.select(video_port))
     } else {
-        Duration::from_secs(if on_demand { 5 } else { 3 })
+        None
     };
     if let Some(paused) = paused {
-        if paused.resume(first_frame_timeout).await {
-            control.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
-            control.set_speaker_pan(on_pan);
-            control.target.send_if_modified(|current| replace_if_different(current, target));
+        if paused.resume(first_frame_timeout).await && destination.as_ref().is_none_or(|route| route.connected()) {
+            control.finish_warm_switch(on_pan, target);
             info!(%serial, %source, video_port, "Tablet mirror switched video source after confirming pause");
             return (Some(next), false);
         }
@@ -2498,11 +2581,15 @@ async fn reconcile_mirror(
         if !control.stop_for_rebind(serial, package).await {
             return (None, false);
         }
+        control.clear_video_relay();
         // A failed resume may include losing the original control connection.
         // Reestablish the whole pair before starting a replacement Activity.
-        if let Err(error) = setup_cold_mirror_forwarding(serial, transport_id, video_port, control_port, on_pan).await {
+        if let Err(error) = setup_cold_mirror_forwarding(serial, transport_id, next.forward_port, control_port, on_pan).await {
             warn!(%serial, "Could not restore tablet mirror after failed video resume: {error:#}");
             return (None, false);
+        }
+        if let Some(relay) = relay {
+            relay.select(video_port);
         }
     }
     let start_app = repair_route || restart_pending
@@ -2521,7 +2608,7 @@ async fn reconcile_mirror(
         }
         control.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         if repair_route {
-            info!(%serial, %source, video_port, "Tablet mirror routed to active display");
+            info!(%serial, %source, video_port, forward_port = next.forward_port, "Tablet mirror routed to active display");
         }
     }
     control.target.send_if_modified(|current| replace_if_different(current, target));
@@ -4275,7 +4362,10 @@ case "$1" in
     case "$2" in
       --list)
         printf 'list\n' >> events
-        printf 'fixture tcp:8890 tcp:39697\nfixture tcp:8891 tcp:39800\n'
+        if test -f listing_failed; then exit 1; fi
+        forward=39697
+        if test -f relay_port; then read -r forward < relay_port; fi
+        printf 'fixture tcp:8890 tcp:%s\nfixture tcp:8891 tcp:39800\n' "$forward"
         ;;
       tcp:8890)
         test -f stopped
@@ -4343,11 +4433,12 @@ esac
             monitors,
             target,
             video_switch: Arc::default(),
+            video_relay: None,
             restart_pending: std::sync::atomic::AtomicBool::new(false),
         };
         let mapped = input::MirrorTarget::Card(3);
         assert!(!mirror.can_route(false));
-        let expected = MirrorRoute { video_port: 39801, transport_id: Some(1) };
+        let expected = MirrorRoute { video_port: 39801, forward_port: 39801, transport_id: Some(1) };
         for attempt in 0..5 {
             let ready = mirror.can_route(attempt == 0 || attempt == 4);
             assert!(ready, "a manually opened mirror must remain eligible during repair");
@@ -4427,6 +4518,31 @@ esac
         assert_eq!(&disconnected[ended.len()..], "list\nstop\nvideo\ninput\nmedia\n");
         fallback.generation = device_events.generation().wrapping_add(1);
         assert!(defer_wlan(&mut Some(&mut fallback), true).await);
+
+        // A disappearing source can lose the relay target even when a failed
+        // ADB list leaves both old forwards installed on the tablet.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let (_shutdown, shutdown) = watch::channel(false);
+        let relay = mirror_video::MirrorVideoRelay::start(listener, mirror.video_token.clone(), shutdown).unwrap();
+        let mirror = MirrorControl { video_relay: Some(relay), ..mirror };
+        let relay = mirror.video_relay.as_ref().unwrap();
+        let source = Some(("source", backend_port, Some(input::MirrorTarget::Card(3)), true));
+        let previous = mirror.route(backend_port, Some(1), true);
+        relay.select(backend_port);
+        std::fs::write(event_log.with_file_name("listing_failed"), "").unwrap();
+        let (route, started) = reconcile_mirror("fixture", Some(1), None, &mirror, Some(previous),
+            false, false, "com.uscreen.media", true, None).await;
+        assert_eq!(route, Some(previous));
+        assert!(!started && !relay.is_selected(backend_port));
+        std::fs::remove_file(event_log.with_file_name("listing_failed")).unwrap();
+        std::fs::write(event_log.with_file_name("relay_port"), format!("{}\n", relay.port)).unwrap();
+        std::fs::remove_file(event_log.with_file_name("media_disconnect")).unwrap();
+        let (route, started) = reconcile_mirror("fixture", Some(1), source, &mirror, Some(previous),
+            false, false, "com.uscreen.media", true, None).await;
+        assert_eq!(route, Some(previous));
+        assert!(started && relay.is_selected(backend_port));
     }
 
     #[tokio::test]
