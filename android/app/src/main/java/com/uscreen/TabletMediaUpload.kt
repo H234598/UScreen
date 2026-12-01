@@ -133,7 +133,7 @@ internal class TabletMediaUpload(
         val ready = CompletableDeferred<Ready>()
         val disconnected = CompletableDeferred<Throwable>()
         val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
-            SpeakerPcmQueue(4 * SPEAKER_PACKET_BYTES)
+            SpeakerPcmQueue(SPEAKER_RECEIVE_PACKETS * SPEAKER_PACKET_BYTES)
         } else {
             null
         }
@@ -304,7 +304,7 @@ internal class TabletMediaUpload(
             .setAudioFormat(format)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(maxOf(minimum, 2 * SPEAKER_PACKET_BYTES))
+            .setBufferSizeInBytes(maxOf(minimum, SPEAKER_TRACK_PACKETS * SPEAKER_PACKET_BYTES))
             .build()
         try {
             check(playback.state == AudioTrack.STATE_INITIALIZED) { "Could not initialize tablet speaker" }
@@ -313,21 +313,26 @@ internal class TabletMediaUpload(
                 ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 ?.let { playback.setPreferredDevice(it) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                // Cap the start threshold at 60 ms while keeping the full buffer for jitter.
-                val threshold = playback.startThresholdInFrames
-                val startupFrames = 3 * SPEAKER_PACKET_FRAMES
-                if (threshold > startupFrames) playback.setStartThresholdInFrames(startupFrames)
+                // Use the same nominal reservoir across devices even if the native capacity is larger.
+                playback.setStartThresholdInFrames(SPEAKER_TRACK_PACKETS * SPEAKER_PACKET_FRAMES)
             }
-            playback.play()
             onActive()
-            val startFrames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                playback.startThresholdInFrames
-            } else {
-                playback.bufferSizeInFrames
-            }
-            var writtenFrames = 0
+            val startFrames = speakerStartFrames(playback)
+            val decode: (ByteString) -> ByteArray = { packet -> opus?.decode(packet) ?: packet.toByteArray() }
+            Log.i("UScreenMedia", "Tablet speaker buffering: startFrames=$startFrames, " +
+                "trackFrames=${playback.bufferSizeInFrames}, receiveMs=${SPEAKER_RECEIVE_PACKETS * 20}")
+            var writtenFrames = primeSpeakerBuffer(
+                frames,
+                startFrames * SPEAKER_FRAME_BYTES,
+                decode,
+                { pcm, offset, size -> writeSpeakerPcm(playback, pcm, offset, size) },
+                playback::play,
+            ) / SPEAKER_FRAME_BYTES
             var underruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
-            var primingHead: Int? = playback.playbackHeadPosition
+            var primingHead: Int? = null
+            var reportedUnderruns = underruns
+            var reportedDiscardedBytes = 0L
+            var lastBufferReportNs = 0L
             while (true) {
                 val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
                 val underrun = currentUnderruns != underruns
@@ -338,14 +343,15 @@ internal class TabletMediaUpload(
                     if (underrun) primingHead = head
                     // Both frame counters wrap at 32 bits; the pending buffer is small.
                     val queued = writtenFrames - head
-                    if (head != primingHead || queued >= startFrames) {
+                    val threshold = speakerStartFrames(playback)
+                    if (head != primingHead || queued >= threshold) {
                         primingHead = null
                     } else if (queued > 0) {
-                        next = frames.receiveWithin(40)
+                        next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
                         if (next == null) {
                             // A short burst can stall below the threshold at startup or after an underrun.
                             if (playback.playbackHeadPosition == head) {
-                                val paddingFrames = startFrames - queued
+                                val paddingFrames = threshold - queued
                                 writeSpeakerPcm(playback, ByteArray(paddingFrames * SPEAKER_FRAME_BYTES))
                                 writtenFrames += paddingFrames
                             }
@@ -354,20 +360,44 @@ internal class TabletMediaUpload(
                     }
                 }
                 val packet = next ?: frames.receive()
-                val pcm = opus?.decode(packet) ?: packet.toByteArray()
+                val pcm = decode(packet)
                 writeSpeakerPcm(playback, pcm)
                 writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
+                val discardedBytes = frames.discardedPcmBytes()
+                if (underruns != reportedUnderruns || discardedBytes != reportedDiscardedBytes) {
+                    val now = System.nanoTime()
+                    if (lastBufferReportNs == 0L || now - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
+                        Log.i("UScreenMedia", "Tablet speaker buffer counters: " +
+                            "underruns=$underruns, discardedFrames=${discardedBytes / SPEAKER_FRAME_BYTES}")
+                        reportedUnderruns = underruns
+                        reportedDiscardedBytes = discardedBytes
+                        lastBufferReportNs = now
+                    }
+                }
             }
         } finally {
             playback.release()
         }
     }
 
-    private suspend fun writeSpeakerPcm(playback: AudioTrack, pcm: ByteArray) {
+    private fun speakerStartFrames(playback: AudioTrack): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            minOf(playback.startThresholdInFrames, playback.bufferSizeInFrames)
+        } else {
+            playback.bufferSizeInFrames
+        }
+
+    private suspend fun writeSpeakerPcm(
+        playback: AudioTrack,
+        pcm: ByteArray,
+        offset: Int = 0,
+        count: Int = pcm.size,
+    ) {
         currentCoroutineContext().ensureActive()
-        var written = 0
-        while (written < pcm.size) {
-            val size = playback.write(pcm, written, pcm.size - written, AudioTrack.WRITE_NON_BLOCKING)
+        var written = offset
+        val end = offset + count
+        while (written < end) {
+            val size = playback.write(pcm, written, end - written, AudioTrack.WRITE_NON_BLOCKING)
             check(size >= 0) { "Tablet speaker stopped accepting PCM ($size)" }
             if (size == 0) delay(5) else written += size
         }
@@ -553,6 +583,9 @@ internal class TabletMediaUpload(
         private const val SPEAKER_FRAME_BYTES = 2 * 2
         private const val SPEAKER_PACKET_FRAMES = SPEAKER_RATE / 50
         private const val SPEAKER_PACKET_BYTES = SPEAKER_PACKET_FRAMES * SPEAKER_FRAME_BYTES
+        private const val SPEAKER_TRACK_PACKETS = 8 // 160 ms in AudioTrack
+        private const val SPEAKER_RECEIVE_PACKETS = 16 // 320 ms of decoded PCM
+        private const val SPEAKER_BUFFER_REPORT_NS = 5_000_000_000L
         private const val SPEAKER_INITIAL_RETRY_MS = 500L
         private const val SPEAKER_MAX_RETRY_MS = 15_000L
         private const val SPEAKER_STABLE_NANOS = 15_000_000_000L

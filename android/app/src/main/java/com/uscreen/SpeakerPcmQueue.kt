@@ -12,6 +12,7 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
     private val packets = ArrayDeque<ByteString>()
     private val ready = Channel<Unit>(Channel.CONFLATED)
     private var bufferedBytes = 0
+    private var discardedBytes = 0L
     private var bytesPerPacket: Int? = null
     private var failure: Throwable? = null
 
@@ -30,7 +31,9 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
         // Bound both the playback backlog and entries for highly fragmented PCM.
         val decodedBytes = decodedSize(packet)
         while (bufferedBytes + decodedBytes > byteLimit || packets.size >= MAX_PACKETS) {
-            bufferedBytes -= decodedSize(packets.removeFirst())
+            val removed = decodedSize(packets.removeFirst())
+            bufferedBytes -= removed
+            discardedBytes += removed
         }
         packets.addLast(packet)
         bufferedBytes += decodedBytes
@@ -47,6 +50,9 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
         ready.onReceive { dequeue() }
         onTimeout(waitMillis) { null }
     }
+
+    @Synchronized
+    fun discardedPcmBytes(): Long = discardedBytes
 
     @Synchronized
     private fun dequeue(): ByteString {
@@ -75,6 +81,35 @@ internal class SpeakerPcmQueue(private val byteLimit: Int) {
     }
 
     private companion object {
-        const val MAX_PACKETS = 64
+        const val MAX_PACKETS = 256
+    }
+}
+
+internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
+
+/** Prime a stopped AudioTrack while leaving any excess PCM for the running track. */
+internal suspend fun primeSpeakerBuffer(
+    frames: SpeakerPcmQueue,
+    startBytes: Int,
+    decode: (ByteString) -> ByteArray,
+    write: suspend (pcm: ByteArray, offset: Int, size: Int) -> Unit,
+    play: () -> Unit,
+): Int {
+    require(startBytes > 0)
+    var pending = decode(frames.receive())
+    var written = 0
+    while (true) {
+        val beforePlay = minOf(pending.size, startBytes - written)
+        write(pending, 0, beforePlay)
+        written += beforePlay
+        if (written == startBytes) {
+            play()
+            val remaining = pending.size - beforePlay
+            if (remaining > 0) write(pending, beforePlay, remaining)
+            return written + remaining
+        }
+        // The source may stop after a short sound. Preserve its PCM and fill only the unwritten tail.
+        pending = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)?.let(decode)
+            ?: ByteArray(startBytes - written)
     }
 }
