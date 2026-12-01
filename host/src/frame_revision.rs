@@ -8,12 +8,18 @@ use tokio::sync::OnceCell;
 const MAX_PENDING_FRAMES: usize = 256;
 pub(crate) const MUX_STATS_FORMAT: &str = "USCREEN_SLOT {n} {ni} {pts} {dts} {tb}";
 pub(crate) const MUX_STATS_DESTINATION: &str = "/proc/self/fd/2";
+static MUX_STATS_SUPPORTED: OnceCell<bool> = OnceCell::const_new();
+
+pub(crate) fn warm_mux_stats_probe() {
+    if MUX_STATS_SUPPORTED.get().is_none() {
+        tokio::spawn(mux_stats_supported());
+    }
+}
 
 /// Older FFmpeg builds can lack either the mux statistics option or the input
 /// frame ordinal. Check the actual sideband before changing any encoder args.
 pub(crate) async fn mux_stats_supported() -> bool {
-    static SUPPORTED: OnceCell<bool> = OnceCell::const_new();
-    *SUPPORTED.get_or_init(|| async {
+    *MUX_STATS_SUPPORTED.get_or_init(|| async {
         let run = Command::new("ffmpeg")
             .args([
                 "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=32x32:rate=30",

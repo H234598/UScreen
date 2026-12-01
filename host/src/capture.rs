@@ -1163,6 +1163,11 @@ impl CaptureManager {
         let gop = fps.max(1);
 
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
+        if track_frames {
+            // Progress records end in a carriage return and can obscure the
+            // next mux note on the shared diagnostics pipe.
+            encoder_args.extend(["-nostats", "-loglevel", "warning"].map(String::from));
+        }
 
         if vaapi {
             encoder_args.extend_from_slice(&[
@@ -1502,6 +1507,10 @@ impl CaptureManager {
 
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
+                #[cfg(not(feature = "inproc-encoder"))]
+                if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
+                    crate::frame_revision::warm_mux_stats_probe();
+                }
                 #[cfg(not(feature = "inproc-encoder"))]
                 if is_vaapi(&self.config.encoder) {
                     // Overlap the shared FFmpeg help probe with display setup.
@@ -2035,7 +2044,8 @@ impl CaptureManager {
                 } => {
                     match note {
                         Ok(Some(line)) => {
-                            if let Some(record) = line.strip_prefix("USCREEN_SLOT ") {
+                            let note = line.rsplit('\r').next().unwrap_or(&line);
+                            if let Some(record) = note.strip_prefix("USCREEN_SLOT ") {
                                 if let Some(revisions) = revisions.as_mut() {
                                     revisions.record(record);
                                 }
