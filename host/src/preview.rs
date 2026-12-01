@@ -121,7 +121,7 @@ impl Drop for EncoderRun {
 }
 
 struct EncoderLease {
-    frames: broadcast::Sender<PreviewFrame>,
+    frames: broadcast::WeakSender<PreviewFrame>,
     ready: watch::Receiver<bool>,
     _lifetime: watch::Sender<()>,
 }
@@ -133,10 +133,13 @@ impl SharedEncoder {
 
     async fn subscribe(&self) -> (Arc<EncoderLease>, broadcast::Receiver<PreviewFrame>) {
         let mut run = self.run.lock().await;
-        if let Some(lease) = run.as_ref().and_then(|run| run.lease.upgrade())
+        if let Some((lease, pending)) = run.as_ref().and_then(|run| run.lease.upgrade())
             .filter(|lease| lease.ready.has_changed().is_ok())
+            .and_then(|lease| {
+                let pending = lease.frames.upgrade()?.subscribe();
+                Some((lease, pending))
+            })
         {
-            let pending = lease.frames.subscribe();
             return (lease, pending);
         }
         if let Some(old) = run.as_mut() {
@@ -147,7 +150,7 @@ impl SharedEncoder {
         let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
         let (lifetime, idle) = watch::channel(());
         let (ready_tx, ready) = watch::channel(false);
-        let lease = Arc::new(EncoderLease { frames: frames.clone(), ready, _lifetime: lifetime });
+        let lease = Arc::new(EncoderLease { frames: frames.downgrade(), ready, _lifetime: lifetime });
         let source = self.source.clone();
         let task = tokio::spawn(async move {
             if let Err(error) = encode(&source, frames, idle, &ready_tx).await {
@@ -430,7 +433,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
             tokio::select! {
                 biased;
-                _ = ready.changed() => Ok(()),
+                _ = async {
+                    if ready.wait_for(|running| !*running).await.is_err() {
+                        // On clean EOF the frame channel still has ordered
+                        // output to deliver. Only an explicit abort cuts it off.
+                        std::future::pending::<()>().await;
+                    }
+                } => Ok(()),
                 result = send_preview_frames(write, pending, timing) => result,
             }
         } => result,
@@ -494,23 +503,42 @@ async fn run_encoder(args: Vec<String>, mut size_watch: Option<SizeWatch>, raw: 
     let stdin = child.stdin.take();
     ready.send_replace(true);
     let result = tokio::select! {
-        _ = idle.changed() => Ok(()),
+        _ = idle.changed() => {
+            ready.send_replace(false);
+            Ok(())
+        },
         _ = async {
             let Some((size_rx, raw_size)) = size_watch.as_mut() else { return std::future::pending().await };
             let _ = size_rx.wait_for(|size| *size != Some(*raw_size)).await;
-        } => Ok(()),
+        } => {
+            ready.send_replace(false);
+            Ok(())
+        },
         result = async {
             if let Some(raw) = raw {
                 let stdin = stdin.context("preview encoder stdin")?;
                 let (content_tx, content_rx) = mpsc::channel(2);
+                let input = forward_raw_preview(raw, stdin, content_tx);
+                let output = read_encoded_frames(stdout, frames, Some(content_rx));
+                tokio::pin!(input, output);
                 tokio::select! {
-                    result = forward_raw_preview(raw, stdin, content_tx) => result,
-                    result = read_encoded_frames(stdout, frames, Some(content_rx)) => result,
+                    result = &mut input => {
+                        // Clean EOF on a complete frame boundary closes stdin.
+                        // Read the remaining encoded chunks before cleanup.
+                        result?;
+                        output.await
+                    },
+                    result = &mut output => result,
                 }
             } else {
                 read_encoded_frames(stdout, frames, None).await
             }
-        } => result,
+        } => {
+            if result.is_err() {
+                ready.send_replace(false);
+            }
+            result
+        },
     };
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
@@ -522,12 +550,13 @@ async fn forward_raw_preview(mut raw: RawPreview, mut stdin: impl AsyncWrite + U
     let mut previous = vec![0; raw.frame_bytes];
     let mut current = vec![0; raw.frame_bytes];
     let mut revision = 0u64;
-    raw.pipe.read_exact(&mut current[..1]).await.context("wait for the preview producer")?;
-    drop(raw.startup_writer);
-    let mut filled = 1;
+    let mut startup_writer = Some(raw.startup_writer);
     loop {
-        raw.pipe.read_exact(&mut current[filled..]).await.context("read complete preview pixels")?;
-        filled = 0;
+        if raw.pipe.read(&mut current[..1]).await.context("read preview producer")? == 0 {
+            return Ok(());
+        }
+        startup_writer.take();
+        raw.pipe.read_exact(&mut current[1..]).await.context("read complete preview pixels")?;
         if current != previous {
             revision = revision.wrapping_add(1);
         }
