@@ -289,6 +289,18 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     } else {
         false
     };
+    let tablet_hevc_vaapi = if !cfg!(feature = "inproc-encoder") && cli.encoder.is_none()
+        && file_cfg.tablets.values().any(|profile| profile.hevc_vaapi == Some(true))
+    {
+        encoders::ensure_vaapi_device(&file_cfg.vaapi_device, "hevc_vaapi").await;
+        let available = encoder == "hevc_vaapi" || encoders::works("hevc_vaapi").await;
+        if !available {
+            warn!("Tablet HEVC is enabled but hevc_vaapi could not encode a test frame; using {encoder}");
+        }
+        available
+    } else {
+        false
+    };
     let fps_choice = config::sanitize_fps(cli.fps.unwrap_or(file_cfg.fps));
     let fps_global_auto = file_cfg.fps == config::AUTO_FPS && cli.fps.is_none();
     let fps = if fps_choice == config::AUTO_FPS { config::DEFAULT_FPS } else { fps_choice };
@@ -368,7 +380,6 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     } else {
         stream::MirrorViewers::default()
     };
-    let stream_config = stream::StreamConfig { video_port, token: token.clone(), mirrors: mirrors.clone() };
 
     let input_config = input::InputConfig {
         port: input_port,
@@ -391,6 +402,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let (settings_tx, settings_rx) = watch::channel(capture::EncoderSettings {
         encoder: encoder.clone(),
         tablet_software_avc: false,
+        tablet_hevc_vaapi: false,
         fps,
         fps_choice,
         fps_global_auto,
@@ -416,7 +428,9 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let preview_size_rx = capture_mgr.stream_size_rx();
     let latency = capture_mgr.latency_tracker();
     let stream_srv = stream::StreamServer::new(
-        stream_config,
+        stream::StreamConfig {
+            video_port, token: token.clone(), mirrors: mirrors.clone(), settings: Some(settings_rx.clone()),
+        },
         capture_mgr.video_sessions(),
         capture_mgr.idr_request_flag(),
     );
@@ -517,8 +531,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
 
     #[cfg(not(feature = "inproc-encoder"))]
     let preview = preview::PreviewServer::start(
-        0, &mirrors, capture::Codec::from_encoder(&encoder).name(),
-        preview_size_rx, shutdown_tx.subscribe(),
+        0, &mirrors, preview_size_rx, shutdown_tx.subscribe(),
     );
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview.as_ref().map(|(port, _)| *port);
@@ -626,14 +639,12 @@ async fn run_daemon(cli: Cli) -> Result<()> {
     let mut mirror_controls = std::collections::HashMap::new();
     let mirror_wake = Arc::new(tokio::sync::Notify::new());
     if !mirrors.is_empty() {
-        let codec = capture::Codec::from_encoder(&encoder).name();
         for (hardware, viewer) in mirrors.iter() {
             let listener = bind_mirror_listener(video_port, input_port, slot_count).await?;
             let mut video_relay = None;
             // A stable forward is reusable across switches only while the
             // managed ADB watch can invalidate it on a server replacement.
-            if cfg!(not(feature = "inproc-encoder")) && codec == capture::Codec::H264.name()
-                && adb_server::managed_default()
+            if cfg!(not(feature = "inproc-encoder")) && adb_server::managed_default()
             {
                 match bind_mirror_listener(video_port, input_port, slot_count).await
                     .and_then(|listener| mirror_video::MirrorVideoRelay::start(
@@ -653,6 +664,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             let selection = Arc::new(std::sync::Mutex::new(None));
             let (monitors, monitors_rx) = watch::channel(input::MirrorMonitors::default());
             let (speaker_pan, speaker_pan_rx) = watch::channel(false);
+            let (codec, codec_rx) = watch::channel(None);
             let video_switch = Arc::new(input::MirrorVideoSwitch::default());
             mirror_controls.insert(hardware.clone(), MirrorControl {
                 port: listener.local_addr()?.port(),
@@ -662,19 +674,19 @@ async fn run_daemon(cli: Cli) -> Result<()> {
                 selection: selection.clone(),
                 monitors,
                 target,
+                codec,
                 speaker_pan,
                 video_switch: video_switch.clone(),
                 video_relay,
                 restart_pending: std::sync::atomic::AtomicBool::new(false),
             });
-            let codec = codec.to_owned();
             let shutdown = shutdown_tx.subscribe();
             let token = viewer.token.clone();
             let latency = viewer.latency.clone();
             let wake = mirror_wake.clone();
             tokio::spawn(async move {
                 let config = input::MirrorInputConfig {
-                    token, input_token, codec, instance, speaker_token, target: target_rx, selection,
+                    token, input_token, codec: codec_rx, instance, speaker_token, target: target_rx, selection,
                     monitors: monitors_rx, speaker_pan: speaker_pan_rx, wake, video_switch, latency,
                 };
                 if let Err(error) = input::serve_mirror(listener, config, shutdown).await {
@@ -703,6 +715,7 @@ async fn run_daemon(cli: Cli) -> Result<()> {
             quality: cli.quality,
             stream_scale: cli.stream_scale,
             tablet_software_avc,
+            tablet_hevc_vaapi,
         },
         cap_template: capture::CaptureConfig {
             helper_path: find_helper(&cli.helper),
@@ -975,6 +988,7 @@ struct MirrorControl {
     selection: Arc<std::sync::Mutex<Option<input::MirrorSelection>>>,
     monitors: watch::Sender<input::MirrorMonitors>,
     target: watch::Sender<Option<input::MirrorTarget>>,
+    codec: watch::Sender<Option<capture::Codec>>,
     speaker_pan: watch::Sender<bool>,
     video_switch: Arc<input::MirrorVideoSwitch>,
     video_relay: Option<mirror_video::MirrorVideoRelay>,
@@ -984,11 +998,11 @@ struct MirrorControl {
 }
 
 impl MirrorControl {
-    fn route(&self, port: u16, transport_id: Option<u64>, use_relay: bool) -> MirrorRoute {
+    fn route(&self, source: &MirrorSource<'_>, transport_id: Option<u64>, on_pan: bool) -> MirrorRoute {
         let forward_port = self.video_relay.as_ref()
-            .filter(|relay| use_relay && transport_id.is_some() && relay.available())
-            .map_or(port, |relay| relay.port);
-        MirrorRoute { video_port: port, forward_port, transport_id }
+            .filter(|relay| on_pan && source.on_demand && transport_id.is_some() && relay.available())
+            .map_or(source.video_port, |relay| relay.port);
+        MirrorRoute { video_port: source.video_port, forward_port, transport_id, codec: source.codec }
     }
 
     fn clear_video_relay(&self) {
@@ -997,10 +1011,15 @@ impl MirrorControl {
         }
     }
 
-    fn finish_warm_switch(&self, on_pan: bool, target: Option<input::MirrorTarget>) {
+    fn finish_warm_switch(&self, route: MirrorRoute, on_pan: bool, target: Option<input::MirrorTarget>) {
+        self.set_codec(Some(route.codec));
         self.restart_pending.store(false, std::sync::atomic::Ordering::Relaxed);
         self.set_speaker_pan(on_pan);
         self.target.send_if_modified(|current| replace_if_different(current, target));
+    }
+
+    fn set_codec(&self, codec: Option<capture::Codec>) {
+        self.codec.send_if_modified(|current| replace_if_different(current, codec));
     }
 
     fn set_speaker_pan(&self, on_pan: bool) {
@@ -1028,6 +1047,7 @@ impl MirrorControl {
              done; exit 1"
         );
         if matches!(adb_shell_query(serial, &[&stop]).await, Some((0, _))) {
+            self.set_codec(None);
             true
         } else {
             warn!(%serial, "Could not stop tablet mirror for an ADB route change");
@@ -1036,16 +1056,30 @@ impl MirrorControl {
     }
 }
 
+#[derive(Clone)]
+struct MirrorSource<'a> {
+    name: &'a str,
+    video_port: u16,
+    target: Option<input::MirrorTarget>,
+    on_demand: bool,
+    codec: capture::Codec,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MirrorRoute {
     video_port: u16,
     forward_port: u16,
     transport_id: Option<u64>,
+    codec: capture::Codec,
 }
 
 impl MirrorRoute {
     fn same_transport(self, other: Self) -> bool {
         self.transport_id.is_some() && self.transport_id == other.transport_id
+    }
+
+    fn can_switch_warm(self, other: Self) -> bool {
+        self.codec == other.codec && self.same_transport(other)
     }
 }
 
@@ -1110,6 +1144,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
     let (settings_tx, settings_rx) = watch::channel(capture::EncoderSettings {
         encoder: cfg.encoder.clone(),
         tablet_software_avc: false,
+        tablet_hevc_vaapi: false,
         fps: cfg.fps,
         fps_choice: cfg.fps,
         fps_global_auto: false,
@@ -1132,7 +1167,9 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
     let stream_srv = stream::StreamServer::new(
-        stream::StreamConfig { video_port, token: t.token.clone(), mirrors: t.mirrors.clone() },
+        stream::StreamConfig {
+            video_port, token: t.token.clone(), mirrors: t.mirrors.clone(), settings: Some(settings_rx.clone()),
+        },
         cap.video_sessions(),
         cap.idr_request_flag(),
     );
@@ -1162,7 +1199,7 @@ fn spawn_extra_session(t: &ExtraSessionTemplate, instance: u32, hardware: &str) 
     let mut tasks = Vec::new();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview::PreviewServer::start(
-        instance, &t.mirrors, &t.codec, preview_size_rx, stop_rx.clone(),
+        instance, &t.mirrors, preview_size_rx, stop_rx.clone(),
     ).map(|(port, task)| {
         tasks.push(task);
         port
@@ -1358,7 +1395,7 @@ async fn adb_monitor(
         let (result, available) = watch::channel((false, false));
         let (dedup_result, deduplicate) = watch::channel(preview::DesktopDeduplication::default());
         let on_x11 = !extra.mirrors.is_empty() && x11::active();
-        if !extra.mirrors.is_empty() && extra.codec == capture::Codec::H264.name() {
+        if !extra.mirrors.is_empty() {
             tokio::spawn(async move {
                 let (x264, x11grab) = tokio::join!(
                     preview::x264_available(),
@@ -1904,6 +1941,7 @@ async fn adb_monitor(
                 if !mirror_routes.values().any(|(active, _)| active == hardware) {
                     control.set_speaker_pan(false);
                     control.clear_video_relay();
+                    control.set_codec(None);
                 }
             }
             #[cfg(not(feature = "inproc-encoder"))]
@@ -1965,24 +2003,37 @@ async fn adb_monitor(
                 let source = chosen.and_then(|(source, number)| {
                     #[cfg(not(feature = "inproc-encoder"))]
                     if let MirrorSourceId::X11Output(output) = source {
-                        return desktop_mirrors.active.get(output).map(|desktop| {
-                            (output.as_str(), desktop.port(use_preview), Some(input::MirrorTarget::X11Output(output.clone())), true)
+                        return desktop_mirrors.active.get(output).map(|desktop| MirrorSource {
+                            name: output,
+                            video_port: desktop.port(use_preview),
+                            target: Some(input::MirrorTarget::X11Output(output.clone())),
+                            on_demand: true,
+                            codec: capture::Codec::H264,
                         });
                     }
                     let full_port = video_port + (number - 1) * 2;
-                    let (preview, card) = if full_port == video_port {
-                        (extra.preview_video_port, *extra.primary_card.borrow())
+                    let (preview, card, settings) = if full_port == video_port {
+                        (extra.preview_video_port, *extra.primary_card.borrow(), &settings_tx)
                     } else {
-                        extras.values().find(|session| session.video_port == full_port)
-                            .map_or((None, None), |session| (session.preview_video_port, *session.card.borrow()))
+                        let session = extras.values().find(|session| session.video_port == full_port)?;
+                        (session.preview_video_port, *session.card.borrow(), &session.settings_tx)
                     };
-                    let port = preview.filter(|_| use_preview).unwrap_or(full_port);
-                    Some((source.name(), port, card.map(input::MirrorTarget::Card), port != full_port))
+                    let preview = preview.filter(|_| use_preview);
+                    let codec = if preview.is_some() {
+                        capture::Codec::H264
+                    } else {
+                        settings.borrow().codec()
+                    };
+                    Some(MirrorSource {
+                        name: source.name(),
+                        video_port: preview.unwrap_or(full_port),
+                        target: card.map(input::MirrorTarget::Card),
+                        on_demand: preview.is_some(),
+                        codec,
+                    })
                 });
                 let transport_id = transport_ids.get(serial.as_str()).copied();
-                let requested = source.as_ref().map(|(_, port, _, on_demand)| {
-                    control.route(*port, transport_id, on_pan && *on_demand)
-                });
+                let requested = source.as_ref().map(|source| control.route(source, transport_id, on_pan));
                 let available = sources.clone();
                 async move {
                     let mut fallback = (!on_pan && previous.is_none()).then_some(WlanFallback {
@@ -1995,6 +2046,7 @@ async fn adb_monitor(
                     if route.is_none() {
                         control.set_speaker_pan(false);
                         control.clear_video_relay();
+                        control.set_codec(None);
                     }
                     control.monitors.send_if_modified(|state| {
                         let displayed = if route == requested {
@@ -2429,6 +2481,7 @@ struct CliRates {
     quality: Option<u32>,
     stream_scale: Option<u32>,
     tablet_software_avc: bool,
+    tablet_hevc_vaapi: bool,
 }
 
 fn save_tablet_rates(
@@ -2489,6 +2542,8 @@ impl CliRates {
         // A reused capture slot can still carry the previous tablet's values.
         settings.tablet_software_avc = self.tablet_software_avc
             && profile.and_then(|p| p.low_bitrate_software_avc) == Some(true);
+        settings.tablet_hevc_vaapi = self.tablet_hevc_vaapi
+            && profile.and_then(|p| p.hevc_vaapi) == Some(true);
         settings.fps_choice = config::sanitize_fps(profile.and_then(|p| p.fps).or(self.fps).unwrap_or(cfg.fps));
         settings.fps_global_auto = cfg.fps == config::AUTO_FPS && self.fps.is_none();
         settings.panel_fps = profile.and_then(|p| p.panel_fps)
@@ -2632,7 +2687,7 @@ fn select_mirror_source<'a>(
 async fn reconcile_mirror(
     serial: &str,
     transport_id: Option<u64>,
-    source: Option<(&str, u16, Option<input::MirrorTarget>, bool)>,
+    source: Option<MirrorSource<'_>>,
     control: &MirrorControl,
     previous: Option<MirrorRoute>,
     refresh: bool,
@@ -2642,8 +2697,9 @@ async fn reconcile_mirror(
     mut wlan_fallback: Option<&mut WlanFallback<'_>>,
 ) -> (Option<MirrorRoute>, bool) {
     let control_port = control.port;
-    let Some((source, video_port, target, on_demand)) = source else {
+    let Some(source) = source else {
         control.clear_video_relay();
+        control.set_codec(None);
         control.target.send_if_modified(|target| target.take().is_some());
         if let Some(old) = previous {
             if !release_forwarding(serial, transport_id, old.forward_port, control_port).await {
@@ -2652,7 +2708,8 @@ async fn reconcile_mirror(
         }
         return (None, false);
     };
-    let next = control.route(video_port, transport_id, on_pan && on_demand);
+    let next = control.route(&source, transport_id, on_pan);
+    let MirrorSource { name: source, video_port, target, on_demand, .. } = source;
     let rebind = previous != Some(next);
     if rebind && defer_wlan(&mut wlan_fallback, false).await {
         return (previous, false);
@@ -2661,6 +2718,7 @@ async fn reconcile_mirror(
     let relay = control.video_relay.as_ref().filter(|relay| relay.port == next.forward_port);
     let relay_ready = relay.is_none_or(|relay| relay.is_selected(video_port));
     if !rebind && !refresh && !restart_pending && relay_ready {
+        control.set_codec(Some(next.codec));
         control.set_speaker_pan(on_pan);
         control.target.send_if_modified(|current| replace_if_different(current, target));
         return (previous, false);
@@ -2679,7 +2737,7 @@ async fn reconcile_mirror(
         Duration::from_secs(if on_demand { 5 } else { 3 })
     };
     let current_relay = relay.filter(|relay| previous.is_some_and(|old| {
-        old.same_transport(next) && old.forward_port == next.forward_port && relay.is_selected(old.video_port)
+        old.can_switch_warm(next) && old.forward_port == next.forward_port && relay.is_selected(old.video_port)
     }));
     let fast_switch_failed = if let Some(relay) = current_relay.filter(|_| {
         rebind && !restart_pending && control.video_switch.can_restart()
@@ -2690,7 +2748,7 @@ async fn reconcile_mirror(
         control.restart_pending.store(true, std::sync::atomic::Ordering::Relaxed);
         let destination = relay.select(video_port);
         if control.video_switch.restart(first_frame_timeout).await && destination.connected() {
-            control.finish_warm_switch(on_pan, target);
+            control.finish_warm_switch(next, on_pan, target);
             info!(%serial, %source, video_port, forward_port = next.forward_port,
                 "Tablet mirror switched video source on its fixed ADB port");
             return (Some(next), false);
@@ -2713,7 +2771,7 @@ async fn reconcile_mirror(
         control.target.send_if_modified(|target| target.take().is_some());
     }
     let can_pause = previous.is_some_and(|old| {
-        old.video_port != video_port && old.same_transport(next)
+        old.video_port != video_port && old.can_switch_warm(next)
             && reverse_present(&list, old.forward_port, control_port)
     }) && !restart_pending && !fast_switch_failed && control.video_switch.available();
     // ADB multiplexes video and control over one PAN link. Allow time for
@@ -2775,7 +2833,7 @@ async fn reconcile_mirror(
     };
     if let Some(paused) = paused {
         if paused.resume(first_frame_timeout).await && destination.as_ref().is_none_or(|route| route.connected()) {
-            control.finish_warm_switch(on_pan, target);
+            control.finish_warm_switch(next, on_pan, target);
             info!(%serial, %source, video_port, "Tablet mirror switched video source after confirming pause");
             return (Some(next), false);
         }
@@ -2796,8 +2854,9 @@ async fn reconcile_mirror(
     }
     let start_app = repair_route || restart_pending
         || (auto_launch && app_running(serial, package).await == Some(false));
-    // Both reverse ports have now been verified or installed for this route.
-    // The tablet can start its speaker handshake as soon as the Activity opens.
+    // Publish the codec of the committed video destination before Android can
+    // open its authenticated control connection and construct the decoder.
+    control.set_codec(Some(next.codec));
     control.set_speaker_pan(on_pan);
     if start_app {
         if defer_wlan(&mut wlan_fallback, false).await {
@@ -4677,6 +4736,7 @@ case "$1" in
         printf 'list\n' >> events
         if test -f listing_failed; then exit 1; fi
         forward=39697
+        if test -f matching_forward; then forward=39801; fi
         if test -f relay_port; then read -r forward < relay_port; fi
         printf 'fixture tcp:8890 tcp:%s\nfixture tcp:8891 tcp:39800\n' "$forward"
         ;;
@@ -4742,6 +4802,7 @@ esac
             speaker_token: "fixture".into(),
             speaker_pan: watch::channel(false).0,
             input_token: "fixture".into(),
+            codec: watch::channel(None).0,
             selection: Arc::default(),
             monitors,
             target,
@@ -4750,18 +4811,34 @@ esac
             restart_pending: std::sync::atomic::AtomicBool::new(false),
         };
         let mapped = input::MirrorTarget::Card(3);
+        let source = MirrorSource { name: "source", video_port: 39801, target: Some(mapped.clone()),
+            on_demand: false, codec: capture::Codec::Hevc };
         assert!(!mirror.can_route(false));
-        let expected = MirrorRoute { video_port: 39801, forward_port: 39801, transport_id: Some(1) };
+        let expected = MirrorRoute { video_port: 39801, forward_port: 39801, transport_id: Some(1),
+            codec: capture::Codec::Hevc };
+        let old_codec = MirrorRoute { codec: capture::Codec::H264, ..expected };
+        let same_codec = MirrorRoute { video_port: 39802, ..expected };
+        assert!(!old_codec.can_switch_warm(expected) && same_codec.can_switch_warm(expected));
+        let matching_forward = std::path::PathBuf::from(&dir).join("matching_forward");
+        std::fs::write(&matching_forward, "").unwrap();
+        mirror.set_codec(Some(old_codec.codec));
         for attempt in 0..5 {
             let ready = mirror.can_route(attempt == 0 || attempt == 4);
             assert!(ready, "a manually opened mirror must remain eligible during repair");
             // The last pass repairs an incomplete pair with an unchanged
             // route key. A matching control-port row is not transport proof.
             let check_confirmed_route = attempt == 4;
-            let (route, app_started) = reconcile_mirror("fixture", Some(1),
-                Some(("source", 39801, Some(mapped.clone()), false)), &mirror,
-                check_confirmed_route.then_some(expected), check_confirmed_route, false, "com.uscreen.media", false,
-                None).await;
+            let previous = if attempt == 0 { Some(old_codec) } else { check_confirmed_route.then_some(expected) };
+            let (route, app_started) = reconcile_mirror("fixture", Some(1), Some(source.clone()), &mirror,
+                previous, check_confirmed_route, false, "com.uscreen.media", false, None).await;
+            if attempt == 0 {
+                // The old ADB forwards still match. Only a format change
+                // forces this attempt through the verified stop path.
+                std::fs::remove_file(&matching_forward).unwrap();
+                assert_eq!(*mirror.codec.borrow(), Some(capture::Codec::H264));
+            } else if attempt == 1 {
+                assert!(mirror.codec.borrow().is_none());
+            }
             if attempt < 3 {
                 assert!(route.is_none() && !app_started);
                 assert!(mirror.target.borrow().is_none());
@@ -4770,6 +4847,7 @@ esac
                 assert_eq!(route, Some(expected));
                 assert!(app_started);
                 assert_eq!(mirror.target.borrow().as_ref(), Some(&mapped));
+                assert_eq!(*mirror.codec.borrow(), Some(capture::Codec::Hevc));
                 assert!(!mirror.can_route(false));
             }
         }
@@ -4804,7 +4882,7 @@ esac
             hardware: "PAD", serial: "fixture", listing_started, deferred: false,
         };
         let switch = reconcile_mirror("fixture", Some(1),
-            Some(("source", 39801, Some(mapped), false)), &mirror,
+            Some(source.clone()), &mirror,
             None, false, false, "com.uscreen.media", false, Some(&mut fallback));
         let ((route, app_started), ()) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(switch, publish_pan)
@@ -4816,7 +4894,7 @@ esac
         state.lock().unwrap().update_pan_verification(&pan, PanVerification::Idle);
         fallback.listing_started = Instant::now();
         let (route, app_started) = reconcile_mirror("fixture", Some(1),
-            Some(("source", 39801, Some(input::MirrorTarget::Card(3)), false)), &mirror,
+            Some(source.clone()), &mirror,
             None, false, false, "com.uscreen.media", false, Some(&mut fallback)).await;
         assert_eq!(route, Some(expected));
         assert!(app_started && !fallback.deferred);
@@ -4824,7 +4902,7 @@ esac
         assert_eq!(&ended[afterward.len()..], "list\nstop\nvideo\ninput\nmedia\nstart\n");
         std::fs::write(event_log.with_file_name("media_disconnect"), "").unwrap();
         let (route, app_started) = reconcile_mirror("fixture", Some(1),
-            Some(("source", 39801, Some(input::MirrorTarget::Card(3)), false)), &mirror,
+            Some(source.clone()), &mirror,
             None, false, false, "com.uscreen.media", false, Some(&mut fallback)).await;
         assert!(route.is_none() && !app_started && !fallback.deferred);
         let disconnected = std::fs::read_to_string(&event_log).unwrap();
@@ -4841,8 +4919,9 @@ esac
         let relay = mirror_video::MirrorVideoRelay::start(listener, mirror.video_token.clone(), shutdown).unwrap();
         let mirror = MirrorControl { video_relay: Some(relay), ..mirror };
         let relay = mirror.video_relay.as_ref().unwrap();
-        let source = Some(("source", backend_port, Some(input::MirrorTarget::Card(3)), true));
-        let previous = mirror.route(backend_port, Some(1), true);
+        let source = MirrorSource { video_port: backend_port, on_demand: true,
+            codec: capture::Codec::H264, ..source };
+        let previous = mirror.route(&source, Some(1), true);
         relay.select(backend_port);
         std::fs::write(event_log.with_file_name("listing_failed"), "").unwrap();
         let (route, started) = reconcile_mirror("fixture", Some(1), None, &mirror, Some(previous),
@@ -4852,10 +4931,11 @@ esac
         std::fs::remove_file(event_log.with_file_name("listing_failed")).unwrap();
         std::fs::write(event_log.with_file_name("relay_port"), format!("{}\n", relay.port)).unwrap();
         std::fs::remove_file(event_log.with_file_name("media_disconnect")).unwrap();
-        let (route, started) = reconcile_mirror("fixture", Some(1), source, &mirror, Some(previous),
+        let (route, started) = reconcile_mirror("fixture", Some(1), Some(source), &mirror, Some(previous),
             false, false, "com.uscreen.media", true, None).await;
         assert_eq!(route, Some(previous));
         assert!(started && relay.is_selected(backend_port));
+        assert_eq!(*mirror.codec.borrow(), Some(capture::Codec::H264));
     }
 
     #[tokio::test]
@@ -5018,6 +5098,7 @@ esac
         let mut settings = capture::EncoderSettings {
             encoder: "h264_vaapi".into(),
             tablet_software_avc: false,
+            tablet_hevc_vaapi: false,
             fps: cfg.fps, bitrate: cfg.bitrate, quality: cfg.quality, stream_scale: cfg.stream_scale,
             fps_choice: cfg.fps, fps_global_auto: false, panel_fps: None,
             width: cfg.width, height: cfg.height, width_mm: 0, height_mm: 0,
@@ -5046,17 +5127,24 @@ esac
         assert_eq!(settings.effective_encoder(), "h264_vaapi");
 
         let auto = config::FileConfig { fps: config::AUTO_FPS, ..cfg };
-        let fast = config::TabletProfile { fps: Some(90), panel_fps: Some(120), ..Default::default() };
+        let fast = config::TabletProfile {
+            fps: Some(90), panel_fps: Some(120), hevc_vaapi: Some(true), ..Default::default()
+        };
         let slow = config::TabletProfile { fps: Some(30), panel_fps: Some(60), ..Default::default() };
-        let rates = CliRates::default();
+        let rates = CliRates { tablet_hevc_vaapi: true, ..Default::default() };
         settings.width = 1920;
         settings.height = 1200;
         rates.apply(&mut settings, &auto, Some(&fast));
         settings.refresh_fps();
         assert_eq!((settings.frame_rate_choice(), settings.fps), (config::AUTO_FPS, 120));
+        assert_eq!(settings.codec(), capture::Codec::Hevc);
+        settings.bitrate = 4_000;
+        settings.fps = 30;
+        assert_eq!(settings.effective_encoder(), "hevc_vaapi");
         rates.apply(&mut settings, &auto, Some(&slow));
         settings.refresh_fps();
         assert_eq!((settings.frame_rate_choice(), settings.fps), (config::AUTO_FPS, 60));
+        assert_eq!(settings.codec(), capture::Codec::H264);
 
         let previous = settings.clone();
         settings.requested_fps.record(config::AUTO_FPS);

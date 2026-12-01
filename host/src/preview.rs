@@ -196,13 +196,12 @@ impl PreviewServer {
     pub fn start(
         instance: u32,
         mirrors: &MirrorViewers,
-        codec: &str,
         source_size: watch::Receiver<Option<(u32, u32)>>,
         shutdown: watch::Receiver<bool>,
     ) -> Option<(u16, tokio::task::JoinHandle<()>)> {
-        // Mirrors with an HEVC greeting keep their normal video port.
+        // This rendition encodes raw pixels to AVC independently of full video.
         let readers = mirrors.len();
-        if readers == 0 || codec != Codec::H264.name() {
+        if readers == 0 {
             return None;
         }
         let source = Source::Evdi {
@@ -810,6 +809,7 @@ mod tests {
             let send = |seq, revision, key: bool| {
                 let data = if key { b"sps-ppsimage".as_slice() } else { b"image".as_slice() };
                 let packet = VideoPacket {
+                    codec: Codec::H264,
                     data: bytes::Bytes::copy_from_slice(data),
                     is_idr: key,
                     generation: 0,
@@ -859,6 +859,7 @@ mod tests {
             let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
             let publish = |seq: u32, encoded_at: Instant| {
                 let packet = VideoPacket {
+                    codec: Codec::H264,
                     data: bytes::Bytes::from(vec![seq as u8; 128]),
                     is_idr: seq == 0 || seq == 8,
                     generation: 0,
@@ -898,6 +899,7 @@ mod tests {
             let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
             let publish = |seq, size, is_idr, encoded_at: Instant| {
                 let packet = VideoPacket {
+                    codec: Codec::H264,
                     data: bytes::Bytes::from(vec![seq as u8; size]),
                     is_idr,
                     generation: 0,
@@ -939,6 +941,7 @@ mod tests {
             let writer = tokio::spawn(send_preview_frames(server, pending, timing));
             let publish = |seq, is_idr, encoded_at: Instant| {
                 let packet = VideoPacket {
+                    codec: Codec::H264,
                     data: bytes::Bytes::from(vec![seq as u8; 128]),
                     is_idr,
                     generation: 0,

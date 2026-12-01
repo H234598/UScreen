@@ -89,6 +89,9 @@ pub struct TabletProfile {
     /// Prefer the software AVC encoder when streaming at up to 4 Mbit/s and 30 fps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low_bitrate_software_avc: Option<bool>,
+    /// Prefer hardware HEVC for a tablet with a proven high-rate HEVC decoder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hevc_vaapi: Option<bool>,
     pub stream_scale: Option<u32>,
     pub position: Option<String>,
     #[serde(flatten)]
@@ -118,6 +121,7 @@ impl TabletProfile {
         profile.bitrate = profile.bitrate.or(legacy.bitrate);
         profile.quality = profile.quality.or(legacy.quality);
         profile.low_bitrate_software_avc = profile.low_bitrate_software_avc.or(legacy.low_bitrate_software_avc);
+        profile.hevc_vaapi = profile.hevc_vaapi.or(legacy.hevc_vaapi);
         profile.stream_scale = profile.stream_scale.or(legacy.stream_scale);
         profile
     }

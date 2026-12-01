@@ -266,6 +266,7 @@ const NAL_TYPE_PPS: u8 = 8;
 #[derive(Clone)]
 pub struct VideoPacket {
     pub data: Bytes,
+    pub(crate) codec: Codec,
     pub is_idr: bool,
     pub generation: u64,
     /// Host monotonic timestamp when the encoder output became a complete access unit.
@@ -287,6 +288,7 @@ pub struct EncoderSettings {
     pub encoder: String,
     /// Per-tablet preference, separate from the persisted default encoder.
     pub(crate) tablet_software_avc: bool,
+    pub(crate) tablet_hevc_vaapi: bool,
     pub fps: u32,
     pub(crate) fps_choice: u32,
     pub(crate) fps_global_auto: bool,
@@ -321,6 +323,9 @@ impl RateRequest {
 
 impl EncoderSettings {
     pub(crate) fn effective_encoder(&self) -> &str {
+        if self.tablet_hevc_vaapi {
+            return "hevc_vaapi";
+        }
         #[cfg(not(feature = "inproc-encoder"))]
         if self.tablet_software_avc && low_rate_x264("libx264", self.fps, self.bitrate)
             && Codec::from_encoder(&self.encoder) == Codec::H264
@@ -328,6 +333,10 @@ impl EncoderSettings {
             return "libx264";
         }
         &self.encoder
+    }
+
+    pub(crate) fn codec(&self) -> Codec {
+        Codec::from_encoder(self.effective_encoder())
     }
 
     pub(crate) fn frame_rate_choice(&self) -> u32 {
@@ -2439,6 +2448,7 @@ impl H264AnnexBPacketizer {
         };
         Some(VideoPacket {
             data,
+            codec: self.codec,
             is_idr: was_idr,
             generation: 0,
             encoded_at: Instant::now(),

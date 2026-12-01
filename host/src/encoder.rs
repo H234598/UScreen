@@ -233,6 +233,7 @@ pub fn run(
                 let encoded_at = std::time::Instant::now();
                 let _ = tx.send(crate::capture::VideoPacket {
                     data,
+                    codec: crate::capture::Codec::H264,
                     is_idr,
                     seq: latency.on_encoded(encoded_at),
                     generation,

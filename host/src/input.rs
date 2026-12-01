@@ -1785,7 +1785,7 @@ async fn accept_connection(
 pub struct MirrorInputConfig {
     pub token: String,
     pub input_token: String,
-    pub codec: String,
+    pub codec: watch::Receiver<Option<crate::capture::Codec>>,
     pub instance: u32,
     pub speaker_token: String,
     pub speaker_pan: watch::Receiver<bool>,
@@ -1945,20 +1945,7 @@ pub async fn serve_mirror(
     let ident = DeviceIdentity::for_instance(config.instance);
     let devices = Arc::new(Mutex::new(InjectDevices::new(&ident)));
     let mapping_serial = Arc::new(tokio::sync::Mutex::new(()));
-    let greeting = Message::Text(serde_json::to_string(&serde_json::json!({
-        "status": "connected",
-        "codec": config.codec,
-        "pen_only": false,
-        "media_speaker": true,
-        "mirror": true,
-    }))?);
-    let mut privileged_greeting: serde_json::Value = serde_json::from_str(greeting.to_text()?)?;
-    privileged_greeting["mirror_control"] = true.into();
-    privileged_greeting["mirror_monitor_picker"] = true.into();
-    privileged_greeting["external_input"] = true.into();
-    privileged_greeting["text_input"] = true.into();
-    privileged_greeting["text_monitor_picker"] = crate::x11::text_input::supported().into();
-    let privileged_greeting = Message::Text(privileged_greeting.to_string());
+    let text_monitor_picker = crate::x11::text_input::supported();
     let speakers = Arc::new(MediaSessions::default());
     let mut clients = JoinSet::new();
     loop {
@@ -1968,9 +1955,7 @@ pub async fn serve_mirror(
             _ = clients.join_next(), if !clients.is_empty() => continue,
             result = listener.accept() => result?,
         };
-        let config = config.clone();
-        let greeting = greeting.clone();
-        let privileged_greeting = privileged_greeting.clone();
+        let mut config = config.clone();
         let speakers = speakers.clone();
         let devices = devices.clone();
         let mapping_serial = mapping_serial.clone();
@@ -1989,19 +1974,39 @@ pub async fn serve_mirror(
                 return Ok(());
             }
             let Some(auth) = receive_input_auth(&mut ws).await else { return Ok(()) };
-            if crate::runtime::token_matches(&config.input_token, &auth.token) {
-                ws.send(privileged_greeting).await?;
+            let privileged = crate::runtime::token_matches(&config.input_token, &auth.token);
+            if !privileged && !crate::runtime::token_matches(&config.token, &auth.token) {
+                return Ok(());
+            }
+            // A client may authenticate just before the new video forward is
+            // committed. Wait for its actual rendition before naming a codec.
+            let codec = *tokio::time::timeout(std::time::Duration::from_secs(3),
+                config.codec.wait_for(Option::is_some)).await??;
+            let Some(codec) = codec else { return Ok(()) };
+            let mut greeting = serde_json::json!({
+                "status": "connected",
+                "codec": codec.name(),
+                "pen_only": false,
+                "media_speaker": true,
+                "mirror": true,
+            });
+            if privileged {
+                greeting["mirror_control"] = true.into();
+                greeting["mirror_monitor_picker"] = true.into();
+                greeting["external_input"] = true.into();
+                greeting["text_input"] = true.into();
+                greeting["text_monitor_picker"] = text_monitor_picker.into();
+            }
+            ws.send(Message::Text(greeting.to_string())).await?;
+            if privileged {
                 return handle_mirror_input(ws, config, devices, mapping_serial,
                     auth.mirror_video_pause, auth.mirror_video_restart, apply_mirror_mapping).await;
             }
-            // An older Android client uses its video credential here. It
-            // can still start its decoder, with no access to mirror controls.
-            if crate::runtime::token_matches(&config.token, &auth.token) {
-                ws.send(greeting).await?;
-                while let Some(message) = ws.next().await {
-                    if message?.is_close() {
-                        break;
-                    }
+            // An older Android client can start its decoder using the video
+            // credential, with no access to mirror controls.
+            while let Some(message) = ws.next().await {
+                if message?.is_close() {
+                    break;
                 }
             }
             Ok::<(), anyhow::Error>(())
@@ -2485,10 +2490,9 @@ async fn handle_connection(
     let current_settings = |tx: &Option<watch::Sender<EncoderSettings>>| {
         tx.as_ref().map(|t| {
             let s = t.borrow();
-            (s.fps, s.bitrate, s.frame_rate_choice(), s.fps_global_auto)
+            (s.fps, s.bitrate, s.frame_rate_choice(), s.fps_global_auto, s.codec())
         })
     };
-    let mut last_sent = current_settings(&settings_tx);
 
     // Authenticate before anything else happens: no greeting, no events.
     if let Some(expected) = config.token.as_deref() {
@@ -2510,6 +2514,10 @@ async fn handle_connection(
         }
     }
 
+    let codec_name = |codec: Option<crate::capture::Codec>| {
+        codec.map(|codec| codec.name().to_owned()).unwrap_or_else(|| config.codec.clone())
+    };
+    let mut last_sent = current_settings(&settings_tx);
     let supports_external = config.token.is_some();
     let supports_text_monitor = supports_external && crate::x11::text_input::supported();
     let mut text_override = None;
@@ -2517,7 +2525,7 @@ async fn handle_connection(
         status: "connected".to_string(),
         width: config.virtual_width,
         height: config.virtual_height,
-        codec: config.codec.clone(),
+        codec: codec_name(last_sent.map(|s| s.4)),
         pen_only: *mode_rx.borrow_and_update(),
         media: config.media_token.is_some(),
         media_speaker: config.media_token.is_some(),
@@ -2601,7 +2609,7 @@ async fn handle_connection(
                     status: "mode".to_string(),
                     width: config.virtual_width,
                     height: config.virtual_height,
-                    codec: config.codec.clone(),
+                    codec: codec_name(now.map(|s| s.4)),
                     pen_only,
                     media: config.media_token.is_some(),
                     media_speaker: config.media_token.is_some(),
@@ -2625,7 +2633,7 @@ async fn handle_connection(
             }
             // The stream settings changed — from the GUI, the config file or
             // this very tablet. Tell it the numbers only when fps or bitrate
-            // really differ from what it was last told: the settings also
+            // or codec really differs from what it was last told: the settings also
             // change for reasons the tablet does not care about.
             changed = async {
                 match settings_rx.as_mut() {
@@ -2646,7 +2654,7 @@ async fn handle_connection(
                     status: "settings".to_string(),
                     width: config.virtual_width,
                     height: config.virtual_height,
-                    codec: config.codec.clone(),
+                    codec: codec_name(now.map(|s| s.4)),
                     pen_only: *mode_rx.borrow(),
                     media: config.media_token.is_some(),
                     media_speaker: config.media_token.is_some(),
@@ -2965,7 +2973,9 @@ fn handle_event(
                     settings.fps_choice = fps;
                     settings.requested_fps.record(fps);
                 }
-                if let Some(encoder) = encoder {
+                if let Some(encoder) = encoder.filter(|encoder| {
+                    !settings.tablet_hevc_vaapi && crate::capture::Codec::from_encoder(encoder) == settings.codec()
+                }) {
                     settings.encoder = encoder;
                     settings.tablet_software_avc = false;
                 }
@@ -3076,6 +3086,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mirror_greeting_uses_committed_codec_for_each_control_connection() {
+        use crate::capture::Codec;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop, shutdown) = watch::channel(false);
+        let (codec, codec_rx) = watch::channel(None);
+        let config = MirrorInputConfig {
+            token: "a".repeat(64),
+            input_token: "b".repeat(64),
+            codec: codec_rx,
+            instance: 3,
+            speaker_token: "c".repeat(64),
+            speaker_pan: watch::channel(false).1,
+            target: watch::channel(None).1,
+            selection: Arc::default(),
+            monitors: watch::channel(MirrorMonitors::default()).1,
+            wake: Arc::default(),
+            video_switch: Arc::default(),
+            latency: crate::latency::LatencyTracker::for_mirror(3),
+        };
+        let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown));
+        for (token, privileged, expected) in [(config.token, false, Codec::Hevc),
+            (config.input_token, true, Codec::H264)] {
+            codec.send_replace(None);
+            let (mut client, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            client.send(Message::Text(serde_json::json!({"type":"auth", "token":token}).to_string()))
+                .await.unwrap();
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(20), client.next()).await.is_err());
+            codec.send_replace(Some(expected));
+            let message = tokio::time::timeout(std::time::Duration::from_secs(2), client.next())
+                .await.unwrap().unwrap().unwrap();
+            let greeting: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(greeting["codec"], expected.name());
+            assert_eq!(greeting["mirror_control"].as_bool() == Some(true), privileged);
+            client.close(None).await.unwrap();
+        }
+        stop.send_replace(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn legacy_mirror_token_can_view_but_only_its_own_control_token_can_switch() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -3092,7 +3144,7 @@ mod tests {
         let config = MirrorInputConfig {
             token: "a".repeat(64),
             input_token: "b".repeat(64),
-            codec: "h264".into(),
+            codec: watch::channel(Some(crate::capture::Codec::H264)).1,
             instance: 3,
             speaker_token: "c".repeat(64),
             speaker_pan: watch::channel(false).1,
@@ -3172,7 +3224,7 @@ mod tests {
             speaker_token: "c".repeat(64),
             speaker_pan,
             instance: 3,
-            codec: "h264".into(),
+            codec: watch::channel(Some(crate::capture::Codec::H264)).1,
             target,
             selection: Arc::default(),
             monitors: watch::channel(MirrorMonitors::default()).1,
@@ -3211,7 +3263,7 @@ mod tests {
             let latency = crate::latency::LatencyTracker::for_mirror(3);
             let config = MirrorInputConfig {
                 token: "a".repeat(64), input_token: "b".repeat(64), speaker_token: "c".repeat(64),
-                speaker_pan: watch::channel(false).1, instance: 3, codec: "h264".into(),
+                speaker_pan: watch::channel(false).1, instance: 3, codec: watch::channel(Some(crate::capture::Codec::H264)).1,
                 target: target_rx, selection: Arc::default(), monitors: watch::channel(MirrorMonitors::default()).1,
                 wake: Arc::default(), video_switch: video_switch.clone(), latency: latency.clone(),
             };
@@ -3325,7 +3377,7 @@ mod tests {
             speaker_token: "c".repeat(64),
             speaker_pan: watch::channel(false).1,
             instance: 3,
-            codec: "h264".into(),
+            codec: watch::channel(Some(crate::capture::Codec::H264)).1,
             target,
             selection: Arc::default(),
             monitors: watch::channel(MirrorMonitors::default()).1,
@@ -3757,6 +3809,7 @@ mod tests {
         let (settings_tx, mut settings_rx) = watch::channel(EncoderSettings {
             encoder: "h264_vaapi".into(),
             tablet_software_avc: false,
+            tablet_hevc_vaapi: false,
             fps: 30,
             fps_choice: 30,
             fps_global_auto: false,

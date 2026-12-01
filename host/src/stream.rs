@@ -1,4 +1,4 @@
-use crate::capture::VideoPacket;
+use crate::capture::{Codec, EncoderSettings, VideoPacket};
 use crate::latency::LatencyTracker;
 use anyhow::{Context, Result};
 use bytes::{Buf, Bytes};
@@ -37,11 +37,12 @@ pub struct StreamConfig {
     /// This run's session token; `None` disables the check.
     pub token: Option<String>,
     pub mirrors: MirrorViewers,
+    pub(crate) settings: Option<watch::Receiver<EncoderSettings>>,
 }
 
 impl Default for StreamConfig {
     fn default() -> Self {
-        Self { video_port: 8890, token: None, mirrors: MirrorViewers::default() }
+        Self { video_port: 8890, token: None, mirrors: MirrorViewers::default(), settings: None }
     }
 }
 
@@ -175,9 +176,14 @@ struct VideoSession<'a> {
     joined: Instant,
     can_restart: bool,
     mirror: Option<crate::latency::MirrorVideoTiming>,
+    codec: Option<Codec>,
 }
 
 impl VideoSession<'_> {
+    fn accepts_codec(&self, packet: &VideoPacket) -> bool {
+        self.codec.is_none_or(|codec| packet.codec == codec)
+    }
+
     fn sole_reader_epoch(&self, packet: &VideoPacket) -> Option<u64> {
         if !self.can_restart || packet.raw_revision.is_none() {
             return None;
@@ -260,6 +266,7 @@ impl VideoSessions {
                 joined,
                 can_restart,
                 mirror: None,
+                codec: None,
             },
             VideoReader { live, replay },
         )
@@ -526,7 +533,12 @@ impl StreamServer {
             (Viewer::Legacy, None)
         };
 
-        let (mut session, rx) = sessions.join(&rx, viewer);
+        let mut settings = config.settings;
+        let (mut session, mut rx) = sessions.join(&rx, viewer);
+        session.codec = settings.as_ref().map(|settings| settings.borrow().codec());
+        if rx.replay.front().is_some_and(|packet| !session.accepts_codec(packet)) {
+            rx.replay.clear();
+        }
         session.mirror = mirror;
         // The in-process encoder handles its own keyframe requests.
         if viewer != Viewer::Mirror {
@@ -546,6 +558,14 @@ impl StreamServer {
             let (reader, mut writer) = socket.split();
             let socket = reader.as_ref();
             tokio::select! {
+                biased;
+                _ = async {
+                    if let Some(settings) = settings.as_mut() {
+                        let _ = settings.wait_for(|value| Some(value.codec()) != session.codec).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => Ok(()),
                 error = socket.async_io(Interest::ERROR, || {
                     socket.take_error()?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
                 }) => Err(error?.into()),
@@ -599,6 +619,7 @@ impl StreamServer {
                 if state.requested != Some(session.id)
                     && state.gop.packets.front().is_some_and(|start| {
                         start.is_idr
+                            && session.accepts_codec(start)
                             && start.codec_config.is_some()
                             && start.generation == state.generation
                             && (start.generation, start.seq) != origin
@@ -648,7 +669,7 @@ impl StreamServer {
                 }
 
                 let generation = session.sessions.allowed_generation(session.id);
-                pending.retain(|packet| Some(packet.generation) == generation);
+                pending.retain(|packet| Some(packet.generation) == generation && session.accepts_codec(packet));
                 if pending.len() > MAX_BACKLOG {
                     if let Some(pos) = pending
                         .iter()
@@ -674,7 +695,7 @@ impl StreamServer {
                 };
                 (packet, false)
             };
-            if session.sessions.allowed_generation(session.id) != Some(packet.generation) {
+            if !session.accepts_codec(&packet) || session.sessions.allowed_generation(session.id) != Some(packet.generation) {
                 continue;
             }
             if last_generation != Some(packet.generation) {
@@ -866,6 +887,7 @@ mod tests {
 
     fn first_packet(generation: u64) -> VideoPacket {
         VideoPacket {
+            codec: Codec::H264,
             raw_revision: None,
             data: Bytes::from_static(b"idr"),
             generation,
@@ -881,6 +903,7 @@ mod tests {
         fn packet(latency: &LatencyTracker, revision: Option<u64>, is_idr: bool) -> VideoPacket {
             let encoded_at = Instant::now();
             VideoPacket {
+                codec: Codec::H264,
                 raw_revision: revision,
                 data: Bytes::from_static(if is_idr { b"spsppsidr" } else { b"delta" }),
                 generation: 0,
@@ -1065,6 +1088,7 @@ mod tests {
         let first = first_packet(0);
         sessions.publish_first_vaapi_idr(&tx, first.clone());
         let delta = |seq| VideoPacket {
+            codec: Codec::H264,
             raw_revision: None,
             data: Bytes::from_static(b"p"),
             is_idr: false,
@@ -1331,6 +1355,7 @@ mod tests {
 
         let encoded_age = Duration::from_millis(80);
         let live = VideoPacket {
+            codec: Codec::H264,
             raw_revision: None,
             data: Bytes::from_static(b"p"),
             generation: 0,
@@ -1389,6 +1414,63 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(send, receive);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_codec_change_discards_the_old_gop_and_closes_existing_video_sockets() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (settings, settings_rx) = watch::channel(EncoderSettings {
+                encoder: "h264_vaapi".into(),
+                tablet_software_avc: false,
+                tablet_hevc_vaapi: true,
+                fps: 120,
+                fps_choice: 120,
+                fps_global_auto: false,
+                panel_fps: Some(120),
+                bitrate: 44_000,
+                width: 1920,
+                height: 1200,
+                quality: 16,
+                width_mm: 0,
+                height_mm: 0,
+                stream_scale: 1,
+                requested_fps: Default::default(),
+                requested_bitrate: Default::default(),
+            });
+            let sessions = Arc::new(VideoSessions::default());
+            let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+            sessions.publish_vaapi_packet(&tx, first_packet(0));
+            let mirrors = MirrorViewers::new(["fixture".into()].into_iter(), 2).unwrap();
+            let (_, mirror) = mirrors.iter().next().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            client.write_all(mirror.token.as_bytes()).await.unwrap();
+            let task = tokio::spawn(StreamServer::handle_client(
+                server, rx, sessions.clone(),
+                StreamConfig { token: Some("a".repeat(64)), mirrors, settings: Some(settings_rx), ..Default::default() },
+                Arc::new(AtomicBool::new(false)),
+            ));
+            while sessions.state.lock().unwrap().peers.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(25), client.read_u8()).await.is_err());
+            sessions.close_generation();
+            sessions.publish_vaapi_packet(&tx, VideoPacket {
+                codec: Codec::Hevc,
+                codec_config: Some(Bytes::from_static(b"vps")),
+                ..first_packet(1)
+            });
+            let mut config = [0; 8];
+            client.read_exact(&mut config).await.unwrap();
+            assert_eq!(&config, b"\0\0\0\x04\0vps");
+            let mut frame = [0; 12];
+            client.read_exact(&mut frame).await.unwrap();
+            assert_eq!(&frame, b"\0\0\0\x08\x01\0\0\0\0idr");
+            settings.send_modify(|current| current.tablet_hevc_vaapi = false);
+            assert_eq!(client.read(&mut frame).await.unwrap(), 0);
+            task.await.unwrap().unwrap();
         }).await.unwrap();
     }
 
