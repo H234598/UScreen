@@ -23,6 +23,9 @@ const RAW_PROGRESS_MAX_GAP: Duration = Duration::from_secs(2);
 const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
 
 #[cfg(not(feature = "inproc-encoder"))]
+const VAAPI_LOW_BITRATE_KBPS: u32 = 4_000;
+
+#[cfg(not(feature = "inproc-encoder"))]
 static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
 
 #[cfg(not(feature = "inproc-encoder"))]
@@ -30,6 +33,21 @@ async fn vaapi_async_depth_supported() -> bool {
     *ASYNC_DEPTH_SUPPORTED
         .get_or_init(|| crate::encoders::has_option("h264_vaapi", "async_depth"))
         .await
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
+    let two_frames = bitrate_kbps.saturating_mul(2) / fps.max(1);
+    let standard_window = if bitrate_kbps <= VAAPI_LOW_BITRATE_KBPS {
+        bitrate_kbps * 13 / 80
+    } else {
+        (bitrate_kbps / 8).min(500)
+    };
+    // Dense desktop text needs room to rebuild after each intra picture.
+    // At 30 fps, cap the text allowance at 200 ms of data and 1 Mbit.
+    // Scale it down at higher refresh rates to limit bursts per frame.
+    let text_window = (bitrate_kbps / 8).clamp(800, 1_000).min(bitrate_kbps / 5) * 30 / fps.max(30);
+    two_frames.max(standard_window).max(text_window).max(200)
 }
 
 /// Capture FIFO, in the per-user runtime directory. It used to be
@@ -1130,17 +1148,9 @@ impl CaptureManager {
         } else if encoder == "h264_vaapi" {
             // CQP ignores maxrate. With quality and bitrate set, FFmpeg
             // prefers QVBR and falls back to modes the driver supports.
-            // Give low-bitrate text and scene changes more room within the
-            // same rate cap. At 4 Mbit/s this allows a 650 kbit VBV window.
             // Keep the closed GOP so recovery still gets a complete IDR.
-            let low_bitrate = bitrate <= 4_000;
-            let two_frames_k = bitrate.saturating_mul(2) / fps.max(1);
-            let low_rate_window_k = if low_bitrate {
-                bitrate * 13 / 80
-            } else {
-                (bitrate / 8).min(500)
-            };
-            let bufsize_k = two_frames_k.max(low_rate_window_k).max(200);
+            let low_bitrate = bitrate <= VAAPI_LOW_BITRATE_KBPS;
+            let bufsize_k = vaapi_buffer_kbits(bitrate, fps);
             let (gop, idr_interval) = if low_bitrate {
                 (gop.saturating_mul(2), "0")
             } else {
@@ -2162,6 +2172,19 @@ impl<'a> ExpGolombReader<'a> {
 
 #[cfg(all(test, not(feature = "inproc-encoder")))]
 mod tests {
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[test]
+    fn vaapi_buffer_gives_text_room_and_preserves_fast_profiles() {
+        assert_eq!(super::vaapi_buffer_kbits(4_000, 30), 800);
+        assert_eq!(super::vaapi_buffer_kbits(5_000, 30), 800);
+        assert_eq!(super::vaapi_buffer_kbits(12_000, 30), 1_000);
+        assert_eq!(super::vaapi_buffer_kbits(12_000, 60), 500);
+        assert_eq!(super::vaapi_buffer_kbits(12_000, 90), 500);
+        assert_eq!(super::vaapi_buffer_kbits(20_000, 60), 666);
+        assert_eq!(super::vaapi_buffer_kbits(44_000, 60), 1_466);
+        assert_eq!(super::vaapi_buffer_kbits(60_000, 90), 1_333);
+    }
+
     use super::*;
 
     fn nal(nal_type: u8, payload: &[u8]) -> Vec<u8> {
