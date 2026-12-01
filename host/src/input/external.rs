@@ -58,6 +58,16 @@ impl Devices {
         std::thread::sleep(UINPUT_DISCOVERY_DELAY);
         Ok(Self { keyboard, mouse })
     }
+
+    pub(super) fn neutralize(&mut self) -> Result<()> {
+        // Include keys such as the paste modifiers, which can be held after
+        // an interrupted injection even when the session's state is empty.
+        for key in (1..=194).filter(|key| keyboard_key(*key)) {
+            self.keyboard.emit(EV_KEY, key, 0)?;
+        }
+        self.keyboard.syn()?;
+        buttons(&mut self.mouse, (1 << MOUSE_BUTTONS.len()) - 1, 0)
+    }
 }
 
 #[derive(Default)]

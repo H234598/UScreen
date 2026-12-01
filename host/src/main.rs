@@ -32,6 +32,8 @@ mod mirror_video;
 mod osk;
 #[cfg(not(feature = "inproc-encoder"))]
 mod preview;
+#[cfg(test)]
+mod reexec;
 mod runtime;
 mod stream;
 mod tablet_media;

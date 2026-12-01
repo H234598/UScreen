@@ -45,6 +45,7 @@ const ABS_MT_POSITION_X: u16 = 0x35;
 const ABS_MT_POSITION_Y: u16 = 0x36;
 const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MT_PRESSURE: u16 = 0x3a;
+const TOUCH_SLOT_COUNT: i32 = 10;
 const ABS_TILT_X: u16 = 0x1a;
 const ABS_TILT_Y: u16 = 0x1b;
 
@@ -409,7 +410,7 @@ impl UInputDevice {
             Self::abs_setup(fd, ABS_X, 0, w - 1, RESOLUTION_UNITS_PER_MM)?;
             Self::abs_setup(fd, ABS_Y, 0, h - 1, RESOLUTION_UNITS_PER_MM)?;
             Self::abs_setup(fd, ABS_PRESSURE, 0, 4096, 0)?;
-            Self::abs_setup(fd, ABS_MT_SLOT, 0, 9, 0)?;
+            Self::abs_setup(fd, ABS_MT_SLOT, 0, TOUCH_SLOT_COUNT - 1, 0)?;
             Self::abs_setup(fd, ABS_MT_POSITION_X, 0, w - 1, RESOLUTION_UNITS_PER_MM)?;
             Self::abs_setup(fd, ABS_MT_POSITION_Y, 0, h - 1, RESOLUTION_UNITS_PER_MM)?;
             Self::abs_setup(fd, ABS_MT_TRACKING_ID, 0, 65535, 0)?;
