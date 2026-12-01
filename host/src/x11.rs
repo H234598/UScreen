@@ -412,14 +412,18 @@ fn resize_has_valid_mm(height_px: u16, (width_mm, height_mm): (u16, u16), minimu
         && u32::from(minimum_px.0.min(minimum_px.1)) * u32::from(height_mm) > u32::from(height_px)
 }
 
-async fn apply_saved_xrandr(mut args: Vec<&str>) -> bool {
+async fn run_layout_xrandr(mut args: Vec<&str>) -> Option<(bool, String)> {
     let valid = tokio::task::spawn_blocking(root_resize_has_valid_mm).await.ok().flatten();
     if valid != Some(true) {
         // A zero-millimeter request aborts xrandr after it may already have
         // changed CRTCs. Use the Xorg default DPI when the current size is unsafe.
         args.extend(["--dpi", "96"]);
     }
-    match run("xrandr", &args).await {
+    run("xrandr", &args).await
+}
+
+async fn apply_saved_xrandr(args: Vec<&str>) -> bool {
+    match run_layout_xrandr(args).await {
         Some((true, _)) => true,
         Some((false, text)) => {
             warn!("Could not restore saved Cinnamon tablet layout: {}", text.trim());
@@ -506,7 +510,7 @@ async fn enable_at_edge(all: &[Output], mine: &Output, targets: &[Target], posit
         args.extend([flag, name]);
     }
     info!("X11 left {} off — xrandr {}", mine.name, args.join(" "));
-    match run("xrandr", &args).await {
+    match run_layout_xrandr(args).await {
         Some((true, _)) => info!("xrandr enable {}: ok", mine.name),
         Some((false, text)) => warn!("xrandr failed: {}", text.trim()),
         None => warn!("xrandr could not be run"),
@@ -524,7 +528,11 @@ pub async fn disable_output(names: &[String]) {
     }).await else { return };
     for o in all.iter().filter(|o| is_ours(o, &targets) && o.geometry.is_some()) {
         info!("Disabling X11 output {}", o.name);
-        let _ = run("xrandr", &["--current", "--output", &o.name, "--off"]).await;
+        match run_layout_xrandr(vec!["--current", "--output", &o.name, "--off"]).await {
+            Some((true, _)) => {}
+            Some((false, text)) => warn!("Could not disable X11 output {}: {}", o.name, text.trim()),
+            None => warn!("xrandr could not be run to disable {}", o.name),
+        }
     }
 }
 
