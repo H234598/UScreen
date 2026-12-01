@@ -528,9 +528,8 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         };
         // Once any packet is skipped, P-frames may refer to it. Do not send
         // them until a fresh IDR supplies an independent reference picture.
-        let encoded_at = Instant::from_std(packet.encoded_at);
-        let stale = encoded_at.elapsed() > MAX_PENDING_AGE;
-        if stale || (need_idr && (!packet.is_idr || packet.codec_config.is_none())) {
+        let expires_at = Instant::from_std(packet.encoded_at) + MAX_PENDING_AGE;
+        if Instant::now() >= expires_at || (need_idr && (!packet.is_idr || packet.codec_config.is_none())) {
             need_idr = true;
             dropped += 1;
             continue;
@@ -541,11 +540,17 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         let wire_bytes = packet.data.len() + crate::stream::FRAME_HEADER_BYTES
             + config.as_ref().map_or(0, |set| set.len() + crate::stream::CONFIG_HEADER_BYTES);
         // ADB can immediately accept local writes while its Bluetooth transport
-        // queues them. Wait for room reported by the tablet before adding more.
-        tokio::time::timeout_at(frame_deadline,
-            timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES)).await
-            .context("mirror tablet stopped acknowledging preview video")?;
-        if encoded_at.elapsed() > MAX_PENDING_AGE {
+        // queues them. A packet which expires while waiting must give way to
+        // a fresh IDR that can fit in the remaining window.
+        let room = timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES);
+        let admitted = match tokio::time::timeout_at(frame_deadline.min(expires_at), room).await {
+            Ok(()) => Instant::now() < expires_at,
+            Err(error) if frame_deadline <= expires_at => {
+                return Err(error).context("mirror tablet stopped acknowledging preview video");
+            }
+            Err(_) => false,
+        };
+        if !admitted {
             need_idr = true;
             dropped += 1;
             continue;
@@ -642,6 +647,46 @@ mod tests {
             publish(6, Instant::now());
             publish(8, Instant::now());
             assert_eq!(read_packet(&mut client).await.unwrap()[5], 8);
+            writer.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_preview_packet_leaves_room_for_the_next_small_idr() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let (mut client, server) = tokio::io::duplex(32 * 1024);
+            let latency = crate::latency::LatencyTracker::for_mirror(3);
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview()));
+            let publish = |seq, size, is_idr, encoded_at: Instant| {
+                let packet = VideoPacket {
+                    data: bytes::Bytes::from(vec![seq as u8; size]),
+                    is_idr,
+                    generation: 0,
+                    encoded_at: encoded_at.into_std(),
+                    codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                    seq,
+                };
+                assert!(frames.send(packet).is_ok());
+            };
+
+            publish(0, 128, true, Instant::now());
+            assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            assert_eq!(read_packet(&mut client).await.unwrap()[5], 0);
+            latency.on_rendered(0, -1, None);
+            publish(1, 8 * 1024, false, Instant::now());
+            assert_eq!(read_packet(&mut client).await.unwrap()[5], 1);
+            publish(2, 7 * 1024, false, Instant::now());
+            assert_eq!(read_packet(&mut client).await.unwrap()[5], 2);
+            // Both frames remain unacknowledged. The next IDR would exceed
+            // the byte budget, but a smaller IDR can still fit once it expires.
+            publish(3, 2 * 1024, true, Instant::now() - MAX_PENDING_AGE + Duration::from_millis(100));
+            publish(4, 128, false, Instant::now());
+            publish(5, 512, true, Instant::now());
+            let frame = tokio::time::timeout(Duration::from_millis(350), read_packet(&mut client))
+                .await.expect("a stale frame should not block the next eligible IDR").unwrap();
+            assert_eq!(&frame[..5], b"\x01\0\0\0\x03");
+            assert_eq!(frame[5..], [5; 512]);
             writer.abort();
         }).await.unwrap();
     }
