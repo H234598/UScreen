@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
-    sync::{broadcast, Mutex},
+    sync::Mutex,
     task::JoinHandle,
 };
 use tokio::time::Instant;
@@ -95,7 +95,9 @@ struct AuthenticatedMedia {
 }
 
 mod speaker_opus;
+mod speaker_queue;
 use speaker_opus::SpeakerOpusEncoder;
+use speaker_queue::{SpeakerQueue, PCM_FRAME_BYTES, PCM_PACKET_BYTES};
 
 enum SpeakerFormat {
     Pcm { chunks: bool },
@@ -285,9 +287,9 @@ async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, spea
     let _combined_output = AllTabletSpeakers::acquire();
     send_ready(ws, MediaKind::Speaker, instance).await?;
 
-    // Keep draining PipeWire through a short TCP stall. A slow tablet keeps
-    // only the latest four packets, each capped at 20 ms, in the host queue.
-    let (audio, packets) = broadcast::channel(4);
+    // A burst of short capture chunks must have the same continuity budget
+    // as one of full-sized packets while the network catches up.
+    let audio = SpeakerQueue::new(instance);
     let capture = async {
         match speaker {
             SpeakerFormat::Pcm { chunks } => capture_speaker_pcm(stdout, &audio, chunks).await,
@@ -297,24 +299,23 @@ async fn play_on_tablet(ws: &mut WebSocketStream<TcpStream>, instance: u32, spea
     tokio::select! {
         status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
         result = capture => result,
-        result = send_speaker_pcm(ws, packets) => result,
+        result = send_speaker_audio(ws, &audio) => result,
     }
 }
 
 async fn capture_speaker_opus(
     mut stdout: impl AsyncRead + Unpin,
-    audio: &broadcast::Sender<Vec<u8>>,
+    audio: &SpeakerQueue,
     mut encoder: SpeakerOpusEncoder,
 ) -> Result<()> {
     let mut pcm = [0; speaker_opus::PCM_BYTES];
-    const STEREO_FRAME_BYTES: usize = 4;
     const SILENT_TAIL_BYTES: usize = 10 * speaker_opus::PCM_BYTES; // 100 ms of source PCM
     let mut buffered = 0;
     let mut silent_bytes = 0;
     let mut deadline = None;
     let mut flush_lookahead = false;
     loop {
-        let read = if buffered >= STEREO_FRAME_BYTES || flush_lookahead {
+        let read = if buffered >= PCM_FRAME_BYTES || flush_lookahead {
             let until = *deadline.get_or_insert_with(|| Instant::now() + speaker_opus::FRAME_DURATION);
             tokio::time::timeout_at(until, stdout.read(&mut pcm[buffered..])).await.ok()
         } else {
@@ -332,20 +333,14 @@ async fn capture_speaker_opus(
         }
         // A short final PCM burst must be audible when PipeWire goes idle.
         // Pad whole stereo samples, carrying any partial sample to the next packet.
-        let complete = buffered - buffered % STEREO_FRAME_BYTES;
+        let complete = buffered - buffered % PCM_FRAME_BYTES;
         let remainder = buffered - complete;
-        let mut tail = [0; STEREO_FRAME_BYTES - 1];
+        let mut tail = [0; PCM_FRAME_BYTES - 1];
         tail[..remainder].copy_from_slice(&pcm[complete..buffered]);
         pcm[complete..].fill(0);
         let silent = pcm[..complete].iter().all(|&byte| byte == 0);
         if !silent || silent_bytes < SILENT_TAIL_BYTES {
-            let packet = encoder.encode(&pcm)?;
-            debug_assert_eq!(packet.len(), speaker_opus::PACKET_BYTES);
-            if audio.send(packet).is_err() {
-                return Ok(());
-            }
-        } else if audio.receiver_count() == 0 {
-            return Ok(());
+            audio.push_opus(encoder.encode(&pcm)?);
         }
         // Retain short pauses and the encoder tail. During a longer exact
         // silence, neither codec advances. Padding cannot reach the limit.
@@ -362,12 +357,11 @@ async fn capture_speaker_opus(
 
 async fn capture_speaker_pcm(
     mut stdout: impl AsyncRead + Unpin,
-    audio: &broadcast::Sender<Vec<u8>>,
+    audio: &SpeakerQueue,
     speaker_chunks: bool,
 ) -> Result<()> {
     // 20 ms of 48 kHz stereo signed 16-bit PCM.
-    let mut pcm = [0; 3840];
-    const FRAME_BYTES: usize = 4;
+    let mut pcm = [0; PCM_PACKET_BYTES];
     let mut buffered = 0;
     loop {
         if speaker_chunks {
@@ -380,13 +374,11 @@ async fn capture_speaker_pcm(
             stdout.read_exact(&mut pcm).await.context("Could not read the Linux speaker sink")?;
             buffered = pcm.len();
         }
-        let complete = buffered - buffered % FRAME_BYTES;
+        let complete = buffered - buffered % PCM_FRAME_BYTES;
         if complete == 0 {
             continue;
         }
-        if audio.send(pcm[..complete].to_vec()).is_err() {
-            return Ok(());
-        }
+        audio.push_pcm(pcm[..complete].to_vec());
         pcm.copy_within(complete..buffered, 0);
         buffered -= complete;
         // Give a writable socket a turn during a burst from the capture pipe.
@@ -394,19 +386,15 @@ async fn capture_speaker_pcm(
     }
 }
 
-async fn send_speaker_pcm(
+async fn send_speaker_audio(
     ws: &mut WebSocketStream<TcpStream>,
-    mut packets: broadcast::Receiver<Vec<u8>>,
+    audio: &SpeakerQueue,
 ) -> Result<()> {
     loop {
         tokio::select! {
-            packet = packets.recv() => match packet {
-                Ok(packet) => {
-                    tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Binary(packet)))
-                        .await.context("Tablet speaker connection stopped accepting audio")??;
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            packet = audio.recv() => {
+                tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Binary(packet)))
+                    .await.context("Tablet speaker connection stopped accepting audio")??;
             },
             data = ws.next() => match data {
                 Some(Ok(Message::Ping(_))) => {
@@ -701,15 +689,16 @@ mod tests {
     async fn opus_sends_a_short_speaker_burst_when_pipewire_goes_idle() {
         let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
         let (mut writer, reader) = tokio::io::duplex(16);
-        let (audio, mut packets) = broadcast::channel(4);
+        let packets = Arc::new(SpeakerQueue::new(0));
+        let audio = packets.clone();
         let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
         writer.write_all(&[1, 2, 3, 4, 5]).await.unwrap();
-        let first = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
         assert_eq!(first.len(), speaker_opus::PACKET_BYTES);
         writer.write_all(&[6, 7, 8]).await.unwrap();
-        let second = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
         assert_eq!(second.len(), speaker_opus::PACKET_BYTES);
-        let lookahead = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap();
+        let lookahead = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
         assert_eq!(lookahead.len(), speaker_opus::PACKET_BYTES);
         assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
         drop(writer);
@@ -721,27 +710,28 @@ mod tests {
         let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
         let mut reference = SpeakerOpusEncoder::open().unwrap();
         let (mut writer, reader) = tokio::io::duplex(speaker_opus::PCM_BYTES);
-        let (audio, mut packets) = broadcast::channel(4);
+        let packets = Arc::new(SpeakerQueue::new(0));
+        let audio = packets.clone();
         let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
 
-        async fn receive(packets: &mut broadcast::Receiver<Vec<u8>>) -> Vec<u8> {
-            tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap().unwrap()
+        async fn receive(packets: &SpeakerQueue) -> Vec<u8> {
+            tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap()
         }
 
         let tone = [27; speaker_opus::PCM_BYTES];
         let silence = [0; speaker_opus::PCM_BYTES];
         writer.write_all(&tone).await.unwrap();
-        assert_eq!(receive(&mut packets).await, reference.encode(&tone).unwrap());
+        assert_eq!(receive(&packets).await, reference.encode(&tone).unwrap());
 
         // A single real stereo sample and a synthetic lookahead packet
         // must not use up 20 ms of the real-input silence budget.
         writer.write_all(&silence[..4]).await.unwrap();
         for _ in 0..2 {
-            assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+            assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
         }
         for _ in 0..10 {
             writer.write_all(&silence).await.unwrap();
-            assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+            assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
         }
         for _ in 0..24 {
             writer.write_all(&silence).await.unwrap();
@@ -754,12 +744,12 @@ mod tests {
         writer.write_all(&[0]).await.unwrap();
         let mut quiet = silence;
         quiet[2] = 1;
-        assert_eq!(receive(&mut packets).await, reference.encode(&quiet).unwrap());
-        assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+        assert_eq!(receive(&packets).await, reference.encode(&quiet).unwrap());
+        assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
 
         for _ in 0..10 {
             writer.write_all(&silence).await.unwrap();
-            assert_eq!(receive(&mut packets).await, reference.encode(&silence).unwrap());
+            assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
         }
         writer.write_all(&silence).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
@@ -770,14 +760,49 @@ mod tests {
     #[tokio::test]
     async fn speaker_chunks_send_short_audio_without_splitting_stereo_frames() {
         let (mut writer, reader) = tokio::io::duplex(3);
-        let (audio, mut packets) = broadcast::channel(4);
+        let packets = Arc::new(SpeakerQueue::new(0));
+        let audio = packets.clone();
         let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, true).await });
         writer.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]).await.unwrap();
         let received = tokio::time::timeout(Duration::from_secs(1), async {
-            [packets.recv().await.unwrap(), packets.recv().await.unwrap()]
+            let mut received = Vec::new();
+            while received.len() < 8 {
+                let packet = packets.recv().await;
+                assert_eq!(packet.len() % PCM_FRAME_BYTES, 0);
+                received.extend(packet);
+            }
+            received
         }).await.unwrap();
-        assert_eq!(received, [vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
+        assert_eq!(received, [1, 2, 3, 4, 5, 6, 7, 8]);
         drop(writer);
         assert!(capture.await.unwrap().is_err());
     }
+
+    #[tokio::test]
+    async fn speaker_pcm_keeps_several_pipewire_quanta_while_the_sender_stalls() {
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let packets = Arc::new(SpeakerQueue::new(0));
+        let audio = packets.clone();
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, true).await });
+        let input: Vec<_> = (0..6 * 1024u32).flat_map(u32::to_le_bytes).collect();
+        let received = tokio::time::timeout(Duration::from_secs(1), async {
+            for quantum in input.chunks(1024 * PCM_FRAME_BYTES) {
+                writer.write_all(quantum).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            drop(writer);
+            assert!(capture.await.unwrap().is_err());
+
+            let mut received = Vec::new();
+            while received.len() < input.len() {
+                let packet = packets.recv().await;
+                assert!(packet.len() <= PCM_PACKET_BYTES);
+                assert_eq!(packet.len() % PCM_FRAME_BYTES, 0);
+                received.extend(packet);
+            }
+            received
+        }).await.unwrap();
+        assert_eq!(received, input);
+    }
+
 }
