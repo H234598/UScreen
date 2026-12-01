@@ -326,6 +326,9 @@ fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
     let fifo_arg = fifo.to_string_lossy();
     // The raw format is fully specified. With nobuffer, probing consumes the
     // first frame and can leave startup waiting for an idle keepalive.
+    // At this low rate, one encoding thread gives the whole picture one
+    // rate-control pass. Keep adaptive quantization gentle so periodic IDRs
+    // preserve thin text without increasing the Bluetooth rate allowance.
     vec![
         "-hide_banner", "-loglevel", "warning", "-fflags", "nobuffer",
         "-nofind_stream_info",
@@ -333,10 +336,10 @@ fn encoder_args(size: (u32, u32), fifo: &std::path::Path) -> Vec<String> {
         "-colorspace", "bt709", "-color_range", "tv",
         "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &size_arg,
         "-framerate", &fps, "-i", &fifo_arg,
-        "-an", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+        "-an", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-tune", "zerolatency",
         "-crf", "30", "-maxrate", &rate, "-bufsize", &buffer,
         "-bf", "0", "-g", &fps, "-keyint_min", &fps,
-        "-x264-params", "scenecut=0:repeat-headers=1",
+        "-x264-params", "scenecut=0:repeat-headers=1:aq-strength=0.8",
         "-flush_packets", "1", "-f", "avi", "pipe:1",
     ].into_iter().map(str::to_owned).collect()
 }
@@ -798,6 +801,8 @@ mod tests {
         let args = encoder_args((960, 600), std::path::Path::new("/tmp/preview.fifo"));
         assert!(args.windows(2).any(|pair| pair == ["-g", "8"]));
         assert!(args.windows(2).any(|pair| pair == ["-maxrate", "220k"]));
+        assert!(args.windows(2).any(|pair| pair == ["-threads", "1"]));
+        assert!(args.windows(2).any(|pair| pair == ["-x264-params", "scenecut=0:repeat-headers=1:aq-strength=0.8"]));
         assert_eq!(PREVIEW_FPS, 8);
         assert_eq!(PREVIEW_RATE_K, 220);
         assert_eq!(PREVIEW_BUFFER_K, 64);
