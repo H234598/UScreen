@@ -930,6 +930,9 @@ impl InjectDevices {
                 Err(error) => warn!("No pointer device: {error}. The cursor will vanish when the pen lifts."),
             }
         }
+        // Register the touchpad with the other devices so the desktop can
+        // configure it before the tablet sends its first gesture.
+        created |= self.create_mouse();
         if created {
             // Let udev discover the new devices before accepting input.
             std::thread::sleep(UINPUT_DISCOVERY_DELAY);
@@ -1010,21 +1013,27 @@ impl InjectDevices {
         self.scroll_rest = rest;
     }
 
-    /// The touchpad-mode mouse, created on first use. `None` when uinput is
-    /// not available, in which case the events are dropped (and logged once,
-    /// by the failed creation).
-    fn mouse(&mut self) -> Option<&mut UInputDevice> {
-        if self.mouse.is_none() {
-            match UInputDevice::new_mouse(&self.mouse_name, self.mouse_product, &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]) {
-                Ok(dev) => {
-                    std::thread::sleep(UINPUT_DISCOVERY_DELAY);
-                    self.mouse = Some(dev);
-                }
-                Err(e) => {
-                    warn!("No touchpad device: {}. Touchpad mode will do nothing.", e);
-                    return None;
-                }
+    fn create_mouse(&mut self) -> bool {
+        if self.mouse.is_some() {
+            return false;
+        }
+        match UInputDevice::new_mouse(&self.mouse_name, self.mouse_product, &[BTN_LEFT, BTN_RIGHT, BTN_MIDDLE]) {
+            Ok(dev) => {
+                self.mouse = Some(dev);
+                true
             }
+            Err(error) => {
+                warn!("Could not create touchpad device: {error}");
+                false
+            }
+        }
+    }
+
+    fn mouse(&mut self) -> Option<&mut UInputDevice> {
+        // Keep the first-event fallback if uinput was unavailable during
+        // device setup and has since become available.
+        if self.create_mouse() {
+            std::thread::sleep(UINPUT_DISCOVERY_DELAY);
         }
         self.mouse.as_mut()
     }
@@ -2117,12 +2126,15 @@ async fn configure_mirror_input(
     }
     let Some(target) = target.filter(|_| enabled) else { return Ok(false) };
     let devices = session.devices.clone();
+    let generation = session.generation;
     let ident_owned = ident.clone();
-    tokio::task::spawn_blocking(move || {
+    let initialized = tokio::task::spawn_blocking(move || {
         let mut state = devices.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;
+        if state.session_generation != generation { return Ok(false); }
         state.ensure_devices(&ident_owned, false);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(true)
     }).await??;
+    if !initialized { return Ok(false); }
     let output = match target {
         MirrorTarget::Card(card) => map_devices_to_output(false, ident, Some(card), mapping).await,
         MirrorTarget::X11Output(name) => map_x11_output(false, ident, name, mapping).await,
