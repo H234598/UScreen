@@ -238,6 +238,7 @@ pub fn run(
                     generation,
                     encoded_at,
                     codec_config: if is_idr { codec_config.clone() } else { None },
+                    raw_revision: None,
                 });
             }
         }

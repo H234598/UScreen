@@ -812,6 +812,7 @@ mod tests {
                     generation: 0,
                     encoded_at: std::time::Instant::now(),
                     codec_config: key.then(|| config.clone()),
+                    raw_revision: None,
                     seq,
                 };
                 assert!(frames.send(PreviewFrame { packet, content: Some(revision) }).is_ok());
@@ -860,6 +861,7 @@ mod tests {
                     generation: 0,
                     encoded_at: encoded_at.into_std(),
                     codec_config: (seq == 0 || seq == 8).then(|| bytes::Bytes::from_static(b"sps-pps")),
+                    raw_revision: None,
                     seq,
                 };
                 assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
@@ -898,6 +900,7 @@ mod tests {
                     generation: 0,
                     encoded_at: encoded_at.into_std(),
                     codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                    raw_revision: None,
                     seq,
                 };
                 assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());
@@ -938,6 +941,7 @@ mod tests {
                     generation: 0,
                     encoded_at: encoded_at.into_std(),
                     codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                    raw_revision: None,
                     seq,
                 };
                 assert!(frames.send(PreviewFrame { packet, content: None }).is_ok());

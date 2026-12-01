@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
+#[cfg(not(feature = "inproc-encoder"))]
+use crate::frame_revision::{OutputFrameRevisions, SharedRawRevisions, MUX_STATS_DESTINATION, MUX_STATS_FORMAT};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -34,6 +36,11 @@ static HEVC_ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::On
 #[cfg(not(feature = "inproc-encoder"))]
 fn is_vaapi(encoder: &str) -> bool {
     matches!(encoder, "h264_vaapi" | "vaapih264enc" | "hevc_vaapi")
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+fn track_raw_revision(encoder: &str, fps: u32, bitrate: u32) -> bool {
+    matches!(encoder, "h264_vaapi" | "vaapih264enc") && fps <= 30 && bitrate <= VAAPI_LOW_BITRATE_KBPS
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
@@ -222,6 +229,8 @@ pub struct VideoPacket {
     pub encoded_at: Instant,
     /// Parameters from this access unit's encoder, attached only to IDRs.
     pub codec_config: Option<Bytes>,
+    /// Exact raw content revision, paired with the encoder's input ordinal.
+    pub(crate) raw_revision: Option<u64>,
     /// Advances per display across encoder runs and wraps at u32. Echoed back
     /// by the tablet once the frame is on screen to measure latency.
     pub seq: u32,
@@ -443,6 +452,8 @@ pub struct CaptureManager {
     /// Identity of the FIFO the current helper stopped writing.
     fifo_stall_rx: watch::Receiver<Option<(u64, u64)>>,
     fifo_progress_rx: watch::Receiver<Option<(u64, u64)>>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    raw_revisions: SharedRawRevisions,
     helper_stdout_task: Option<tokio::task::JoinHandle<()>>,
     /// DRM card index the running helper attached to, used to address the
     /// virtual output unambiguously.
@@ -482,6 +493,8 @@ impl CaptureManager {
             stream_rx,
             fifo_stall_rx: watch::channel(None).1,
             fifo_progress_rx: watch::channel(None).1,
+            #[cfg(not(feature = "inproc-encoder"))]
+            raw_revisions: SharedRawRevisions::default(),
             helper_stdout_task: None,
             helper_card: None,
             card_tx: watch::channel(None).0,
@@ -942,6 +955,10 @@ impl CaptureManager {
         cmd.args(["--preview-fifo", &crate::runtime::preview_fifo_path_for(self.config.instance).to_string_lossy()]);
         cmd.env("USCREEN_SIZE_BOUND_FIFO", "1");
         cmd.env("USCREEN_FRAME_RATE_CONTROL", "1");
+        #[cfg(not(feature = "inproc-encoder"))]
+        if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
+            cmd.env("USCREEN_CAPTURE_FRAME_METADATA", "1");
+        }
         if let Some(card) = self.config.card {
             cmd.args(["--card", &card.to_string()]);
         }
@@ -1014,8 +1031,18 @@ impl CaptureManager {
         let (fifo_progress_tx, fifo_progress_rx) = watch::channel(None);
         self.fifo_stall_rx = fifo_stall_rx;
         self.fifo_progress_rx = fifo_progress_rx;
+        #[cfg(not(feature = "inproc-encoder"))]
+        let raw_revisions = {
+            self.raw_revisions = SharedRawRevisions::default();
+            self.raw_revisions.clone()
+        };
         self.helper_stdout_task = Some(tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
+                #[cfg(not(feature = "inproc-encoder"))]
+                if let Some(record) = line.strip_prefix("CAPTURE_RAW_FRAME ") {
+                    raw_revisions.lock().unwrap().record(record);
+                    continue;
+                }
                 let fifo_event = line.strip_prefix("CAPTURE_FIFO_STALLED ")
                     .map(|rest| (rest, &fifo_stall_tx))
                     .or_else(|| line.strip_prefix("CAPTURE_FIFO_PROGRESS ")
@@ -1102,7 +1129,9 @@ impl CaptureManager {
                   w, h, self.config.width, self.config.height, n);
         }
         let fifo = fifo_path_for(self.config.instance);
-        let child = Self::spawn_external_encoder(&self.config, (w, h), fifo, &mut self.hevc_low_power).await?;
+        let track_frames = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate)
+            && crate::frame_revision::mux_stats_supported().await;
+        let child = Self::spawn_external_encoder(&self.config, (w, h), fifo, &mut self.hevc_low_power, track_frames).await?;
         info!("Encoder started (PID: {})", child.id().unwrap_or(0));
         self.encoder_child = Some(child);
         Ok((w, h))
@@ -1111,7 +1140,7 @@ impl CaptureManager {
     #[cfg(not(feature = "inproc-encoder"))]
     async fn spawn_external_encoder(
         config: &CaptureConfig, (w, h): (u32, u32), source: String,
-        hevc_low_power: &mut Option<(VaapiMode, bool)>,
+        hevc_low_power: &mut Option<(VaapiMode, bool)>, track_frames: bool,
     ) -> Result<Child> {
         // Accept the old GStreamer-style name as an alias.
         let encoder = if config.encoder == "vaapih264enc" { "h264_vaapi" } else { &config.encoder };
@@ -1304,6 +1333,12 @@ impl CaptureManager {
             );
         }
 
+        if track_frames {
+            encoder_args.extend([
+                "-fps_mode", "passthrough", "-stats_mux_pre", MUX_STATS_DESTINATION,
+                "-stats_mux_pre_fmt", MUX_STATS_FORMAT,
+            ].map(String::from));
+        }
         // AVI, because raw Annex B cannot say where a frame ends. See avi.rs.
         encoder_args.extend_from_slice(&[
             "-flush_packets".into(),
@@ -1316,7 +1351,7 @@ impl CaptureManager {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(&encoder_args)
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(if track_frames { Stdio::piped() } else { Stdio::inherit() })
             .stdin(Stdio::null())
             .kill_on_drop(true);
 
@@ -1398,14 +1433,28 @@ impl CaptureManager {
                     if *shutdown_rx.borrow() {
                         continue 'pipeline;
                     }
-                } else if s.fps != self.config.fps {
+                } else {
                     if let Some(stdin) = self.helper_child.as_mut().and_then(|helper| helper.stdin.as_mut()) {
-                        let fps = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
-                        if !matches!(
-                            tokio::time::timeout(Duration::from_millis(250), stdin.write_all(&[fps])).await,
+                        let mut command = [0; 2];
+                        let mut count = 0;
+                        if s.fps != self.config.fps {
+                            command[count] = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
+                            count += 1;
+                        }
+                        #[cfg(not(feature = "inproc-encoder"))]
+                        {
+                            let before = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate);
+                            let after = track_raw_revision(&s.encoder, s.fps, s.bitrate);
+                            if before != after {
+                                command[count] = if after { 241 } else { 242 };
+                                count += 1;
+                            }
+                        }
+                        if count != 0 && !matches!(
+                            tokio::time::timeout(Duration::from_millis(250), stdin.write_all(&command[..count])).await,
                             Ok(Ok(()))
                         ) {
-                            warn!("Could not update the capture helper's frame rate");
+                            warn!("Could not update the capture helper's stream settings");
                         }
                     }
                 }
@@ -1602,20 +1651,20 @@ impl CaptureManager {
             let mut encode_task: tokio::task::JoinHandle<Result<()>> = {
                 #[cfg(not(feature = "inproc-encoder"))]
                 {
-                    let stdout = self
-                        .encoder_child
-                        .as_mut()
-                        .unwrap()
-                        .stdout
-                        .take()
-                        .ok_or_else(|| anyhow::anyhow!("Encoder has no stdout"))?;
+                    let child = self.encoder_child.as_mut().unwrap();
+                    let stdout = child.stdout.take().context("Encoder has no stdout")?;
+                    let tracked = child.stderr.take().map(|stderr| {
+                        let revisions = Self::fifo_identity(&fifo_path_for(self.config.instance)).map(|fifo|
+                            OutputFrameRevisions::new(self.raw_revisions.clone(), fifo, self.config.fps));
+                        (stderr, revisions)
+                    });
                     let (tx2, sessions, lat) =
                         (tx.clone(), self.video_sessions.clone(), self.latency.clone());
                     let codec = Codec::from_encoder(&self.config.encoder);
                     let vaapi = is_vaapi(&self.config.encoder);
                     let output_ready = output_ready.clone();
                     tokio::spawn(async move {
-                        Self::read_loop(stdout, tx2, sessions, lat, codec, generation, vaapi, output_ready).await
+                        Self::read_loop(stdout, tx2, sessions, lat, codec, generation, vaapi, output_ready, tracked).await
                     })
                 }
                 #[cfg(feature = "inproc-encoder")]
@@ -1955,21 +2004,56 @@ impl CaptureManager {
         generation: u64,
         vaapi: bool,
         output_ready: Arc<AtomicBool>,
+        tracked: Option<(tokio::process::ChildStderr, Option<OutputFrameRevisions>)>,
     ) -> Result<()> {
         let mut buf = vec![0u8; 512 * 1024];
         let mut total: u64 = 0;
         let mut frames: u64 = 0;
         let mut last_log = Instant::now();
-        let mut avi = crate::avi::AviDemuxer::default();
+        let (mut mux_notes, mut revisions) = tracked.map_or((None, None), |(stderr, revisions)| {
+            (Some(BufReader::new(stderr).lines()), revisions)
+        });
+        let mut avi = if revisions.is_some() {
+            crate::avi::AviDemuxer::with_empty_frames()
+        } else {
+            crate::avi::AviDemuxer::default()
+        };
         let mut packetizer = H264AnnexBPacketizer::new(codec);
         let mut waiting_for_vaapi_idr = vaapi;
         let mut first_output = Some(output_ready);
 
         loop {
-            let n = stdout
-                .read(&mut buf)
-                .await
-                .context("Read error from encoder")?;
+            // FFmpeg emits the mux note before writing the corresponding AVI
+            // packet. Drain ready notes first, but never wait for correlation.
+            let n = tokio::select! {
+                biased;
+                note = async {
+                    match mux_notes.as_mut() {
+                        Some(lines) => lines.next_line().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match note {
+                        Ok(Some(line)) => {
+                            if let Some(record) = line.strip_prefix("USCREEN_SLOT ") {
+                                if let Some(revisions) = revisions.as_mut() {
+                                    revisions.record(record);
+                                }
+                            } else {
+                                eprintln!("{line}");
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                            // Keep FFmpeg's log pipe open even if a driver
+                            // prints a line that cannot be decoded as UTF-8.
+                            revisions = None;
+                        }
+                        _ => mux_notes = None,
+                    }
+                    continue;
+                }
+                n = stdout.read(&mut buf) => n.context("Read error from encoder")?,
+            };
 
             if n == 0 {
                 anyhow::ensure!(
@@ -1981,7 +2065,14 @@ impl CaptureManager {
 
             total += n as u64;
 
-            for mut data in avi.push(&buf[..n])?.flat_map(|frame| packetizer.push_frame(frame)) {
+            for mut data in avi.push(&buf[..n])?.flat_map(|frame| {
+                let revision = revisions.as_mut().and_then(|revisions| revisions.resolve_chunk(frame.is_empty()));
+                let mut packets = packetizer.push_frame(frame);
+                if let [packet] = packets.as_mut_slice() {
+                    packet.raw_revision = revision;
+                }
+                packets
+            }) {
                 data.generation = generation;
                 if waiting_for_vaapi_idr && data.codec_config.is_none() {
                     continue;
@@ -2264,6 +2355,7 @@ impl H264AnnexBPacketizer {
             generation: 0,
             encoded_at: Instant::now(),
             codec_config,
+            raw_revision: None,
             seq: 0,
         })
     }
@@ -2396,7 +2488,7 @@ mod tests {
         // Check the probed path as well as a device whose driver rejected it.
         for mut low_power in [None, Some((mode, false))] {
             let mut child = CaptureManager::spawn_external_encoder(
-                &config, size, raw.path().display().to_string(), &mut low_power,
+                &config, size, raw.path().display().to_string(), &mut low_power, false,
             ).await?;
             let stdout = child.stdout.take().context("missing encoder stdout")?;
             let (tx, mut rx) = broadcast::channel(16);
@@ -2404,7 +2496,7 @@ mod tests {
             let ready = Arc::new(AtomicBool::new(false));
             tokio::time::timeout(Duration::from_secs(10), CaptureManager::read_loop(
                 stdout, tx, sessions, crate::latency::LatencyTracker::new(0), Codec::Hevc, 0, true,
-                ready.clone(),
+                ready.clone(), None,
             )).await??;
             assert!(child.wait().await?.success());
             assert!(ready.load(Ordering::Acquire));
@@ -2416,6 +2508,49 @@ mod tests {
             assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Closed)));
             println!("HEVC encoded 8/8 frames, low-power mode={}", low_power.is_some_and(|(_, supported)| supported));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg mux statistics and a VAAPI AVC encoder"]
+    async fn low_rate_vaapi_pairs_complete_packets_with_native_revisions() -> Result<()> {
+        use std::io::Write;
+
+        assert!(crate::frame_revision::mux_stats_supported().await);
+        let config = CaptureConfig {
+            encoder: "h264_vaapi".into(), fps: 30, bitrate: 4_000, quality: 16,
+            width: 1920, height: 1200, ..CaptureConfig::default()
+        };
+        let size = (config.width, config.height);
+        let luma_bytes = (size.0 * size.1) as usize;
+        let mut frame = vec![128; luma_bytes * 3 / 2];
+        let mut input = tempfile::NamedTempFile::new()?;
+        let raw_revisions = SharedRawRevisions::default();
+        let expected = [0, 7, 7, 8, 8, 8];
+        for (ordinal, revision) in expected.into_iter().enumerate() {
+            frame[..luma_bytes].fill(32 + revision);
+            input.write_all(&frame)?;
+            raw_revisions.lock().unwrap().record(&format!("1 12 {ordinal} {revision}"));
+        }
+
+        let mut child = CaptureManager::spawn_external_encoder(
+            &config, size, input.path().display().to_string(), &mut None, true,
+        ).await?;
+        let stdout = child.stdout.take().context("missing encoder stdout")?;
+        let stderr = child.stderr.take().context("missing encoder stderr")?;
+        let revisions = OutputFrameRevisions::new(raw_revisions, (1, 12), config.fps);
+        let (tx, mut rx) = broadcast::channel(16);
+        tokio::time::timeout(Duration::from_secs(10), CaptureManager::read_loop(
+            stdout, tx, Arc::new(crate::stream::VideoSessions::default()),
+            crate::latency::LatencyTracker::new(0), Codec::H264, 0, true,
+            Arc::new(AtomicBool::new(false)), Some((stderr, Some(revisions))),
+        )).await??;
+        assert!(child.wait().await?.success());
+        let mut actual = Vec::new();
+        while let Ok(packet) = rx.try_recv() {
+            actual.push(packet.raw_revision);
+        }
+        assert_eq!(actual, expected.map(|value| (value != 0).then_some(u64::from(value))));
         Ok(())
     }
 

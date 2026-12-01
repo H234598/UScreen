@@ -19,6 +19,8 @@ mod edid;
 #[cfg(feature = "inproc-encoder")]
 mod encoder;
 mod encoders;
+#[cfg(not(feature = "inproc-encoder"))]
+mod frame_revision;
 mod gnome;
 mod hyprland;
 mod kwin;
