@@ -177,11 +177,15 @@ internal class SpeakerShortClipThreshold(
         val remainingNs = (pending.deadlineNs - nowNanos()).coerceAtLeast(0L)
         // A zero wait still takes ready PCM before choosing the fallback.
         val packet = frames.receiveWithin((remainingNs + 999_999L) / 1_000_000L)
-        if (playbackHead() - pending.head > 0 || packet == null) {
+        val headAfterWait = playbackHead()
+        // A packet may arrive while the writer resumes after the timeout.
+        // Check for it before restoring the larger threshold for padding.
+        val next = if (packet == null && headAfterWait == pending.head) frames.receiveWithin(0L) else packet
+        if (headAfterWait - pending.head > 0 || next == null) {
             restore(pending)
-            if (packet == null && playbackHead() == pending.head) padIfUnplayed(pending.head)
+            if (next == null && playbackHead() == pending.head) padIfUnplayed(pending.head)
         }
-        return packet ?: frames.receive()
+        return next ?: frames.receive()
     }
 
     private fun restore(pending: TemporaryThreshold) {

@@ -203,6 +203,29 @@ class SpeakerPcmQueueTest {
         assertEquals(80, threshold)
     }
 
+    @Test fun realPcmThatArrivesAfterTheTimeoutPollStillWinsOverPadding() = runBlocking {
+        val queue = standardQueue()
+        val pcm = ByteArray(320) { 7 }.toByteString()
+        var now = 0L
+        var reads = 0
+        var threshold = 300
+        val clip = SpeakerShortClipThreshold(
+            playbackHead = {
+                // This head check runs after the first ready poll returned empty.
+                if (++reads == 3) queue.offer(pcm)
+                64
+            },
+            startThreshold = { threshold },
+            setStartThreshold = { updated -> updated.also { threshold = it } },
+            nowNanos = { now },
+        )
+        assertTrue(clip.lower(80, 64))
+        now = SPEAKER_SHORT_CLIP_WAIT_MS * 1_000_000L
+
+        assertEquals(pcm, clip.receive(queue) { error("Do not pad ahead of newly queued PCM") })
+        assertEquals(80, threshold)
+    }
+
     @Test fun paddingCountsOnlyItsOwnUnplayedFramesAcrossHeadWrap() {
         val firstPaddedFrame = Int.MAX_VALUE - 239
         val padding = SpeakerPaddingEvent(1000L, firstPaddedFrame, 480)
