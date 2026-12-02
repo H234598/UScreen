@@ -884,17 +884,24 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::R
                 startup_writer.take();
                 pipe.read_exact(&mut current[1..]).await.context("read complete preview pixels")?;
                 let picture = match &previous {
-                    Some(frame) if *frame.pixels == current => frame.clone(),
+                    Some(frame) if *frame.pixels == current => {
+                        frames.send_replace(Some(frame.clone()));
+                        continue;
+                    }
                     old => {
                         let revision = old.as_ref().map_or(1, |frame| frame.revision.wrapping_add(1));
-                        let pixels = Arc::new(std::mem::replace(&mut current, vec![0; bytes]));
+                        let pixels = Arc::new(std::mem::take(&mut current));
                         RawPreviewFrame { pixels, revision }
                     }
                 };
                 // A slow encoder must not block other renditions or the EVDI
                 // writer. Each rendition can independently take the latest frame.
-                frames.send_replace(Some(picture.clone()));
+                let displaced = frames.send_replace(Some(picture.clone()));
                 previous = Some(picture);
+                // Reclaim the old pixels only after releasing both producer
+                // references. An encoder may still be writing that image.
+                current = displaced.and_then(|frame| Arc::into_inner(frame.pixels))
+                    .unwrap_or_else(|| vec![0; bytes]);
             }
         } => result,
     }
@@ -1736,6 +1743,50 @@ printf 'static-resume-v1\n'
         assert!(path.symlink_metadata().unwrap().file_type().is_fifo());
         drop(incoming);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn raw_preview_reuses_only_pixels_no_longer_held_by_a_reader() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo_base = dir.path().join("preview.fifo");
+            let size = (64, 32);
+            let fifo = sized_fifo(&fifo_base, size);
+            let (_mode, source_size) = watch::channel(Some(size));
+            let raw = EvdiPreviewSource::new(source_size, fifo_base);
+            let lease = raw.subscribe(size, crate::admission::Admission::default()).await.unwrap();
+            let mut reader = lease.frames.clone();
+            let mut writer = open_preview_fifo(&fifo).await.unwrap();
+            let planes = [0x10, 0x20, 0x30, 0x40].map(|level| vec![level; 64 * 32 * 3 / 2]);
+
+            writer.write_all(&planes[0]).await.unwrap();
+            reader.changed().await.unwrap();
+            let first = reader.borrow_and_update().as_ref().unwrap().pixels.as_ptr();
+            writer.write_all(&planes[1]).await.unwrap();
+            reader.changed().await.unwrap();
+            let held = reader.borrow_and_update().clone().unwrap();
+            writer.write_all(&planes[2]).await.unwrap();
+            reader.changed().await.unwrap();
+            let third = reader.borrow_and_update().clone().unwrap();
+            assert_eq!(third.pixels.as_ptr(), first, "reuse the released first buffer");
+            assert_eq!((*third.pixels).as_slice(), planes[2]);
+            assert_eq!(third.revision, 3);
+
+            writer.write_all(&planes[3]).await.unwrap();
+            reader.changed().await.unwrap();
+            let fourth = reader.borrow_and_update().clone().unwrap();
+            assert_ne!(fourth.pixels.as_ptr(), held.pixels.as_ptr());
+            assert_eq!((*held.pixels).as_slice(), planes[1]);
+            assert_eq!((*fourth.pixels).as_slice(), planes[3]);
+            writer.write_all(&planes[3]).await.unwrap();
+            reader.changed().await.unwrap();
+            let repeated = reader.borrow_and_update().clone().unwrap();
+            assert!(Arc::ptr_eq(&fourth.pixels, &repeated.pixels));
+            assert_eq!(fourth.revision, 4);
+            assert_eq!(repeated.revision, fourth.revision);
+            drop((writer, lease, reader));
+            raw.reap().await;
+        }).await.expect("raw preview must progress while a reader holds old pixels");
     }
 
     #[tokio::test]
