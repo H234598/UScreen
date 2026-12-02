@@ -110,6 +110,65 @@ impl NativeRoleFixture {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires an explicitly bound private Dummy Xorg server"]
+async fn tentative_extension_releases_x_and_rolls_back_after_cancel_or_owner_loss() -> Result<()> {
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let fixture = NativeRoleFixture::start()?;
+    let before = fixture.snapshot()?;
+    let started = fixture.prepare(true, || Ok(()))?.prime()?;
+    let elapsed = tokio::time::timeout(std::time::Duration::from_millis(10), async move {
+        std::future::pending::<()>().await;
+        drop(started);
+    }).await;
+    assert!(elapsed.is_err());
+    fixture.snapshot()?.assert_same(&before);
+
+    let current = Arc::new(AtomicBool::new(true));
+    let verify = {
+        let current = current.clone();
+        move || {
+            ensure!(current.load(Ordering::Acquire), "Fixture target lost its owner");
+            Ok(())
+        }
+    };
+    let staged = fixture.prepare(true, verify)?.prime()?;
+    // A second client reads the active CRTC before the commit. It would
+    // block here if the priming connection retained the X server grab.
+    fixture.assert_transition(&before, &fixture.snapshot()?, true);
+    assert!(LAYOUT_CHANGE.try_lock().is_err());
+    current.store(false, Ordering::Release);
+    let error = staged.commit::<()>(|| panic!("A stale output reached the role checkpoint")).unwrap_err();
+    assert_eq!(error.to_string(), "Fixture target lost its owner");
+    fixture.snapshot()?.assert_same(&before);
+
+    let staged = fixture.prepare(true, || Ok(()))?.prime()?;
+    let (conn, screen) = super::tests::fixture()?;
+    let root = conn.setup().roots[screen].root;
+    let primed = Scene::read(&conn, root, Some(fixture.crtc))?;
+    let peer = *primed.crtcs.keys().find(|&&id| id != fixture.crtc).context("No fixture peer")?;
+    let mut moved = primed.crtcs[&peer].config.clone();
+    moved.x += 1;
+    moved.apply(&conn, peer, primed.time.1)?;
+    let drifted = Scene::read(&conn, root, Some(fixture.crtc))?;
+    let error = staged.commit::<()>(|| panic!("A changed scene reached the role checkpoint")).unwrap_err();
+    assert!(error.downcast_ref::<RoleOutputRollbackError>().is_some());
+    assert_eq!(error.root_cause().to_string(), "The RandR layout changed while waiting for the role renderer");
+    let rolled = Scene::read(&conn, root, Some(fixture.crtc))?;
+    assert_eq!(rolled.crtcs[&peer].config, moved);
+    assert_eq!(rolled.crtcs[&fixture.crtc].config, CrtcConfig::off());
+    assert_eq!(rolled.pixels, drifted.pixels);
+    primed.crtcs[&peer].config.apply(&conn, peer, rolled.time.1)?;
+    resize(&conn, root, before.frame)?;
+    fixture.snapshot()?.assert_same(&before);
+
+    let staged = fixture.prepare(true, || Ok(()))?.prime()?;
+    staged.rollback()?;
+    fixture.snapshot()?.assert_same(&before);
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an explicitly bound private Dummy Xorg server"]
 fn targeted_role_change_preserves_six_or_eight_peers() -> Result<()> {
