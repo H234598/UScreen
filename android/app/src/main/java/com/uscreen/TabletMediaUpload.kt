@@ -19,6 +19,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -53,6 +54,7 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resumeWithException
@@ -133,6 +135,7 @@ internal class TabletMediaUpload(
 
     private suspend fun shareOnce(offerOpus: Boolean, onActive: (String) -> Unit) {
         val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
+        val requestSyncFrame = camera?.let { AtomicBoolean() }
         currentCoroutineContext().ensureActive()
         val ready = CompletableDeferred<Ready>()
         val disconnected = CompletableDeferred<Throwable>()
@@ -149,11 +152,14 @@ internal class TabletMediaUpload(
                 private var speakerReady = false
                 private var speakerChunks = false
                 private var speakerOpus = false
+                private var cameraSync = false
+                private var cameraSyncReady = false
 
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val hello = JSONObject().put("type", "hello").put("nonce", nonce)
                     if (kind == TabletMediaKind.SPEAKER) hello.put("speaker_chunks", true)
                     if (offerOpus) hello.put("speaker_opus", true)
+                    if (requestSyncFrame != null) hello.put("camera_sync", true)
                     if (!webSocket.send(hello.toString())) {
                         fail(MediaConnectionLost("Could not authenticate with the host"))
                     }
@@ -166,6 +172,11 @@ internal class TabletMediaUpload(
                             val hostNonce = reply.optString("nonce")
                             val chunks = kind == TabletMediaKind.SPEAKER && reply.optBoolean("speaker_chunks")
                             val opus = reply.optBoolean("speaker_opus")
+                            val sync = reply.optBoolean("camera_sync")
+                            if (sync && requestSyncFrame == null) {
+                                fail(IllegalStateException("Unsupported UScreen webcam control"))
+                                return
+                            }
                             if (opus && (!offerOpus || chunks)) {
                                 fail(IllegalStateException("Unsupported UScreen speaker format"))
                                 return
@@ -173,6 +184,7 @@ internal class TabletMediaUpload(
                             val framing = when {
                                 opus -> ":speaker-opus-10ms"
                                 chunks -> ":speaker-chunks"
+                                sync -> ":camera-sync"
                                 else -> ""
                             }
                             val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce$framing"
@@ -188,6 +200,7 @@ internal class TabletMediaUpload(
                             hostVerified = true
                             speakerChunks = chunks
                             speakerOpus = opus
+                            cameraSync = sync
                             val rotation = camera?.rotation ?: 0
                             val auth = JSONObject().put("type", "auth").put("rotation", rotation)
                                 .put("proof", mac(secret, "$challenge:tablet:$rotation"))
@@ -208,9 +221,17 @@ internal class TabletMediaUpload(
                                 )
                                 if (ready.complete(Ready(reply.optString("device", kind.title), speakerOpus, profile))) {
                                     speakerReady = speakerFrames != null
+                                    cameraSyncReady = cameraSync
                                 }
                             } else {
                                 fail(IllegalStateException("UScreen host was not authenticated"))
+                            }
+                        }
+                        "camera_sync" -> {
+                            if (cameraSyncReady && requestSyncFrame != null) {
+                                requestSyncFrame.set(true)
+                            } else {
+                                fail(IllegalStateException("Unexpected UScreen webcam control"))
                             }
                         }
                         "error" -> {
@@ -287,7 +308,7 @@ internal class TabletMediaUpload(
             if (camera == null) {
                 streamMicrophone(send) { onActive(device) }
             } else {
-                streamCamera(camera, send) { onActive(device) }
+                streamCamera(camera, checkNotNull(requestSyncFrame), send) { onActive(device) }
             }
         } finally {
             speakerFrames?.cancel()
@@ -554,7 +575,12 @@ internal class TabletMediaUpload(
     }
 
     @Suppress("DEPRECATION")
-    private suspend fun streamCamera(spec: CameraSpec, send: (ByteArray, Int) -> Unit, onActive: () -> Unit) {
+    private suspend fun streamCamera(
+        spec: CameraSpec,
+        requestSyncFrame: AtomicBoolean,
+        send: (ByteArray, Int) -> Unit,
+        onActive: () -> Unit,
+    ) {
         var encoder: MediaCodec? = null
         var surface: Surface? = null
         var camera: CameraDevice? = null
@@ -600,6 +626,14 @@ internal class TabletMediaUpload(
             while (true) {
                 currentCoroutineContext().ensureActive()
                 if (failure.isCompleted) throw failure.getCompleted()
+                if (requestSyncFrame.getAndSet(false)) {
+                    try {
+                        codec.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+                    } catch (error: IllegalStateException) {
+                        // The normal periodic sync frame remains available.
+                        Log.d("UScreenMedia", "Camera sync-frame request was unavailable", error)
+                    }
+                }
                 val index = codec.dequeueOutputBuffer(info, 100_000)
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     for (key in listOf("csd-0", "csd-1")) {

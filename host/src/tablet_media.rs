@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
-    sync::Mutex,
+    sync::{watch, Mutex},
     task::JoinHandle,
 };
 use tokio::time::Instant;
@@ -99,6 +99,8 @@ enum Hello {
         speaker_chunks: bool,
         #[serde(default)]
         speaker_opus: bool,
+        #[serde(default)]
+        camera_sync: bool,
     },
 }
 
@@ -115,6 +117,7 @@ enum Proof {
 struct AuthenticatedMedia {
     rotation: u16,
     speaker: SpeakerFormat,
+    camera_sync: bool,
 }
 
 mod camera;
@@ -163,6 +166,7 @@ impl MediaSessions {
         instance: u32,
         token: Option<&str>,
         speaker_route: SpeakerRoute,
+        camera_sync_route: Option<watch::Receiver<bool>>,
     ) -> Result<()> {
         let Ok(settings) = authenticate(&mut ws, kind, token, speaker_route.is_pan()).await else {
             send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet", false).await;
@@ -179,7 +183,7 @@ impl MediaSessions {
             return Ok(());
         };
 
-        if let Err(error) = publish(&mut ws, kind, instance, settings, speaker_route).await {
+        if let Err(error) = publish(&mut ws, kind, instance, settings, speaker_route, camera_sync_route).await {
             // Drop a stalled speaker socket. Android retries EOF as a transport loss.
             if !error.is::<SpeakerConnectionLost>() {
                 send_error(&mut ws, &error.to_string(), false).await;
@@ -210,14 +214,20 @@ async fn authenticate(
     prefer_opus: bool,
 ) -> Result<AuthenticatedMedia> {
     let secret = secret.context("Media authentication is disabled")?;
-    let Hello::Hello { nonce, speaker_chunks, speaker_opus } = auth_message(ws).await?;
+    let Hello::Hello { nonce, speaker_chunks, speaker_opus, camera_sync } =
+        auth_message(ws).await?;
     if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("Invalid media nonce");
     }
     let host_nonce = crate::runtime::random_hex()?;
     let speaker = SpeakerFormat::negotiate(kind, speaker_chunks, speaker_opus, prefer_opus);
+    let camera_sync = kind == MediaKind::Camera && camera_sync;
     // Bind the framing mode to both proofs while preserving the legacy transcript.
-    let capability = speaker.capability();
+    let capability = if camera_sync {
+        Some(("camera_sync", ":camera-sync"))
+    } else {
+        speaker.capability()
+    };
     let framing = capability.map_or("", |(_, suffix)| suffix);
     let challenge = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}{framing}", kind.wire_name());
     let mut response = serde_json::json!({
@@ -234,7 +244,7 @@ async fn authenticate(
     if !crate::runtime::token_matches(&expected, &proof) {
         bail!("Invalid media authentication");
     }
-    Ok(AuthenticatedMedia { rotation, speaker })
+    Ok(AuthenticatedMedia { rotation, speaker, camera_sync })
 }
 
 async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str, retryable: bool) {
@@ -245,12 +255,17 @@ async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str, retryabl
     let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await;
 }
 
+fn camera_sync_route_current(route: Option<&watch::Receiver<bool>>) -> bool {
+    route.is_some_and(|route| *route.borrow() && matches!(route.has_changed(), Ok(false)))
+}
+
 async fn publish(
     ws: &mut WebSocketStream<TcpStream>,
     kind: MediaKind,
     instance: u32,
     settings: AuthenticatedMedia,
     speaker_route: SpeakerRoute,
+    camera_sync_route: Option<watch::Receiver<bool>>,
 ) -> Result<()> {
     let mut camera = None;
     let (mut command, start_error) = match kind {
@@ -275,10 +290,26 @@ async fn publish(
     }
     send_ready(ws, kind, instance, SpeakerRoute::Unspecified).await?;
     let mut deadline = Instant::now() + Duration::from_secs(8);
+    let mut camera_sync = settings.camera_sync && !speaker_route.is_pan()
+        && camera_sync_route_current(camera_sync_route.as_ref());
+    let mut next_camera_sync = Instant::now();
     loop {
         tokio::select! {
             status = child.wait() => bail!("Linux media publisher stopped ({})", status?),
-            pending = camera::Activity::changed(&mut camera) => camera::write(&mut stdin, pending).await?,
+            (pending, reader_woke) = camera::Activity::changed(&mut camera) => {
+                if reader_woke && camera_sync && Instant::now() >= next_camera_sync
+                    && camera_sync_route_current(camera_sync_route.as_ref())
+                {
+                    next_camera_sync = Instant::now() + Duration::from_secs(1);
+                    // This hint must never hold up incoming media. If it was
+                    // queued but could not flush, stop issuing further hints.
+                    camera_sync = matches!(
+                        ws.send(Message::Text(r#"{"status":"camera_sync"}"#.into())).now_or_never(),
+                        Some(Ok(())),
+                    );
+                }
+                camera::write(&mut stdin, pending).await?;
+            },
             data = tokio::time::timeout_at(deadline, ws.next()) => match data {
                 Ok(Some(Ok(Message::Binary(bytes)))) if kind.validate_chunk(&bytes) => {
                     deadline = Instant::now() + Duration::from_secs(8);
@@ -802,6 +833,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn camera_sync_is_bound_to_both_proofs_without_changing_legacy_media() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, client_async};
+
+        for (kind, offer_sync, strip_client_suffix) in [
+            (MediaKind::Camera, false, false),
+            (MediaKind::Camera, true, false),
+            (MediaKind::Camera, true, true),
+            (MediaKind::Microphone, true, false),
+            (MediaKind::Speaker, true, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let secret = "camera-sync-test";
+            let selected = kind == MediaKind::Camera && offer_sync;
+            let host = async {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(socket).await.unwrap();
+                assert_eq!(
+                    authenticate(&mut ws, kind, Some(secret), false).await.is_ok(),
+                    !strip_client_suffix,
+                );
+            };
+            let tablet = async {
+                let socket = TcpStream::connect(address).await.unwrap();
+                let (mut ws, _) = client_async(format!("ws://{address}"), socket).await.unwrap();
+                let nonce = "a".repeat(64);
+                let mut hello = serde_json::json!({"type": "hello", "nonce": nonce});
+                if offer_sync {
+                    hello["camera_sync"] = true.into();
+                }
+                ws.send(Message::Text(hello.to_string())).await.unwrap();
+                let reply: serde_json::Value = auth_message(&mut ws).await.unwrap();
+                assert_eq!(reply["camera_sync"].as_bool(), selected.then_some(true));
+                let host_nonce = reply["nonce"].as_str().unwrap();
+                let legacy = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}", kind.wire_name());
+                let negotiated = if selected { format!("{legacy}:camera-sync") } else { legacy.clone() };
+                assert_eq!(reply["proof"], mac_hex(secret, &format!("{negotiated}:host")));
+                let transcript = if strip_client_suffix { &legacy } else { &negotiated };
+                let proof = mac_hex(secret, &format!("{transcript}:tablet:0"));
+                let auth = serde_json::json!({"type": "auth", "proof": proof});
+                ws.send(Message::Text(auth.to_string())).await.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(host, tablet) })
+                .await.unwrap();
+        }
+    }
+
+    #[test]
+    fn camera_sync_needs_a_confirmed_route_that_has_not_changed() {
+        let (route, mut connection) = watch::channel(false);
+        assert!(!camera_sync_route_current(None));
+        assert!(!camera_sync_route_current(Some(&connection)));
+        route.send(true).unwrap();
+        assert!(!camera_sync_route_current(Some(&connection)));
+        let _ = connection.borrow_and_update();
+        assert!(camera_sync_route_current(Some(&connection)));
+        route.send(false).unwrap();
+        route.send(true).unwrap();
+        assert!(!camera_sync_route_current(Some(&connection)));
+        let _ = connection.borrow_and_update();
+        assert!(camera_sync_route_current(Some(&connection)));
+        drop(route);
+        assert!(!camera_sync_route_current(Some(&connection)));
+    }
+
+    #[tokio::test]
     async fn only_an_authenticated_busy_speaker_response_allows_retry() {
         use tokio::net::TcpListener;
         use tokio_tungstenite::{accept_async, client_async};
@@ -826,7 +924,7 @@ mod tests {
             let host = async {
                 let (socket, _) = listener.accept().await.unwrap();
                 let ws = accept_async(socket).await.unwrap();
-                sessions.serve(ws, kind, 0, Some(secret), route).await.unwrap();
+                sessions.serve(ws, kind, 0, Some(secret), route, None).await.unwrap();
             };
             let tablet = async {
                 let socket = TcpStream::connect(address).await.unwrap();

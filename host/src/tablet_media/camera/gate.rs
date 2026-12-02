@@ -30,6 +30,7 @@ pub(super) struct CameraGate {
     parameters: Parameters,
     matched_idr: bool,
     idr: Option<Keyframe>,
+    signalled_wake: bool,
 }
 
 #[derive(Default)]
@@ -99,7 +100,8 @@ impl CameraGate {
         !matches!(self.phase, Phase::Unfiltered)
     }
 
-    pub(super) fn readers(&mut self, active: bool) {
+    pub(super) fn readers(&mut self, active: bool) -> bool {
+        let reader_woke = active && matches!(self.phase, Phase::Idle) && !self.signalled_wake;
         self.phase = match self.phase {
             Phase::Forward if !active && self.matched_idr => Phase::Drain,
             Phase::Drain if active => Phase::Forward,
@@ -112,8 +114,10 @@ impl CameraGate {
                 self.idr = None;
                 Phase::Idle
             }
-            _ => return,
+            _ => return false,
         };
+        self.signalled_wake |= reader_woke;
+        reader_woke
     }
 
     pub(super) fn fallback(&mut self) -> Vec<Bytes> {
@@ -268,6 +272,7 @@ impl CameraGate {
         if matches!(self.phase, Phase::Drain) && position >= self.forwarded {
             output.push(Bytes::from_static(AUD));
             self.phase = Phase::Idle;
+            self.signalled_wake = false;
         } else if let Some(idr) = self.idr.take() {
             output.push(idr.bytes.freeze());
             self.forwarded = position;
@@ -426,6 +431,26 @@ mod tests {
         for piece in input.chunks(2) {
             assert_eq!(send(gate, piece), piece);
         }
+    }
+
+    #[test]
+    fn sync_signal_requires_a_real_reader_after_an_idle_cut() {
+        let mut gate = CameraGate::default();
+        assert!(!gate.readers(true));
+        prime(&mut gate);
+        assert!(!gate.readers(false));
+        assert!(!gate.readers(true)); // Reader returned before any bytes were skipped.
+        assert!(!gate.readers(false));
+        assert_eq!(send(&mut gate, OLD_IDR), AUD);
+        assert!(gate.readers(true));
+        assert!(!gate.readers(true));
+        assert!(!gate.readers(false));
+        assert!(!gate.readers(true)); // Same gap, no new independent picture yet.
+        assert!(send(&mut gate, IDR).is_empty());
+        assert_eq!(send(&mut gate, DELTA), [SPS, PPS, IDR, DELTA].concat());
+        assert!(!gate.readers(false));
+        assert_eq!(send(&mut gate, OLD_IDR), AUD);
+        assert!(gate.readers(true)); // A separate, now qualified gap.
     }
 
     #[test]
