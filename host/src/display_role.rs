@@ -186,19 +186,19 @@ impl Authority {
         self.poll_command_for(challenge, checkpoint, None)
     }
 
-    fn poll_command_for(&self, challenge: &str, checkpoint: &Checkpoint, epoch: Option<&str>) -> String {
+    fn poll_command_for(&self, challenge: &str, checkpoint: &Checkpoint, lease: Option<(&str, u64)>) -> String {
         let component = format!("{}/{COMPONENT}", self.package);
         let wire = checkpoint.wire();
-        let (proof, epoch_arg) = match epoch {
-            Some(epoch) => (self.proof("checkpoint_epoch", &format!("{}:{challenge}:{epoch}:{wire}", self.binding)),
-                format!(" --es role_epoch {epoch}")),
+        let (proof, lease_args) = match lease {
+            Some((epoch, serial)) => (self.proof("checkpoint_lease", &format!("{}:{challenge}:{epoch}:{serial}:{wire}", self.binding)),
+                format!(" --es role_epoch {epoch} --es poll_serial {serial}")),
             None => (self.proof("checkpoint", &format!("{}:{challenge}:{wire}", self.binding)), String::new()),
         };
         // The property guard and the broadcast run on the selected shell.
         // All interpolated values have bounded, shell-safe wire alphabets.
         format!("if [ \"$(getprop ro.serialno)\" = '{}' ]; then am broadcast --user {} \
             -n {component} -a {POLL} --es binding_id {} --es challenge {challenge} \
-            --es checkpoint {wire} --es proof {proof}{epoch_arg}; fi",
+            --es checkpoint {wire} --es proof {proof}{lease_args}; fi",
             self.hardware, self.android_user, self.binding)
     }
 
@@ -206,13 +206,13 @@ impl Authority {
         self.poll_reply_for(challenge, checkpoint, None, output)
     }
 
-    fn poll_reply_for(&self, challenge: &str, checkpoint: &Checkpoint, epoch: Option<&str>, output: &[u8]) -> Result<Reply> {
+    fn poll_reply_for(&self, challenge: &str, checkpoint: &Checkpoint, lease: Option<(&str, u64)>, output: &[u8]) -> Result<Reply> {
         let Some(wire) = completed_broadcast(output)? else { return Ok(Reply::NoAcknowledgement) };
         let (body, proof) = wire.rsplit_once(':').context("Missing display role proof")?;
         let (prefix, transcript) = body.split_once(':').context("Missing display role transcript")?;
         let [binding, nonce, accepted, id, desired, base] = fields::<6>(transcript)?;
-        let expected = match epoch {
-            Some(epoch) => self.proof("request_epoch", &format!("{binding}:{nonce}:{epoch}:{accepted}:{id}:{desired}:{base}")),
+        let expected = match lease {
+            Some((epoch, serial)) => self.proof("request_lease", &format!("{binding}:{nonce}:{epoch}:{serial}:{accepted}:{id}:{desired}:{base}")),
             None => self.proof("request", transcript),
         };
         ensure!(prefix == "USCREEN_ROLE_POLL_V2" && lower_hex(proof, 64) && runtime::token_matches(&expected, proof),
@@ -487,10 +487,14 @@ async fn exchange(address: SocketAddr, record: &PersistedRole, ticket: &Ticket,
         let socket = adb_server::select_transport(address, &owner.alias, owner.transport_id)
             .await?.context("ADB lacks the display role transport selector")?;
         ticket.check(authority, sysfs, deadline)?;
-        let epoch = ticket.control.as_ref().map(input::RoleControlLease::nonce);
-        let script = authority.poll_command_for(challenge, &record.checkpoint, epoch);
+        let lease = if let Some(control) = &ticket.control {
+            Some((control.nonce(), control.next_poll_serial()?))
+        } else {
+            None
+        };
+        let script = authority.poll_command_for(challenge, &record.checkpoint, lease);
         let output = adb_server::selected_shell(socket, &script, MAX_REPLY).await?;
-        let reply = authority.poll_reply_for(challenge, &record.checkpoint, epoch, &output)?;
+        let reply = authority.poll_reply_for(challenge, &record.checkpoint, lease, &output)?;
         ticket.check(authority, sysfs, deadline)?;
         Ok::<_, anyhow::Error>(reply)
     }).await.context("Display role shell deadline elapsed")?

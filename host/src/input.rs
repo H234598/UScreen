@@ -828,6 +828,7 @@ impl Drop for UInputDevice {
 struct InjectDevices {
     session_generation: u64,
     role_epoch: Option<String>,
+    role_poll_serial: u64,
     external: external::ExternalInput,
     touch: Option<UInputDevice>,
     pen: Option<UInputDevice>,
@@ -904,15 +905,20 @@ impl Drop for InputSession {
 
 impl InjectDevices {
     fn set_role_epoch(&mut self, epoch: Option<String>) {
-        self.role_epoch = epoch.filter(|value| value.len() == 32 && value.bytes().all(|byte| {
+        let epoch = epoch.filter(|value| value.len() == 32 && value.bytes().all(|byte| {
             byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
         }));
+        if self.role_epoch != epoch {
+            self.role_epoch = epoch;
+            self.role_poll_serial = 0;
+        }
     }
 
     fn new(ident: &DeviceIdentity) -> Self {
         Self {
             session_generation: 0,
             role_epoch: None,
+            role_poll_serial: 0,
             external: external::ExternalInput::default(),
             touch: None,
             pen: None,
@@ -979,7 +985,7 @@ impl InjectDevices {
         self.external.disable();
         self.release_all();
         self.session_generation = self.session_generation.wrapping_add(1);
-        self.role_epoch = None;
+        self.set_role_epoch(None);
         self.session_generation
     }
 
@@ -1626,9 +1632,20 @@ pub(crate) struct RoleControlLease {
 impl RoleControlLease {
     pub(crate) fn nonce(&self) -> &str { &self.nonce }
 
-    pub(crate) fn current(&self) -> bool {
-        self.slot.0.lock().ok().is_some_and(|state| state.session_generation == self.generation
+    fn lock_current(&self) -> Option<MutexGuard<'_, InjectDevices>> {
+        self.slot.0.lock().ok().filter(|state| state.session_generation == self.generation
             && state.role_epoch.as_deref() == Some(&self.nonce))
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.lock_current().is_some()
+    }
+
+    pub(crate) fn next_poll_serial(&self) -> Result<u64> {
+        let mut state = self.lock_current().context("Display role control session changed")?;
+        anyhow::ensure!(state.role_poll_serial < i64::MAX as u64, "Display role poll serial exhausted");
+        state.role_poll_serial += 1;
+        Ok(state.role_poll_serial)
     }
 }
 
@@ -3374,6 +3391,8 @@ mod tests {
             let mut old = connect(&config.input_token, &first_epoch, true).await;
             let previous = slot.role_epoch().unwrap();
             assert_eq!(previous.nonce(), first_epoch);
+            assert_eq!(previous.next_poll_serial().unwrap(), 1);
+            assert_eq!(slot.role_epoch().unwrap().next_poll_serial().unwrap(), 2);
             let initial = latency.begin_constrained_preview();
             old.send(ack(initial.frame_sequence_for_preview(std::time::Instant::now(), 1024))).await.unwrap();
             old.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
@@ -3382,7 +3401,10 @@ mod tests {
 
             let mut current = connect(&config.input_token, &next_epoch, true).await;
             assert!(!previous.current());
-            assert_eq!(slot.role_epoch().unwrap().nonce(), next_epoch);
+            assert!(previous.next_poll_serial().is_err());
+            let current_lease = slot.role_epoch().unwrap();
+            assert_eq!(current_lease.nonce(), next_epoch);
+            assert_eq!(current_lease.next_poll_serial().unwrap(), 1);
             let preview = latency.begin_constrained_preview();
             let seq = preview.frame_sequence_for_preview(std::time::Instant::now(), 1024);
             assert!(!preview.has_bounded_bootstrap());

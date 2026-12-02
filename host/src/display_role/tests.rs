@@ -234,12 +234,16 @@ async fn role_shell(listener: &TcpListener, checkpoint: &str, pending: &str) -> 
     let mut socket = poll_socket(listener, NET_SELECTOR, 18).await?;
     let request = frame(&mut socket).await?;
     let script = std::str::from_utf8(&request)?;
-    assert!(script.contains(&format!("--es checkpoint {checkpoint} --es proof ")));
-    assert!(script.ends_with(&format!("--es role_epoch {EPOCH}; fi")));
+    let (signed, serial) = script.split_once(&format!("--es role_epoch {EPOCH} --es poll_serial "))
+        .context("Missing signed role poll serial")?;
+    let serial = super::revision(serial.strip_suffix("; fi").context("Unbounded role poll serial")?)?;
+    assert!(serial > 0);
     let challenge = script.split_once("--es challenge ").unwrap().1.split_whitespace().next().unwrap();
+    let expected = authority().proof("checkpoint_lease", &format!("{BINDING}:{challenge}:{EPOCH}:{serial}:{checkpoint}"));
+    assert!(signed.ends_with(&format!("--es checkpoint {checkpoint} --es proof {expected} ")));
     let revision = checkpoint.split(':').next().unwrap();
-    let fields = format!("{BINDING}:{challenge}:{EPOCH}:{revision}:{pending}");
-    let proof = authority().proof("request_epoch", &fields);
+    let fields = format!("{BINDING}:{challenge}:{EPOCH}:{serial}:{revision}:{pending}");
+    let proof = authority().proof("request_lease", &fields);
     let response = output(&format!("USCREEN_ROLE_POLL_V2:{BINDING}:{challenge}:{revision}:{pending}:{proof}"));
     socket.write_all(b"OKAY").await?;
     socket.write_all(response.as_bytes()).await?;
@@ -472,19 +476,22 @@ async fn role_commit_remains_fenced_after_preparing_under_an_old_owner() -> Resu
 }
 
 #[test]
-fn pinned_epoch_proofs_and_legacy_results_resolve_in_separate_domains() -> Result<()> {
+fn pinned_lease_proofs_and_legacy_results_resolve_in_separate_domains() -> Result<()> {
     let owner = authority();
     let cap = Checkpoint::initial(Role::Mirror);
-    let command = owner.poll_command_for(CHALLENGE, &cap, Some(EPOCH));
-    assert!(command.contains("--es proof cc39a82107f258f87ae47b11d894d75e63e2491d5de685907964f2fb90d552c7"));
+    let lease = Some((EPOCH, 7));
+    let command = owner.poll_command_for(CHALLENGE, &cap, lease);
+    assert!(command.ends_with("--es poll_serial 7; fi"));
+    assert!(command.contains("--es proof 3e5c16cfece08c2447fe0eb9b013dd9214640e78eea0a88876d1805e3288c654"));
     let prefix = format!("{BINDING}:{CHALLENGE}:0:{ID}:extended:0");
-    let proof = "cd55608362cb795912b854b240a734b41ed2b1518bf41e1e4ae4a223527f80eb";
+    let proof = "fd8c4fe51771764e002cb703d932dce21c508a472183245ea2461363d2b63371";
     let fresh = output(&format!("USCREEN_ROLE_POLL_V2:{prefix}:{proof}"));
-    assert!(matches!(owner.poll_reply_for(CHALLENGE, &cap, Some(EPOCH), fresh.as_bytes())?, Reply::Current(_)));
+    assert!(matches!(owner.poll_reply_for(CHALLENGE, &cap, lease, fresh.as_bytes())?, Reply::Current(_)));
     assert!(owner.poll_reply(CHALLENGE, &cap, fresh.as_bytes()).is_err());
-    assert!(owner.poll_reply_for(CHALLENGE, &cap, Some(ID), fresh.as_bytes()).is_err());
+    assert!(owner.poll_reply_for(CHALLENGE, &cap, Some((ID, 7)), fresh.as_bytes()).is_err());
+    assert!(owner.poll_reply_for(CHALLENGE, &cap, Some((EPOCH, 8)), fresh.as_bytes()).is_err());
     let legacy = signed_poll(&owner, &prefix);
-    assert!(owner.poll_reply_for(CHALLENGE, &cap, Some(EPOCH), legacy.as_bytes()).is_err());
+    assert!(owner.poll_reply_for(CHALLENGE, &cap, lease, legacy.as_bytes()).is_err());
     Ok(())
 }
 
