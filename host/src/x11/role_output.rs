@@ -1,0 +1,441 @@
+//! A single EVDI output change committed by the authorized tablet actor.
+use super::{
+    CAPTURE_HELPERS, LAYOUT_CHANGE, LAYOUT_CLOSING, Output, Target, helper_start_tick, is_ours,
+    restart_layout::{Frame, XServer, current_server, identity, resize},
+};
+use anyhow::{Context, Result, ensure};
+use std::{collections::BTreeMap, fmt, sync::atomic::Ordering};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        randr::{self, ConnectionExt as _, Rotation},
+        xproto::{AtomEnum, ConnectionExt as _, Window},
+    },
+    rust_connection::RustConnection,
+    x11_utils::Serialize as _,
+};
+
+pub(crate) enum RoleOutputChange {
+    Prime { crtc: u32, mode: u32, x: i16, y: i16 },
+    Disable,
+}
+
+#[derive(Eq, PartialEq)]
+struct CaptureOwner {
+    card: u32,
+    pid: u32,
+    start: u64,
+    connector: String,
+    edid: Vec<u8>,
+}
+
+impl CaptureOwner {
+    fn read(card: u32) -> Result<Self> {
+        let helpers = CAPTURE_HELPERS.lock().unwrap();
+        let &(_, pid, start) = helpers.iter().find(|&(current, _, _)| *current == card)
+            .context("No EVDI helper for the role's DRM card")?;
+        ensure!(helper_start_tick(pid, std::process::id()) == Some(start), "EVDI helper changed");
+        let mut connectors = crate::vdisplay::evdi_connectors().into_iter()
+            .filter(|connector| connector.card == card);
+        let connector = connectors.next().context("Role connector disappeared")?;
+        ensure!(
+            connectors.next().is_none() && connector.connected && connector.edid.len() >= 128,
+            "The role needs one connected EVDI connector with an EDID"
+        );
+        Ok(Self { card, pid, start, connector: connector.name, edid: connector.edid })
+    }
+
+    fn verify(&self) -> Result<()> {
+        ensure!(*self == Self::read(self.card)?, "EVDI role custody changed");
+        Ok(())
+    }
+}
+
+pub(crate) struct PreparedRoleOutput {
+    owner: CaptureOwner,
+    change: Prepared,
+}
+
+/// At least one RandR setting could not be restored. The actor can identify
+/// this outcome without losing the underlying apply or checkpoint error.
+#[derive(Debug)]
+pub(crate) struct RoleOutputRollbackError(Vec<String>);
+
+impl fmt::Display for RoleOutputRollbackError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "Role output rollback failed ({})", self.0.join(", "))
+    }
+}
+
+impl std::error::Error for RoleOutputRollbackError {}
+
+pub(crate) async fn prepare_role_output(
+    card: u32,
+    output: u32,
+    change: RoleOutputChange,
+) -> Result<PreparedRoleOutput> {
+    ensure!(super::active() && !LAYOUT_CLOSING.load(Ordering::Acquire), "X11 layout is closing");
+    // Read-only preparation keeps the layout lock and X server available.
+    // The actor waits for this single preflight before offering another one.
+    tokio::task::spawn_blocking(move || {
+        let owner = CaptureOwner::read(card)?;
+        let (conn, screen) = x11rb::connect(None)?;
+        let target = Target { name: owner.connector.clone(), edid: owner.edid.clone() };
+        let change = Prepared::new(&conn, screen, &target, output, change)?;
+        owner.verify()?;
+        Ok(PreparedRoleOutput { owner, change })
+    }).await?
+}
+
+impl PreparedRoleOutput {
+    /// The actor retains admission, the exact capture lease and its pending
+    /// route. Finalize synchronously after RandR checks and before releasing
+    /// the grab. The closure must not make requests on another X connection.
+    pub(crate) fn commit<T>(self, finalize: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _layout = LAYOUT_CHANGE.try_lock().context("An X11 layout change is in progress")?;
+        ensure!(!LAYOUT_CLOSING.load(Ordering::Acquire), "X11 layout is closing");
+        let (conn, screen) = x11rb::connect(None)?;
+        self.change.commit(&conn, screen, || {
+            ensure!(!LAYOUT_CLOSING.load(Ordering::Acquire), "X11 layout is closing");
+            self.owner.verify()
+        }, finalize)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CrtcConfig {
+    x: i16,
+    y: i16,
+    mode: u32,
+    rotation: Rotation,
+    outputs: Vec<u32>,
+}
+
+impl CrtcConfig {
+    fn off() -> Self {
+        Self { x: 0, y: 0, mode: x11rb::NONE, rotation: Rotation::ROTATE0, outputs: Vec::new() }
+    }
+
+    fn apply(&self, conn: &RustConnection, crtc: u32, time: u32) -> Result<()> {
+        let reply = conn.randr_set_crtc_config(crtc, x11rb::CURRENT_TIME, time,
+            self.x, self.y, self.mode, self.rotation, &self.outputs)?.reply()?;
+        ensure!(reply.status == randr::SetConfig::SUCCESS,
+            "RandR refused role CRTC {crtc:#x} ({:?})", reply.status);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct CrtcState {
+    config: CrtcConfig,
+    size: (u16, u16),
+    transform: Vec<u8>,
+    panning: Option<[u8; 36]>,
+    ordinary: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct OutputState {
+    crtc: u32,
+    edid: Vec<u8>,
+    capabilities: Vec<u8>,
+    modes: Vec<u32>,
+    crtcs: Vec<u32>,
+    name: String,
+    connected: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Scene {
+    pixels: (u16, u16),
+    primary: u32,
+    time: (u32, u32),
+    outputs: BTreeMap<u32, OutputState>,
+    crtcs: BTreeMap<u32, CrtcState>,
+    modes: BTreeMap<u32, [u8; 32]>,
+}
+
+fn setup_frame(screen: &x11rb::protocol::xproto::Screen) -> Frame {
+    Frame {
+        width: screen.width_in_pixels,
+        height: screen.height_in_pixels,
+        mm_width: screen.width_in_millimeters.into(),
+        mm_height: screen.height_in_millimeters.into(),
+    }
+}
+
+impl Scene {
+    fn read(conn: &RustConnection, root: Window, idle_crtc: Option<u32>) -> Result<Self> {
+        let geometry = conn.get_geometry(root)?.reply()?;
+        let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+        let stamp = resources.config_timestamp;
+        let edid = conn.intern_atom(true, b"EDID")?.reply()?.atom;
+        ensure!(edid != x11rb::NONE, "Missing RandR EDID atom");
+        let primary = conn.randr_get_output_primary(root)?.reply()?.output;
+        let mut outputs = BTreeMap::new();
+        for id in resources.outputs {
+            let mut info = conn.randr_get_output_info(id, stamp)?.reply()?;
+            ensure!(info.status == randr::SetConfig::SUCCESS, "RandR output changed during sampling");
+            let connected = info.connection == randr::Connection::CONNECTED;
+            let mut bytes = Vec::new();
+            if connected {
+                let property = conn.randr_get_output_property(
+                    id, edid, AtomEnum::INTEGER, 0, 256, false, false,
+                )?.reply()?;
+                if property.format == 8 && property.bytes_after == 0 { bytes = property.data; }
+            }
+            let crtc = info.crtc;
+            info.sequence = 0;
+            info.timestamp = 0;
+            info.crtc = x11rb::NONE;
+            outputs.insert(id, OutputState {
+                crtc, edid: bytes, capabilities: info.serialize(), modes: info.modes,
+                crtcs: info.crtcs, name: String::from_utf8(info.name)?, connected,
+            });
+        }
+        let mut crtcs = BTreeMap::new();
+        for id in resources.crtcs {
+            if Some(id) != idle_crtc && !outputs.values().any(|out| out.crtc == id) { continue; }
+            let info = conn.randr_get_crtc_info(id, stamp)?.reply()?;
+            ensure!(info.status == randr::SetConfig::SUCCESS, "RandR CRTC changed during sampling");
+            let mut transform = conn.randr_get_crtc_transform(id)?.reply()?;
+            transform.sequence = 0;
+            let mut ordinary = !transform.has_transforms || (
+                identity(transform.current_transform) && identity(transform.pending_transform)
+                && transform.current_params.is_empty() && transform.pending_params.is_empty()
+            );
+            let panning = if info.mode == x11rb::NONE {
+                None
+            } else {
+                let mut panning = conn.randr_get_panning(id)?.reply()?;
+                ensure!(panning.status == randr::SetConfig::SUCCESS, "RandR panning state changed");
+                ordinary &= panning.width == 0 && panning.height == 0;
+                panning.sequence = 0;
+                panning.timestamp = 0;
+                Some(panning.serialize())
+            };
+            let (config, size) = if info.mode == x11rb::NONE && info.outputs.is_empty() {
+                (CrtcConfig::off(), (0, 0))
+            } else {
+                (CrtcConfig { x: info.x, y: info.y, mode: info.mode, rotation: info.rotation, outputs: info.outputs },
+                    (info.width, info.height))
+            };
+            crtcs.insert(id, CrtcState {
+                config, size, transform: transform.serialize(), panning, ordinary,
+            });
+        }
+        let now = conn.randr_get_screen_resources_current(root)?.reply()?;
+        ensure!(
+            (now.timestamp, now.config_timestamp) == (resources.timestamp, stamp),
+            "RandR configuration changed during sampling"
+        );
+        Ok(Self {
+            pixels: (geometry.width, geometry.height), primary, time: (resources.timestamp, stamp),
+            outputs, crtcs, modes: resources.modes.into_iter().map(|mode| (mode.id, mode.serialize())).collect(),
+        })
+    }
+
+    fn verify_applied(
+        &self, after: &Self, output: u32, crtc: u32, wanted: &CrtcConfig, frame: Frame,
+    ) -> Result<()> {
+        let wanted_assignment = if wanted.mode == x11rb::NONE { x11rb::NONE } else { crtc };
+        ensure!(after.pixels == (frame.width, frame.height), "Unexpected RandR framebuffer size");
+        ensure!(self.primary == after.primary && self.modes == after.modes, "RandR modes or primary changed");
+        ensure!(self.outputs.len() == after.outputs.len() && self.crtcs.len() == after.crtcs.len(),
+            "The RandR output count changed");
+        for (&id, before) in &self.outputs {
+            let after = after.outputs.get(&id).context("A RandR output disappeared")?;
+            if id == output {
+                ensure!(after.crtc == wanted_assignment && after.capabilities == before.capabilities
+                    && after.edid == before.edid, "The target RandR output changed unexpectedly");
+            } else {
+                ensure!(after == before, "Peer RandR output {id:#x} changed");
+            }
+        }
+        for (&id, before) in &self.crtcs {
+            let after = after.crtcs.get(&id).context("A RandR CRTC disappeared")?;
+            if id == crtc {
+                ensure!(after.config == *wanted && after.ordinary && after.transform == before.transform,
+                    "The target RandR CRTC did not keep its expected mode and transform");
+            } else {
+                ensure!(after == before, "Peer RandR CRTC {id:#x} changed");
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Prepared {
+    server: XServer,
+    scene: Scene,
+    output: u32,
+    crtc: u32,
+    original: Frame,
+    frame: Frame,
+    wanted: CrtcConfig,
+}
+
+impl Prepared {
+    fn new(
+        conn: &RustConnection, screen: usize, target: &Target, output: u32, change: RoleOutputChange,
+    ) -> Result<Self> {
+        let server = current_server(conn, screen)?;
+        let screen = &conn.setup().roots[screen];
+        let scene = Scene::read(conn, screen.root, match change {
+            RoleOutputChange::Prime { crtc, .. } => Some(crtc),
+            RoleOutputChange::Disable => None,
+        })?;
+        let out = scene.outputs.get(&output).context("The fixed RandR output disappeared")?;
+        let connected = Output {
+            name: out.name.clone(), edid: out.edid.clone(), connected: out.connected,
+            geometry: None, primary: false,
+        };
+        ensure!(
+            target.edid.len() >= 128 && out.connected && out.edid == target.edid
+                && is_ours(&connected, std::slice::from_ref(target))
+                && scene.outputs.values().filter(|o| o.connected && o.edid == target.edid).count() == 1
+                && scene.primary != output,
+            "The fixed RandR output is not the unique, non-primary EVDI target"
+        );
+        let original = setup_frame(screen);
+        ensure!(scene.pixels == (original.width, original.height)
+            && original.mm_width > 0 && original.mm_height > 0, "RandR framebuffer changed during preparation");
+        let (crtc, wanted, extent) = match change {
+            RoleOutputChange::Prime { crtc, mode, x, y } => {
+                let idle = scene.crtcs.get(&crtc).context("Target CRTC is absent")?;
+                ensure!(
+                    out.crtc == x11rb::NONE && idle.config == CrtcConfig::off() && idle.ordinary
+                        && out.crtcs.contains(&crtc) && out.modes.contains(&mode) && x >= 0 && y >= 0,
+                    "Role priming requires a compatible, idle CRTC and a nonnegative position"
+                );
+                let mode_bytes = scene.modes.get(&mode).context("Target mode disappeared")?;
+                let width = u16::from_ne_bytes(mode_bytes[4..6].try_into()?);
+                let height = u16::from_ne_bytes(mode_bytes[6..8].try_into()?);
+                let right = (x as u16).checked_add(width).context("Target width overflow")?;
+                let bottom = (y as u16).checked_add(height).context("Target height overflow")?;
+                (crtc, CrtcConfig { x, y, mode, rotation: Rotation::ROTATE0, outputs: vec![output] },
+                    (original.width.max(right), original.height.max(bottom)))
+            }
+            RoleOutputChange::Disable => {
+                let active = scene.crtcs.get(&out.crtc).context("Target CRTC is not active")?;
+                ensure!(
+                    active.config.outputs == [output] && active.config.mode != x11rb::NONE && active.ordinary
+                        && scene.outputs.values().any(|other| other.crtc != x11rb::NONE && other.crtc != out.crtc),
+                    "Role change cannot disable a cloned, transformed or last output"
+                );
+                (out.crtc, CrtcConfig::off(), (original.width, original.height))
+            }
+        };
+        let scale = |mm, from: u16, to: u16| (mm * u32::from(to) + u32::from(from) / 2) / u32::from(from);
+        let frame = Frame { width: extent.0, height: extent.1,
+            mm_width: scale(original.mm_width, original.width, extent.0),
+            mm_height: scale(original.mm_height, original.height, extent.1) };
+        let range = conn.randr_get_screen_size_range(screen.root)?.reply()?;
+        ensure!(frame.width <= range.max_width && frame.height <= range.max_height
+            && u16::try_from(frame.mm_width).is_ok() && u16::try_from(frame.mm_height).is_ok(),
+            "Target is outside the RandR framebuffer range");
+        Ok(Self { server, scene, output, crtc, original, frame, wanted })
+    }
+
+    fn commit<T>(
+        self, conn: &RustConnection, screen: usize,
+        mut verify_owner: impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        ensure!(current_server(conn, screen)? == self.server, "The X11 server changed");
+        let screen = &conn.setup().roots[screen];
+        let root = screen.root;
+        ensure!(setup_frame(screen) == self.original, "The X11 framebuffer changed after role preparation");
+        conn.grab_server()?.check()?;
+        let result = self.apply(conn, root, &mut verify_owner, finalize);
+        // The fresh connection's drop also releases the grab. A failure to
+        // ungrab cannot undo an already published actor checkpoint.
+        let release = || -> Result<()> { Ok(conn.ungrab_server()?.check()?) };
+        if let Err(error) = release() {
+            tracing::warn!(%error, "Could not explicitly release the role's X11 grab");
+        }
+        result
+    }
+
+    fn apply<T>(
+        self, conn: &RustConnection, root: Window,
+        verify_owner: &mut impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        ensure!(Scene::read(conn, root, Some(self.crtc))? == self.scene,
+            "The RandR layout changed after role preparation");
+        verify_owner()?;
+        let resized = self.original != self.frame;
+        let mut crtc_attempted = false;
+        let result = (|| {
+            let stamp = if resized {
+                resize(conn, root, self.frame)?;
+                let grown = Scene::read(conn, root, Some(self.crtc))?;
+                self.scene.verify_applied(
+                    &grown, self.output, self.crtc, &self.scene.crtcs[&self.crtc].config, self.frame,
+                ).context("The RandR layout changed during framebuffer growth")?;
+                verify_owner()?;
+                grown.time.1
+            } else {
+                self.scene.time.1
+            };
+            crtc_attempted = true;
+            self.wanted.apply(conn, self.crtc, stamp)?;
+            let after = Scene::read(conn, root, Some(self.crtc))?;
+            self.scene.verify_applied(&after, self.output, self.crtc, &self.wanted, self.frame)?;
+            verify_owner()?;
+            finalize()
+        })();
+        if let Err(error) = result {
+            let mut failures = Vec::new();
+            if crtc_attempted {
+                if let Err(rollback) = self.restore_crtc(conn, root) {
+                    failures.push(format!("CRTC: {rollback:#}"));
+                }
+            }
+            if resized {
+                if let Err(rollback) = self.restore_frame(conn, root) {
+                    failures.push(format!("framebuffer: {rollback:#}"));
+                }
+            }
+            return Err(if failures.is_empty() {
+                error
+            } else {
+                error.context(RoleOutputRollbackError(failures))
+            });
+        }
+        result
+    }
+
+    fn restore_crtc(&self, conn: &RustConnection, root: Window) -> Result<()> {
+        let now = Scene::read(conn, root, Some(self.crtc))?;
+        let out = now.outputs.get(&self.output).context("The rollback output disappeared")?;
+        let crtc = now.crtcs.get(&self.crtc).context("The rollback CRTC disappeared")?;
+        let original = &self.scene.crtcs[&self.crtc].config;
+        if crtc.config == *original { return Ok(()) }
+        let target = &self.scene.outputs[&self.output];
+        ensure!(out.edid == target.edid && out.capabilities == target.capabilities
+            && crtc.config == self.wanted && now.primary != self.output
+            && now.modes.get(&original.mode) == self.scene.modes.get(&original.mode),
+            "The RandR target changed during rollback");
+        original.apply(conn, self.crtc, now.time.1)?;
+        let after = Scene::read(conn, root, Some(self.crtc))?;
+        ensure!(after.crtcs.get(&self.crtc) == self.scene.crtcs.get(&self.crtc),
+            "The target CRTC did not regain its previous configuration");
+        Ok(())
+    }
+
+    fn restore_frame(&self, conn: &RustConnection, root: Window) -> Result<()> {
+        let geometry = conn.get_geometry(root)?.reply()?;
+        if (geometry.width, geometry.height) != (self.original.width, self.original.height) {
+            ensure!((geometry.width, geometry.height) == (self.frame.width, self.frame.height),
+                "The framebuffer changed outside the role transaction");
+            resize(conn, root, self.original)?;
+            let restored = conn.get_geometry(root)?.reply()?;
+            ensure!((restored.width, restored.height) == (self.original.width, self.original.height),
+                "The framebuffer did not regain its previous size");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
