@@ -1220,15 +1220,14 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
        damage, which KWin does for this output. That copy is a large share
        of the capture cycle (measured 4-7 ms at 2960x1848), and copy_to_user
        into ordinary 4 KiB pages pays a TLB miss every page. Ask for
-       transparent huge pages and touch the memory once now, so the copies
-       run over 2 MiB mappings that are already faulted in. */
+       transparent huge pages before the mode seed below touches the memory,
+       so the copies run over already faulted-in 2 MiB mappings. */
     {
         size_t huge = 2u << 20;
         size_t len = ((size_t)g_fb_size + huge - 1) / huge * huge;
         void *p = NULL;
         if (posix_memalign(&p, huge, len) == 0 && p) {
             madvise(p, len, MADV_HUGEPAGE);
-            memset(p, 0, len);
             g_framebuffer = p;
         } else {
             g_framebuffer = malloc(g_fb_size);
