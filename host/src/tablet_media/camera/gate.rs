@@ -1,10 +1,11 @@
 use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
-use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, time::{Duration, Instant}};
 
 const AUD: &[u8] = b"\0\0\0\x01\x09\xf0";
 const MAX_UNIT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARAMETER_BYTES: usize = 32 * 1024;
+const MAX_PARAMETER_CACHE_BYTES: usize = 64 * 1024;
 // Android requests an IDR each second in source time. An unusually slow
 // resume disables future pauses but still rejoins only at a complete IDR.
 const RESUME_LIMIT: Duration = Duration::from_secs(4);
@@ -26,9 +27,45 @@ pub(super) struct CameraGate {
     offset: u64,
     forwarded: u64,
     searched: usize,
-    sps: Option<(u32, Bytes)>,
-    pps: Option<(u32, u32, Bytes)>,
+    parameters: Parameters,
+    matched_idr: bool,
     idr: Option<Keyframe>,
+}
+
+#[derive(Default)]
+struct Parameters {
+    sps: BTreeMap<u32, Bytes>,
+    pps: BTreeMap<u32, (u32, Bytes)>,
+    bytes: usize,
+}
+
+impl Parameters {
+    fn for_pps(&self, id: u32) -> Option<(&Bytes, &Bytes)> {
+        let (sps, pps) = self.pps.get(&id)?;
+        Some((self.sps.get(sps)?, pps))
+    }
+
+    fn remember(&mut self, kind: &Nal, nal: &[u8]) -> bool {
+        let previous = match kind {
+            Nal::Sps(id) => self.sps.get(id),
+            Nal::Pps { id, .. } => self.pps.get(id).map(|(_, pps)| pps),
+            _ => return true,
+        };
+        let total = self.bytes - previous.map_or(0, Bytes::len) + nal.len();
+        if total > MAX_PARAMETER_CACHE_BYTES {
+            return false;
+        }
+        // Retain only the parameter NAL, never the backing allocation of
+        // the potentially much larger input chunk.
+        let bytes = Bytes::copy_from_slice(nal);
+        match *kind {
+            Nal::Sps(id) => { self.sps.insert(id, bytes); }
+            Nal::Pps { id, sps } => { self.pps.insert(id, (sps, bytes)); }
+            _ => unreachable!(),
+        }
+        self.bytes = total;
+        true
+    }
 }
 
 struct Keyframe {
@@ -50,7 +87,7 @@ impl CameraGate {
 
     pub(super) fn readers(&mut self, active: bool) {
         self.phase = match self.phase {
-            Phase::Forward if !active && self.parameters().is_some() => Phase::Drain,
+            Phase::Forward if !active && self.matched_idr => Phase::Drain,
             Phase::Drain if active => Phase::Forward,
             Phase::Idle if active => Phase::Resume {
                 after: self.end(),
@@ -95,6 +132,7 @@ impl CameraGate {
         self.phase = Phase::Unfiltered;
         self.forward_pending(output);
         self.pending = BytesMut::new();
+        self.parameters = Parameters::default();
     }
 
     fn needs_keyframe(&self) -> bool {
@@ -133,6 +171,16 @@ impl CameraGate {
             };
             let (length, kind) = next;
             let position = self.offset;
+            if !self.parameters.remember(&kind, &self.pending[..length]) {
+                if self.needs_keyframe() {
+                    bail!("Camera parameter sets exceeded the buffer limit after the idle pause");
+                }
+                self.forward_unfiltered(&mut output);
+                return Ok(output);
+            }
+            if let Nal::Slice { first: true, idr: true, pps, .. } = kind {
+                self.matched_idr |= self.parameters.for_pps(pps).is_some();
+            }
             if matches!(kind, Nal::Slice { b_picture: true, .. }) {
                 // Older streams can keep continuous delivery. Once a gap
                 // exists, only a new complete keyframe can rejoin it safely.
@@ -149,11 +197,6 @@ impl CameraGate {
             let nal = self.pending.split_to(length).freeze();
             self.offset += length as u64;
             self.searched = 0;
-            match kind {
-                Nal::Sps(id) => self.sps = Some((id, nal.clone())),
-                Nal::Pps { id, sps } => self.pps = Some((id, sps, nal.clone())),
-                _ => {}
-            }
             match self.phase {
                 Phase::Forward | Phase::Drain => {
                     self.forward(nal, position, &mut output);
@@ -161,14 +204,13 @@ impl CameraGate {
                 Phase::Resume { after, .. } => {
                     if self.idr.is_none() && position >= after {
                         if let Nal::Slice { first: true, idr: true, pps, .. } = kind {
-                            if let Some((id, sps, parameter)) = self.parameters() {
-                                if id == pps {
-                                    let mut idr = BytesMut::new();
-                                    idr.extend_from_slice(sps);
-                                    idr.extend_from_slice(parameter);
-                                    self.idr = Some(Keyframe { pps, bytes: idr });
-                                }
-                            }
+                            let Some((sps, parameter)) = self.parameters.for_pps(pps) else {
+                                bail!("Camera keyframe references unavailable parameter sets after the idle pause");
+                            };
+                            let mut idr = BytesMut::new();
+                            idr.extend_from_slice(sps);
+                            idr.extend_from_slice(parameter);
+                            self.idr = Some(Keyframe { pps, bytes: idr });
                         }
                     }
                     if let Some(idr) = &mut self.idr {
@@ -206,12 +248,6 @@ impl CameraGate {
 
     fn end(&self) -> u64 {
         self.offset + self.pending.len() as u64
-    }
-
-    fn parameters(&self) -> Option<(u32, &Bytes, &Bytes)> {
-        let (sps_id, sps) = self.sps.as_ref()?;
-        let (pps_id, referenced_sps, pps) = self.pps.as_ref()?;
-        (*sps_id == *referenced_sps).then_some((*pps_id, sps, pps))
     }
 
     fn boundary(&mut self, at_boundary: bool, position: u64, output: &mut Vec<Bytes>) {
@@ -274,17 +310,23 @@ impl CameraGate {
             1 | 5 => {
                 let [first_mb, slice_type, pps] = unsigned_values(payload).ok_or(())?;
                 let idr = header & 0x1f == 5;
-                if slice_type > 9 || (idr && !matches!(slice_type % 5, 2 | 4)) {
+                if pps > 255 || slice_type > 9 || (idr && !matches!(slice_type % 5, 2 | 4)) {
                     return Err(());
                 }
                 Nal::Slice { first: first_mb == 0, idr, b_picture: slice_type % 5 == 1, pps }
             }
             7 if end <= MAX_PARAMETER_BYTES => {
                 let [id] = unsigned_values(payload.get(3..).ok_or(())?).ok_or(())?;
+                if id > 31 {
+                    return Err(());
+                }
                 Nal::Sps(id)
             }
             8 if end <= MAX_PARAMETER_BYTES => {
                 let [id, sps] = unsigned_values(payload).ok_or(())?;
+                if id > 255 || sps > 31 {
+                    return Err(());
+                }
                 Nal::Pps { id, sps }
             }
             6 | 9..=12 => Nal::Other,
@@ -487,5 +529,28 @@ mod tests {
         // first_mb=1, type=I, pps=1, unlike the first slice's PPS 0.
         assert!(send(&mut gate, b"\0\0\x01\x65\x4d\x00\x80").is_empty());
         assert!(gate.input(Bytes::from_static(DELTA)).is_err());
+    }
+
+    #[test]
+    fn fresh_idr_can_reference_an_earlier_pps() {
+        let pps1 = b"\0\0\x01\x68\x58"; // PPS 1 still points to SPS 0.
+        for add_before_pause in [true, false] {
+            let mut gate = CameraGate::default();
+            if add_before_pause {
+                let input = [SPS, PPS, pps1.as_slice(), OLD_IDR, DELTA].concat();
+                assert_eq!(send(&mut gate, &input), input);
+            } else {
+                prime(&mut gate);
+            }
+            gate.readers(false);
+            assert_eq!(send(&mut gate, OLD_IDR), AUD);
+            if !add_before_pause {
+                assert!(send(&mut gate, pps1).is_empty());
+                assert!(send(&mut gate, DELTA).is_empty());
+            }
+            gate.readers(true);
+            assert!(send(&mut gate, IDR).is_empty());
+            assert_eq!(send(&mut gate, DELTA), [SPS, PPS, IDR, DELTA].concat());
+        }
     }
 }
