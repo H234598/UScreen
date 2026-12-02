@@ -117,6 +117,7 @@ struct AuthenticatedMedia {
     speaker: SpeakerFormat,
 }
 
+mod camera;
 mod speaker_opus;
 mod speaker_queue;
 use speaker_opus::SpeakerOpusEncoder;
@@ -251,9 +252,14 @@ async fn publish(
     settings: AuthenticatedMedia,
     speaker_route: SpeakerRoute,
 ) -> Result<()> {
+    let mut camera = None;
     let (mut command, start_error) = match kind {
         MediaKind::Microphone => (microphone_command(instance), "Could not start pw-cat (install PipeWire tools on the host)"),
-        MediaKind::Camera => (camera_command(instance, settings.rotation)?, "Could not start FFmpeg on the host"),
+        MediaKind::Camera => {
+            let (command, device) = camera_command(instance, settings.rotation)?;
+            camera = camera::Activity::new(&device);
+            (command, "Could not start FFmpeg on the host")
+        }
         MediaKind::Speaker => return play_on_tablet(ws, instance, settings.speaker, speaker_route).await,
     };
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::null()).kill_on_drop(true)
@@ -272,6 +278,7 @@ async fn publish(
     loop {
         tokio::select! {
             status = child.wait() => bail!("Linux media publisher stopped ({})", status?),
+            pending = camera::Activity::changed(&mut camera) => camera::write(&mut stdin, pending).await?,
             data = tokio::time::timeout_at(deadline, ws.next()) => match data {
                 Ok(Some(Ok(Message::Binary(bytes)))) if kind.validate_chunk(&bytes) => {
                     deadline = Instant::now() + Duration::from_secs(8);
@@ -283,9 +290,12 @@ async fn publish(
                             result.context("Could not write to the Linux microphone")?;
                         }
                     } else {
-                        tokio::time::timeout(Duration::from_secs(2), stdin.write_all(&bytes)).await
-                            .context("The Linux webcam stopped accepting video")?
-                            .context("Could not write to the Linux webcam")?;
+                        let bytes = bytes::Bytes::from(bytes);
+                        let pending = match &mut camera {
+                            Some(state) => state.input(bytes),
+                            None => vec![bytes],
+                        };
+                        camera::write(&mut stdin, pending).await?;
                     }
                 }
                 Ok(Some(Ok(Message::Ping(_)))) => {
@@ -656,7 +666,7 @@ fn microphone_command(instance: u32) -> Command {
     command
 }
 
-fn camera_command(instance: u32, rotation: u16) -> Result<Command> {
+fn camera_command(instance: u32, rotation: u16) -> Result<(Command, PathBuf)> {
     let filter = match rotation {
         0 => None,
         90 => Some("transpose=clock"),
@@ -668,16 +678,7 @@ fn camera_command(instance: u32, rotation: u16) -> Result<Command> {
     let device = loopback_device(&label).with_context(|| {
         format!("No V4L2 loopback device named {label}; set up v4l2loopback on the host")
     })?;
-    let mut command = Command::new("ffmpeg");
-    // Tablet H.264 starts with codec parameters. Bound probing even when a quiet scene sends few bytes.
-    command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-probesize", "32768",
-                  "-analyzeduration", "120000", "-flags", "low_delay", "-f", "h264", "-i", "pipe:0",
-                  "-an"]);
-    if let Some(filter) = filter {
-        command.args(["-vf", filter]);
-    }
-    command.args(["-pix_fmt", "yuyv422", "-f", "v4l2"]).arg(device);
-    Ok(command)
+    Ok((camera::command(&device, filter), device))
 }
 
 fn loopback_device(label: &str) -> Result<PathBuf> {
