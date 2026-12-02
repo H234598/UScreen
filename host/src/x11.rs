@@ -816,6 +816,18 @@ async fn enable_at_edge(all: &[Output], mine: &Output, targets: &[Target], posit
     }
 }
 
+pub(crate) async fn disable_capture(
+    card: u32,
+    disable_owned: impl AsyncFnOnce(u32) -> anyhow::Result<()>,
+) {
+    let _change = LAYOUT_CHANGE.lock().await;
+    if !LAYOUT_CLOSING.load(Ordering::Acquire) {
+        if let Err(error) = disable_owned(card).await {
+            warn!("Could not disable the owned X11 output for card{card}: {error:#}");
+        }
+    }
+}
+
 pub async fn disable_output(names: &[String]) {
     let targets = targets_for(names);
     let _change = LAYOUT_CHANGE.lock().await;

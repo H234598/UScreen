@@ -1193,7 +1193,17 @@ impl CaptureManager {
     /// screens. Without this the desktop keeps a monitor nobody can see after
     /// the tablet is unplugged, and windows left there are effectively lost.
     pub async fn disable_evdi_display(card: Option<u32>) {
-        let evdi_names: Vec<String> = crate::vdisplay::evdi_connectors()
+        Self::disable_evdi_display_with(
+            card, crate::vdisplay::evdi_connectors(), crate::x11::role_output::disable_capture_in_parent,
+        ).await;
+    }
+
+    pub(crate) async fn disable_evdi_display_with(
+        card: Option<u32>,
+        connectors: Vec<crate::vdisplay::EvdiConnector>,
+        disable_x11_card: impl AsyncFnOnce(u32) -> Result<()>,
+    ) {
+        let evdi_names: Vec<String> = connectors
             .into_iter()
             .filter(|c| card.is_none_or(|want| c.card == want))
             .map(|c| c.name)
@@ -1213,7 +1223,11 @@ impl CaptureManager {
             return;
         }
         if crate::x11::active() {
-            crate::x11::disable_output(&evdi_names).await;
+            if let Some(card) = card {
+                crate::x11::disable_capture(card, disable_x11_card).await;
+            } else {
+                crate::x11::disable_output(&evdi_names).await;
+            }
             return;
         }
         let Ok(o) = tokio::process::Command::new("kscreen-doctor")

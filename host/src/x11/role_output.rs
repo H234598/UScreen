@@ -4,7 +4,7 @@ use super::{
     restart_layout::{Frame, XServer, current_server, identity, resize},
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, fmt, sync::atomic::Ordering};
+use std::{collections::BTreeMap, fmt, sync::atomic::Ordering, time::Duration};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -34,7 +34,11 @@ impl CaptureOwner {
         let helpers = CAPTURE_HELPERS.lock().unwrap();
         let &(_, pid, start) = helpers.iter().find(|&(current, _, _)| *current == card)
             .context("No EVDI helper for the role's DRM card")?;
-        ensure!(helper_start_tick(pid, std::process::id()) == Some(start), "EVDI helper changed");
+        Self::read_helper(card, pid, start, std::process::id())
+    }
+
+    fn read_helper(card: u32, pid: u32, start: u64, parent: u32) -> Result<Self> {
+        ensure!(helper_start_tick(pid, parent) == Some(start), "EVDI helper changed");
         let mut connectors = crate::vdisplay::evdi_connectors().into_iter()
             .filter(|connector| connector.card == card);
         let connector = connectors.next().context("Role connector disappeared")?;
@@ -49,6 +53,59 @@ impl CaptureOwner {
         ensure!(*self == Self::read(self.card)?, "EVDI role custody changed");
         Ok(())
     }
+}
+
+pub(crate) async fn disable_capture_in_parent(card: u32) -> Result<()> {
+    let helper = CAPTURE_HELPERS.lock().unwrap().iter().find(|&&(found, _, _)| found == card).copied();
+    let Some(helper) = helper else { return Ok(()) };
+    // The normal disconnect may tear the helper down as soon as this
+    // returns. Keep the dedicated RandR connection bounded and cancel it
+    // with the capture task. Disable changes one CRTC and never resizes.
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("/proc/self/exe")
+            .arg("x11-disable-capture").arg(serde_json::to_string(&helper)?)
+            .kill_on_drop(true).output(),
+    ).await.context("Timed out disabling the owned X11 output")??;
+    ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr).trim());
+    if !output.stdout.is_empty() {
+        tracing::info!("Disabled X11 output {}", String::from_utf8_lossy(&output.stdout).trim());
+    }
+    Ok(())
+}
+
+pub(crate) fn disable_capture_in_child(helper: &str) -> Result<()> {
+    let (card, pid, start) = serde_json::from_str(helper)?;
+    let parent = unsafe { libc::getppid() } as u32;
+    let Ok(owner) = CaptureOwner::read_helper(card, pid, start, parent) else { return Ok(()) };
+    let target = Target { name: owner.connector.clone(), edid: owner.edid.clone() };
+    let (conn, screen) = x11rb::connect(None)?;
+    if let Some(name) = disable_owned_target(&conn, screen, &target, || {
+        ensure!(unsafe { libc::getppid() } as u32 == parent, "The capture parent exited");
+        ensure!(owner == CaptureOwner::read_helper(card, pid, start, parent)?, "EVDI capture ownership changed");
+        Ok(())
+    })? {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+fn disable_owned_target(
+    conn: &RustConnection,
+    screen: usize,
+    target: &Target,
+    verify_owner: impl FnMut() -> Result<()>,
+) -> Result<Option<String>> {
+    let root = conn.setup().roots[screen].root;
+    let scene = Scene::read(conn, root, None)?;
+    let Some((id, output)) = scene.owned_output(target) else { return Ok(None) };
+    if output.crtc == x11rb::NONE {
+        return Ok(None);
+    }
+    let name = output.name.clone();
+    let prepared = Prepared::from_scene(conn, screen, scene, id, RoleOutputChange::Disable)?;
+    prepared.commit(conn, screen, verify_owner, || Ok(()))?;
+    Ok(Some(name))
 }
 
 pub(crate) struct PreparedRoleOutput {
@@ -165,6 +222,20 @@ fn setup_frame(screen: &x11rb::protocol::xproto::Screen) -> Frame {
 }
 
 impl Scene {
+    fn owned_output(&self, target: &Target) -> Option<(u32, &OutputState)> {
+        if target.edid.len() < 128 {
+            return None;
+        }
+        let mut matches = self.outputs.iter().filter(|(_, out)| out.connected && out.edid == target.edid);
+        let (&id, out) = matches.next()?;
+        let connected = Output {
+            name: out.name.clone(), edid: out.edid.clone(), connected: true,
+            geometry: None, primary: false,
+        };
+        (matches.next().is_none() && self.primary != id && is_ours(&connected, std::slice::from_ref(target)))
+            .then_some((id, out))
+    }
+
     fn read(conn: &RustConnection, root: Window, idle_crtc: Option<u32>) -> Result<Self> {
         let geometry = conn.get_geometry(root)?.reply()?;
         let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
@@ -279,24 +350,22 @@ impl Prepared {
     fn new(
         conn: &RustConnection, screen: usize, target: &Target, output: u32, change: RoleOutputChange,
     ) -> Result<Self> {
-        let server = current_server(conn, screen)?;
-        let screen = &conn.setup().roots[screen];
-        let scene = Scene::read(conn, screen.root, match change {
+        let root = conn.setup().roots[screen].root;
+        let scene = Scene::read(conn, root, match change {
             RoleOutputChange::Prime { crtc, .. } => Some(crtc),
             RoleOutputChange::Disable => None,
         })?;
-        let out = scene.outputs.get(&output).context("The fixed RandR output disappeared")?;
-        let connected = Output {
-            name: out.name.clone(), edid: out.edid.clone(), connected: out.connected,
-            geometry: None, primary: false,
-        };
-        ensure!(
-            target.edid.len() >= 128 && out.connected && out.edid == target.edid
-                && is_ours(&connected, std::slice::from_ref(target))
-                && scene.outputs.values().filter(|o| o.connected && o.edid == target.edid).count() == 1
-                && scene.primary != output,
-            "The fixed RandR output is not the unique, non-primary EVDI target"
-        );
+        ensure!(scene.owned_output(target).is_some_and(|(id, _)| id == output),
+            "The fixed RandR output is not the unique, non-primary EVDI target");
+        Self::from_scene(conn, screen, scene, output, change)
+    }
+
+    fn from_scene(
+        conn: &RustConnection, screen: usize, scene: Scene, output: u32, change: RoleOutputChange,
+    ) -> Result<Self> {
+        let server = current_server(conn, screen)?;
+        let screen = &conn.setup().roots[screen];
+        let out = &scene.outputs[&output];
         let original = setup_frame(screen);
         ensure!(scene.pixels == (original.width, original.height)
             && original.mm_width > 0 && original.mm_height > 0, "RandR framebuffer changed during preparation");

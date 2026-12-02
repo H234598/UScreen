@@ -1,4 +1,5 @@
 use super::*;
+use crate::{capture::CaptureManager, vdisplay::EvdiConnector};
 use std::{cell::Cell, process::Command};
 use x11rb::protocol::xproto::PropMode;
 
@@ -11,14 +12,19 @@ fn fixture() -> Result<(RustConnection, usize)> {
 }
 
 fn output_edid(conn: &RustConnection, output: u32, index: u8) -> Result<Vec<u8>> {
-    let edid = conn.intern_atom(false, b"EDID")?.reply()?.atom;
     let mut bytes = vec![0u8; 128];
     bytes[..8].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0]);
     bytes[12] = index + 1;
     bytes[127] = 0u8.wrapping_sub(index + 1).wrapping_add(6);
-    conn.randr_change_output_property(output, edid, AtomEnum::INTEGER.into(), 8,
-        PropMode::REPLACE, bytes.len().try_into()?, &bytes)?.check()?;
+    set_edid(conn, output, &bytes)?;
     Ok(bytes)
+}
+
+fn set_edid(conn: &RustConnection, output: u32, bytes: &[u8]) -> Result<()> {
+    let edid = conn.intern_atom(false, b"EDID")?.reply()?.atom;
+    conn.randr_change_output_property(output, edid, AtomEnum::INTEGER.into(), 8,
+        PropMode::REPLACE, bytes.len().try_into()?, bytes)?.check()?;
+    Ok(())
 }
 
 fn assert_same(before: &Scene, after: &Scene) {
@@ -27,6 +33,91 @@ fn assert_same(before: &Scene, after: &Scene) {
     assert_eq!(before.outputs, after.outputs);
     assert_eq!(before.crtcs, after.crtcs);
     assert_eq!(before.modes, after.modes);
+}
+
+#[tokio::test]
+#[ignore = "requires an explicitly bound private Dummy Xorg and Cinnamon fixture"]
+async fn normal_capture_disable_keeps_other_tablet_slots() -> Result<()> {
+    let (conn, screen) = fixture()?;
+    let root = conn.setup().roots[screen].root;
+    ensure!(super::super::active(), "The fixture must exercise the usual X11 dispatch");
+    let peers: usize = std::env::var("USCREEN_PRIVATE_ROLE_XORG_PEERS")?.parse()?;
+    let method = std::env::var("USCREEN_PRIVATE_CAPTURE_DISABLE_METHOD")?;
+    let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+    for (index, output) in resources.outputs.into_iter().enumerate() {
+        output_edid(&conn, output, index.try_into()?)?;
+    }
+
+    let initial = Scene::read(&conn, root, None)?;
+    assert_eq!(initial.crtcs.len(), peers + 1);
+    let target_name = format!("DUMMY{peers}");
+    let (&id, output) = initial.outputs.iter().find(|(_, out)| out.name == target_name)
+        .context("Missing fixture target")?;
+    let (&peer_id, peer) = initial.outputs.iter().find(|(_, out)| out.name == "DUMMY3")
+        .context("Missing separate tablet slot")?;
+    let crtc = output.crtc;
+    assert_eq!(initial.crtcs[&crtc].config.x, 0);
+    let target = Target { name: target_name, edid: output.edid.clone() };
+    let connectors = || vec![
+        EvdiConnector { card: 41, name: target.name.clone(), edid: target.edid.clone(), connected: true },
+        EvdiConnector { card: 42, name: peer.name.clone(), edid: peer.edid.clone(), connected: true },
+    ];
+    let run_native = async |card| -> Result<()> {
+        assert_eq!(card, 41);
+        disable_owned_target(&conn, screen, &target, || Ok(()))?;
+        Ok(())
+    };
+
+    if method == "xrandr" {
+        // Run the previous backend through the very same CaptureManager
+        // dispatch with a valid root density. No reset or user config involved.
+        CaptureManager::disable_evdi_display_with(Some(41), connectors(), async |card| {
+            assert_eq!(card, 41);
+            let result = Command::new("xrandr")
+                .args(["--current", "--output", &target.name, "--off"]).status()?;
+            ensure!(result.success(), "The legacy xrandr removal did not run");
+            Ok(())
+        }).await;
+        let after = Scene::read(&conn, root, Some(crtc))?;
+        assert_eq!(after.outputs[&id].crtc, x11rb::NONE);
+        assert_ne!(after.crtcs[&peer.crtc], initial.crtcs[&peer.crtc]);
+        println!("RED: legacy normal removal moved another tablet slot");
+        return Ok(());
+    }
+    ensure!(method == "native", "Unknown private fixture method");
+
+    CaptureManager::disable_evdi_display_with(Some(99), connectors(), async |_| {
+        panic!("An unknown card reached the X11 backend")
+    }).await;
+    LAYOUT_CLOSING.store(true, Ordering::Release);
+    CaptureManager::disable_evdi_display_with(Some(41), connectors(), async |_| {
+        panic!("Shutdown reached the capture-only X11 backend")
+    }).await;
+    LAYOUT_CLOSING.store(false, Ordering::Release);
+    assert_same(&initial, &Scene::read(&conn, root, Some(crtc))?);
+
+    // Neither the same EDID on two connected outputs nor a missing exact
+    // EDID can authorize the CRTC update.
+    set_edid(&conn, peer_id, &target.edid)?;
+    let ambiguous = Scene::read(&conn, root, Some(crtc))?;
+    CaptureManager::disable_evdi_display_with(Some(41), connectors(), run_native).await;
+    assert_same(&ambiguous, &Scene::read(&conn, root, Some(crtc))?);
+    set_edid(&conn, peer_id, &peer.edid)?;
+    set_edid(&conn, id, &peer.edid)?;
+    let absent = Scene::read(&conn, root, Some(crtc))?;
+    CaptureManager::disable_evdi_display_with(Some(41), connectors(), run_native).await;
+    assert_same(&absent, &Scene::read(&conn, root, Some(crtc))?);
+    set_edid(&conn, id, &target.edid)?;
+
+    CaptureManager::disable_evdi_display_with(Some(41), connectors(), run_native).await;
+    let after = Scene::read(&conn, root, Some(crtc))?;
+    let frame = setup_frame(&conn.setup().roots[screen]);
+    initial.verify_applied(&after, id, crtc, &CrtcConfig::off(), frame)?;
+    CaptureManager::disable_evdi_display_with(Some(41), connectors(), run_native).await;
+    assert_same(&after, &Scene::read(&conn, root, Some(crtc))?);
+    println!("GREEN: normal capture removal disabled one output and preserved all {peers} peers");
+    println!("Unknown card, ambiguous/missing EDID, already disabled and shutdown made no changes");
+    Ok(())
 }
 
 #[test]

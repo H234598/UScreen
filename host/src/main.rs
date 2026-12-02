@@ -170,6 +170,8 @@ enum Commands {
         restart: Option<String>,
     },
     #[command(hide = true)]
+    X11DisableCapture { helper: String },
+    #[command(hide = true)]
     X11RestartPre { job: Option<String> },
     #[command(hide = true)]
     X11RestartRestore { helpers: String, claim: String },
@@ -219,6 +221,7 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
         Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,
         Some(Commands::Doctor) => doctor::run().await?,
         Some(Commands::X11Quiesce { helpers, restart }) => x11::quiesce_in_child(helpers, restart.as_deref())?,
+        Some(Commands::X11DisableCapture { helper }) => x11::role_output::disable_capture_in_child(helper)?,
         Some(Commands::X11RestartPre { job }) => x11::restart_pre(job.as_deref()).await?,
         Some(Commands::X11RestartRestore { helpers, claim }) => x11::restore_restart_in_child(helpers, serde_json::from_str(claim)?)?,
         Some(Commands::ApplyRates { frame_rate, video_bitrate, video_quality }) => {
