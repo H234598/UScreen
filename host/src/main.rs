@@ -1708,6 +1708,12 @@ async fn adb_monitor(
         };
         let generation = adb_events.generation();
         let lost_server = restarted || generation != adb_generation;
+        if lost_server && managed_adb {
+            usb_slots.server_lost(|serial| {
+                (current.as_deref() == Some(serial) || extras.contains_key(serial))
+                    && app_states.get(serial) != Some(&Some(false))
+            });
+        }
         if lost_server || devices.is_none() {
             // A replacement server can reuse a numeric transport ID for the
             // same network address. Recheck identity before using any routes.
@@ -1717,9 +1723,6 @@ async fn adb_monitor(
             app_states.clear();
         }
         if lost_server {
-            if managed_adb {
-                usb_slots.server_lost(current.iter().chain(extras.keys()).map(String::as_str));
-            }
             network_transports.clear();
             mirror_routes.clear();
             for control in extra.mirror_controls.values() {
@@ -1856,9 +1859,6 @@ async fn adb_monitor(
         if adb_events.generation() != generation {
             continue;
         }
-        if managed_adb {
-            usb_slots.record_listing(&detected);
-        }
         mirror_reconnect.observe_selected(
             &devices, &hardware_ids, &bluetooth_routes, &extra.mirror_sources, live_network,
         );
@@ -1952,21 +1952,27 @@ async fn adb_monitor(
         let can_modify_forwarding = |serial: &str| !is_network_serial(serial) || hardware_ids.contains_key(serial);
 
         let now = Instant::now();
+        let usb_sysfs = Path::new("/sys/bus/usb/devices");
+        // Even in USB-only mode a partial listing can precede the server-loss event.
+        let usb_only_grace = managed_adb && adb_transport == "usb";
         missing_since.retain(|serial, _| current.as_ref() == Some(serial) || extras.contains_key(serial));
-        if adb_transport == "auto" {
+        if adb_transport == "auto" || usb_only_grace {
             for serial in current.iter().chain(extras.keys()) {
                 if devices.contains(serial) {
                     if missing_since.remove(serial).is_some() {
                         retry_forwarding.insert(serial.clone());
                     }
-                } else if app_states.get(serial) == Some(&Some(false)) || is_fake_serial(serial) {
+                } else if app_states.get(serial) == Some(&Some(false)) || is_fake_serial(serial)
+                    || (usb_only_grace && (attached.contains(serial) || denied_usb.contains(serial)
+                        || !usb_slots.remembered_usb_present(usb_sysfs, serial)))
+                {
                     missing_since.remove(serial);
                 } else {
                     missing_since.entry(serial.clone()).or_insert(now);
                 }
             }
         }
-        usb_slots.retain_present(Path::new("/sys/bus/usb/devices"), |serial| {
+        usb_slots.retain_present(usb_sysfs, |serial| {
             (current.as_deref() == Some(serial) || extras.contains_key(serial))
                 && !attached.iter().any(|attached| attached == serial)
                 && !denied_usb.contains(serial)
@@ -2109,6 +2115,11 @@ async fn adb_monitor(
             }
         }
 
+        if managed_adb {
+            usb_slots.record_listing(&detected, current.iter().chain(extras.keys())
+                .filter(|&serial| !denied_usb.contains(serial) && app_states.get(serial) != Some(&Some(false)))
+                .map(String::as_str));
+        }
         // Publish the complete assignment before enabling any new output.
         let mut slots: Vec<_> = current.iter().map(|_| 0)
             .chain(extras.values().map(|session| session.instance)).collect();

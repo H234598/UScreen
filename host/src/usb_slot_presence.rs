@@ -1,5 +1,6 @@
 use super::{is_fake_serial, is_network_serial, AdbDevice};
-use std::{collections::HashMap, fs, path::Path};
+use std::collections::{HashMap, HashSet};
+use std::{fs, path::Path};
 
 /// A lost ADB server can miss a USB tablet which never left its port.
 /// Physical presence can retain a slot, but does not make the tablet ADB-ready.
@@ -10,22 +11,38 @@ pub(super) struct UsbSlotPresence {
 }
 
 impl UsbSlotPresence {
-    pub(super) fn record_listing(&mut self, devices: &[AdbDevice]) {
-        self.last_ready_paths.clear();
-        self.last_ready_paths.extend(devices.iter().filter_map(|device| {
-            let path = device.usb_path.as_deref().filter(|path| valid_usb_path(path))?;
-            (!is_network_serial(&device.serial) && !is_fake_serial(&device.serial))
-                .then(|| (device.serial.clone(), path.to_owned()))
-        }));
-    }
-
-    pub(super) fn server_lost<'a>(&mut self, slots: impl Iterator<Item = &'a str>) {
+    pub(super) fn record_listing<'a>(
+        &mut self,
+        devices: &[AdbDevice],
+        eligible_slots: impl Iterator<Item = &'a str>,
+    ) {
+        let slots: HashSet<_> = eligible_slots
+            .filter(|serial| !is_network_serial(serial) && !is_fake_serial(serial)).collect();
+        self.last_ready_paths.retain(|serial, _| slots.contains(serial.as_str()));
+        self.held_paths.retain(|serial, _| slots.contains(serial.as_str()));
         for serial in slots {
-            if let Some(path) = self.last_ready_paths.remove(serial) {
-                self.held_paths.insert(serial.to_owned(), path);
+            let mut rows = devices.iter().filter(|device| device.serial == serial);
+            let Some(device) = rows.next() else {
+                // A replacement may list devices before the tracker sees the old server EOF.
+                continue;
+            };
+            if let Some(path) = device.usb_path.as_deref()
+                .filter(|path| valid_usb_path(path) && rows.next().is_none())
+            {
+                self.last_ready_paths.insert(serial.to_owned(), path.to_owned());
+            } else {
+                self.last_ready_paths.remove(serial);
             }
         }
-        self.last_ready_paths.clear();
+    }
+
+    pub(super) fn remembered_usb_present(&self, sysfs: &Path, serial: &str) -> bool {
+        self.last_ready_paths.get(serial).is_some_and(|path| usb_device_present(sysfs, path, serial))
+    }
+
+    pub(super) fn server_lost(&mut self, eligible: impl Fn(&str) -> bool) {
+        self.held_paths.retain(|serial, _| eligible(serial));
+        self.held_paths.extend(self.last_ready_paths.drain().filter(|(serial, _)| eligible(serial)));
     }
 
     pub(super) fn retain_present(
@@ -143,10 +160,11 @@ mod tests {
             "192.0.2.1:5555 device usb:5-2.4", "BAD device usb:../../other",
             "AMBIGUOUS device usb:5-2.5 usb:5-2.6"];
         let listing: Vec<_> = rows.into_iter().map(|row| ready_adb_device(row).unwrap()).collect();
-        presence.record_listing(&listing);
+        let slots = ["PAD", "192.0.2.1:5555", "BAD", "AMBIGUOUS", "FAKE"];
+        presence.record_listing(&listing, slots.into_iter());
         assert!(!presence.holds("PAD"));
-        presence.server_lost(["PAD", "192.0.2.1:5555", "BAD", "AMBIGUOUS", "FAKE"].into_iter());
-        presence.record_listing(&[]);
+        presence.server_lost(|serial| slots.contains(&serial) || serial == "UNASSIGNED");
+        presence.record_listing(&[], slots.into_iter());
         presence.retain_present(sysfs.path(), |_| true, |_| panic!("the prior USB tablet is connected"));
         assert!(presence.holds("PAD"));
         assert_eq!(presence.held_paths.len(), 1);
@@ -163,14 +181,64 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_listings_before_server_loss_keep_the_assigned_usb_path() {
+        let sysfs = tempfile::tempdir().unwrap();
+        usb_device(sysfs.path(), "5-2.2", "PAD");
+        let mut presence = UsbSlotPresence::default();
+        presence.record_listing(&[ready_adb_device("PAD device usb:5-2.2").unwrap()], std::iter::once("PAD"));
+        presence.record_listing(&[], std::iter::once("PAD"));
+        presence.record_listing(&[ready_adb_device("OTHER device usb:5-2.3").unwrap()], std::iter::once("PAD"));
+        assert!(presence.remembered_usb_present(sysfs.path(), "PAD"));
+        assert!(!presence.holds("PAD"));
+        presence.server_lost(|serial| serial == "PAD");
+        presence.retain_present(sysfs.path(), |_| true, |_| panic!("the prior USB tablet is connected"));
+        assert!(presence.holds("PAD"));
+    }
+
+    #[test]
+    fn contradictory_ready_rows_and_slot_retirement_erase_prior_usb_proof() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let (_, interface) = usb_device(sysfs.path(), "5-2.2", "PAD");
+        let rows = |text| [ready_adb_device(text).unwrap()];
+        let eligible = || std::iter::once("PAD");
+        let mut presence = UsbSlotPresence::default();
+        presence.record_listing(&rows("PAD device usb:5-2.2"), eligible());
+        assert!(presence.remembered_usb_present(sysfs.path(), "PAD"));
+        fs::write(interface.join("authorized"), "0\n").unwrap();
+        assert!(!presence.remembered_usb_present(sysfs.path(), "PAD"));
+        fs::write(interface.join("authorized"), "1\n").unwrap();
+        presence.record_listing(&rows("PAD device usb:5-2.3"), eligible());
+        assert!(!presence.remembered_usb_present(sysfs.path(), "PAD"));
+        usb_device(sysfs.path(), "5-2.3", "PAD");
+        assert!(presence.remembered_usb_present(sysfs.path(), "PAD"));
+        presence.record_listing(&rows("PAD device"), eligible());
+        assert!(!presence.remembered_usb_present(sysfs.path(), "PAD"));
+        presence.record_listing(&rows("PAD device usb:5-2.2"), eligible());
+        presence.record_listing(&[], std::iter::empty());
+        presence.server_lost(|serial| serial == "PAD");
+        assert!(!presence.holds("PAD"));
+    }
+
+    #[test]
     fn reappearance_handoff_or_app_stop_cancels_the_hold_without_new_grace() {
         let row = ready_adb_device("PAD device usb:5-2.2").unwrap();
         let sysfs = tempfile::tempdir().unwrap();
         let mut presence = UsbSlotPresence::default();
-        presence.record_listing(&[row]);
-        presence.server_lost(std::iter::once("PAD"));
+        presence.record_listing(&[row], std::iter::once("PAD"));
+        presence.server_lost(|serial| serial == "PAD");
         assert!(presence.holds("PAD"));
         presence.retain_present(sysfs.path(), |_| false, |_| panic!("the slot no longer needs a hold"));
+        assert!(!presence.holds("PAD"));
+    }
+
+    #[test]
+    fn another_server_loss_does_not_keep_an_ineligible_held_slot() {
+        let row = ready_adb_device("PAD device usb:5-2.2").unwrap();
+        let mut presence = UsbSlotPresence::default();
+        presence.record_listing(&[row], std::iter::once("PAD"));
+        presence.server_lost(|serial| serial == "PAD");
+        assert!(presence.holds("PAD"));
+        presence.server_lost(|_| false);
         assert!(!presence.holds("PAD"));
     }
 
