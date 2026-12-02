@@ -1748,6 +1748,7 @@ async fn adb_monitor(
                 continue;
             }
         };
+        mirror_reconnect.observe_usb_transports(&adb_transport, &detected, &discovery_hardware);
         let transport_ids: std::collections::HashMap<_, _> = detected.iter()
             .filter_map(|device| Some((device.serial.as_str(), device.transport_id?)))
             .collect();
@@ -3517,6 +3518,7 @@ fn eligible_tablets(
 }
 
 const MIRROR_SCAN_INTERVAL: Duration = Duration::from_secs(10);
+const WLAN_STANDBY_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const PAN_VERIFICATION_GRACE: Duration = Duration::from_millis(250);
 const PAN_TRANSPORT_SETTLE: Duration = Duration::from_millis(300);
 
@@ -3542,6 +3544,12 @@ struct MirrorReconnectState {
     unconfirmed: VecDeque<UnconfirmedMirror>,
     attached: Vec<String>,
     live: HashSet<String>,
+    usb_standby: HashMap<String, UsbStandby>,
+}
+
+struct UsbStandby {
+    transport_id: u64,
+    retry_after: HashMap<SocketAddr, Instant>,
 }
 
 struct RememberedPan {
@@ -3795,6 +3803,23 @@ impl MirrorReconnectState {
         known_hardware.iter().any(|hardware| !self.live.contains(hardware))
     }
 
+    fn standby_retry_deferred(&self, offer: &adb_mdns::Offer, now: Instant) -> bool {
+        self.usb_standby.get(&offer.hardware)
+            .and_then(|usb| usb.retry_after.get(&offer.endpoint))
+            .is_some_and(|after| now < *after)
+    }
+
+    fn defer_failed_standby(&mut self, route: &MirrorReconnectTarget, usb_transport: Option<u64>,
+        probe: MirrorProbe, now: Instant,
+    ) {
+        let (MirrorReconnectTarget::Discovery(offer), Some(transport_id), MirrorProbe::Unavailable) =
+            (route, usb_transport, probe) else { return };
+        let Some(usb) = self.usb_standby.get_mut(&offer.hardware)
+            .filter(|usb| usb.transport_id == transport_id) else { return };
+        usb.retry_after.retain(|_, after| now < *after);
+        usb.retry_after.insert(offer.endpoint, now + WLAN_STANDBY_RETRY_INTERVAL);
+    }
+
     fn reserve_discovery(&mut self, offer: adb_mdns::Offer) -> Option<(MirrorReconnectTarget, bool)> {
         self.last_offer = Some(offer.clone());
         if let Some(pending) = self.unconfirmed.iter().find(|pending| pending.route.endpoint() == offer.endpoint) {
@@ -3809,6 +3834,29 @@ impl MirrorReconnectState {
 }
 
 impl MirrorReconnect {
+    fn observe_usb_transports(&mut self, transport: &str, detected: &[AdbDevice], known_hardware: &HashSet<String>) {
+        let mut shared = self.shared.lock().unwrap();
+        let previous_count = shared.usb_standby.len();
+        shared.usb_standby.retain(|serial, usb| transport == "auto" && detected.iter().any(|device| {
+            device.serial == *serial && device.transport_id == Some(usb.transport_id)
+        }));
+        if shared.usb_standby.len() != previous_count {
+            // A previously wired tablet may need its WLAN route now.
+            self.last_scan = None;
+        }
+        if transport == "auto" {
+            for device in detected {
+                if let Some(transport_id) = device.transport_id
+                    .filter(|_| !is_network_serial(&device.serial) && known_hardware.contains(&device.serial))
+                {
+                    shared.usb_standby.entry(device.serial.clone()).or_insert_with(|| UsbStandby {
+                        transport_id, retry_after: HashMap::new(),
+                    });
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn quarantines(&self, serial: &str) -> bool {
         self.shared.lock().unwrap().unconfirmed.iter()
@@ -3925,6 +3973,7 @@ impl MirrorReconnect {
         // Reservations still need verification. A connection opened on
         // the old server no longer authorizes disconnect on the new one.
         let mut shared = self.shared.lock().unwrap();
+        shared.usb_standby.clear();
         for pending in &mut shared.unconfirmed {
             pending.disconnect = false;
         }
@@ -4057,7 +4106,7 @@ async fn resolve_unconfirmed_mirror(state: &std::sync::Mutex<MirrorReconnectStat
     if retry_pan && pending.route.pan_is_still_active().await {
         let retry_ready = state.lock().unwrap().begin_pending_pan_retry(&pending.route, Instant::now());
         if retry_ready {
-            connect_reserved_mirror(state, pending.route, true).await;
+            connect_reserved_mirror(state, pending.route, true, None).await;
         }
     }
     false
@@ -4076,7 +4125,7 @@ async fn reconnect_pan(state: &std::sync::Mutex<MirrorReconnectState>) {
         (known && shared.reserve(&route, Some(retry_after))).then_some(route)
     };
     if let Some(route) = reserved {
-        connect_reserved_mirror(state, route, false).await;
+        connect_reserved_mirror(state, route, false, None).await;
     }
 }
 
@@ -4092,11 +4141,13 @@ async fn reconnect_discovered_tablet(
         return;
     }
     let mut offers = adb_mdns::offers(&String::from_utf8_lossy(&out.stdout), known_hardware);
-    let (route, retry_uncertain) = {
+    let (route, retry_uncertain, usb_transport) = {
         let mut shared = state.lock().unwrap();
         // Known PAN addresses must use the PAN route checks and retry interval.
         // A different WLAN address for the same hardware remains eligible.
-        offers.retain(|offer| !shared.is_pan_endpoint(offer.endpoint));
+        let now = Instant::now();
+        offers.retain(|offer| !shared.is_pan_endpoint(offer.endpoint)
+            && !shared.standby_retry_deferred(offer, now));
         let quarantined: Vec<_> = shared.unconfirmed.iter().filter_map(|pending| {
             match &pending.route {
                 MirrorReconnectTarget::Discovery(offer) if pending.disconnect || !pending.uncertain_connect => Some(offer.clone()),
@@ -4105,16 +4156,18 @@ async fn reconnect_discovered_tablet(
         }).collect();
         let Some(offer) = adb_mdns::next_offer(&offers, &shared.attached, &shared.live, &quarantined,
             shared.last_offer.as_ref()).cloned() else { return };
-        let Some(attempt) = shared.reserve_discovery(offer) else { return };
-        attempt
+        let usb_transport = shared.usb_standby.get(&offer.hardware).map(|usb| usb.transport_id);
+        let Some((route, retry_uncertain)) = shared.reserve_discovery(offer) else { return };
+        (route, retry_uncertain, usb_transport)
     };
-    connect_reserved_mirror(state, route, retry_uncertain).await;
+    connect_reserved_mirror(state, route, retry_uncertain, usb_transport).await;
 }
 
 async fn connect_reserved_mirror(
     state: &std::sync::Mutex<MirrorReconnectState>,
     route: MirrorReconnectTarget,
     retry_uncertain: bool,
+    usb_transport: Option<u64>,
 ) {
     let endpoint = route.endpoint().to_string();
     if route.is_pan() {
@@ -4149,7 +4202,11 @@ async fn connect_reserved_mirror(
         // The next ordinary poll rechecks identity, transport and app state,
         // then uses the existing forwarding and token-delivery path.
     } else {
-        state.lock().unwrap().update_pan_verification(&route, PanVerification::Idle);
+        {
+            let mut shared = state.lock().unwrap();
+            shared.update_pan_verification(&route, PanVerification::Idle);
+            shared.defer_failed_standby(&route, usb_transport, probe, Instant::now());
+        }
         warn!(hardware = %route.hardware(), %endpoint, reason = ?probe, adb_connect_acknowledged = disconnect,
             "Wireless ADB route not verified; excluding automatic connection");
         if disconnect && !route.retry_verification(probe) && disconnect_unconfirmed_mirror(&route).await {
@@ -4750,6 +4807,100 @@ esac
         reconnect.observe_selected(&selected, &identities, &HashMap::new(), &HashMap::new(), live_network);
         reconnect.start("auto", &[hardware].into());
         assert!(reconnect.discovery_job.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_wlan_standby_yields_to_a_fresh_port_and_to_usb_removal() {
+        const FIXTURE: &str = "USCREEN_TEST_WLAN_STANDBY";
+        let Some(fixture) = std::env::var_os(FIXTURE) else {
+            use std::os::unix::fs::PermissionsExt;
+            let fixture = tempfile::tempdir().unwrap();
+            let adb = fixture.path().join("adb");
+            std::fs::write(&adb, r#"#!/bin/sh
+case "$1 $2" in
+    'mdns services') cat "$USCREEN_TEST_WLAN_STANDBY/offers" ;;
+    connect\ *)
+        printf '%s\n' "$2" >> "$USCREEN_TEST_WLAN_STANDBY/attempts"
+        printf 'failed to connect to %s\n' "$2" ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+            std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let path = std::env::join_paths(std::iter::once(fixture.path().to_owned())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+            let test = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::stale_wlan_standby_yields_to_a_fresh_port_and_to_usb_removal", "--nocapture"])
+                .env(FIXTURE, fixture.path()).env("PATH", path)
+                .env_remove("USCREEN_MANAGE_ADB").output().unwrap();
+            assert!(test.status.success(), "{}{}", String::from_utf8_lossy(&test.stdout),
+                String::from_utf8_lossy(&test.stderr));
+            return;
+        };
+
+        let dir = PathBuf::from(fixture);
+        let known_hardware = HashSet::from(["PAD".into()]);
+        let mut reconnect = MirrorReconnect::default();
+        let usb = ready_adb_device("PAD device usb:1-1 transport_id:7").unwrap();
+        reconnect.observe_usb_transports("auto", &[usb], &known_hardware);
+        reconnect.filter_attached(&mut vec!["PAD".into()], &["PAD".into()]);
+        let scan = |reconnect: &MirrorReconnect| {
+            reconnect_tablets(Arc::clone(&reconnect.shared), known_hardware.clone(), MirrorReconnectJob::Discovery)
+        };
+        let stale = "adb-PAD-token _adb-tls-connect._tcp 192.0.2.1:1234\n";
+        let fresh = "adb-PAD-fresh _adb-tls-connect._tcp 192.0.2.1:1235\n";
+        let attempts = || std::fs::read_to_string(dir.join("attempts")).unwrap();
+        std::fs::write(dir.join("offers"), stale).unwrap();
+        scan(&reconnect).await;
+        scan(&reconnect).await;
+        assert_eq!(attempts(), "192.0.2.1:1234\n");
+
+        std::fs::write(dir.join("offers"), format!("{stale}{fresh}")).unwrap();
+        scan(&reconnect).await;
+        assert_eq!(attempts(), "192.0.2.1:1234\n192.0.2.1:1235\n");
+
+        reconnect.last_scan = Some(Instant::now());
+        reconnect.observe_usb_transports("auto", &[], &known_hardware);
+        reconnect.filter_attached(&mut vec![], &[]);
+        assert!(reconnect.discovery_due(Instant::now()));
+        std::fs::write(dir.join("offers"), stale).unwrap();
+        scan(&reconnect).await;
+        assert_eq!(attempts(), "192.0.2.1:1234\n192.0.2.1:1235\n192.0.2.1:1234\n");
+    }
+
+    #[test]
+    fn failed_wlan_standby_cooldown_does_not_follow_usb_transport() {
+        let now = Instant::now();
+        let offer = adb_mdns::Offer {
+            hardware: "PAD".into(), service: "adb-PAD-token".into(),
+            endpoint: "192.0.2.1:1234".parse().unwrap(),
+        };
+        let route = MirrorReconnectTarget::Discovery(offer.clone());
+        let hardware = HashSet::from(["PAD".into()]);
+        let usb = [ready_adb_device("PAD device usb:1-1 transport_id:7").unwrap()];
+        let mut reconnect = MirrorReconnect::default();
+
+        reconnect.observe_usb_transports("wifi", &usb, &hardware);
+        {
+            let mut shared = reconnect.shared.lock().unwrap();
+            shared.defer_failed_standby(&route, Some(7), MirrorProbe::Unavailable, now);
+            assert!(!shared.standby_retry_deferred(&offer, now));
+        }
+
+        reconnect.observe_usb_transports("auto", &usb, &hardware);
+        {
+            let mut shared = reconnect.shared.lock().unwrap();
+            shared.defer_failed_standby(&route, Some(7), MirrorProbe::WrongHardware, now);
+            assert!(!shared.standby_retry_deferred(&offer, now));
+            shared.defer_failed_standby(&route, Some(7), MirrorProbe::Unavailable, now);
+            assert!(shared.standby_retry_deferred(&offer, now + Duration::from_secs(59)));
+            assert!(!shared.standby_retry_deferred(&offer, now + Duration::from_secs(60)));
+        }
+
+        let replacement = [ready_adb_device("PAD device usb:1-1 transport_id:8").unwrap()];
+        reconnect.observe_usb_transports("auto", &replacement, &hardware);
+        let mut shared = reconnect.shared.lock().unwrap();
+        shared.defer_failed_standby(&route, Some(7), MirrorProbe::Unavailable, now);
+        assert!(!shared.standby_retry_deferred(&offer, now));
     }
 
     #[test]
