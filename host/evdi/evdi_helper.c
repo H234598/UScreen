@@ -520,7 +520,6 @@ static void *preview_writer_thread(void *arg) {
     long long last_write_ms = 0;
     struct stat stalled_fifo = {0};
     int awaiting_replacement = 0;
-    int reader_watch = -1;
     while (g_running) {
         pthread_mutex_lock(&g_preview_mutex);
         int w = g_preview_w, h = g_preview_h;
@@ -545,23 +544,27 @@ static void *preview_writer_thread(void *arg) {
             char path[PATH_MAX];
             if (snprintf(path, sizeof(path), "%s.%dx%d", g_preview_fifo_path, w, h)
                     >= (int)sizeof(path)) break;
-            /* Install the watch before opening. The host opens its FIFO
-               receiver nonblocking, so an open between probe and wait queues
-               a wakeup even if the encoder has not started yet. */
-            if (reader_watch < 0) reader_watch = watch_preview_directory(path);
+            const struct stat *stalled = awaiting_replacement ? &stalled_fifo : NULL;
             bool retry;
-            int fd = try_open_preview_fifo(path, awaiting_replacement ? &stalled_fifo : NULL, &retry);
+            int fd = try_open_preview_fifo(path, stalled, &retry);
+            if (fd < 0 && !retry) {
+                /* An active reader gets the descriptor before the watcher.
+                   Probe again after installing it to catch a reader that
+                   opened before inotify could observe it. */
+                int reader_watch = watch_preview_directory(path);
+                if (reader_watch >= 0)
+                    fd = try_open_preview_fifo(path, stalled, &retry);
+                if (fd < 0 && !retry)
+                    wait_for_preview_reader(&reader_watch, path);
+                if (reader_watch >= 0) close(reader_watch);
+            }
             if (fd < 0) {
                 /* An already-open reader may send no further events. Ignore
                    filesystem notifications during a transient retry. */
                 if (retry)
                     preview_wait(now_ms() + PREVIEW_OPEN_RETRY_MS);
-                else
-                    wait_for_preview_reader(&reader_watch, path);
                 continue;
             }
-            if (reader_watch >= 0) close(reader_watch);
-            reader_watch = -1;
             g_preview_fifo_fd = fd;
             opened_generation = generation;
             opened_w = w;
@@ -641,7 +644,6 @@ static void *preview_writer_thread(void *arg) {
         }
     }
     if (g_preview_fifo_fd >= 0) close(g_preview_fifo_fd);
-    if (reader_watch >= 0) close(reader_watch);
     g_preview_fifo_fd = -1;
     free(last_frame);
     free(sample.data);
