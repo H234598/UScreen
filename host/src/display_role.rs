@@ -1,21 +1,15 @@
 //! ADB/DUMP v2 for host-provisioned mirror hardware. The ADB actor will own
 //! key/checkpoint persistence and layout commits, after testing both roles.
-use super::{adb_server, config, is_fake_serial, is_network_serial, ready_adb_device,
+use super::{adb_endpoint, adb_server, config, is_fake_serial, is_network_serial, ready_adb_device,
     runtime, usb_slot_presence, AdbDevice};
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::{path::Path, process::Stdio};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
-    sync::watch,
-    time::{timeout_at, Instant},
-};
+use std::{net::SocketAddr, path::Path};
+use tokio::{sync::watch, time::{timeout_at, Instant}};
 
 const DOMAIN: &str = "uscreen-role-dump-v2";
 const COMPONENT: &str = "com.uscreen.MediaSessionReceiver";
-const PROVISION: &str = "com.uscreen.DISPLAY_ROLE_PROVISION_V2";
 const POLL: &str = "com.uscreen.DISPLAY_ROLE_POLL_V2";
 const MAX_REPLY: usize = 4096;
 
@@ -149,20 +143,13 @@ impl Request {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Reply {
     NoAcknowledgement,
-    Provisioned,
     Acknowledged,
     Current(Request),
     Stale(Request),
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Operation<'a> {
-    Provision,
-    Poll(&'a Checkpoint),
-}
-
 /// Durable per-hardware, package and Android-user credentials from the host
-/// owner. Never derive Debug or pass the role key in the local process argv.
+/// owner. The poll never transmits this key.
 pub(super) struct Authority {
     hardware: String,
     package: String,
@@ -192,35 +179,25 @@ impl Authority {
         mac.finalize().into_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn command(&self, challenge: &str, operation: Operation<'_>) -> String {
+    fn poll_command(&self, challenge: &str, checkpoint: &Checkpoint) -> String {
         let component = format!("{}/{COMPONENT}", self.package);
-        let arguments = match operation {
-            Operation::Provision => format!("-a {PROVISION} --es secret {}", self.secret),
-            Operation::Poll(checkpoint) => {
-                let wire = checkpoint.wire();
-                let proof = self.proof("checkpoint", &format!("{}:{challenge}:{wire}", self.binding));
-                format!("-a {POLL} --es checkpoint {wire} --es proof {proof}")
-            }
-        };
-        format!("am broadcast --user {} -n {component} {arguments} --es binding_id {} --es challenge {challenge}\nexit $?\n",
-            self.android_user, self.binding)
+        let wire = checkpoint.wire();
+        let proof = self.proof("checkpoint", &format!("{}:{challenge}:{wire}", self.binding));
+        // The property guard and the broadcast run on the selected shell.
+        // All interpolated values have bounded, shell-safe wire alphabets.
+        format!("if [ \"$(getprop ro.serialno)\" = '{}' ]; then am broadcast --user {} \
+            -n {component} -a {POLL} --es binding_id {} --es challenge {challenge} \
+            --es checkpoint {wire} --es proof {proof}; fi",
+            self.hardware, self.android_user, self.binding)
     }
 
-    fn reply(&self, challenge: &str, operation: Operation<'_>, output: &[u8]) -> Result<Reply> {
+    fn poll_reply(&self, challenge: &str, checkpoint: &Checkpoint, output: &[u8]) -> Result<Reply> {
         let Some(wire) = completed_broadcast(output)? else { return Ok(Reply::NoAcknowledgement) };
         let (body, proof) = wire.rsplit_once(':').context("Missing display role proof")?;
         let (prefix, transcript) = body.split_once(':').context("Missing display role transcript")?;
-        let (expected, domain) = match operation {
-            Operation::Provision => ("USCREEN_ROLE_PROVISION_V2", "provisioned"),
-            Operation::Poll(_) => ("USCREEN_ROLE_POLL_V2", "request"),
-        };
-        ensure!(prefix == expected && lower_hex(proof, 64)
-            && runtime::token_matches(&self.proof(domain, transcript), proof), "Invalid display role proof");
-        let Operation::Poll(checkpoint) = operation else {
-            let [binding, nonce] = fields::<2>(transcript)?;
-            ensure!(binding == self.binding && nonce == challenge, "Unbound display role provisioning reply");
-            return Ok(Reply::Provisioned);
-        };
+        ensure!(prefix == "USCREEN_ROLE_POLL_V2" && lower_hex(proof, 64)
+            && runtime::token_matches(&self.proof("request", transcript), proof),
+            "Invalid display role proof");
         let [binding, nonce, accepted, id, desired, base] = fields::<6>(transcript)?;
         ensure!(binding == self.binding && nonce == challenge && revision(accepted)? == checkpoint.revision,
             "Unbound display role checkpoint reply");
@@ -318,85 +295,93 @@ impl Owner {
 struct Ticket {
     owner: Owner,
     selected: watch::Receiver<Option<Owner>>,
-    tracked: adb_server::TrackedDevices,
+    tracked: adb_server::TrackLease,
 }
 
 impl Ticket {
     fn open(mut selected: watch::Receiver<Option<Owner>>, tracked: adb_server::TrackedDevices) -> Result<Self> {
         let owner = selected.borrow_and_update().clone().context("No selected display role owner")?;
+        let tracked = tracked.lease(owner.generation, |rows| owner.matches_listing(rows))
+            .context("No current ADB track lease for display role owner")?;
         Ok(Self { owner, selected, tracked })
     }
 
-    fn check(&self, authority: &Authority, operation: Operation<'_>, sysfs: &Path, deadline: Instant) -> Result<()> {
+    fn check(&self, authority: &Authority, sysfs: &Path, deadline: Instant) -> Result<()> {
         ensure!(Instant::now() < deadline, "Display role exchange expired");
         ensure!(authority.hardware == self.owner.hardware && self.selected.has_changed().ok() == Some(false)
-            && self.tracked.matches(self.owner.generation, |rows| self.owner.matches_listing(rows)),
+            && self.tracked.current(),
             "Display role owner changed");
         if let Some(path) = self.owner.usb_path.as_deref() {
             ensure!(usb_slot_presence::role_usb_present(sysfs, path, &authority.hardware),
                 "Display role USB owner is not physically authorized");
-        } else {
-            ensure!(!matches!(operation, Operation::Provision), "Display role provisioning requires authorized USB");
         }
         Ok(())
     }
 }
 
-/// Use only the verified managed client. The codec is not activated from the
-/// normal daemon until the role actor can commit and roll back both roles.
-/// One mutable authority record per hardware keeps its exchanges serial.
-pub(super) async fn execute(
-    authority: &mut Authority, selected: watch::Receiver<Option<Owner>>,
-    tracked: adb_server::TrackedDevices, operation: Operation<'_>, deadline: Instant,
-) -> Result<Reply> {
-    let ticket = Ticket::open(selected, tracked)?;
-    let command = adb_server::verified_role_shell(ticket.owner.transport_id).context("No verified managed ADB client")?;
-    let random = runtime::random_hex()?;
-    exchange(command, &ticket, authority, operation, &random[..32], Path::new("/sys/bus/usb/devices"), deadline).await
+/// Decoded from the actor's durable authority and checkpoint record. This
+/// module neither provisions a key nor creates a fallback checkpoint.
+pub(super) struct PersistedRole {
+    authority: Authority,
+    checkpoint: Checkpoint,
 }
 
-async fn exchange(mut command: Command, ticket: &Ticket, authority: &Authority, operation: Operation<'_>,
-    challenge: &str, sysfs: &Path, deadline: Instant) -> Result<Reply> {
-    ensure!(lower_hex(challenge, 32), "Invalid display role challenge");
-    ticket.check(authority, operation, sysfs, deadline)?;
-    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-    let mut stdin = child.stdin.take().expect("piped role shell input");
-    let mut stdout = BufReader::new(child.stdout.take().expect("piped role shell output"));
-    let result = timeout_at(deadline, async {
-        let marker = format!("USCREEN_ROLE_OWNER_V2:{challenge}:");
-        let mut identify = format!("printf '%s' '{marker}'; getprop ro.serialno\n");
-        if matches!(operation, Operation::Provision) {
-            identify.push_str("am get-current-user\n");
-        }
-        stdin.write_all(identify.as_bytes()).await?;
-        let mut identity = String::new();
-        (&mut stdout).take(256).read_line(&mut identity).await?;
-        ensure!(matches!(identity.split_once('\n'), Some((line, "")) if
-            line.strip_suffix('\r').unwrap_or(line) == format!("{marker}{}", authority.hardware)),
-            "Selected ADB shell does not own this display role");
-        if matches!(operation, Operation::Provision) {
-            let mut user = String::new();
-            (&mut stdout).take(32).read_line(&mut user).await?;
-            ensure!(matches!(user.split_once('\n'), Some((line, "")) if
-                line.strip_suffix('\r').unwrap_or(line) == authority.android_user.to_string()),
-                "Selected Android user does not own this display role");
-        }
-        ticket.check(authority, operation, sysfs, deadline)?;
-        // The key/MAC enters the proven shell on its stdin, never argv.
-        stdin.write_all(authority.command(challenge, operation).as_bytes()).await?;
-        drop(stdin);
-        let mut output = Vec::new();
-        stdout.take(MAX_REPLY as u64 + 1).read_to_end(&mut output).await?;
-        ensure!(output.len() <= MAX_REPLY, "Oversize display role broadcast result");
-        ensure!(child.wait().await?.success(), "Display role shell failed");
-        let reply = authority.reply(challenge, operation, &output)?;
-        ticket.check(authority, operation, sysfs, deadline)?;
-        Ok(reply)
-    }).await;
-    if !matches!(&result, Ok(Ok(_))) {
-        let _ = child.kill().await;
+impl PersistedRole {
+    pub(super) fn from_record(authority: Authority, checkpoint: &str) -> Result<Self> {
+        Ok(Self { authority, checkpoint: Checkpoint::parse(checkpoint)? })
     }
-    result.context("Display role shell deadline elapsed")?
+}
+
+pub(super) struct PollReceipt<'a> {
+    record: &'a mut PersistedRole,
+    ticket: Ticket,
+    reply: Reply,
+    sysfs: &'a Path,
+    deadline: Instant,
+}
+
+impl PollReceipt<'_> {
+    /// Revalidate at the synchronous consumer boundary. An actor holds one
+    /// record per binding and retires the owner watch on shutdown or reload.
+    pub(super) fn consume<T>(self, consume: impl FnOnce(Reply, &Checkpoint) -> Result<T>) -> Result<T> {
+        self.ticket.check(&self.record.authority, self.sysfs, self.deadline)?;
+        consume(self.reply, &self.record.checkpoint)
+    }
+}
+
+#[allow(dead_code)] // The role transaction is still kept out of the running daemon.
+pub(super) async fn poll<'a>(
+    record: &'a mut PersistedRole, selected: watch::Receiver<Option<Owner>>,
+    tracked: adb_server::TrackedDevices, deadline: Instant,
+) -> Result<PollReceipt<'a>> {
+    ensure!(adb_server::managed_default(), "Display role poll requires managed local ADB");
+    let random = runtime::random_hex()?;
+    let ticket = Ticket::open(selected, tracked)?;
+    poll_on(adb_endpoint::DEFAULT_ADDRESS, record, ticket, &random[..32],
+        Path::new("/sys/bus/usb/devices"), deadline).await
+}
+
+async fn poll_on<'a>(
+    address: SocketAddr, record: &'a mut PersistedRole, ticket: Ticket,
+    challenge: &str, sysfs: &'a Path, deadline: Instant,
+) -> Result<PollReceipt<'a>> {
+    ensure!(address.ip().is_loopback(), "Display role poll requires a local ADB endpoint");
+    ensure!(address == ticket.tracked.address(), "Display role poll does not match the tracked ADB endpoint");
+    ensure!(lower_hex(challenge, 32), "Invalid display role challenge");
+    let authority = &record.authority;
+    ticket.check(authority, sysfs, deadline)?;
+    let reply = timeout_at(deadline, async {
+        let owner = &ticket.owner;
+        let socket = adb_server::select_transport(address, &owner.alias, owner.transport_id)
+            .await?.context("ADB lacks the display role transport selector")?;
+        ticket.check(authority, sysfs, deadline)?;
+        let script = authority.poll_command(challenge, &record.checkpoint);
+        let output = adb_server::selected_shell(socket, &script, MAX_REPLY).await?;
+        let reply = authority.poll_reply(challenge, &record.checkpoint, &output)?;
+        ticket.check(authority, sysfs, deadline)?;
+        Ok::<_, anyhow::Error>(reply)
+    }).await.context("Display role shell deadline elapsed")??;
+    Ok(PollReceipt { record, ticket, reply, sysfs, deadline })
 }
 
 #[cfg(test)]
