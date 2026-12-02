@@ -3,6 +3,7 @@
     <string name="settings_title">Settings</string>
     <string name="settings_back">Back to settings</string>
     <string name="settings_close">Close settings</string>
+    <string name="settings_mode_unknown">Waiting for the computer to confirm the display role</string>
     <string name="settings_mode_mirror">Mirror display</string>
     <string name="settings_mode_graphics">Graphics tablet</string>
     <string name="settings_mode_extended">Second display</string>
@@ -40,8 +41,8 @@
     <string name="settings_update">UScreen %1$s is available</string>
     <string name="settings_update_detail">Open release notes and downloads.</string>
     <string name="settings_display_mode">Display mode</string>
-    <string name="settings_mirror_screen">Show mirrored monitor</string>
-    <string name="settings_mirror_screen_detail">Show the chosen monitor here. Use ⇄ on the display to change the source.</string>
+    <string name="settings_mirror_screen">Show mirror image</string>
+    <string name="settings_mirror_screen_detail">Show or hide the image on this device. Set the display role on the computer. Use ⇄ to change the mirror source.</string>
     <string name="settings_graphics_tablet">Use as a graphics tablet</string>
     <string name="settings_graphics_tablet_detail">Draw with the pen on the computer’s display. Turn off to use this tablet as a second display.</string>
     <string name="settings_orientation">Landscape orientation</string>

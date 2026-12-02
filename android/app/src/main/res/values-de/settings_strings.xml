@@ -3,6 +3,7 @@
     <string name="settings_title">Einstellungen</string>
     <string name="settings_back">Zurück zur Übersicht</string>
     <string name="settings_close">Einstellungen schließen</string>
+    <string name="settings_mode_unknown">Warte auf die Bildschirmrolle des Computers</string>
     <string name="settings_mode_mirror">Spiegelanzeige</string>
     <string name="settings_mode_graphics">Grafiktablett</string>
     <string name="settings_mode_extended">Zweitbildschirm</string>
@@ -39,8 +40,8 @@
     <string name="settings_update">UScreen %1$s ist verfügbar</string>
     <string name="settings_update_detail">Versionshinweise und Downloads öffnen.</string>
     <string name="settings_display_mode">Anzeigemodus</string>
-    <string name="settings_mirror_screen">Monitor spiegeln</string>
-    <string name="settings_mirror_screen_detail">Zeigt den gewählten Monitor. Mit ⇄ auf dem Bildschirm wechselst du die Quelle.</string>
+    <string name="settings_mirror_screen">Spiegelbild anzeigen</string>
+    <string name="settings_mirror_screen_detail">Blende das Spiegelbild auf diesem Gerät ein oder aus. Die Bildschirmrolle stellst du am Computer ein. Mit ⇄ wechselst du die Spiegelquelle.</string>
     <string name="settings_graphics_tablet">Als Grafiktablett nutzen</string>
     <string name="settings_graphics_tablet_detail">Überträgt Stifteingaben auf den Monitor des Computers. Ausgeschaltet dient das Tablet als Zweitbildschirm.</string>
     <string name="settings_orientation">Ausrichtung im Querformat</string>

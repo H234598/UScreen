@@ -18,12 +18,26 @@ import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 
 internal enum class ExternalInputState { DISCONNECTED, UNSUPPORTED, IDLE, STARTING, READY, FAILED }
+internal enum class HostDisplayRole {
+    UNKNOWN, MIRROR, EXTENDED, GRAPHICS;
+
+    companion object {
+        fun fromHost(mirror: Boolean, penOnly: Boolean?) = when {
+            mirror -> MIRROR
+            penOnly == true -> GRAPHICS
+            penOnly == false -> EXTENDED
+            else -> UNKNOWN
+        }
+    }
+}
+
 internal data class HostControls(
     val mirror: Boolean = false,
     val switchMirror: Boolean = false,
     val text: Boolean = false,
     val mirrorPicker: Boolean = false,
     val textMonitorPicker: Boolean = false,
+    val displayRole: HostDisplayRole = HostDisplayRole.UNKNOWN,
 )
 
 internal data class MirrorMonitors(val available: List<Int>, val selected: Int?)
@@ -196,14 +210,17 @@ class TouchCapture {
                             sendPendingMode(webSocket)
                             if (this@TouchCapture.webSocket !== webSocket) return
                             isConnected = true
+                            val mirror = o.optBoolean("mirror") || (o.optBoolean("media_speaker") && !o.optBoolean("media"))
                             hostControls = HostControls(
-                                mirror = o.optBoolean("mirror") || (o.optBoolean("media_speaker") && !o.optBoolean("media")),
+                                mirror = mirror,
                                 switchMirror = o.optBoolean("mirror_control"),
                                 text = o.optBoolean("text_input"),
                                 mirrorPicker = o.optBoolean("mirror_monitor_picker"),
                                 textMonitorPicker = o.optBoolean("text_monitor_picker"),
+                                displayRole = HostDisplayRole.fromHost(mirror, o.opt("pen_only") as? Boolean),
                             )
                             if (hostControls.switchMirror) sendMirrorInput(webSocket)
+                            if (this@TouchCapture.webSocket !== webSocket) return
                             onHostControlsChanged?.invoke(hostControls)
                             externalInputSupported = o.optBoolean("external_input")
                             updateExternalInput(webSocket)
@@ -291,11 +308,15 @@ class TouchCapture {
                 }
                 if (o.has("pen_only")) {
                     val pen = o.getBoolean("pen_only")
-                    if (pen != isPenOnly) {
-                        isPenOnly = pen
-                        Log.i(TAG, "Host mode: ${if (pen) "pen-only" else "display"}")
+                    synchronized(this@TouchCapture) {
+                        if (!isConnected || this@TouchCapture.webSocket !== webSocket) return
+                        if (pen != isPenOnly) {
+                            isPenOnly = pen
+                            Log.i(TAG, "Host mode: ${if (pen) "pen-only" else "display"}")
+                        }
+                        updateDisplayRole(HostDisplayRole.fromHost(hostControls.mirror, pen))
+                        onModeKnown?.invoke(pen)
                     }
-                    onModeKnown?.invoke(pen)
                 }
             } catch (_: Exception) {}
         }
@@ -395,9 +416,16 @@ class TouchCapture {
         pendingMirrorVideo = null
         webSocket = null
         isConnected = false
+        updateDisplayRole(HostDisplayRole.UNKNOWN)
         setExternalInputState(ExternalInputState.DISCONNECTED)
         setMediaAvailable(false)
         if (wantConnection) scheduleReconnect()
+    }
+
+    private fun updateDisplayRole(role: HostDisplayRole) {
+        if (hostControls.displayRole == role) return
+        hostControls = hostControls.copy(displayRole = role)
+        onHostControlsChanged?.invoke(hostControls)
     }
 
     private fun sendControlMessage(socket: WebSocket, message: JSONObject): Boolean {
@@ -1119,6 +1147,7 @@ class TouchCapture {
         webSocket?.close(1000, "Client closing")
         webSocket = null
         isConnected = false
+        updateDisplayRole(HostDisplayRole.UNKNOWN)
         setExternalInputState(ExternalInputState.DISCONNECTED)
         setMediaAvailable(false)
     }

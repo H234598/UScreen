@@ -213,10 +213,9 @@ internal fun <T> SettingChoices(
 
 @Composable
 internal fun DisplaySettings(
-    mirror: Boolean,
+    role: HostDisplayRole,
     mirrorScreen: Boolean,
     onMirrorScreen: (Boolean) -> Unit,
-    penOnly: Boolean,
     onPenOnlyChange: (Boolean) -> Unit,
     orientation: Int,
     onOrientationChange: (Int) -> Unit,
@@ -225,21 +224,22 @@ internal fun DisplaySettings(
     blankPenOnly: Boolean,
     onBlankPenOnlyChange: (Boolean) -> Unit,
 ) {
+    val canChooseGraphicsMode = role == HostDisplayRole.EXTENDED || role == HostDisplayRole.GRAPHICS
     SettingsGroup(stringResource(R.string.settings_display_mode)) {
-        if (mirror) {
-            SettingSwitch(
+        when {
+            role == HostDisplayRole.MIRROR -> SettingSwitch(
                 stringResource(R.string.settings_mirror_screen),
                 stringResource(R.string.settings_mirror_screen_detail),
                 mirrorScreen,
                 onChange = onMirrorScreen,
             )
-        } else {
-            SettingSwitch(
+            canChooseGraphicsMode -> SettingSwitch(
                 stringResource(R.string.settings_graphics_tablet),
                 stringResource(R.string.settings_graphics_tablet_detail),
-                penOnly,
+                role == HostDisplayRole.GRAPHICS,
                 onChange = onPenOnlyChange,
             )
+            else -> SettingDetail(stringResource(R.string.settings_mode_unknown), Modifier.padding(vertical = 10.dp))
         }
     }
     SettingsGroup(stringResource(R.string.settings_orientation)) {
@@ -261,7 +261,7 @@ internal fun DisplaySettings(
             oledCare,
             onChange = onOledCare,
         )
-        if (!mirror) {
+        if (canChooseGraphicsMode) {
             SettingSwitch(
                 stringResource(R.string.settings_blank_pen),
                 stringResource(R.string.settings_blank_pen_detail),

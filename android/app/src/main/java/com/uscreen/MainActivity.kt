@@ -143,9 +143,9 @@ class MainActivity : ComponentActivity() {
                 }
             }
             it.onMediaConnectionChanged = { runOnUiThread { refreshMedia() } }
-            it.onHostControlsChanged = { controls ->
+            it.onHostControlsChanged = { _ ->
                 runOnUiThread {
-                    hostControls = controls
+                    hostControls = it.hostControls
                     updateMirrorInput()
                 }
             }
@@ -1163,10 +1163,11 @@ internal fun UScreenMain(
         if (showSettings) {
             SettingsSheet(
                 oledCare = oledCare,
-                mode = when {
-                    hostControls.mirror -> R.string.settings_mode_mirror
-                    penOnly -> R.string.settings_mode_graphics
-                    else -> R.string.settings_mode_extended
+                mode = when (hostControls.displayRole) {
+                    HostDisplayRole.UNKNOWN -> R.string.settings_mode_unknown
+                    HostDisplayRole.MIRROR -> R.string.settings_mode_mirror
+                    HostDisplayRole.GRAPHICS -> R.string.settings_mode_graphics
+                    HostDisplayRole.EXTENDED -> R.string.settings_mode_extended
                 },
                 updateAvailable = updateAvailable,
                 onOpenUpdate = {
@@ -1175,10 +1176,9 @@ internal fun UScreenMain(
                 onDismiss = { showSettings = false },
                 display = {
                     DisplaySettings(
-                        mirror = hostControls.mirror,
+                        role = hostControls.displayRole,
                         mirrorScreen = mirrorScreen,
                         onMirrorScreen = onMirrorScreen,
-                        penOnly = penOnly,
                         onPenOnlyChange = { wantPenOnly ->
                             // The host's reply determines which mode the UI shows.
                             touchCapture?.sendMode(wantPenOnly)
