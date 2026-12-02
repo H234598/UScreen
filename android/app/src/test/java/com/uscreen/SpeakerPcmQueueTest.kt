@@ -1,10 +1,12 @@
 package com.uscreen
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 
@@ -146,6 +148,67 @@ class SpeakerPcmQueueTest {
         assertEquals(1200, playedAt)
         assertEquals(1200, written)
         assertEquals(short.copyOf(1200).toList(), pcm.toByteArray().toList())
+    }
+
+    @Test fun shortSoundWithAnAcceptedThresholdStartsWithOnlyItsOwnPcm() = runBlocking {
+        val queue = standardQueue()
+        val short = ByteArray(320) { 7 }
+        queue.offer(short.toByteString())
+        val pcm = ByteArrayOutputStream()
+        var playedAt = -1
+        val thresholds = mutableListOf<Int>()
+
+        val written = primeSpeakerBuffer(
+            queue, 1200, { it.toByteArray() }, { bytes, offset, size -> pcm.write(bytes, offset, size) },
+            { playedAt = pcm.size() },
+            { frames -> thresholds.add(frames); true },
+        )
+
+        assertEquals(short.toList(), pcm.toByteArray().toList())
+        assertEquals(short.size, written)
+        assertEquals(short.size, playedAt)
+        assertEquals(listOf(80), thresholds)
+    }
+
+    @Test fun temporaryThresholdStaysUntilTheHeadAdvances() = runBlocking {
+        val queue = standardQueue()
+        var head = Int.MAX_VALUE
+        var threshold = 300
+        val clip = SpeakerShortClipThreshold({ head }, { threshold }, { threshold = it; it }, { 0L })
+        val pcm = ByteArray(320) { 7 }.toByteString()
+
+        assertTrue(clip.lower(80, head))
+        queue.offer(pcm)
+        assertEquals(pcm, clip.receive(queue) { error("Do not pad while PCM is arriving") })
+        assertEquals(80, threshold)
+
+        head = Int.MIN_VALUE
+        queue.offer(pcm)
+        assertEquals(pcm, clip.receive(queue) { error("Do not pad after playback advances") })
+        assertEquals(300, threshold)
+    }
+
+    @Test fun temporaryThresholdUsesThePaddingFallbackWhenPlaybackDoesNotStart() = runBlocking {
+        val queue = standardQueue()
+        var now = 0L
+        var threshold = 300
+        val clip = SpeakerShortClipThreshold({ 64 }, { threshold }, { threshold = it; it }, { now })
+        val following = ByteArray(320) { 7 }.toByteString()
+        val pcm = ByteArrayOutputStream().apply { write(following.toByteArray()) }
+        assertTrue(clip.lower(80, 64))
+        now = SPEAKER_SHORT_CLIP_WAIT_MS * 1_000_000L
+
+        val received = withTimeout(1000) {
+            clip.receive(queue) { head ->
+                assertEquals(64, head)
+                assertEquals(300, threshold)
+                pcm.write(ByteArray((threshold - 80) * SPEAKER_FRAME_BYTES))
+                queue.offer(following)
+            }
+        }
+
+        assertEquals(following, received)
+        assertEquals(following.toByteArray().copyOf(1200).toList(), pcm.toByteArray().toList())
     }
 
     private fun standardQueue(decodedPacketBytes: Int? = null) =

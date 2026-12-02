@@ -329,13 +329,23 @@ internal class TabletMediaUpload(
             audio?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 ?.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 ?.let { playback.setPreferredDevice(it) }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val shortClip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 // Use the same nominal reservoir across devices even if the native capacity is larger.
                 playback.setStartThresholdInFrames(profile.trackFrames)
-            }
+                SpeakerShortClipThreshold(
+                    { playback.playbackHeadPosition },
+                    { playback.startThresholdInFrames },
+                    playback::setStartThresholdInFrames,
+                )
+            } else null
             onActive()
             val startFrames = speakerStartFrames(playback)
             val decode: (ByteString) -> ByteArray = { packet -> opus?.decode(packet) ?: packet.toByteArray() }
+            var paddingFrames = 0L
+            suspend fun writePadding(bytes: Int) {
+                writeSpeakerPcm(playback, ByteArray(bytes))
+                paddingFrames += bytes / SPEAKER_FRAME_BYTES
+            }
             Log.i("UScreenMedia", "Tablet speaker buffering: startFrames=$startFrames, " +
                 "trackFrames=${playback.bufferSizeInFrames}, receiveMs=${profile.receiveMs}")
             var writtenFrames = primeSpeakerBuffer(
@@ -344,7 +354,19 @@ internal class TabletMediaUpload(
                 decode,
                 { pcm, offset, size -> writeSpeakerPcm(playback, pcm, offset, size) },
                 playback::play,
+                startShortClip = { queued -> shortClip?.lower(queued, playback.playbackHeadPosition) == true },
+                writePadding = ::writePadding,
             ) / SPEAKER_FRAME_BYTES
+            suspend fun padToThreshold(expectedHead: Int) {
+                if (playback.playbackHeadPosition != expectedHead) return
+                val queued = writtenFrames - expectedHead
+                val threshold = speakerStartFrames(playback)
+                if (queued in 1 until threshold) {
+                    val missing = threshold - queued
+                    writePadding(missing * SPEAKER_FRAME_BYTES)
+                    writtenFrames += missing
+                }
+            }
             var underruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
             var primingHead: Int? = null
             frames.takeArrivalStats()
@@ -354,9 +376,9 @@ internal class TabletMediaUpload(
                 val underrun = currentUnderruns != underruns
                 underruns = currentUnderruns
                 var next: ByteString? = null
-                if (primingHead != null || underrun) {
+                if (underrun) primingHead = playback.playbackHeadPosition
+                if (primingHead != null && shortClip?.isPending != true) {
                     val head = playback.playbackHeadPosition
-                    if (underrun) primingHead = head
                     // Both frame counters wrap at 32 bits; the pending buffer is small.
                     val queued = writtenFrames - head
                     val threshold = speakerStartFrames(playback)
@@ -365,17 +387,16 @@ internal class TabletMediaUpload(
                     } else if (queued > 0) {
                         next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
                         if (next == null) {
-                            // A short burst can stall below the threshold at startup or after an underrun.
+                            // Unlike initial startup, an active track can
+                            // restart from a lower threshold without play().
                             if (playback.playbackHeadPosition == head) {
-                                val paddingFrames = threshold - queued
-                                writeSpeakerPcm(playback, ByteArray(paddingFrames * SPEAKER_FRAME_BYTES))
-                                writtenFrames += paddingFrames
+                                if (shortClip?.lower(queued, head) != true) padToThreshold(head)
                             }
                             primingHead = null
                         }
                     }
                 }
-                val packet = next ?: frames.receive()
+                val packet = next ?: shortClip?.receive(frames, ::padToThreshold) ?: frames.receive()
                 val pcm = decode(packet)
                 writeSpeakerPcm(playback, pcm)
                 writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
@@ -386,7 +407,7 @@ internal class TabletMediaUpload(
                         "windowMs=${(now - lastBufferReportNs) / 1_000_000}, " +
                         "receivedPackets=${stats.packets}, receivedFrames=${stats.pcmBytes / SPEAKER_FRAME_BYTES}, " +
                         "maxReceiveGapUs=${stats.maxGapNs / 1_000}, underruns=$underruns, " +
-                        "discardedFrames=${stats.discardedPcmBytes / SPEAKER_FRAME_BYTES}")
+                        "discardedFrames=${stats.discardedPcmBytes / SPEAKER_FRAME_BYTES}, paddingFrames=$paddingFrames")
                     lastBufferReportNs = now
                 }
             }

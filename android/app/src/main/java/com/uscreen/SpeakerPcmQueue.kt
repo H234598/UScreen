@@ -133,6 +133,59 @@ internal class SpeakerPcmQueue {
 
 internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
 
+/** Temporarily lower a streaming track's threshold for one short clip. */
+internal class SpeakerShortClipThreshold(
+    private val playbackHead: () -> Int,
+    private val startThreshold: () -> Int,
+    private val setStartThreshold: (Int) -> Int,
+    private val nowNanos: () -> Long = System::nanoTime,
+) {
+    private data class TemporaryThreshold(val head: Int, val original: Int, val deadlineNs: Long)
+
+    private var temporary: TemporaryThreshold? = null
+    val isPending: Boolean get() = temporary != null
+
+    fun lower(queuedFrames: Int, expectedHead: Int): Boolean {
+        if (temporary != null || queuedFrames <= 0 || playbackHead() != expectedHead) return false
+        val original = startThreshold()
+        if (queuedFrames >= original) return false
+        if (setStartThreshold(queuedFrames) != queuedFrames) {
+            setStartThreshold(original)
+            return false
+        }
+        temporary = TemporaryThreshold(
+            expectedHead, original, nowNanos() + SPEAKER_SHORT_CLIP_WAIT_MS * 1_000_000L,
+        )
+        return true
+    }
+
+    suspend fun receive(frames: SpeakerPcmQueue, padIfUnplayed: suspend (head: Int) -> Unit): ByteString {
+        val pending = temporary ?: return frames.receive()
+        // A signed difference works across the playback head's 32-bit wrap.
+        if (playbackHead() - pending.head > 0) {
+            restore(pending)
+            return frames.receive()
+        }
+
+        // The mixer can still require a whole block. Keep accepting real
+        // packets during this bounded wait, then use the padding fallback.
+        val remainingNs = pending.deadlineNs - nowNanos()
+        val packet = if (remainingNs > 0) {
+            frames.receiveWithin((remainingNs + 999_999L) / 1_000_000L)
+        } else null
+        if (playbackHead() - pending.head > 0 || packet == null) {
+            restore(pending)
+            if (packet == null && playbackHead() == pending.head) padIfUnplayed(pending.head)
+        }
+        return packet ?: frames.receive()
+    }
+
+    private fun restore(pending: TemporaryThreshold) {
+        setStartThreshold(pending.original)
+        temporary = null
+    }
+}
+
 /** Prime a stopped AudioTrack while leaving any excess PCM for the running track. */
 internal suspend fun primeSpeakerBuffer(
     frames: SpeakerPcmQueue,
@@ -140,6 +193,8 @@ internal suspend fun primeSpeakerBuffer(
     decode: (ByteString) -> ByteArray,
     write: suspend (pcm: ByteArray, offset: Int, size: Int) -> Unit,
     play: () -> Unit,
+    startShortClip: (writtenFrames: Int) -> Boolean = { false },
+    writePadding: suspend (bytes: Int) -> Unit = { bytes -> write(ByteArray(bytes), 0, bytes) },
 ): Int {
     require(startBytes > 0)
     var pending = decode(frames.receive())
@@ -154,8 +209,17 @@ internal suspend fun primeSpeakerBuffer(
             if (remaining > 0) write(pending, beforePlay, remaining)
             return written + remaining
         }
-        // The source may stop after a short sound. Preserve its PCM and fill only the unwritten tail.
-        pending = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)?.let(decode)
-            ?: ByteArray(startBytes - written)
+        val next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
+        if (next == null) {
+            // A short sound may be the only input. Older tracks need the tail
+            // padded; tracks with a lower threshold can play the real PCM now.
+            if (!startShortClip(written / SPEAKER_FRAME_BYTES)) {
+                writePadding(startBytes - written)
+                written = startBytes
+            }
+            play()
+            return written
+        }
+        pending = decode(next)
     }
 }
