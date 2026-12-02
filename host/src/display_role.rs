@@ -377,6 +377,34 @@ pub(super) enum Preparation<T> {
     Unavailable,
 }
 
+struct RoleTransition {
+    pair: super::role_relay::PreparedPair,
+    output: super::x11::role_output::PreparedRoleOutput,
+    active_slot: Option<u32>,
+    _admission: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl RoleCommit<'_> {
+    /// Keep the admitted backend generation through durable commit and pair
+    /// publication. The readiness check must not open another X connection.
+    fn commit_route(
+        self,
+        relay: &mut super::role_relay::RoleRelay,
+        prepared: RoleTransition,
+        verify_backends: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        verify_backends()?;
+        let durable = self.stage(prepared.active_slot)?;
+        relay.publish_if_current(prepared.pair, || {
+            prepared.output.commit(|| {
+                verify_backends()?;
+                durable.commit()
+            })
+        })?;
+        Ok(())
+    }
+}
+
 impl PollReceipt<'_> {
     #[cfg(test)]
     fn inspect(self, inspect: impl FnOnce(&Reply, &Checkpoint) -> Result<()>) -> Result<()> {

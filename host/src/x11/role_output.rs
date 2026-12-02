@@ -52,8 +52,24 @@ impl CaptureOwner {
 }
 
 pub(crate) struct PreparedRoleOutput {
-    owner: CaptureOwner,
+    owner: OutputOwner,
     change: Prepared,
+}
+
+enum OutputOwner {
+    Capture(CaptureOwner),
+    #[cfg(test)]
+    PrivateFixture(Box<dyn Fn() -> Result<()> + Send>),
+}
+
+impl OutputOwner {
+    fn verify(&self) -> Result<()> {
+        match self {
+            Self::Capture(owner) => owner.verify(),
+            #[cfg(test)]
+            Self::PrivateFixture(verify) => verify(),
+        }
+    }
 }
 
 /// At least one RandR setting could not be restored. The actor can identify
@@ -83,7 +99,7 @@ pub(crate) async fn prepare_role_output(
         let target = Target { name: owner.connector.clone(), edid: owner.edid.clone() };
         let change = Prepared::new(&conn, screen, &target, output, change)?;
         owner.verify()?;
-        Ok(PreparedRoleOutput { owner, change })
+        Ok(PreparedRoleOutput { owner: OutputOwner::Capture(owner), change })
     }).await?
 }
 
@@ -438,4 +454,4 @@ impl Prepared {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

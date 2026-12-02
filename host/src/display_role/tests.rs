@@ -759,3 +759,139 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
     pair_connected(ports, &mirror).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires an explicitly bound private Dummy Xorg server"]
+async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() -> Result<()> {
+    use crate::{admission::Admission, role_relay::{RolePorts, RoleRelay, RoleTargets},
+        x11::role_output::tests::NativeRoleFixture, DirectListeners};
+    use std::{cell::Cell, net::Ipv4Addr};
+
+    async fn serve(listener: &TcpListener, marker: u8) -> Result<()> {
+        loop {
+            let (mut socket, _) = listener.accept().await?;
+            if socket.read_u8().await.is_ok() {
+                socket.write_u8(marker).await?;
+            }
+        }
+    }
+
+    async fn verify_pair(ports: RolePorts, marker: u8) -> Result<()> {
+        async fn verify(port: u16, marker: u8) -> Result<()> {
+            let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+            socket.write_u8(1).await?;
+            assert_eq!(socket.read_u8().await?, marker);
+            Ok(())
+        }
+        timeout_at(deadline(), async {
+            tokio::try_join!(verify(ports.video, marker), verify(ports.control, marker + 1))
+        }).await??;
+        Ok(())
+    }
+
+    let stub = Stub::start(NET).await?;
+    let listener = stub.listener.as_ref().unwrap();
+    let layout = NativeRoleFixture::start()?;
+    let mirror = DirectListeners::bind(0, 0).await?;
+    let extended = DirectListeners::bind(0, 0).await?;
+    let targets = |pair: &DirectListeners| RoleTargets::from_listeners(&pair.video, &pair.input);
+    let mirror_targets = targets(&mirror)?;
+    let extended_targets = targets(&extended)?;
+    let ports = |pair: &DirectListeners| -> Result<_> { Ok(RolePorts {
+        video: pair.video.local_addr()?.port(), control: pair.input.local_addr()?.port(),
+    }) };
+    let mirror_backend_ports = ports(&mirror)?;
+    let extended_backend_ports = ports(&extended)?;
+    let mut backends = tokio::task::JoinSet::new();
+    let mirror_task = backends.spawn(async move { tokio::try_join!(serve(&mirror.video, 10), serve(&mirror.input, 11)) });
+    let extended_task = backends.spawn(async move { tokio::try_join!(serve(&extended.video, 20), serve(&extended.input, 21)) });
+    let (_shutdown, shutdown) = watch::channel(false);
+    let mut relay = RoleRelay::start(DirectListeners::bind(0, 0).await?, mirror_targets.clone(), shutdown).await?;
+    let ingress = relay.ports();
+    verify_pair(ingress, 10).await?;
+
+    let admission = Admission::default();
+    let mut record = record()?;
+    let profile = record.path.clone();
+    let mut active_marker = 10;
+
+    for (role, id, revision, owner_changes) in [
+        (Role::Extended, ID, 0, true),
+        (Role::Extended, ID, 0, false),
+        (Role::Mirror, "06060606060606060606060606060606", 1, false),
+    ] {
+        let (owner, selected) = watch::channel(Some(selected(NET)));
+        let invalidate_owner = owner.clone();
+        let wire = record.checkpoint.wire();
+        let pending = format!("{id}:{}:{revision}", role.wire());
+        let mut ticket = stub.ticket(selected)?;
+        let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
+        ticket.control = slot.role_epoch();
+        let before = layout.snapshot()?;
+        let before_file = fs::read(&profile)?;
+        let before_route = relay.revision();
+        let (receipt, sent) = tokio::join!(
+            poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        let extended = role == Role::Extended;
+        let (destination, backend, task, marker) = if extended {
+            (&extended_targets, extended_backend_ports, &extended_task, 20)
+        } else {
+            (&mirror_targets, mirror_backend_ports, &mirror_task, 10)
+        };
+        let (committed, sent) = tokio::join!(
+            receipt?.apply(&mut relay, async |relay, desired| {
+                assert_eq!(desired, role);
+                let admission = admission.enter().await.context("Role actor admission paused")?;
+                let pair = relay.prepare(relay.revision(), destination.clone()).await?;
+                verify_pair(backend, marker).await?;
+                let checks = Cell::new(0);
+                let output = layout.prepare(extended, move || {
+                    checks.set(checks.get() + 1);
+                    // This priming transaction grows the native frame. The
+                    // third check follows actual resize and SetCrtcConfig.
+                    if owner_changes && checks.get() == 3 {
+                        invalidate_owner.send_replace(None);
+                    }
+                    Ok(())
+                })?;
+                Ok(Preparation::Ready(RoleTransition {
+                    pair, output, active_slot: extended.then_some(1), _admission: admission,
+                }))
+            }, |relay, prepared, checkpoint| {
+                checkpoint.commit_route(relay, prepared.context("Physical role output was not staged")?, || {
+                    ensure!(!task.is_finished(), "Fixture backend ended");
+                    Ok(())
+                })
+            }),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        // Keep the original route owner alive in the two ordinary transitions.
+        drop(owner);
+        assert_eq!(relay.ports(), ingress);
+        let after = layout.snapshot()?;
+        let reopened = durable::load(authority(), profile.clone())?.context("Profile could not be reopened")?;
+        if owner_changes {
+            assert_eq!(committed.unwrap_err().to_string(), "Display role owner changed");
+            assert_eq!(before_file, fs::read(&profile)?);
+            assert_eq!(record.checkpoint.wire(), wire);
+            assert_eq!(reopened.checkpoint.wire(), wire);
+            assert_eq!(relay.revision(), before_route);
+            after.assert_same(&before);
+        } else {
+            assert!(committed?);
+            assert_eq!(reopened.checkpoint.wire(), format!("{}:{}:confirmed:{id}:{}", revision + 1, role.wire(), role.wire()));
+            assert_eq!(reopened.active_slot(), extended.then_some(1));
+            assert_ne!(relay.revision(), before_route);
+            layout.assert_transition(&before, &after, extended);
+            active_marker = marker;
+        }
+        verify_pair(ingress, active_marker).await?;
+    }
+    relay.stop().await;
+    backends.shutdown().await;
+    Ok(())
+}

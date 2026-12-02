@@ -29,6 +29,87 @@ fn assert_same(before: &Scene, after: &Scene) {
     assert_eq!(before.modes, after.modes);
 }
 
+pub(crate) struct NativeRoleFixture {
+    target: Target,
+    output: u32,
+    crtc: u32,
+    mode: u32,
+}
+
+pub(crate) struct NativeRoleScene {
+    frame: Frame,
+    scene: Scene,
+}
+
+impl NativeRoleScene {
+    pub(crate) fn assert_same(&self, expected: &Self) {
+        assert_eq!(self.frame, expected.frame);
+        assert_same(&self.scene, &expected.scene);
+    }
+}
+
+impl NativeRoleFixture {
+    pub(crate) fn start() -> Result<Self> {
+        let (conn, screen) = fixture()?;
+        let root = conn.setup().roots[screen].root;
+        let peers: usize = std::env::var("USCREEN_PRIVATE_ROLE_XORG_PEERS")?.parse()?;
+        let name = format!("DUMMY{peers}");
+        let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+        for (index, output) in resources.outputs.into_iter().enumerate() {
+            output_edid(&conn, output, index.try_into()?)?;
+        }
+        let initial = Scene::read(&conn, root, None)?;
+        assert_eq!(initial.crtcs.len(), peers + 1);
+        let (&output, state) = initial.outputs.iter().find(|(_, state)| state.name == name)
+            .context("No fixture role output")?;
+        let crtc = state.crtc;
+        let mode = initial.crtcs.get(&crtc).context("Fixture output needs an active CRTC")?.config.mode;
+        let fixture = Self { target: Target { name, edid: state.edid.clone() }, output, crtc, mode };
+        // Establish the mirror-only physical baseline before the actor starts.
+        fixture.prepare(false, || Ok(()))?.commit(|| Ok(()))?;
+        Ok(fixture)
+    }
+
+    pub(crate) fn prepare(
+        &self, extended: bool, verify: impl Fn() -> Result<()> + Send + 'static,
+    ) -> Result<PreparedRoleOutput> {
+        let (conn, screen) = fixture()?;
+        let change = if extended {
+            RoleOutputChange::Prime {
+                crtc: self.crtc, mode: self.mode,
+                x: conn.setup().roots[screen].width_in_pixels.try_into()?, y: 0,
+            }
+        } else {
+            RoleOutputChange::Disable
+        };
+        Ok(PreparedRoleOutput {
+            owner: OutputOwner::PrivateFixture(Box::new(verify)),
+            change: Prepared::new(&conn, screen, &self.target, self.output, change)?,
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<NativeRoleScene> {
+        let (conn, screen) = fixture()?;
+        let screen = &conn.setup().roots[screen];
+        Ok(NativeRoleScene {
+            frame: setup_frame(screen),
+            scene: Scene::read(&conn, screen.root, Some(self.crtc))?,
+        })
+    }
+
+    pub(crate) fn assert_transition(&self, before: &NativeRoleScene, after: &NativeRoleScene, extended: bool) {
+        let wanted = if extended {
+            assert!(after.frame.width > before.frame.width);
+            CrtcConfig { x: before.frame.width.try_into().unwrap(), y: 0,
+                mode: self.mode, rotation: Rotation::ROTATE0, outputs: vec![self.output] }
+        } else {
+            assert_eq!(after.frame, before.frame);
+            CrtcConfig::off()
+        };
+        before.scene.verify_applied(&after.scene, self.output, self.crtc, &wanted, after.frame).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "requires an explicitly bound private Dummy Xorg server"]
 fn targeted_role_change_preserves_six_or_eight_peers() -> Result<()> {
