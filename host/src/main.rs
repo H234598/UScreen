@@ -14,6 +14,9 @@ mod cosmic;
 mod daemon_handover;
 #[cfg(not(feature = "inproc-encoder"))]
 mod desktop_mirror;
+// The role transaction must be integrated and tested before enabling v2.
+#[cfg(test)]
+mod display_role;
 #[path = "../../shared/daemon_process.rs"]
 mod daemon_process;
 mod doctor;

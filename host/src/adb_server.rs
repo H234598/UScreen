@@ -38,6 +38,40 @@ pub fn command() -> Command {
     command
 }
 
+#[cfg(test)]
+pub(crate) fn verified_role_shell(transport_id: u64) -> Option<Command> {
+    if !managed_default() {
+        return None;
+    }
+    let executable = MANAGED_EXECUTABLE.lock().unwrap().clone()?;
+    Some(role_shell(&executable, transport_id))
+}
+
+#[cfg(test)]
+fn role_shell(executable: &Path, transport_id: u64) -> Command {
+    let mut command = Command::new(executable);
+    command.env("ADB_SERVER_SOCKET", "tcp:127.0.0.1:5037")
+        .env_remove("ANDROID_SERIAL")
+        .args([
+            "-t", &transport_id.to_string(), "shell", "-e", "none",
+            "stty -echo 2>/dev/null; exec sh",
+        ]);
+    command
+}
+
+#[cfg(test)]
+#[test]
+fn role_shell_selects_only_the_verified_transport_and_has_no_payload_in_argv() {
+    let command = role_shell(Path::new("/test/verified-adb"), 99);
+    let command = command.as_std();
+    assert_eq!(command.get_program(), "/test/verified-adb");
+    assert_eq!(command.get_args().collect::<Vec<_>>(),
+        ["-t", "99", "shell", "-e", "none", "stty -echo 2>/dev/null; exec sh"]);
+    assert!(command.get_envs().any(|(key, value)| key == "ANDROID_SERIAL" && value.is_none()));
+    assert!(command.get_envs().any(|(key, value)| key == "ADB_SERVER_SOCKET"
+        && value.is_some_and(|socket| socket == "tcp:127.0.0.1:5037")));
+}
+
 #[derive(Default)]
 pub struct ServerGuard {
     client: Option<VerifiedClient>,
