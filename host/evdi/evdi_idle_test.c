@@ -1121,6 +1121,10 @@ static void preview_only_reader_gets_static_frame(void) {
     assert(mkdtemp(dir));
     snprintf(base, sizeof(base), "%s/preview.fifo", dir);
     snprintf(path, sizeof(path), "%s.4x4", base);
+    int foreign = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(foreign >= 0 && close(foreign) == 0);
+    int opened = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    assert(opened >= 0 && inotify_add_watch(opened, path, IN_OPEN) >= 0);
     mode(4, 4, FOURCC('X','R','2','4'));
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     grab_now();
@@ -1130,6 +1134,10 @@ static void preview_only_reader_gets_static_frame(void) {
     pthread_t preview;
     long sleeps = 0;
     assert(pthread_create(&preview, NULL, measure_idle_preview, &sleeps) == 0);
+    usleep(100000);
+    struct pollfd foreign_open = { .fd = opened, .events = POLLIN };
+    assert(poll(&foreign_open, 1, 0) == 0 && "preview writer must never open a foreign file");
+    assert(close(opened) == 0 && unlink(path) == 0);
     usleep(700000);
     assert(mkfifo(path, 0600) == 0);
     int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);

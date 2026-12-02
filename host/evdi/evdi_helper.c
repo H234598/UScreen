@@ -88,6 +88,7 @@ static int g_packed_size = 0;          /* NV12 frame: out_w*out_h*3/2 */
 #define PREVIEW_MAX_H 600
 #define PREVIEW_PERIOD_MS 111       /* ~9 Hz when the preview pixels change */
 #define PREVIEW_WRITE_STALL_MS 100
+#define PREVIEW_OPEN_RETRY_MS 50
 static const char *g_preview_fifo_path = NULL;
 static int g_preview_fifo_fd = -1;
 static int g_preview_event = -1;
@@ -454,7 +455,7 @@ static void wait_for_preview_reader(int *watch, const char *fifo) {
         { .fd = g_preview_event, .events = POLLIN },
         { .fd = *watch, .events = POLLIN },
     };
-    while (g_running && poll(fds, 2, *watch < 0 ? 50 : -1) > 0) {
+    while (g_running && poll(fds, 2, *watch < 0 ? PREVIEW_OPEN_RETRY_MS : -1) > 0) {
         if (fds[0].revents & POLLIN) {
             eventfd_t wake;
             eventfd_read(g_preview_event, &wake);
@@ -481,6 +482,32 @@ static void wait_for_preview_reader(int *watch, const char *fifo) {
         }
         if (retry_open) return;
     }
+}
+
+static int try_open_preview_fifo(const char *path, const struct stat *stalled, bool *retry) {
+    struct stat expected, opened;
+    *retry = false;
+    if (lstat(path, &expected) < 0) {
+        *retry = errno != ENOENT;
+        return -1;
+    }
+    /* A foreign file remains in place. Opening it would enqueue our own
+       IN_OPEN every time and keep the preview thread spinning. */
+    if (!S_ISFIFO(expected.st_mode) || (stalled && expected.st_dev == stalled->st_dev
+            && expected.st_ino == stalled->st_ino))
+        return -1;
+
+    int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        *retry = errno != ENOENT && errno != ENXIO;
+        return -1;
+    }
+    if (fstat(fd, &opened) == 0 && S_ISFIFO(opened.st_mode)
+            && opened.st_dev == expected.st_dev && opened.st_ino == expected.st_ino)
+        return fd;
+    close(fd);
+    *retry = true;
+    return -1;
 }
 
 static void *preview_writer_thread(void *arg) {
@@ -522,22 +549,15 @@ static void *preview_writer_thread(void *arg) {
                receiver nonblocking, so an open between probe and wait queues
                a wakeup even if the encoder has not started yet. */
             if (reader_watch < 0) reader_watch = watch_preview_directory(path);
-            struct stat fifo_info;
-            if (awaiting_replacement && lstat(path, &fifo_info) == 0
-                    && fifo_info.st_dev == stalled_fifo.st_dev
-                    && fifo_info.st_ino == stalled_fifo.st_ino) {
-                wait_for_preview_reader(&reader_watch, path);
-                continue;
-            }
-            int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-            if (fd >= 0 && (fstat(fd, &fifo_info) < 0 || !S_ISFIFO(fifo_info.st_mode)
-                    || (awaiting_replacement && fifo_info.st_dev == stalled_fifo.st_dev
-                        && fifo_info.st_ino == stalled_fifo.st_ino))) {
-                close(fd);
-                fd = -1;
-            }
+            bool retry;
+            int fd = try_open_preview_fifo(path, awaiting_replacement ? &stalled_fifo : NULL, &retry);
             if (fd < 0) {
-                wait_for_preview_reader(&reader_watch, path);
+                /* An already-open reader may send no further events. Ignore
+                   filesystem notifications during a transient retry. */
+                if (retry)
+                    preview_wait(now_ms() + PREVIEW_OPEN_RETRY_MS);
+                else
+                    wait_for_preview_reader(&reader_watch, path);
                 continue;
             }
             if (reader_watch >= 0) close(reader_watch);
