@@ -63,6 +63,16 @@ fn read_activity(file: &File) -> io::Result<bool> {
     Ok(count != 0)
 }
 
+fn event_readiness(error: io::Error) -> io::Error {
+    // The V4L2 core uses ENOENT for an empty nonblocking event queue.
+    // AsyncFd needs WouldBlock to clear the previously delivered readiness.
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        io::ErrorKind::WouldBlock.into()
+    } else {
+        error
+    }
+}
+
 pub(super) struct Discovery {
     path: PathBuf,
     state: PathBuf,
@@ -72,6 +82,10 @@ pub(super) struct Discovery {
 impl Discovery {
     pub(super) fn new(path: &Path) -> Option<Self> {
         let sysfs = Path::new("/sys/devices/virtual/video4linux").join(path.file_name()?);
+        Self::from_sysfs(path, &sysfs)
+    }
+
+    fn from_sysfs(path: &Path, sysfs: &Path) -> Option<Self> {
         let max_openers: u32 = fs::read_to_string(sysfs.join("max_openers")).ok()?.trim().parse().ok()?;
         // Reserve room for a publisher, a reader, and this event-only descriptor.
         if max_openers < 3 {
@@ -80,7 +94,9 @@ impl Discovery {
         let dev = fs::read_to_string(sysfs.join("dev")).ok()?;
         let (major, minor) = dev.trim().split_once(':')?;
         let state = sysfs.join("state");
-        if !state.is_file() {
+        // A pre-existing CAPTURE state can come from keep_format alone.
+        // Observe an OUTPUT -> CAPTURE transition by this session's publisher.
+        if fs::read_to_string(&state).ok()?.trim() != "output" {
             return None;
         }
         Some(Self { path: path.to_owned(), state, device: libc::makedev(major.parse().ok()?, minor.parse().ok()?) })
@@ -119,7 +135,7 @@ impl Readers {
     pub(super) async fn changed(&mut self) -> io::Result<()> {
         loop {
             let mut ready = self.file.ready(Interest::PRIORITY).await?;
-            match ready.try_io(|file| read_activity(file.get_ref())) {
+            match ready.try_io(|file| read_activity(file.get_ref()).map_err(event_readiness)) {
                 Ok(result) => {
                     self.active = result?;
                     return Ok(());
@@ -150,6 +166,28 @@ mod tests {
         fs::write(&state, "capture\n")?;
         let discovery = Discovery { path: "/dev/null".into(), state, device: libc::makedev(1, 3) };
         assert_eq!(discovery.probe().err().and_then(|error| error.raw_os_error()), Some(libc::ENOTTY));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_drained_event_queue_clears_readiness() {
+        assert_eq!(event_readiness(io::Error::from_raw_os_error(libc::ENOENT)).kind(),
+                   io::ErrorKind::WouldBlock);
+        assert_eq!(event_readiness(io::Error::from_raw_os_error(libc::EIO)).raw_os_error(),
+                   Some(libc::EIO));
+    }
+
+    #[test]
+    fn advertised_capture_before_session_cannot_arm_the_gate() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let sysfs = directory.path();
+        let device = Path::new("/dev/video90");
+        fs::write(sysfs.join("dev"), "81:10\n")?;
+        fs::write(sysfs.join("max_openers"), "10\n")?;
+        fs::write(sysfs.join("state"), "capture\n")?;
+        assert!(Discovery::from_sysfs(device, sysfs).is_none());
+        fs::write(sysfs.join("state"), "output\n")?;
+        assert!(Discovery::from_sysfs(device, sysfs).is_some());
         Ok(())
     }
 }

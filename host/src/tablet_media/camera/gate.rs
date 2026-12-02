@@ -1,12 +1,13 @@
+use anyhow::{bail, Result};
 use bytes::{Bytes, BytesMut};
 use std::time::{Duration, Instant};
 
 const AUD: &[u8] = b"\0\0\0\x01\x09\xf0";
 const MAX_UNIT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARAMETER_BYTES: usize = 32 * 1024;
-// Android requests an IDR each second. Recover continuous input if that
-// contract fails, instead of leaving a new reader frozen indefinitely.
-const RESUME_LIMIT: Duration = Duration::from_secs(2);
+// Android requests an IDR each second in source time. An unusually slow
+// resume disables future pauses but still rejoins only at a complete IDR.
+const RESUME_LIMIT: Duration = Duration::from_secs(4);
 
 #[derive(Default)]
 enum Phase {
@@ -14,7 +15,7 @@ enum Phase {
     Forward,
     Drain,
     Idle,
-    Resume { after: u64, until: Instant },
+    Resume { after: u64, until: Instant, continuous: bool },
     Unfiltered,
 }
 
@@ -27,13 +28,18 @@ pub(super) struct CameraGate {
     searched: usize,
     sps: Option<(u32, Bytes)>,
     pps: Option<(u32, u32, Bytes)>,
-    idr: Option<BytesMut>,
+    idr: Option<Keyframe>,
+}
+
+struct Keyframe {
+    pps: u32,
+    bytes: BytesMut,
 }
 
 enum Nal {
     Sps(u32),
     Pps { id: u32, sps: u32 },
-    Slice { first: bool, idr: bool, pps: u32 },
+    Slice { first: bool, idr: bool, b_picture: bool, pps: u32 },
     Other,
 }
 
@@ -49,8 +55,9 @@ impl CameraGate {
             Phase::Idle if active => Phase::Resume {
                 after: self.end(),
                 until: Instant::now() + RESUME_LIMIT,
+                continuous: false,
             },
-            Phase::Resume { .. } if !active => {
+            Phase::Resume { continuous: false, .. } if !active => {
                 self.idr = None;
                 Phase::Idle
             }
@@ -58,24 +65,51 @@ impl CameraGate {
         };
     }
 
-    pub(super) fn unfiltered(&mut self) -> Vec<Bytes> {
-        self.phase = Phase::Unfiltered;
-        self.idr = None;
-        let mut output = Vec::new();
-        self.forward_pending(&mut output);
-        self.pending = BytesMut::new();
-        output
+    pub(super) fn fallback(&mut self) -> Vec<Bytes> {
+        self.fallback_after(self.end())
     }
 
-    pub(super) fn input(&mut self, data: Bytes) -> Vec<Bytes> {
+    fn fallback_after(&mut self, after: u64) -> Vec<Bytes> {
+        match &mut self.phase {
+            Phase::Idle => {
+                self.phase = Phase::Resume {
+                    after,
+                    until: Instant::now() + RESUME_LIMIT,
+                    continuous: true,
+                };
+                Vec::new()
+            }
+            Phase::Resume { continuous, .. } => {
+                *continuous = true;
+                Vec::new()
+            }
+            _ => {
+                let mut output = Vec::new();
+                self.forward_unfiltered(&mut output);
+                output
+            }
+        }
+    }
+
+    fn forward_unfiltered(&mut self, output: &mut Vec<Bytes>) {
+        self.phase = Phase::Unfiltered;
+        self.forward_pending(output);
+        self.pending = BytesMut::new();
+    }
+
+    fn needs_keyframe(&self) -> bool {
+        matches!(self.phase, Phase::Idle | Phase::Resume { .. })
+    }
+
+    pub(super) fn input(&mut self, data: Bytes) -> Result<Vec<Bytes>> {
         if !self.usable() {
-            return vec![data];
+            return Ok(vec![data]);
         }
         let mut output = Vec::new();
-        if matches!(self.phase, Phase::Resume { until, .. } if Instant::now() >= until) {
-            output.extend(self.unfiltered());
-            output.push(data);
-            return output;
+        if let Phase::Resume { until, continuous, .. } = &mut self.phase {
+            if Instant::now() >= *until {
+                *continuous = true;
+            }
         }
         // Keep the normal path byte-for-byte identical, with no delay at
         // WebSocket or NAL boundaries while a reader is already watching.
@@ -90,13 +124,28 @@ impl CameraGate {
                 Ok(Some(next)) => next,
                 Ok(None) => break,
                 Err(()) => {
-                    output.extend(self.unfiltered());
-                    return output;
+                    if self.needs_keyframe() {
+                        bail!("Unexpected camera stream after the idle pause");
+                    }
+                    self.forward_unfiltered(&mut output);
+                    return Ok(output);
                 }
             };
             let (length, kind) = next;
             let position = self.offset;
+            if matches!(kind, Nal::Slice { b_picture: true, .. }) {
+                // Older streams can keep continuous delivery. Once a gap
+                // exists, only a new complete keyframe can rejoin it safely.
+                output.extend(self.fallback_after(position + length as u64));
+                if !self.usable() {
+                    return Ok(output);
+                }
+            }
             self.boundary(picture_boundary(&self.pending[..length]), position, &mut output);
+            if !self.usable() {
+                self.forward_unfiltered(&mut output);
+                return Ok(output);
+            }
             let nal = self.pending.split_to(length).freeze();
             self.offset += length as u64;
             self.searched = 0;
@@ -111,40 +160,48 @@ impl CameraGate {
                 }
                 Phase::Resume { after, .. } => {
                     if self.idr.is_none() && position >= after {
-                        if let Nal::Slice { first: true, idr: true, pps } = kind {
+                        if let Nal::Slice { first: true, idr: true, pps, .. } = kind {
                             if let Some((id, sps, parameter)) = self.parameters() {
                                 if id == pps {
                                     let mut idr = BytesMut::new();
                                     idr.extend_from_slice(sps);
                                     idr.extend_from_slice(parameter);
-                                    self.idr = Some(idr);
+                                    self.idr = Some(Keyframe { pps, bytes: idr });
                                 }
                             }
                         }
                     }
                     if let Some(idr) = &mut self.idr {
-                        if idr.len() + nal.len() > MAX_UNIT_BYTES {
-                            self.forward(nal, position, &mut output);
-                            output.extend(self.unfiltered());
-                            return output;
+                        if let Nal::Slice { idr: slice_is_idr, pps, .. } = kind {
+                            if !slice_is_idr || pps != idr.pps {
+                                bail!("Camera keyframe slices changed before the access unit ended");
+                            }
                         }
-                        idr.extend_from_slice(&nal);
+                        if idr.bytes.len() + nal.len() > MAX_UNIT_BYTES {
+                            bail!("Camera keyframe exceeded the buffer limit after the idle pause");
+                        }
+                        idr.bytes.extend_from_slice(&nal);
                     }
                 }
                 _ => {}
             }
         }
         if self.pending.len() > MAX_UNIT_BYTES {
-            output.extend(self.unfiltered());
-            return output;
+            if self.needs_keyframe() {
+                bail!("Encoded camera unit exceeded the buffer limit after the idle pause");
+            }
+            self.forward_unfiltered(&mut output);
+            return Ok(output);
         }
         // The next NAL's header can prove the previous picture is complete
         // before the next NAL itself finishes arriving.
         self.boundary(picture_boundary(&self.pending), self.offset, &mut output);
-        if matches!(self.phase, Phase::Forward) {
+        if !self.usable() {
+            self.forward_unfiltered(&mut output);
+        } else if matches!(self.phase, Phase::Forward) {
             self.forward_pending(&mut output);
         }
-        output
+        Ok(output)
     }
 
     fn end(&self) -> u64 {
@@ -165,9 +222,13 @@ impl CameraGate {
             output.push(Bytes::from_static(AUD));
             self.phase = Phase::Idle;
         } else if let Some(idr) = self.idr.take() {
-            output.push(idr.freeze());
+            output.push(idr.bytes.freeze());
             self.forwarded = position;
-            self.phase = Phase::Forward;
+            self.phase = if matches!(self.phase, Phase::Resume { continuous: true, .. }) {
+                Phase::Unfiltered
+            } else {
+                Phase::Forward
+            };
         }
     }
 
@@ -212,11 +273,11 @@ impl CameraGate {
         let kind = match header & 0x1f {
             1 | 5 => {
                 let [first_mb, slice_type, pps] = unsigned_values(payload).ok_or(())?;
-                // This persistent decoder drain is qualified for no B pictures.
-                if slice_type > 9 || slice_type % 5 == 1 {
+                let idr = header & 0x1f == 5;
+                if slice_type > 9 || (idr && !matches!(slice_type % 5, 2 | 4)) {
                     return Err(());
                 }
-                Nal::Slice { first: first_mb == 0, idr: header & 0x1f == 5, pps }
+                Nal::Slice { first: first_mb == 0, idr, b_picture: slice_type % 5 == 1, pps }
             }
             7 if end <= MAX_PARAMETER_BYTES => {
                 let [id] = unsigned_values(payload.get(3..).ok_or(())?).ok_or(())?;
@@ -304,7 +365,7 @@ mod tests {
     const B_FRAME: &[u8] = b"\0\0\x01\x41\xa8\xa5"; // first_mb=0, type=B
 
     fn send(gate: &mut CameraGate, input: &[u8]) -> Vec<u8> {
-        gate.input(Bytes::copy_from_slice(input)).concat()
+        gate.input(Bytes::copy_from_slice(input)).unwrap().concat()
     }
 
     fn prime(gate: &mut CameraGate) {
@@ -355,5 +416,76 @@ mod tests {
         assert_eq!(send(&mut gate, DELTA), DELTA);
         gate.readers(false);
         assert_eq!(send(&mut gate, IDR), IDR);
+    }
+
+    #[test]
+    fn reader_event_failure_after_drop_waits_for_a_complete_keyframe() {
+        let mut gate = CameraGate::default();
+        prime(&mut gate);
+        gate.readers(false);
+        assert_eq!(send(&mut gate, OLD_IDR), AUD);
+        assert!(send(&mut gate, DELTA).is_empty());
+        assert!(gate.fallback().is_empty());
+        assert!(send(&mut gate, DELTA).is_empty());
+        assert!(send(&mut gate, IDR).is_empty());
+        assert!(send(&mut gate, IDR_SECOND).is_empty());
+        assert_eq!(send(&mut gate, DELTA), [SPS, PPS, IDR, IDR_SECOND, DELTA].concat());
+        gate.readers(false);
+        assert_eq!(send(&mut gate, DELTA), DELTA);
+    }
+
+    #[test]
+    fn late_b_picture_does_not_replay_a_dependent_slice_after_drop() {
+        let mut gate = CameraGate::default();
+        prime(&mut gate);
+        gate.readers(false);
+        assert_eq!(send(&mut gate, OLD_IDR), AUD);
+        assert!(send(&mut gate, B_FRAME).is_empty());
+        assert!(send(&mut gate, DELTA).is_empty());
+        assert!(send(&mut gate, DELTA).is_empty());
+        assert!(send(&mut gate, IDR).is_empty());
+        assert_eq!(send(&mut gate, DELTA), [SPS, PPS, IDR, DELTA].concat());
+    }
+
+    #[test]
+    fn malformed_recovery_never_replays_a_partial_stream() {
+        let mut gate = CameraGate::default();
+        prime(&mut gate);
+        gate.readers(false);
+        assert_eq!(send(&mut gate, OLD_IDR), AUD);
+        let invalid = b"\0\0\x01\x82\x80";
+        assert!(gate.input(Bytes::from([invalid.as_slice(), DELTA].concat())).is_err());
+    }
+
+    #[test]
+    fn slow_delivery_still_rejoins_at_the_next_matching_idr() {
+        let mut gate = CameraGate::default();
+        prime(&mut gate);
+        gate.readers(false);
+        assert_eq!(send(&mut gate, OLD_IDR), AUD);
+        gate.readers(true);
+        match &mut gate.phase {
+            Phase::Resume { until, .. } => *until = Instant::now() - Duration::from_secs(1),
+            _ => panic!("a reader started after dropping pictures"),
+        }
+        assert!(send(&mut gate, DELTA).is_empty());
+        assert!(send(&mut gate, IDR).is_empty());
+        assert!(send(&mut gate, IDR_SECOND).is_empty());
+        assert_eq!(send(&mut gate, DELTA), [SPS, PPS, IDR, IDR_SECOND, DELTA].concat());
+        gate.readers(false);
+        assert_eq!(send(&mut gate, DELTA), DELTA);
+    }
+
+    #[test]
+    fn a_partial_slice_for_another_parameter_set_cannot_finish_the_keyframe() {
+        let mut gate = CameraGate::default();
+        prime(&mut gate);
+        gate.readers(false);
+        assert_eq!(send(&mut gate, OLD_IDR), AUD);
+        gate.readers(true);
+        assert!(send(&mut gate, IDR).is_empty());
+        // first_mb=1, type=I, pps=1, unlike the first slice's PPS 0.
+        assert!(send(&mut gate, b"\0\0\x01\x65\x4d\x00\x80").is_empty());
+        assert!(gate.input(Bytes::from_static(DELTA)).is_err());
     }
 }

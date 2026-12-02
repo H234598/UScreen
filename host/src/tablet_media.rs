@@ -292,7 +292,7 @@ async fn publish(
                     } else {
                         let bytes = bytes::Bytes::from(bytes);
                         let pending = match &mut camera {
-                            Some(state) => state.input(bytes),
+                            Some(state) => state.input(bytes)?,
                             None => vec![bytes],
                         };
                         camera::write(&mut stdin, pending).await?;

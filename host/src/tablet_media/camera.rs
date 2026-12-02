@@ -61,10 +61,10 @@ impl Activity {
     fn continuous(&mut self) -> Vec<bytes::Bytes> {
         self.discovery = None;
         self.readers = None;
-        self.gate.unfiltered()
+        self.gate.fallback()
     }
 
-    pub(super) fn input(&mut self, data: bytes::Bytes) -> Vec<bytes::Bytes> {
+    pub(super) fn input(&mut self, data: bytes::Bytes) -> Result<Vec<bytes::Bytes>> {
         if let Some(discovery) = &self.discovery {
             let now = Instant::now();
             if now >= self.next_probe {
@@ -81,7 +81,7 @@ impl Activity {
                         }
                         let mut output = self.continuous();
                         output.push(data);
-                        return output;
+                        return Ok(output);
                     }
                 }
             }
@@ -89,12 +89,12 @@ impl Activity {
         if let Some(readers) = &self.readers {
             self.gate.readers(readers.active);
         }
-        let output = self.gate.input(data);
+        let output = self.gate.input(data)?;
         if !self.gate.usable() {
             self.discovery = None;
             self.readers = None;
         }
-        output
+        Ok(output)
     }
 }
 
