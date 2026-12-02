@@ -354,13 +354,11 @@ async fn capture_speaker_opus(
     mut encoder: SpeakerOpusEncoder,
 ) -> Result<()> {
     let mut pcm = [0; speaker_opus::PCM_BYTES];
-    const SILENT_TAIL_BYTES: usize = 10 * speaker_opus::PCM_BYTES; // 100 ms of source PCM
     // PipeWire delivers PCM in graph quanta, which can arrive more than one
     // Opus frame apart. Only pad after a gap in input, restarting the timeout
     // on every successful read so normal quanta form a continuous sample stream.
     const CAPTURE_IDLE: Duration = Duration::from_millis(40);
     let mut buffered = 0;
-    let mut silent_bytes = 0;
     let mut flush_lookahead = false;
     loop {
         let read = if buffered >= PCM_FRAME_BYTES || flush_lookahead {
@@ -387,13 +385,8 @@ async fn capture_speaker_opus(
         let mut tail = [0; PCM_FRAME_BYTES - 1];
         tail[..remainder].copy_from_slice(&pcm[complete..buffered]);
         pcm[complete..].fill(0);
-        let silent = pcm[..complete].iter().all(|&byte| byte == 0);
-        if !silent || silent_bytes < SILENT_TAIL_BYTES {
-            audio.push_opus(encoder.encode(&pcm)?);
-        }
-        // Retain short pauses and the encoder tail. During a longer exact
-        // silence, neither codec advances. Padding cannot reach the limit.
-        silent_bytes = if silent { (silent_bytes + complete).min(SILENT_TAIL_BYTES) } else { 0 };
+        // Every captured frame advances the source clock, including silence.
+        audio.push_opus(encoder.encode(&pcm)?);
         pcm[..remainder].copy_from_slice(&tail[..remainder]);
         buffered = remainder;
         // The encoder retains some of the last samples even after an exact
@@ -883,8 +876,8 @@ mod tests {
         assert!(capture.await.unwrap().is_err());
     }
 
-    #[tokio::test]
-    async fn opus_omits_sustained_digital_silence_without_advancing_codec_state() {
+    #[tokio::test(start_paused = true)]
+    async fn opus_preserves_source_silence_and_stops_when_capture_goes_idle() {
         let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
         let mut reference = SpeakerOpusEncoder::open().unwrap();
         let (mut writer, reader) = tokio::io::duplex(speaker_opus::PCM_BYTES);
@@ -893,44 +886,37 @@ mod tests {
         let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
 
         async fn receive(packets: &SpeakerQueue) -> Vec<u8> {
-            tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap()
+            tokio::time::timeout(Duration::from_millis(100), packets.recv()).await
+                .expect("a captured Opus frame must retain its place in the source timeline")
         }
 
         let tone = [27; speaker_opus::PCM_BYTES];
         let silence = [0; speaker_opus::PCM_BYTES];
+        assert!(tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.is_err());
         writer.write_all(&tone).await.unwrap();
         assert_eq!(receive(&packets).await, reference.encode(&tone).unwrap());
 
-        // A single real stereo sample and a synthetic lookahead packet
-        // must not use up 20 ms of the real-input silence budget.
-        writer.write_all(&silence[..4]).await.unwrap();
-        for _ in 0..2 {
-            assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
-        }
-        for _ in 0..10 {
+        // Keep a 300 ms pause in the source even while the track is buffered.
+        for _ in 0..30 {
             writer.write_all(&silence).await.unwrap();
             assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
         }
-        for _ in 0..24 {
-            writer.write_all(&silence).await.unwrap();
-        }
+        let next_tone = [61; speaker_opus::PCM_BYTES];
+        writer.write_all(&next_tone).await.unwrap();
+        assert_eq!(receive(&packets).await, reference.encode(&next_tone).unwrap());
 
-        // The quietest nonzero sample is split at the end of the silence.
-        // Do not discard it or turn its incomplete prefix into a frame.
+        // Drain the encoder's lookahead once. An incomplete stereo sample
+        // must wait for its remaining byte, even when the pipe stays open.
         writer.write_all(&[0, 0, 1]).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
+        assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
+        assert!(tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.is_err());
         writer.write_all(&[0]).await.unwrap();
         let mut quiet = silence;
         quiet[2] = 1;
         assert_eq!(receive(&packets).await, reference.encode(&quiet).unwrap());
         assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
 
-        for _ in 0..10 {
-            writer.write_all(&silence).await.unwrap();
-            assert_eq!(receive(&packets).await, reference.encode(&silence).unwrap());
-        }
-        writer.write_all(&silence).await.unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.is_err());
         drop(writer);
         assert_eq!(capture.await.unwrap().unwrap_err().to_string(), "Linux speaker sink closed");
     }
