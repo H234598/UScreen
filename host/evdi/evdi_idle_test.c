@@ -1105,6 +1105,15 @@ static void blocked_preview_never_stalls_main_fifo(void) {
             atomic_load(&g_preview_stalls));
 }
 
+static void *measure_idle_preview(void *arg) {
+    struct rusage before, after;
+    assert(getrusage(RUSAGE_THREAD, &before) == 0);
+    preview_writer_thread(NULL);
+    assert(getrusage(RUSAGE_THREAD, &after) == 0);
+    *(long *)arg = after.ru_nvcsw - before.ru_nvcsw;
+    return NULL;
+}
+
 static void preview_only_reader_gets_static_frame(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
@@ -1112,9 +1121,6 @@ static void preview_only_reader_gets_static_frame(void) {
     assert(mkdtemp(dir));
     snprintf(base, sizeof(base), "%s/preview.fifo", dir);
     snprintf(path, sizeof(path), "%s.4x4", base);
-    assert(mkfifo(path, 0600) == 0);
-    int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    assert(reader >= 0);
     mode(4, 4, FOURCC('X','R','2','4'));
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     grab_now();
@@ -1122,7 +1128,12 @@ static void preview_only_reader_gets_static_frame(void) {
     g_preview_fifo_path = base;
     g_running = 1;
     pthread_t preview;
-    assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
+    long sleeps = 0;
+    assert(pthread_create(&preview, NULL, measure_idle_preview, &sleeps) == 0);
+    usleep(700000);
+    assert(mkfifo(path, 0600) == 0);
+    int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0);
     long long deadline = now_ms() + 1000;
     while (!atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
     assert(atomic_load(&g_preview_reader));
@@ -1142,6 +1153,7 @@ static void preview_only_reader_gets_static_frame(void) {
     deadline = now_ms() + 1000;
     while (atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
     assert(!atomic_load(&g_preview_reader) && "the idle writer must notice reader departure");
+    assert(unlink(path) == 0 && mkfifo(path, 0600) == 0);
     reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(reader >= 0);
     assert(read_test_frame(reader) == 63 && "reopened preview must replay the current image");
@@ -1153,6 +1165,8 @@ static void preview_only_reader_gets_static_frame(void) {
     g_preview_fifo_fd = -1;
     g_preview_fifo_path = NULL;
     unlink(path); rmdir(dir);
+    fprintf(stderr, "Preview: %ld voluntary waits through readerless startup and reopen\n", sleeps);
+    assert(sleeps < 12 && "a readerless preview must not poll for a new FIFO");
 }
 
 static int main_writer_holds_frame(void) {

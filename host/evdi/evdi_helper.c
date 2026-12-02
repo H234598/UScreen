@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -426,6 +427,62 @@ static int preview_wait(long long deadline) {
     return ready > 0 && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL));
 }
 
+static int watch_preview_directory(const char *fifo) {
+    char directory[PATH_MAX];
+    const char *slash = strrchr(fifo, '/');
+    const char *parent = ".";
+    if (slash) {
+        size_t length = slash == fifo ? 1 : (size_t)(slash - fifo);
+        memcpy(directory, fifo, length);
+        directory[length] = '\0';
+        parent = directory;
+    }
+
+    int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watch >= 0 && inotify_add_watch(watch, parent,
+            IN_ONLYDIR | IN_OPEN | IN_MOVED_TO | IN_MOVE_SELF | IN_DELETE_SELF) < 0) {
+        close(watch);
+        return -1;
+    }
+    return watch;
+}
+
+static void wait_for_preview_reader(int *watch, const char *fifo) {
+    const char *slash = strrchr(fifo, '/');
+    const char *name = slash ? slash + 1 : fifo;
+    struct pollfd fds[] = {
+        { .fd = g_preview_event, .events = POLLIN },
+        { .fd = *watch, .events = POLLIN },
+    };
+    while (g_running && poll(fds, 2, *watch < 0 ? 50 : -1) > 0) {
+        if (fds[0].revents & POLLIN) {
+            eventfd_t wake;
+            eventfd_read(g_preview_event, &wake);
+            return;
+        }
+        _Alignas(struct inotify_event) unsigned char events[4096];
+        ssize_t size = read(*watch, events, sizeof(events));
+        if (size < 0 && (errno == EAGAIN || errno == EINTR)
+                && !(fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)))
+            continue;
+        bool invalidated = size <= 0;
+        bool retry_open = false;
+        for (ssize_t offset = 0; offset < size;) {
+            const struct inotify_event *event = (const struct inotify_event *)(events + offset);
+            offset += sizeof(*event) + event->len;
+            /* An overflow can hide a directory removal as well as an open. */
+            invalidated |= (event->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_MOVE_SELF | IN_DELETE_SELF)) != 0;
+            retry_open |= event->len && !strcmp(event->name, name);
+        }
+        if (invalidated) {
+            close(*watch);
+            *watch = -1;
+            return;
+        }
+        if (retry_open) return;
+    }
+}
+
 static void *preview_writer_thread(void *arg) {
     (void)arg;
     unsigned int opened_generation = 0;
@@ -436,6 +493,7 @@ static void *preview_writer_thread(void *arg) {
     long long last_write_ms = 0;
     struct stat stalled_fifo = {0};
     int awaiting_replacement = 0;
+    int reader_watch = -1;
     while (g_running) {
         pthread_mutex_lock(&g_preview_mutex);
         int w = g_preview_w, h = g_preview_h;
@@ -456,26 +514,34 @@ static void *preview_writer_thread(void *arg) {
         if (g_preview_fifo_fd < 0) {
             free(sample.data);
             sample = (struct preview_snapshot){0};
-            if (w < 2 || h < 2) { usleep(50000); continue; }
+            if (w < 2 || h < 2) { preview_wait(-1); continue; }
             char path[PATH_MAX];
             if (snprintf(path, sizeof(path), "%s.%dx%d", g_preview_fifo_path, w, h)
                     >= (int)sizeof(path)) break;
+            /* Install the watch before opening. The host opens its FIFO
+               receiver nonblocking, so an open between probe and wait queues
+               a wakeup even if the encoder has not started yet. */
+            if (reader_watch < 0) reader_watch = watch_preview_directory(path);
             struct stat fifo_info;
             if (awaiting_replacement && lstat(path, &fifo_info) == 0
                     && fifo_info.st_dev == stalled_fifo.st_dev
                     && fifo_info.st_ino == stalled_fifo.st_ino) {
-                usleep(50000);
+                wait_for_preview_reader(&reader_watch, path);
                 continue;
             }
             int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-            if (fd < 0) { usleep(50000); continue; }
-            if (fstat(fd, &fifo_info) < 0 || !S_ISFIFO(fifo_info.st_mode)
+            if (fd >= 0 && (fstat(fd, &fifo_info) < 0 || !S_ISFIFO(fifo_info.st_mode)
                     || (awaiting_replacement && fifo_info.st_dev == stalled_fifo.st_dev
-                        && fifo_info.st_ino == stalled_fifo.st_ino)) {
+                        && fifo_info.st_ino == stalled_fifo.st_ino))) {
                 close(fd);
-                usleep(50000);
+                fd = -1;
+            }
+            if (fd < 0) {
+                wait_for_preview_reader(&reader_watch, path);
                 continue;
             }
+            if (reader_watch >= 0) close(reader_watch);
+            reader_watch = -1;
             g_preview_fifo_fd = fd;
             opened_generation = generation;
             opened_w = w;
@@ -555,6 +621,7 @@ static void *preview_writer_thread(void *arg) {
         }
     }
     if (g_preview_fifo_fd >= 0) close(g_preview_fifo_fd);
+    if (reader_watch >= 0) close(reader_watch);
     g_preview_fifo_fd = -1;
     free(last_frame);
     free(sample.data);
