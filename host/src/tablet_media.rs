@@ -12,14 +12,14 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
     sync::Mutex,
     task::JoinHandle,
 };
 use tokio::time::Instant;
-use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::{tungstenite::{Error as WebSocketError, Message}, WebSocketStream};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -179,7 +179,10 @@ impl MediaSessions {
         };
 
         if let Err(error) = publish(&mut ws, kind, instance, settings, speaker_route).await {
-            send_error(&mut ws, &error.to_string(), false).await;
+            // Drop a stalled speaker socket. Android retries EOF as a transport loss.
+            if !error.is::<SpeakerConnectionLost>() {
+                send_error(&mut ws, &error.to_string(), false).await;
+            }
             tracing::warn!("Tablet {:?} (slot {}): {error:#}", kind, instance + 1);
         }
         Ok(())
@@ -431,21 +434,45 @@ async fn capture_speaker_pcm(
     }
 }
 
+#[derive(Debug)]
+struct SpeakerConnectionLost;
+
+impl std::fmt::Display for SpeakerConnectionLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Lost the tablet speaker connection")
+    }
+}
+
+impl std::error::Error for SpeakerConnectionLost {}
+
+fn speaker_socket_error(error: WebSocketError) -> anyhow::Error {
+    let disconnected = matches!(error,
+        WebSocketError::Io(_) | WebSocketError::ConnectionClosed | WebSocketError::AlreadyClosed
+    );
+    let error = anyhow::Error::new(error);
+    if disconnected { error.context(SpeakerConnectionLost) } else { error }
+}
+
 async fn send_speaker_audio(
-    ws: &mut WebSocketStream<TcpStream>,
+    ws: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
     audio: &SpeakerQueue,
 ) -> Result<()> {
     loop {
         tokio::select! {
             packet = audio.recv() => {
                 tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Binary(packet)))
-                    .await.context("Tablet speaker connection stopped accepting audio")??;
+                    .await.context(SpeakerConnectionLost)
+                    .context("Tablet speaker connection stopped accepting audio")?
+                    .map_err(speaker_socket_error)?;
             },
             data = ws.next() => match data {
                 Some(Ok(Message::Ping(_))) => {
-                    tokio::time::timeout(Duration::from_secs(1), ws.flush()).await??;
+                    tokio::time::timeout(Duration::from_secs(1), ws.flush())
+                        .await.context(SpeakerConnectionLost).context("Could not flush tablet speaker pong")?
+                        .map_err(speaker_socket_error)?;
                 }
                 Some(Ok(Message::Pong(_))) => {}
+                Some(Err(error @ WebSocketError::Io(_))) => return Err(speaker_socket_error(error)),
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
                 _ => bail!("Invalid tablet speaker message"),
             }
@@ -646,6 +673,46 @@ fn loopback_device(label: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_speaker_write_is_a_retriable_connection_loss() {
+        let (server, _tablet) = tokio::io::duplex(1);
+        let mut ws = WebSocketStream::from_raw_socket(
+            server, tokio_tungstenite::tungstenite::protocol::Role::Server, None,
+        ).await;
+        let audio = SpeakerQueue::new(0);
+        audio.push_pcm(vec![1; PCM_FRAME_BYTES]);
+
+        let started = Instant::now();
+        let error = send_speaker_audio(&mut ws, &audio).await.unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        assert!(error.is::<SpeakerConnectionLost>(), "{error:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_speaker_pong_is_a_retriable_connection_loss() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (server, tablet) = tokio::io::duplex(1);
+        let mut ws = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let mut tablet = WebSocketStream::from_raw_socket(tablet, Role::Client, None).await;
+        let audio = SpeakerQueue::new(0);
+
+        let started = Instant::now();
+        let (ping, result) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(tablet.send(Message::Ping(vec![])), send_speaker_audio(&mut ws, &audio))
+        }).await.unwrap();
+        ping.unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        assert!(error.is::<SpeakerConnectionLost>(), "{error:#}");
+    }
+
+    #[test]
+    fn speaker_socket_error_marks_connection_io_without_marking_other_failures() {
+        let write_error = speaker_socket_error(WebSocketError::Io(io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(write_error.is::<SpeakerConnectionLost>());
+        assert!(!speaker_socket_error(WebSocketError::Utf8).is::<SpeakerConnectionLost>());
+    }
 
     #[test]
     fn media_routes_and_pcm_limits_are_distinct_from_input() {
