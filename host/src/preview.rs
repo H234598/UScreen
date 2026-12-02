@@ -1164,7 +1164,10 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // when initializing or changing the decoder.
         let mut next = presentation;
         let retain = next.advance(content, packet.is_idr, config_changed || (need_idr && !hold_static));
-        if drain_refinement {
+        if hold_static && need_idr {
+            // A recovery pulse ends the interrupted refinement for this still.
+            next.refinement_successors = HQ_REFINEMENT_SUCCESSORS;
+        } else if drain_refinement {
             next.refinement_successors += 1;
         }
         let retained = (retain || drain_refinement).then(|| retain_picture_payload(&packet)).flatten();
@@ -1868,6 +1871,54 @@ printf 'static-resume-v1\n'
         assert!(tokio::time::timeout(Duration::from_millis(50), read_packet(&mut client)).await.is_err());
         publish(11, 2, false);
         publish(12, 2, true);
+        assert_eq!(&read_packet(&mut client).await.unwrap()[5..], b"sps-ppsimage");
+        writer.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn high_quality_preview_does_not_restart_an_expired_refinement_after_a_static_pulse() {
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let latency = crate::latency::LatencyTracker::for_mirror(9);
+        let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+            Some(EvdiRendition::HighQuality), None));
+        let config = bytes::Bytes::from_static(b"sps-pps");
+        let publish = |seq, revision, key: bool, encoded_at: Instant| {
+            let packet = VideoPacket {
+                codec: Codec::H264,
+                data: bytes::Bytes::from_static(if key { b"sps-ppsimage" } else { b"image" }),
+                is_idr: key,
+                generation: 0,
+                encoded_at: encoded_at.into_std(),
+                codec_config: key.then(|| config.clone()),
+                raw_revision: None,
+                seq,
+            };
+            assert!(frames.send(PreviewFrame { packet, content: Some(revision), resumes_with_idr: true }).is_ok());
+        };
+        for seq in 0..=EVDI_PREVIEW_GOP {
+            publish(seq, 1, seq == 0 || seq == EVDI_PREVIEW_GOP, Instant::now());
+            if seq == 0 {
+                assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            }
+            let frame = read_packet(&mut client).await.unwrap();
+            if seq == EVDI_PREVIEW_GOP {
+                assert_eq!(frame[5..], [b"sps-pps".as_slice(), KEEP_PICTURE_SEI, b"image"].concat());
+            }
+            latency.on_rendered(u32::from_be_bytes(frame[1..5].try_into().unwrap()), -1, None, None);
+        }
+
+        let expect_quiet = Duration::from_millis(50);
+        publish(EVDI_PREVIEW_GOP + 1, 1, false, Instant::now() - MAX_PENDING_AGE);
+        assert!(tokio::time::timeout(expect_quiet, read_packet(&mut client)).await.is_err());
+        tokio::time::advance(STATIC_PREVIEW_PULSE).await;
+        publish(EVDI_PREVIEW_GOP + 2, 1, true, Instant::now());
+        let pulse = read_packet(&mut client).await.unwrap();
+        assert_eq!(pulse[5..], [b"sps-pps".as_slice(), KEEP_PICTURE_SEI, b"image"].concat());
+
+        publish(EVDI_PREVIEW_GOP + 3, 1, false, Instant::now());
+        assert!(tokio::time::timeout(expect_quiet, read_packet(&mut client)).await.is_err());
+        publish(EVDI_PREVIEW_GOP + 4, 2, true, Instant::now());
         assert_eq!(&read_packet(&mut client).await.unwrap()[5..], b"sps-ppsimage");
         writer.abort();
     }
