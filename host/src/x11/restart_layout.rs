@@ -227,10 +227,11 @@ impl BeforeStop {
 
 pub(super) fn claim(job: Job) -> Result<()> {
     ensure!(invocation().as_deref() == Some(job.invocation.as_str()), "Invocation changed before the X11 claim");
-    let (conn, screen) = x11rb::connect(None)?;
     let path = snapshot_path()?;
     if let Some(mut snapshot) = load_snapshot(&path)? {
-        if snapshot.server == current_server(&conn, screen)? && snapshot.claim(job) {
+        // Xorg may still be busy with hotplug during ExecStartPre. The
+        // restore child verifies the recorded X server before seeking a permit.
+        if snapshot.claim(job) {
             save_snapshot(&path, &snapshot)?;
         }
     }
