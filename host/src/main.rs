@@ -2678,8 +2678,8 @@ async fn serve_live_control(
     extras: &HashMap<String, ExtraSession>,
 ) {
     let result = match live_rates::receive(&mut socket).await {
-        Ok(live_rates::Request::Reload(_)) => {
-            reload_host(&socket, extra, primary, current, hardware, extras).await
+        Ok(live_rates::Request::Reload(request)) => {
+            reload_host(&socket, extra, primary, current, hardware, extras, request.adb_libusb).await
         }
         Ok(live_rates::Request::Rates(edits)) => (|| {
             let text = std::fs::read_to_string(config::config_path()).context("Read committed video settings")?;
@@ -2707,6 +2707,7 @@ async fn reload_host(
     primary_serial: Option<&str>,
     primary_hardware: &watch::Sender<Option<String>>,
     sessions: &HashMap<String, ExtraSession>,
+    adb_libusb: Option<bool>,
 ) -> Result<()> {
     use std::os::fd::AsFd;
     let image = daemon_handover::replacement_image()?;
@@ -2813,7 +2814,7 @@ async fn reload_host(
     let descriptors: Vec<_> = captures.descriptors.iter().chain(&inputs.descriptors).map(AsFd::as_fd)
         .chain(std::iter::once(socket.as_fd())).collect();
     info!("Handing off {} active displays to the installed UScreen image", snapshot.displays.len());
-    reexec::exec(&image, &previous, &snapshot, &descriptors, &daemon_handover::arguments())
+    reexec::exec(&image, &previous, &snapshot, &descriptors, &daemon_handover::arguments(), adb_libusb)
         .map(|never| match never {}).context("Execute the installed UScreen image")
 }
 

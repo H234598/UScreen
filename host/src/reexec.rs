@@ -165,7 +165,7 @@ impl<T: Serialize> Inherited<T> {
             .take()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "reexec rollback unavailable"))?;
         let fds: Vec<_> = self.descriptors.iter().map(AsFd::as_fd).collect();
-        exec_stage(&image, None, Stage::Rollback, &self.payload, &fds, argv)
+        exec_stage(&image, None, Stage::Rollback, &self.payload, &fds, argv, None)
     }
 }
 
@@ -247,8 +247,9 @@ pub(crate) fn exec<T: Serialize>(
     payload: &T,
     fds: &[BorrowedFd<'_>],
     argv: &[OsString],
+    adb_libusb: Option<bool>,
 ) -> io::Result<Infallible> {
-    exec_stage(candidate, Some(rollback), Stage::Candidate, payload, fds, argv)
+    exec_stage(candidate, Some(rollback), Stage::Candidate, payload, fds, argv, adb_libusb)
 }
 
 fn exec_stage<T: Serialize>(
@@ -258,6 +259,7 @@ fn exec_stage<T: Serialize>(
     payload: &T,
     fds: &[BorrowedFd<'_>],
     argv: &[OsString],
+    adb_libusb: Option<bool>,
 ) -> io::Result<Infallible> {
     if fds.len() > MAX_DESCRIPTORS {
         return Err(invalid("too many reexec descriptors"));
@@ -289,13 +291,7 @@ fn exec_stage<T: Serialize>(
         payload,
     })?;
     let argv = reexec_argv(argv, envelope.as_raw_fd())?;
-    let env = std::env::vars_os()
-        .map(|(mut key, value)| {
-            key.push("=");
-            key.push(value);
-            CString::new(key.into_encoded_bytes()).map_err(invalid)
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let env = exec_environment(std::env::vars_os(), adb_libusb)?;
 
     in_private_fd_table(|| {
         let argv = c_pointers(&argv);
@@ -321,6 +317,24 @@ fn exec_stage<T: Serialize>(
         }
         Err(io::Error::last_os_error())
     })
+}
+
+fn exec_environment(
+    entries: impl Iterator<Item = (OsString, OsString)>,
+    adb_libusb: Option<bool>,
+) -> io::Result<Vec<CString>> {
+    let override_entry = adb_libusb.map(|enabled| {
+        (OsString::from("ADB_LIBUSB"), OsString::from(if enabled { "1" } else { "0" }))
+    });
+    entries
+        .filter(|(key, _)| adb_libusb.is_none() || key.as_os_str() != "ADB_LIBUSB")
+        .chain(override_entry)
+        .map(|(mut key, value)| {
+            key.push("=");
+            key.push(value);
+            CString::new(key.into_encoded_bytes()).map_err(invalid)
+        })
+        .collect()
 }
 
 fn in_private_fd_table<T: Send>(
@@ -466,6 +480,27 @@ mod tests {
     use std::os::fd::IntoRawFd;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn exec_environment_only_overlays_the_requested_adb_usb_backend() -> io::Result<()> {
+        let environment = |value: &str| [
+            ("ADB_LIBUSB", value),
+            ("ADB_LIBUSB_EXTRA", "other"),
+            ("USCREEN_FIXTURE", "kept as-is"),
+        ].into_iter().map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect::<Vec<_>>().into_iter();
+        let original = exec_environment(environment("1"), None)?;
+        assert!(original.iter().map(CString::as_c_str)
+            .eq([c"ADB_LIBUSB=1", c"ADB_LIBUSB_EXTRA=other", c"USCREEN_FIXTURE=kept as-is"]));
+
+        let changed = exec_environment(environment("1"), Some(false))?;
+        assert!(changed.iter().map(CString::as_c_str)
+            .eq([c"ADB_LIBUSB_EXTRA=other", c"USCREEN_FIXTURE=kept as-is", c"ADB_LIBUSB=0"]));
+        assert_eq!(exec_environment(environment("0"), Some(false))?, changed);
+        assert!(exec_environment(environment("0"), Some(true))?.iter().map(CString::as_c_str)
+            .eq([c"ADB_LIBUSB_EXTRA=other", c"USCREEN_FIXTURE=kept as-is", c"ADB_LIBUSB=1"]));
+        Ok(())
+    }
 
     #[test]
     fn isolated_fd_changes_do_not_reach_a_parallel_spawn() -> io::Result<()> {

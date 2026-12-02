@@ -522,7 +522,7 @@ mod tests {
         let payload = NativeHandover { pid: std::process::id(), records: export.records };
         let descriptors: Vec<_> = export.descriptors.iter().map(AsFd::as_fd).collect();
         let image = reexec::Executable::current()?;
-        reexec::exec(&image, &image, &payload, &descriptors, &argv)
+        reexec::exec(&image, &image, &payload, &descriptors, &argv, None)
             .map(|never| match never {})
             .map_err(Into::into)
     }

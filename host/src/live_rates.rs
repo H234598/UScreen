@@ -1,6 +1,7 @@
 use crate::{config, runtime};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -19,10 +20,24 @@ pub(crate) struct RateEdits {
     pub quality: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reload {
     reload: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) adb_libusb: Option<bool>,
+}
+
+impl Reload {
+    fn from_environment(value: Option<&OsStr>) -> Result<Self> {
+        let adb_libusb = match value {
+            None => None,
+            Some(value) if value == "0" => Some(false),
+            Some(value) if value == "1" => Some(true),
+            Some(_) => anyhow::bail!("ADB_LIBUSB must be 0 or 1 for a live reload"),
+        };
+        Ok(Self { reload: true, adb_libusb })
+    }
 }
 
 #[derive(Deserialize)]
@@ -132,7 +147,9 @@ pub(crate) async fn request(edits: RateEdits) -> Result<()> {
 }
 
 pub(crate) async fn reload() -> Result<()> {
-    send(br#"{"reload":true}"#, Duration::from_secs(35)).await
+    // Omit an unset value so a legacy handler can still reload the executable.
+    let request = Reload::from_environment(std::env::var_os("ADB_LIBUSB").as_deref())?;
+    send(&serde_json::to_vec(&request)?, Duration::from_secs(35)).await
 }
 
 async fn send(request: &[u8], timeout: Duration) -> Result<()> {
@@ -145,4 +162,27 @@ async fn send(request: &[u8], timeout: Duration) -> Result<()> {
         anyhow::ensure!(reply == "OK", "{}", if reply.is_empty() { "The daemon did not confirm the changes" } else { &reply });
         Ok(())
     }).await.context("The daemon did not confirm the changes in time")?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_payload_can_request_the_unit_adb_usb_backend() {
+        for (setting, expected, json) in [
+            (None, None, r#"{"reload":true}"#),
+            (Some("0"), Some(false), r#"{"reload":true,"adb_libusb":false}"#),
+            (Some("1"), Some(true), r#"{"reload":true,"adb_libusb":true}"#),
+        ] {
+            let request = Reload::from_environment(setting.map(OsStr::new)).unwrap();
+            assert_eq!(serde_json::to_string(&request).unwrap(), json);
+            let Request::Reload(decoded) = serde_json::from_str(json).unwrap() else { panic!("expected reload") };
+            assert_eq!(decoded.adb_libusb, expected);
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        }
+        assert!(Reload::from_environment(Some(OsStr::new("yes"))).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"reload":true,"adb_libusb":"1"}"#).is_err());
+        assert!(serde_json::from_str::<Request>(r#"{"reload":true,"PATH":"/tmp"}"#).is_err());
+    }
 }
