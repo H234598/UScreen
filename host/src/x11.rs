@@ -16,6 +16,9 @@ use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
 mod cinnamon;
 mod restart_layout;
+// Used by the ADB role transaction when that path is enabled.
+#[allow(dead_code)]
+pub(crate) mod role_output;
 pub mod text_input;
 
 // All tablet sessions share one RandR screen, including its framebuffer.

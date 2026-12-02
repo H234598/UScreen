@@ -55,12 +55,12 @@ pub(super) async fn systemd_job(phase: &str) -> Option<Job> {
         .await.ok()?.ok().flatten()
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-struct Frame {
-    width: u16,
-    height: u16,
-    mm_width: u32,
-    mm_height: u32,
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Frame {
+    pub width: u16,
+    pub height: u16,
+    pub mm_width: u32,
+    pub mm_height: u32,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -134,9 +134,9 @@ fn monotonic_ms() -> Result<u64> {
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
-struct XServer { pid: i32, start_tick: u64, root: Window }
+pub(super) struct XServer { pub(super) pid: i32, start_tick: u64, root: Window }
 
-fn current_server(conn: &RustConnection, screen: usize) -> Result<XServer> {
+pub(super) fn current_server(conn: &RustConnection, screen: usize) -> Result<XServer> {
     let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
     let status = unsafe { libc::getsockopt(conn.stream().as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
@@ -259,7 +259,7 @@ struct Scene {
     outputs: Vec<(Placement, u32)>,
 }
 
-fn identity(t: Transform) -> bool {
+pub(super) fn identity(t: Transform) -> bool {
     [t.matrix11, t.matrix12, t.matrix13, t.matrix21, t.matrix22, t.matrix23, t.matrix31, t.matrix32, t.matrix33]
         == [65536, 0, 0, 0, 65536, 0, 0, 0, 65536]
 }
@@ -414,7 +414,7 @@ pub(super) fn restore(expected: [u8; 32], mut targets: impl FnMut() -> Result<Ve
     Ok(outcome)
 }
 
-fn resize(conn: &impl Connection, root: Window, frame: Frame) -> Result<()> {
+pub(super) fn resize(conn: &impl Connection, root: Window, frame: Frame) -> Result<()> {
     conn.randr_set_screen_size(root, frame.width, frame.height, frame.mm_width, frame.mm_height)?.check()?;
     Ok(())
 }
