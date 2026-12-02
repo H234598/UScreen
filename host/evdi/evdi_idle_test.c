@@ -713,9 +713,95 @@ static void fifo_advances_only_first_still_repeat_after_idle(void) {
     apply_capture_controls((const unsigned char[]){fps, 245}, 2, 0);
 }
 
-static void full_fifo_keeps_new_damage_ahead_of_early_repeat(void) {
-    apply_capture_controls((const unsigned char[]){244}, 1, 0);
-    mode(96, 24, FOURCC('X','R','2','4'));
+static void fifo_advances_two_still_repeats_after_idle(void) {
+    const unsigned int fps = atomic_load(&g_fps);
+    apply_capture_controls((const unsigned char[]){60, 246}, 2, 0);
+    mode(8, 2, FOURCC('X','R','2','4'));
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    struct pollfd ready = { .fd = pipes[0], .events = POLLIN };
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    assert(read_test_frame(pipes[0]) == 37);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 37);
+
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    for (int i = 1; i <= 2; i++) {
+        long long start = now_ms();
+        assert(read_test_frame(pipes[0]) == 235);
+        const long long elapsed = now_ms() - start;
+        fprintf(stderr, "FIFO: still successor %d arrived after %lld ms\n", i, elapsed);
+        assert(elapsed >= 70 && elapsed < 175);
+    }
+    const long long second_at = now_ms();
+    assert(poll(&ready, 1, 150) == 0 && "the third repeat uses the normal cadence");
+    assert(read_test_frame(pipes[0]) == 235);
+    const long long normal_gap = now_ms() - second_at;
+    fprintf(stderr, "FIFO: third still successor used %lld ms\n", normal_gap);
+    assert(normal_gap >= 175 && normal_gap < 300);
+
+    /* A policy change discards the pending second repeat, even if the new
+       policy is already back on when the writer wakes up. */
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 16);
+    assert(read_test_frame(pipes[0]) == 16);
+    apply_capture_controls((const unsigned char[]){245, 246}, 2, 0);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 16);
+
+    /* A rate-only read can arrive before the following policy command. */
+    const unsigned char outside_rates[] = {61, 29};
+    for (size_t i = 0; i < sizeof(outside_rates); i++) {
+        memset(g_framebuffer, i == 0 ? 255 : 0, (size_t)g_fb_size);
+        grab_now();
+        const unsigned char y = i == 0 ? 235 : 16;
+        assert(read_test_frame(pipes[0]) == y);
+        assert(read_test_frame(pipes[0]) == y);
+        apply_capture_controls(&outside_rates[i], 1, 0);
+        assert(poll(&ready, 1, 150) == 0 && "an out-of-range rate retires the second repeat");
+        assert(read_test_frame(pipes[0]) == y);
+        apply_capture_controls((const unsigned char[]){60}, 1, 0);
+    }
+
+    /* A mode change retires the pending second repeat of the old geometry. */
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    assert(read_test_frame(pipes[0]) == 235);
+    mode(2, 8, FOURCC('X','R','2','4'));
+    assert(read_test_frame(pipes[0]) == 37);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 37);
+
+    /* Real damage replaces an armed repeat and cannot start another train. */
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    assert(read_test_frame(pipes[0]) == 235);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 16);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 16);
+
+    g_running = 0;
+    notify_writer();
+    pthread_join(writer, NULL);
+    close(pipes[0]);
+    close(pipes[1]);
+    g_capture_fifo_fd = -1;
+    apply_capture_controls((const unsigned char[]){fps, 245}, 2, 0);
+}
+
+static void full_fifo_keeps_new_damage_ahead_of_early_repeat(unsigned char policy, int width, int height) {
+    apply_capture_controls(&policy, 1, 0);
+    mode(width, height, FOURCC('X','R','2','4'));
     unsigned char frame[96 * 24 * 3 / 2];
     assert((size_t)g_packed_size == sizeof(frame));
     int pipes[2];
@@ -1466,7 +1552,9 @@ int main(int argc, char **argv) {
     }
     fifo_keepalive();
     fifo_advances_only_first_still_repeat_after_idle();
-    full_fifo_keeps_new_damage_ahead_of_early_repeat();
+    fifo_advances_two_still_repeats_after_idle();
+    full_fifo_keeps_new_damage_ahead_of_early_repeat(244, 96, 24);
+    full_fifo_keeps_new_damage_ahead_of_early_repeat(246, 24, 96);
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
     fifo_uses_latest_frame_at_pacing_deadline();
