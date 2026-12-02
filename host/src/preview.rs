@@ -1390,6 +1390,12 @@ printf 'static-resume-v1\n'
             raw.write_all(&image).await.unwrap();
             read_packet(&mut first).await.unwrap();
 
+            let (mut rejected, socket) = tokio::io::duplex(128 * 1024);
+            rejected.write_all(&[b'!'; 64]).await.unwrap();
+            let error = serve(socket, &mirrors, &encoder, shutdown.clone()).await.unwrap_err();
+            assert_eq!(error.to_string(), "invalid mirror video credential");
+            assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0, "an invalid token must receive no cached preview bytes");
+
             let authenticated_at = Instant::now();
             let mut late = connect("late").await;
             let received = tokio::time::timeout(Duration::from_millis(300), async {
