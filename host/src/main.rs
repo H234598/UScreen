@@ -40,6 +40,7 @@ mod stream;
 mod tablet_media;
 mod tray;
 mod update;
+mod usb_slot_presence;
 mod vdisplay;
 mod x11;
 
@@ -1608,6 +1609,7 @@ async fn adb_monitor(
         extras.insert(serial, session);
     }
     let mut missing_since = std::collections::HashMap::new();
+    let mut usb_slots = usb_slot_presence::UsbSlotPresence::default();
     let mut retry_forwarding = std::collections::HashSet::new();
     let mut handoff_launches = HashMap::new();
     let mut next_handoff_id = 1u64;
@@ -1715,6 +1717,9 @@ async fn adb_monitor(
             app_states.clear();
         }
         if lost_server {
+            if managed_adb {
+                usb_slots.server_lost(current.iter().chain(extras.keys()).map(String::as_str));
+            }
             network_transports.clear();
             mirror_routes.clear();
             for control in extra.mirror_controls.values() {
@@ -1728,9 +1733,9 @@ async fn adb_monitor(
             // This listing can have come from either side of the interruption.
             continue;
         }
-        let detected = match devices {
-            Some(devices) => devices,
-            None if fake_tablets.is_some() => Vec::new(),
+        let AdbListing { ready: detected, denied_usb } = match devices {
+            Some(listing) => listing,
+            None if fake_tablets.is_some() => AdbListing::default(),
             None => {
                 tokio::select! {
                     request = live_rates::accept(&rate_listener) => {
@@ -1851,6 +1856,9 @@ async fn adb_monitor(
         if adb_events.generation() != generation {
             continue;
         }
+        if managed_adb {
+            usb_slots.record_listing(&detected);
+        }
         mirror_reconnect.observe_selected(
             &devices, &hardware_ids, &bluetooth_routes, &extra.mirror_sources, live_network,
         );
@@ -1958,8 +1966,20 @@ async fn adb_monitor(
                 }
             }
         }
+        usb_slots.retain_present(Path::new("/sys/bus/usb/devices"), |serial| {
+            (current.as_deref() == Some(serial) || extras.contains_key(serial))
+                && !attached.iter().any(|attached| attached == serial)
+                && !denied_usb.contains(serial)
+                && app_states.get(serial) != Some(&Some(false))
+        }, |serial| {
+            if adb_transport == "auto" {
+                // Give a newly unplugged tablet the normal transport handoff window.
+                missing_since.insert(serial.to_owned(), now);
+            }
+        });
         let awaiting_transport = |serial: &str| {
-            missing_since.get(serial).is_some_and(|&since| now.duration_since(since) < TRANSPORT_GRACE)
+            usb_slots.holds(serial)
+                || missing_since.get(serial).is_some_and(|&since| now.duration_since(since) < TRANSPORT_GRACE)
         };
         // Retry the full reverse pair if forwarding was interrupted halfway.
         // Merely listing existing ports cannot tell which transport owns them.
@@ -2512,7 +2532,7 @@ async fn setup_wifi(off: bool) -> Result<()> {
         return Ok(());
     }
 
-    let Some(serial) = adb_devices(None).await.unwrap_or_default()
+    let Some(serial) = adb_devices(None).await.unwrap_or_default().ready
         .into_iter().map(|device| device.serial).find(|s| transport_of(s) == Transport::Usb)
     else {
         anyhow::bail!(
@@ -4369,12 +4389,14 @@ struct AdbDevice {
     serial: String,
     transport_id: Option<u64>,
     has_usb_path: bool,
+    usb_path: Option<String>,
 }
 
 fn ready_adb_device(line: &str) -> Option<AdbDevice> {
     let mut tail = line.trim_end();
     let mut transport_id = None;
     let mut has_usb_path = false;
+    let mut usb_path = None;
     loop {
         let (prefix, field) = tail.rsplit_once(char::is_whitespace)?;
         if field == "device" {
@@ -4386,7 +4408,7 @@ fn ready_adb_device(line: &str) -> Option<AdbDevice> {
             {
                 return None;
             }
-            return Some(AdbDevice { serial: serial.to_owned(), transport_id, has_usb_path });
+            return Some(AdbDevice { serial: serial.to_owned(), transport_id, has_usb_path, usb_path });
         }
         let (name, value) = field.split_once(':')?;
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
@@ -4395,14 +4417,23 @@ fn ready_adb_device(line: &str) -> Option<AdbDevice> {
         if name == "transport_id" {
             transport_id = value.parse().ok();
         } else if name == "usb" && !value.is_empty() {
+            // Ambiguous paths retain the existing transport classification
+            // but must never become proof of physical USB slot presence.
+            usb_path = (!has_usb_path).then(|| value.to_owned());
             has_usb_path = true;
         }
         tail = prefix.trim_end();
     }
 }
 
-/// Every device in state "device", USB entries first.
-async fn adb_devices(events: Option<&mut adb_server::DeviceEvents>) -> Option<Vec<AdbDevice>> {
+#[derive(Default)]
+struct AdbListing {
+    ready: Vec<AdbDevice>,
+    denied_usb: HashSet<String>,
+}
+
+/// Every device in state "device", USB entries first, plus explicit USB denials.
+async fn adb_devices(events: Option<&mut adb_server::DeviceEvents>) -> Option<AdbListing> {
     let rows = if adb_server::managed_default() {
         adb_server::device_listing().await.ok()?
     } else {
@@ -4412,15 +4443,19 @@ async fn adb_devices(events: Option<&mut adb_server::DeviceEvents>) -> Option<Ve
         }
         out.stdout
     };
-    let mut ready: Vec<_> = String::from_utf8_lossy(&rows)
-        .lines()
-        .filter_map(ready_adb_device)
-        .collect();
-    ready.sort_by_key(|device| transport_of(&device.serial) != Transport::Usb);
+    let mut listing = AdbListing::default();
+    for row in String::from_utf8_lossy(&rows).lines() {
+        if let Some(device) = ready_adb_device(row) {
+            listing.ready.push(device);
+        } else if let Some(serial) = usb_slot_presence::denied_usb_serial(row) {
+            listing.denied_usb.insert(serial.to_owned());
+        }
+    }
+    listing.ready.sort_by_key(|device| transport_of(&device.serial) != Transport::Usb);
     if let Some(events) = events {
         events.record_listing(rows);
     }
-    Some(ready)
+    Some(listing)
 }
 
 #[allow(dead_code)]
