@@ -224,9 +224,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        touchCapture?.onModeKnown = { penOnly ->
+        touchCapture?.onModeKnown = { _ ->
             runOnUiThread {
-                penOnlyMode = penOnly
+                penOnlyMode = when (touchCapture?.hostControls?.displayRole) {
+                    HostDisplayRole.GRAPHICS -> true
+                    HostDisplayRole.MIRROR, HostDisplayRole.EXTENDED -> false
+                    HostDisplayRole.UNKNOWN, null -> return@runOnUiThread
+                }
                 updateVideo()
             }
         }

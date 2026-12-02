@@ -391,7 +391,7 @@ class TouchCapture {
 
     @Synchronized
     private fun connectWebSocket() {
-        if (!wantConnection) return
+        if (!wantConnection || isConnected) return
         pendingMirrorVideo = null
         webSocket?.cancel()
         val request = Request.Builder()
