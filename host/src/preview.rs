@@ -25,6 +25,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(8);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const STATIC_PREVIEW_PULSE: Duration = Duration::from_secs(3);
 const HQ_STILL_SUCCESSOR_INTERVAL: Duration = Duration::from_millis(111);
+const HQ_REFINEMENT_SUCCESSORS: u8 = 2;
 const PREVIEW_QUEUE: usize = 4;
 const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
 const MAX_UNACKNOWLEDGED_FRAMES: usize = 4;
@@ -617,9 +618,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let preview = matches!(&*encoder.source, Source::Evdi { .. } | Source::Desktop { preview: true, .. });
-    let in_flight_bytes = match &*encoder.source {
-        Source::Evdi { rendition, .. } => rendition.in_flight_bytes(),
-        Source::Desktop { .. } => MAX_UNACKNOWLEDGED_BYTES,
+    let rendition = match &*encoder.source {
+        Source::Evdi { rendition, .. } => Some(*rendition),
+        Source::Desktop { .. } => None,
     };
     let timing = authenticate(&mut socket, mirrors, preview).await?;
     let (mut read, write) = tokio::io::split(socket);
@@ -642,7 +643,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         std::future::pending::<()>().await;
                     }
                 } => Ok(()),
-                result = send_preview_frames(write, pending, timing, in_flight_bytes, join) => result,
+                result = send_preview_frames(write, pending, timing, rendition, join) => result,
             }
         } => result,
     }
@@ -1063,6 +1064,7 @@ struct PreviewPresentation {
     content: Option<u64>,
     frames: u32,
     retain: bool,
+    refinement_successors: u8,
 }
 
 impl PreviewPresentation {
@@ -1107,7 +1109,8 @@ fn retain_picture_payload(packet: &VideoPacket) -> Option<Vec<u8>> {
 }
 
 async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<PreviewFrame>,
-    timing: MirrorVideoTiming, max_unacknowledged_bytes: usize, mut join: Option<PreviewJoin>) -> Result<()> {
+    timing: MirrorVideoTiming, rendition: Option<EvdiRendition>, mut join: Option<PreviewJoin>) -> Result<()> {
+    let max_unacknowledged_bytes = rendition.map_or(MAX_UNACKNOWLEDGED_BYTES, EvdiRendition::in_flight_bytes);
     let mut need_idr = true;
     let mut joined_at: Option<u32> = None;
     let mut dropped = 0u64;
@@ -1139,7 +1142,11 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         let now = Instant::now();
         let config_changed = packet.codec_config.as_ref().is_some_and(|config| last_sent_config.as_ref() != Some(config));
         let hold_static = resumes_with_idr && !config_changed && presentation.refined(content);
-        if hold_static && (!packet.is_idr || now < static_pulse_at) {
+        // Some HQ decoders only release a picture after two successors.
+        // Finish the visible refinement before slowing down to IDR pulses.
+        let drain_refinement = hold_static && !need_idr && rendition == Some(EvdiRendition::HighQuality)
+            && presentation.refinement_successors < HQ_REFINEMENT_SUCCESSORS;
+        if hold_static && !drain_refinement && (!packet.is_idr || now < static_pulse_at) {
             // The original decoder stream continues for every viewer. After
             // skipping packets, resume this connection at an independent AU.
             need_idr = true;
@@ -1156,8 +1163,11 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // Every IDR already carries SPS/PPS. A separate copy is only needed
         // when initializing or changing the decoder.
         let mut next = presentation;
-        let retained = next.advance(content, packet.is_idr, config_changed || (need_idr && !hold_static))
-            .then(|| retain_picture_payload(&packet)).flatten();
+        let retain = next.advance(content, packet.is_idr, config_changed || (need_idr && !hold_static));
+        if drain_refinement {
+            next.refinement_successors += 1;
+        }
+        let retained = (retain || drain_refinement).then(|| retain_picture_payload(&packet)).flatten();
         let payload = retained.as_deref().unwrap_or(&packet.data);
         let config = packet.codec_config.take().filter(|_| config_changed);
         let wire_bytes = payload.len() + crate::stream::FRAME_HEADER_BYTES
@@ -1564,7 +1574,7 @@ printf 'static-resume-v1\n'
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES, None));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), None, None));
             let config = bytes::Bytes::from_static(b"sps-pps");
             let send = |seq, revision, key: bool| {
                 let data = if key { b"sps-ppsimage".as_slice() } else { b"image".as_slice() };
@@ -1634,7 +1644,8 @@ printf 'static-resume-v1\n'
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES, None));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+                Some(EvdiRendition::Constrained), None));
             let config = bytes::Bytes::from_static(b"sps-pps");
             let send = |seq, revision, key: bool| {
                 let packet = VideoPacket {
@@ -1681,7 +1692,7 @@ printf 'static-resume-v1\n'
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(128 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES, None));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), None, None));
             let publish = |seq: u32, encoded_at: Instant| {
                 let packet = VideoPacket {
                     codec: Codec::H264,
@@ -1721,7 +1732,7 @@ printf 'static-resume-v1\n'
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(32 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(3);
-            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), MAX_UNACKNOWLEDGED_BYTES, None));
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), None, None));
             let publish = |seq, size, is_idr, encoded_at: Instant| {
                 let packet = VideoPacket {
                     codec: Codec::H264,
@@ -1763,7 +1774,7 @@ printf 'static-resume-v1\n'
         let (mut client, server) = tokio::io::duplex(128 * 1024);
         let latency = crate::latency::LatencyTracker::for_mirror(3);
         let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
-            EvdiRendition::HighQuality.in_flight_bytes(), None));
+            Some(EvdiRendition::HighQuality), None));
         let publish = |size, is_idr: bool| {
             let packet = VideoPacket {
                 codec: Codec::H264,
@@ -1798,13 +1809,76 @@ printf 'static-resume-v1\n'
         writer.abort();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn high_quality_preview_drains_the_last_visible_still_frames_before_static_pulses() {
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let latency = crate::latency::LatencyTracker::for_mirror(9);
+        let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+            Some(EvdiRendition::HighQuality), None));
+        let config = bytes::Bytes::from_static(b"sps-pps");
+        let publish = |seq, revision, key: bool| {
+            let packet = VideoPacket {
+                codec: Codec::H264,
+                data: bytes::Bytes::from_static(if key { b"sps-ppsimage" } else { b"image" }),
+                is_idr: key,
+                generation: 0,
+                encoded_at: Instant::now().into_std(),
+                codec_config: key.then(|| config.clone()),
+                raw_revision: None,
+                seq,
+            };
+            assert!(frames.send(PreviewFrame { packet, content: Some(revision), resumes_with_idr: true }).is_ok());
+        };
+        let cadence = Duration::from_millis(200);
+        let mut decoder = std::collections::VecDeque::new();
+        for seq in 0..EVDI_PREVIEW_GOP {
+            publish(seq, 1, seq == 0);
+            if seq == 0 {
+                assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            }
+            let frame = read_packet(&mut client).await.unwrap();
+            assert!(!frame[5..].windows(KEEP_PICTURE_SEI.len()).any(|window| window == KEEP_PICTURE_SEI));
+            decoder.push_back(u32::from_be_bytes(frame[1..5].try_into().unwrap()));
+            if decoder.len() > 2 {
+                latency.on_rendered(decoder.pop_front().unwrap(), -1, None, None);
+            }
+            tokio::time::advance(cadence).await;
+        }
+        let refined_at = Instant::now() - cadence;
+        assert_eq!(latency.mirror_sample_values().len(), EVDI_PREVIEW_GOP as usize - 2);
+
+        for seq in EVDI_PREVIEW_GOP..EVDI_PREVIEW_GOP + 2 {
+            let idr = seq == EVDI_PREVIEW_GOP;
+            publish(seq, 1, idr);
+            let frame = tokio::time::timeout(Duration::from_millis(50), read_packet(&mut client)).await
+                .expect("a successor must release a pending visible refinement before the static pulse").unwrap();
+            let config = if idr { b"sps-pps".as_slice() } else { b"".as_slice() };
+            assert_eq!(frame[5..], [config, KEEP_PICTURE_SEI, b"image"].concat());
+            decoder.push_back(u32::from_be_bytes(frame[1..5].try_into().unwrap()));
+            latency.on_rendered(decoder.pop_front().unwrap(), -1, None, None);
+            if idr {
+                tokio::time::advance(cadence).await;
+            }
+        }
+        assert_eq!(latency.mirror_sample_values().len(), EVDI_PREVIEW_GOP as usize);
+        assert!(refined_at.elapsed() <= cadence * 2 + Duration::from_millis(10));
+
+        publish(10, 1, false);
+        assert!(tokio::time::timeout(Duration::from_millis(50), read_packet(&mut client)).await.is_err());
+        publish(11, 2, false);
+        publish(12, 2, true);
+        assert_eq!(&read_packet(&mut client).await.unwrap()[5..], b"sps-ppsimage");
+        writer.abort();
+    }
+
     #[tokio::test]
     async fn stalled_mirror_finishes_its_packet_then_resumes_at_a_fresh_idr() {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16);
             let timing = crate::latency::LatencyTracker::for_mirror(3).begin_mirror_video();
-            let writer = tokio::spawn(send_preview_frames(server, pending, timing, MAX_UNACKNOWLEDGED_BYTES, None));
+            let writer = tokio::spawn(send_preview_frames(server, pending, timing, None, None));
             let publish = |seq, is_idr, encoded_at: Instant| {
                 let packet = VideoPacket {
                     codec: Codec::H264,
