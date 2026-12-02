@@ -4237,7 +4237,8 @@ async fn select_devices(
     // display selection. Avoid another discovery attempt for that tablet.
     let live_network = devices.iter().filter(|serial| is_network_serial(serial))
         .filter_map(|serial| hardware_ids.get(serial).cloned()).collect();
-    (dedupe_by_hardware(devices, hardware_ids, bluetooth_routes), live_network)
+    let local_mirror_sources = (!adb_endpoint::explicitly_configured()).then_some(mirror_sources);
+    (dedupe_by_hardware(devices, hardware_ids, bluetooth_routes, local_mirror_sources), live_network)
 }
 
 fn prefer_configured_mirrors(
@@ -4274,23 +4275,31 @@ fn network_owner_changed(serial: &str, owner: &str, ids: &HashMap<String, String
     ids.get(serial).is_some_and(|observed| observed != owner)
 }
 
-/// Keep one entry per physical tablet. USB already comes first. A verified
-/// PAN endpoint can replace another network endpoint without changing the
-/// order of distinct tablets.
+/// Keep one entry per physical tablet. USB already comes first. Prefer
+/// verified PAN among network endpoints. A local mirror can also rebind to
+/// a confirmed WLAN/Ethernet route in place of its unclassified ADB alias.
 fn dedupe_by_hardware(
     devices: Vec<String>,
     hardware_ids: &std::collections::HashMap<String, String>,
     bluetooth_routes: &std::collections::HashMap<String, bluetooth::AdbLink>,
+    local_mirror_sources: Option<&HashMap<String, String>>,
 ) -> Vec<String> {
-    let is_pan = |serial: &str| bluetooth_routes.get(serial).is_some_and(bluetooth::AdbLink::is_pan);
+    let network_priority = |serial: &str, prefer_non_pan: bool| match bluetooth_routes.get(serial) {
+        Some(bluetooth::AdbLink::Pan(_)) => 2,
+        Some(bluetooth::AdbLink::NonPan) if prefer_non_pan => 1,
+        _ => 0,
+    };
     let mut indices = std::collections::HashMap::new();
     let mut selected: Vec<String> = Vec::new();
     for serial in devices {
         let id = hardware_id(&serial, hardware_ids).to_owned();
+        let prefer_non_pan = local_mirror_sources.is_some_and(|mirrors| mirrors.contains_key(&id));
         let index = *indices.entry(id).or_insert(selected.len());
         if index == selected.len() {
             selected.push(serial);
-        } else if is_pan(&serial) && is_network_serial(&selected[index]) && !is_pan(&selected[index]) {
+        } else if is_network_serial(&selected[index])
+            && network_priority(&serial, prefer_non_pan) > network_priority(&selected[index], prefer_non_pan)
+        {
             selected[index] = serial;
         }
     }
@@ -5017,7 +5026,7 @@ esac
         let mirrors = [("PAD".into(), "source".into())].into();
         let routes = [(pan.to_owned(), bluetooth::AdbLink::Pan("bnep0".into()))].into();
         prefer_configured_mirrors(&mut devices, &ids, &mirrors);
-        assert_eq!(dedupe_by_hardware(devices, &ids, &routes), [pan, "source"]);
+        assert_eq!(dedupe_by_hardware(devices, &ids, &routes, Some(&mirrors)), [pan, "source"]);
     }
 
     #[test]
@@ -5607,7 +5616,7 @@ esac
             "192.168.1.20:5555".to_string(),
             "R52W10ABCDE".to_string(),
         )]);
-        assert_eq!(dedupe_by_hardware(devices, &ids, &Default::default()), vec!["R52W10ABCDE".to_string()]);
+        assert_eq!(dedupe_by_hardware(devices, &ids, &Default::default(), None), vec!["R52W10ABCDE".to_string()]);
     }
 
     #[test]
@@ -5646,9 +5655,31 @@ esac
         ]);
         let routes = std::collections::HashMap::from([(pan.to_owned(), bluetooth::AdbLink::Pan("bnep0".into()))]);
         let devices = [wifi, "other", pan].map(str::to_owned).into();
-        assert_eq!(dedupe_by_hardware(devices, &ids, &routes), [pan, "other"]);
+        assert_eq!(dedupe_by_hardware(devices, &ids, &routes, None), [pan, "other"]);
         let devices = ["pad", wifi, "other", pan].map(str::to_owned).into();
-        assert_eq!(dedupe_by_hardware(devices, &ids, &routes), ["pad", "other"]);
+        assert_eq!(dedupe_by_hardware(devices, &ids, &routes, None), ["pad", "other"]);
+    }
+
+    #[test]
+    fn confirmed_local_network_route_replaces_only_the_same_mirrors_unclassified_alias() {
+        let alias = "adb-pad._adb-tls-connect._tcp";
+        let wlan = "192.0.2.2:4242";
+        let pan = "192.0.2.3:4242";
+        let ids = [(alias, "pad"), (wlan, "pad"), (pan, "pad")]
+            .map(|(serial, hardware)| (serial.into(), hardware.into())).into();
+        let routes = [
+            (wlan.into(), bluetooth::AdbLink::NonPan),
+            (pan.into(), bluetooth::AdbLink::Pan("bnep0".into())),
+        ].into();
+        let mirrors = [("pad".into(), "source".into())].into();
+        let attached = [alias, "other", wlan].map(str::to_owned).to_vec();
+        assert_eq!(dedupe_by_hardware(attached.clone(), &ids, &routes, Some(&mirrors)), [wlan, "other"]);
+        assert_eq!(dedupe_by_hardware(attached.clone(), &ids, &routes, None), [alias, "other"]);
+        assert_eq!(dedupe_by_hardware(attached, &ids, &routes, Some(&HashMap::new())), [alias, "other"]);
+        let attached = [alias, "other", wlan, pan].map(str::to_owned).to_vec();
+        assert_eq!(dedupe_by_hardware(attached, &ids, &routes, Some(&mirrors)), [pan, "other"]);
+        let attached = ["pad", alias, "other", wlan].map(str::to_owned).to_vec();
+        assert_eq!(dedupe_by_hardware(attached, &ids, &routes, Some(&mirrors)), ["pad", "other"]);
     }
 
     #[test]
@@ -5663,7 +5694,7 @@ esac
             "192.168.1.20:5555".to_string(),
             "CCC".to_string(),
         )]);
-        assert_eq!(dedupe_by_hardware(devices.clone(), &ids, &Default::default()), devices);
+        assert_eq!(dedupe_by_hardware(devices.clone(), &ids, &Default::default(), None), devices);
     }
 
     #[test]
