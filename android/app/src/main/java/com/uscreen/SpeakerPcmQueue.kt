@@ -169,10 +169,9 @@ internal class SpeakerShortClipThreshold(
 
         // The mixer can still require a whole block. Keep accepting real
         // packets during this bounded wait, then use the padding fallback.
-        val remainingNs = pending.deadlineNs - nowNanos()
-        val packet = if (remainingNs > 0) {
-            frames.receiveWithin((remainingNs + 999_999L) / 1_000_000L)
-        } else null
+        val remainingNs = (pending.deadlineNs - nowNanos()).coerceAtLeast(0L)
+        // A zero wait still takes ready PCM before choosing the fallback.
+        val packet = frames.receiveWithin((remainingNs + 999_999L) / 1_000_000L)
         if (playbackHead() - pending.head > 0 || packet == null) {
             restore(pending)
             if (packet == null && playbackHead() == pending.head) padIfUnplayed(pending.head)

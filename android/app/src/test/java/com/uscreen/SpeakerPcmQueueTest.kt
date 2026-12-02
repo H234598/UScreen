@@ -188,6 +188,21 @@ class SpeakerPcmQueueTest {
         assertEquals(300, threshold)
     }
 
+    @Test fun queuedRealPcmWinsWhenTheThresholdDeadlineHasExpired() = runBlocking {
+        val queue = standardQueue()
+        var now = 0L
+        var threshold = 300
+        val clip = SpeakerShortClipThreshold({ 64 }, { threshold }, { threshold = it; it }, { now })
+        val pcm = ByteArray(320) { 7 }.toByteString()
+
+        assertTrue(clip.lower(80, 64))
+        queue.offer(pcm)
+        now = SPEAKER_SHORT_CLIP_WAIT_MS * 1_000_000L
+
+        assertEquals(pcm, clip.receive(queue) { error("Do not pad ahead of queued PCM") })
+        assertEquals(80, threshold)
+    }
+
     @Test fun temporaryThresholdUsesThePaddingFallbackWhenPlaybackDoesNotStart() = runBlocking {
         val queue = standardQueue()
         var now = 0L
