@@ -8,6 +8,9 @@ use sha2::Sha256;
 use std::{net::SocketAddr, path::Path};
 use tokio::{sync::watch, time::{timeout_at, Instant}};
 
+mod durable;
+pub(super) use durable::RoleCommit;
+
 const DOMAIN: &str = "uscreen-role-dump-v2";
 const COMPONENT: &str = "com.uscreen.MediaSessionReceiver";
 const POLL: &str = "com.uscreen.DISPLAY_ROLE_POLL_V2";
@@ -340,11 +343,23 @@ impl Ticket {
 pub(super) struct PersistedRole {
     authority: Authority,
     checkpoint: Checkpoint,
+    profile: durable::Profile,
 }
 
 impl PersistedRole {
-    pub(super) fn from_record(authority: Authority, checkpoint: &str) -> Result<Self> {
-        Ok(Self { authority, checkpoint: Checkpoint::parse(checkpoint)? })
+    #[allow(dead_code)] // The actor is still kept out of the running daemon.
+    pub(super) fn load_config(authority: Authority) -> Result<Option<Self>> {
+        durable::load(authority, config::config_path())
+    }
+
+    /// Reconcile this role and slot before admitting any listener on reopen.
+    pub(super) fn committed_role(&self) -> Result<(Role, Option<u32>)> {
+        self.profile.ready()?;
+        Ok((self.checkpoint.effective, self.active_slot()))
+    }
+
+    fn active_slot(&self) -> Option<u32> {
+        if self.checkpoint.effective == Role::Extended { self.profile.preferred_slot() } else { None }
     }
 }
 
@@ -373,7 +388,7 @@ impl PollReceipt<'_> {
     /// request and its mutable checkpoint borrow through the final owner check.
     pub(super) async fn apply<A, T>(self, actor: &mut A,
         prepare: impl AsyncFnOnce(&mut A, Role) -> Result<Preparation<T>>,
-        commit: impl FnOnce(&mut A, Option<T>, &Checkpoint) -> Result<()>) -> Result<bool> {
+        commit: impl FnOnce(&mut A, Option<T>, RoleCommit<'_>) -> Result<()>) -> Result<bool> {
         let record = self.record;
         let ticket = self.ticket;
         let deadline = self.deadline;
@@ -401,8 +416,10 @@ impl PollReceipt<'_> {
         let rechecked = exchange(ticket.tracked.address(), record, &ticket, &challenge[..32], sysfs, deadline).await?;
         ensure!(rechecked == reply, "Display role request changed during preparation");
         let next = record.checkpoint.resolve(request, outcome)?;
-        ticket.check(&record.authority, sysfs, deadline)?;
-        commit(actor, prepared, &next)?;
+        let current = || ticket.check(&record.authority, sysfs, deadline);
+        current()?;
+        commit(actor, prepared, RoleCommit::new(record, &next, &current))?;
+        record.profile.adopt(&next)?;
         record.checkpoint = next;
         Ok(true)
     }
@@ -434,6 +451,7 @@ async fn exchange(address: SocketAddr, record: &PersistedRole, ticket: &Ticket,
     ensure!(address.ip().is_loopback(), "Display role poll requires a local ADB endpoint");
     ensure!(address == ticket.tracked.address(), "Display role poll does not match the tracked ADB endpoint");
     ensure!(lower_hex(challenge, 32), "Invalid display role challenge");
+    record.profile.ready()?;
     let authority = &record.authority;
     ticket.check(authority, sysfs, deadline)?;
     timeout_at(deadline, async {

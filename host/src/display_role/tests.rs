@@ -2,16 +2,16 @@ use super::*;
 use std::{fs, time::Duration};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpSocket, TcpStream}};
 
-const KEY: &str = "abababababababababababababababababababababababababababababababab";
-const BINDING: &str = "01010101010101010101010101010101";
-const CHALLENGE: &str = "02020202020202020202020202020202";
-const ID: &str = "03030303030303030303030303030303";
+pub(super) const KEY: &str = "abababababababababababababababababababababababababababababababab";
+pub(super) const BINDING: &str = "01010101010101010101010101010101";
+pub(super) const CHALLENGE: &str = "02020202020202020202020202020202";
+pub(super) const ID: &str = "03030303030303030303030303030303";
 const EPOCH: &str = "05050505050505050505050505050505";
 const USB: &str = "TABLET device usb:5-2.3 transport_id:17\n";
 const NET: &str = "192.0.2.7:1234 device transport_id:18\n";
 const HARDWARE: &str = "TABLET";
 
-fn authority() -> Authority {
+pub(super) fn authority() -> Authority {
     Authority::new(HARDWARE, "com.uscreen", 10, BINDING, KEY).unwrap()
 }
 
@@ -105,7 +105,7 @@ fn an_older_base_can_only_advance_a_terminal_changed_checkpoint() {
     assert!(maximum.resolve(&first, Outcome::Changed).is_err());
 }
 
-fn profile() -> config::FileConfig {
+pub(super) fn profile() -> config::FileConfig {
     let mut profile = config::FileConfig { require_token: true, ..Default::default() };
     profile.tablets.entry(HARDWARE.into()).or_default().apk_role_managed = Some(true);
     profile
@@ -186,8 +186,26 @@ async fn wait_rows(tracked: &adb_server::TrackedDevices, rows: &str) -> Result<(
     Ok(())
 }
 
-fn record() -> Result<PersistedRole> {
-    PersistedRole::from_record(authority(), "0:mirror:capability:none:none")
+struct TestRecord {
+    _directory: tempfile::TempDir,
+    path: std::path::PathBuf,
+    record: PersistedRole,
+}
+
+impl std::ops::Deref for TestRecord {
+    type Target = PersistedRole;
+    fn deref(&self) -> &PersistedRole { &self.record }
+}
+
+impl std::ops::DerefMut for TestRecord {
+    fn deref_mut(&mut self) -> &mut PersistedRole { &mut self.record }
+}
+
+fn record() -> Result<TestRecord> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("config.toml");
+    let record = durable::fixture(authority(), &mut profile(), path.clone())?;
+    Ok(TestRecord { _directory: directory, path, record })
 }
 
 async fn poll_socket(listener: &TcpListener, selector: &[u8], id: u64) -> Result<TcpStream> {
@@ -503,8 +521,9 @@ async fn both_direction_commits_keep_the_same_tablet_managed() -> Result<()> {
                 Ok(Preparation::Ready(role))
             }, |active, staged, checkpoint| {
                 assert_eq!(staged, Some(desired));
-                assert_eq!(checkpoint.wire(), expected);
+                assert_eq!(checkpoint.checkpoint().wire(), expected);
                 assert_eq!(*active, from);
+                checkpoint.stage((desired == Role::Extended).then_some(1))?.commit()?;
                 *active = desired;
                 cfg.tablets.get_mut(HARDWARE).unwrap().mirror_source = (*active == Role::Mirror).then(|| "Desk".into());
                 Ok(())
@@ -514,8 +533,39 @@ async fn both_direction_commits_keep_the_same_tablet_managed() -> Result<()> {
         sent?;
         assert!(committed?);
         assert_eq!(record.checkpoint.wire(), expected);
+        let reopened = durable::load(authority(), record.path.clone())?.context("Missing reopened role profile")?;
+        assert_eq!(reopened.checkpoint.wire(), expected);
+        assert_eq!(reopened.committed_role()?, (desired, (desired == Role::Extended).then_some(1)));
         assert!(Owner::from_profile(&cfg, HARDWARE, &device, 0).is_some());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn successful_actor_callback_requires_a_durable_checkpoint() -> Result<()> {
+    let stub = Stub::start(NET).await?;
+    let listener = stub.listener.as_ref().unwrap();
+    let mut record = record()?;
+    let old = record.checkpoint.wire();
+    let (_owner, selected) = watch::channel(Some(selected(NET)));
+    let mut ticket = stub.ticket(selected)?;
+    let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
+    ticket.control = slot.role_epoch();
+    let pending = format!("{ID}:extended:0");
+    let (receipt, sent) = tokio::join!(
+        poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+        role_shell(listener, &old, &pending),
+    );
+    sent?;
+    let mut actor = ();
+    let (result, sent) = tokio::join!(
+        receipt?.apply(&mut actor, async |_, _| Ok(Preparation::<()>::NoSlot),
+            |_, _, _| Ok(())),
+        role_shell(listener, &old, &pending),
+    );
+    sent?;
+    assert!(result.is_err(), "Volatile actor success must not advance the role checkpoint");
+    assert_eq!(record.checkpoint.wire(), old);
     Ok(())
 }
 
@@ -540,8 +590,8 @@ async fn unavailable_routes_keep_the_old_role_and_only_commit_terminal_status() 
         let (committed, sent) = tokio::join!(
             receipt?.apply(&mut actor, async move |_, _| Ok(preparation), |_, staged, checkpoint| {
                 assert!(staged.is_none());
-                assert_eq!(checkpoint.wire(), format!("1:mirror:{status}:{ID}:extended"));
-                Ok(())
+                assert_eq!(checkpoint.checkpoint().wire(), format!("1:mirror:{status}:{ID}:extended"));
+                checkpoint.stage(None)?.commit()
             }),
             role_shell(listener, &wire, &pending),
         );
@@ -572,7 +622,7 @@ async fn legacy_request_cannot_start_preparation_or_commit() -> Result<()> {
 
 #[tokio::test]
 async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Result<()> {
-    use crate::{admission::Admission, config_store::ConfigStore, role_relay::{RoleRelay, RoleTargets}, DirectListeners};
+    use crate::{admission::Admission, role_relay::{RoleRelay, RoleTargets}, DirectListeners};
 
     let stub = Stub::start(NET).await?;
     let listener = stub.listener.as_ref().unwrap();
@@ -582,11 +632,9 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
     let mut relay = RoleRelay::start(DirectListeners::bind(0, 0).await?,
         RoleTargets::from_listeners(&mirror.video, &mirror.input)?, shutdown).await?;
     let ports = relay.ports();
-    let path = tempfile::tempdir()?;
-    let store = ConfigStore::lock(path.path().join("role.toml"))?;
     let admission = Admission::default();
     let mut record = record()?;
-    store.publish(record.checkpoint.wire().as_bytes())?;
+    let profile_path = record.path.clone();
 
     async fn accept_probes(destination: &DirectListeners) -> Result<()> {
         let ((mut video, _), (mut control, _)) = timeout_at(deadline(), async {
@@ -621,6 +669,7 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
         (Role::Mirror, &mirror, "06060606060606060606060606060606", 1, "2:mirror:confirmed:06060606060606060606060606060606:mirror"),
     ] {
         let wire = record.checkpoint.wire();
+        let original_profile = fs::read(&profile_path)?;
         let pending = format!("{id}:{}:{revision}", role.wire());
         let mut ticket = stub.ticket(selected.clone())?;
         let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
@@ -641,12 +690,11 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
                 Ok(Preparation::Ready((pair, admission)))
             }, |relay, prepared, checkpoint| {
                 let (pair, _admission) = prepared.context("No role pair prepared")?;
+                assert_eq!(checkpoint.checkpoint().wire(), expected);
+                let durable = checkpoint.stage((role == Role::Extended).then_some(1))?;
                 relay.publish_if_current(pair, || {
-                    assert_eq!(checkpoint.wire(), expected);
-                    assert_eq!(store.read()?, wire.as_bytes());
-                    store.publish(checkpoint.wire().as_bytes())?;
-                    fs::File::open(path.path())?.sync_all()?;
-                    Ok(())
+                    assert_eq!(fs::read(&profile_path)?, original_profile);
+                    durable.commit()
                 })?;
                 Ok(())
             }),
@@ -656,7 +704,8 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
         assert!(committed?);
         assert_ne!(relay.revision(), before);
         assert_eq!(relay.ports(), ports);
-        assert_eq!(store.read()?, expected.as_bytes());
+        let reopened = durable::load(authority(), profile_path.clone())?.context("Missing committed paired role")?;
+        assert_eq!(reopened.checkpoint.wire(), expected);
         pair_connected(ports, destination).await?;
     }
 
@@ -671,6 +720,7 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
         let _ = observed.send(accepted);
     });
     let wire = record.checkpoint.wire();
+    let original_profile = fs::read(&profile_path)?;
     let desired = "07070707070707070707070707070707:extended:2";
     let mut ticket = stub.ticket(selected)?;
     let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
@@ -692,10 +742,10 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
             Ok(Preparation::Ready((pair, admission)))
         }, |(relay, backend), prepared, checkpoint| {
             let (pair, _admission) = prepared.context("No pair prepared")?;
+            let durable = checkpoint.stage(Some(1))?;
             relay.publish_if_current(pair, || {
                 ensure!(!backend.is_finished(), "Backend accept task ended");
-                store.publish(checkpoint.wire().as_bytes())?;
-                Ok(())
+                durable.commit()
             })?;
             Ok(())
         }),
@@ -704,7 +754,7 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
     sent?;
     assert_eq!(committed.unwrap_err().to_string(), "Backend accept task ended");
     assert_eq!(record.checkpoint.wire(), wire);
-    assert_eq!(store.read()?, wire.as_bytes());
+    assert_eq!(fs::read(profile_path)?, original_profile);
     assert_eq!(relay.revision(), before);
     pair_connected(ports, &mirror).await?;
     Ok(())
