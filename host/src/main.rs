@@ -38,6 +38,9 @@ mod osk;
 #[cfg(not(feature = "inproc-encoder"))]
 mod preview;
 mod reexec;
+// The ADB role transaction will own this pair when it is enabled.
+#[allow(dead_code)]
+mod role_relay;
 mod runtime;
 mod stream;
 mod tablet_media;
