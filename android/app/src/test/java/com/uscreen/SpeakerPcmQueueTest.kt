@@ -203,6 +203,17 @@ class SpeakerPcmQueueTest {
         assertEquals(80, threshold)
     }
 
+    @Test fun paddingCountsOnlyItsOwnUnplayedFramesAcrossHeadWrap() {
+        val firstPaddedFrame = Int.MAX_VALUE - 239
+        val padding = SpeakerPaddingEvent(1000L, firstPaddedFrame, 480)
+
+        assertEquals(480, padding.remainingAt(firstPaddedFrame - 1000))
+        assertEquals(480, padding.remainingAt(firstPaddedFrame))
+        assertEquals(240, padding.remainingAt(Int.MIN_VALUE))
+        assertEquals(0, padding.remainingAt(Int.MIN_VALUE + 240))
+        assertEquals(0, padding.remainingAt(Int.MIN_VALUE + 241))
+    }
+
     @Test fun temporaryThresholdUsesThePaddingFallbackWhenPlaybackDoesNotStart() = runBlocking {
         val queue = standardQueue()
         var now = 0L

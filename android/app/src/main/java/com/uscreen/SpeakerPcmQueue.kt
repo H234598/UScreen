@@ -133,6 +133,11 @@ internal class SpeakerPcmQueue {
 
 internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
 
+internal data class SpeakerPaddingEvent(val startedNs: Long, val startFrame: Int, val frames: Int) {
+    // AudioTrack's playback head and our written position wrap at 32 bits.
+    fun remainingAt(playbackHead: Int): Int = (startFrame + frames - playbackHead).coerceIn(0, frames)
+}
+
 /** Temporarily lower a streaming track's threshold for one short clip. */
 internal class SpeakerShortClipThreshold(
     private val playbackHead: () -> Int,
