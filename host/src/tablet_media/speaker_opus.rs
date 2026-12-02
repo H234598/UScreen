@@ -9,14 +9,27 @@ const SAMPLE_RATE: i32 = 48_000;
 const CHANNELS: c_int = 2;
 const FRAME_SAMPLES_PER_CHANNEL: c_int = 480;
 const SAMPLE_COUNT: usize = FRAME_SAMPLES_PER_CHANNEL as usize * CHANNELS as usize;
-const BITRATE: i32 = 96_000;
 const OPUS_OK: c_int = 0;
 const OPUS_APPLICATION_RESTRICTED_LOWDELAY: c_int = 2051;
 const OPUS_SET_BITRATE_REQUEST: c_int = 4002;
 const OPUS_SET_VBR_REQUEST: c_int = 4006;
 
 pub(super) const PCM_BYTES: usize = SAMPLE_COUNT * size_of::<i16>();
-pub(super) const PACKET_BYTES: usize = 120;
+
+#[derive(Clone, Copy)]
+pub(super) enum SpeakerOpusMode {
+    Legacy,
+    Pan72,
+}
+
+impl SpeakerOpusMode {
+    pub(super) const fn packet_bytes(self) -> usize {
+        match self {
+            Self::Legacy => 120,
+            Self::Pan72 => 90,
+        }
+    }
+}
 
 type CreateEncoder = unsafe extern "C" fn(i32, c_int, c_int, *mut c_int) -> *mut c_void;
 type ConfigureEncoder = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
@@ -25,6 +38,7 @@ type DestroyEncoder = unsafe extern "C" fn(*mut c_void);
 
 pub(super) struct SpeakerOpusEncoder {
     state: NonNull<c_void>,
+    mode: SpeakerOpusMode,
     encode_packet: EncodePacket,
     destroy: DestroyEncoder,
     // The function pointers remain valid through Drop.
@@ -37,7 +51,7 @@ pub(super) struct SpeakerOpusEncoder {
 unsafe impl Send for SpeakerOpusEncoder {}
 
 impl SpeakerOpusEncoder {
-    pub(super) fn open() -> Result<Self> {
+    pub(super) fn open(mode: SpeakerOpusMode) -> Result<Self> {
         // SAFETY: Load the system libopus by its stable ABI soname and resolve
         // functions with the signatures in opus.h before creating a state.
         let library = unsafe { Library::new("libopus.so.0") }.context("Could not load libopus")?;
@@ -64,6 +78,7 @@ impl SpeakerOpusEncoder {
             .with_context(|| format!("Could not create the libopus encoder ({status})"))?;
         let encoder = Self {
             state,
+            mode,
             encode_packet,
             destroy,
             _library: library,
@@ -72,8 +87,9 @@ impl SpeakerOpusEncoder {
             status == OPUS_OK,
             "libopus encoder creation failed ({status})"
         );
+        let bitrate = mode.packet_bytes() as c_int * 8 * (SAMPLE_RATE / FRAME_SAMPLES_PER_CHANNEL);
         for (request, value, setting) in [
-            (OPUS_SET_BITRATE_REQUEST, BITRATE, "bitrate"),
+            (OPUS_SET_BITRATE_REQUEST, bitrate, "bitrate"),
             (OPUS_SET_VBR_REQUEST, 0, "constant bitrate"),
         ] {
             // SAFETY: These two SET requests each take one opus_int32. The
@@ -87,22 +103,27 @@ impl SpeakerOpusEncoder {
         Ok(encoder)
     }
 
+    pub(super) fn mode(&self) -> SpeakerOpusMode {
+        self.mode
+    }
+
     pub(super) fn encode(&mut self, pcm: &[u8; PCM_BYTES]) -> Result<Vec<u8>> {
         let mut samples = [0i16; SAMPLE_COUNT];
         for (sample, bytes) in samples.iter_mut().zip(pcm.chunks_exact(2)) {
             *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
         }
 
-        let mut packet = vec![0; PACKET_BYTES];
+        let packet_bytes = self.mode.packet_bytes();
+        let mut packet = vec![0; packet_bytes];
         // SAFETY: samples holds one interleaved stereo frame and packet
-        // provides all PACKET_BYTES of writable output storage.
+        // provides all negotiated bytes of writable output storage.
         let written = unsafe {
             (self.encode_packet)(
                 self.state.as_ptr(),
                 samples.as_ptr(),
                 FRAME_SAMPLES_PER_CHANNEL,
                 packet.as_mut_ptr(),
-                PACKET_BYTES as i32,
+                packet_bytes as i32,
             )
         };
         ensure!(
@@ -110,8 +131,8 @@ impl SpeakerOpusEncoder {
             "Could not encode the libopus frame ({written})"
         );
         ensure!(
-            written as usize == PACKET_BYTES,
-            "Expected a {PACKET_BYTES}-byte Opus packet, got {written} bytes"
+            written as usize == packet_bytes,
+            "Expected a {packet_bytes}-byte Opus packet, got {written} bytes"
         );
         Ok(packet)
     }

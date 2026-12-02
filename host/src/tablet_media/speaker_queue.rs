@@ -112,8 +112,8 @@ impl SpeakerQueue {
         self.push(bytes, frames, true);
     }
 
-    pub(super) fn push_opus(&self, bytes: Vec<u8>) {
-        debug_assert_eq!(bytes.len(), speaker_opus::PACKET_BYTES);
+    pub(super) fn push_opus(&self, bytes: Vec<u8>, mode: speaker_opus::SpeakerOpusMode) {
+        debug_assert_eq!(bytes.len(), mode.packet_bytes());
         self.push(bytes, speaker_opus::PCM_BYTES / PCM_FRAME_BYTES, false);
     }
 

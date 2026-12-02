@@ -8,13 +8,16 @@ import okio.ByteString
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** Decodes the authenticated 10 ms Opus speaker profile into stereo PCM. */
-internal class SpeakerOpusDecoder private constructor(private val codec: MediaCodec) : AutoCloseable {
+/** Decodes an authenticated 10 ms Opus speaker profile into stereo PCM. */
+internal class SpeakerOpusDecoder private constructor(
+    private val codec: MediaCodec,
+    private val mode: SpeakerOpusMode,
+) : AutoCloseable {
     private val info = MediaCodec.BufferInfo()
     private val pcm = ByteArray(PCM_BYTES)
     private var timestampUs = 0L
 
-    fun decode(packet: ByteString): ByteArray = decodeOrFail {
+    fun decode(packet: ByteString): ByteArray = decodeOrFail(mode) {
         val input = codec.dequeueInputBuffer(30_000)
         check(input >= 0) { "No Opus input buffer" }
         checkNotNull(codec.getInputBuffer(input)).apply {
@@ -52,10 +55,10 @@ internal class SpeakerOpusDecoder private constructor(private val codec: MediaCo
 
     override fun close() = codec.release()
 
-    internal class Unavailable(cause: Exception) : Exception("Could not decode tablet Opus audio", cause)
+    internal class Unavailable(val mode: SpeakerOpusMode, cause: Exception) :
+        Exception("Could not decode tablet Opus audio", cause)
 
     companion object {
-        const val PACKET_BYTES = 120
         const val PCM_BYTES = 1920
         private const val MIME = "audio/opus"
         private const val SAMPLE_RATE = 48_000
@@ -66,7 +69,7 @@ internal class SpeakerOpusDecoder private constructor(private val codec: MediaCo
                 .getOrDefault(false)
         }
 
-        fun open(): SpeakerOpusDecoder = decodeOrFail {
+        fun open(mode: SpeakerOpusMode): SpeakerOpusDecoder = decodeOrFail(mode) {
             val codec = MediaCodec.createDecoderByType(MIME)
             try {
                 val format = format()
@@ -85,7 +88,7 @@ internal class SpeakerOpusDecoder private constructor(private val codec: MediaCo
                 format.setByteBuffer("csd-2", nanoseconds(80_000_000))
                 codec.configure(format, null, null, 0)
                 codec.start()
-                SpeakerOpusDecoder(codec)
+                SpeakerOpusDecoder(codec, mode)
             } catch (error: Exception) {
                 codec.release()
                 throw error
@@ -100,10 +103,10 @@ internal class SpeakerOpusDecoder private constructor(private val codec: MediaCo
                 flip()
             }
 
-        private inline fun <T> decodeOrFail(block: () -> T): T = try {
+        private inline fun <T> decodeOrFail(mode: SpeakerOpusMode, block: () -> T): T = try {
             block()
         } catch (error: Exception) {
-            throw Unavailable(error)
+            throw Unavailable(mode, error)
         }
     }
 }

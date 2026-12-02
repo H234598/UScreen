@@ -99,6 +99,8 @@ enum Hello {
         speaker_chunks: bool,
         #[serde(default)]
         speaker_opus: bool,
+        #[serde(default)]
+        speaker_opus_72: bool,
     },
 }
 
@@ -120,7 +122,7 @@ struct AuthenticatedMedia {
 mod camera;
 mod speaker_opus;
 mod speaker_queue;
-use speaker_opus::SpeakerOpusEncoder;
+use speaker_opus::{SpeakerOpusEncoder, SpeakerOpusMode};
 use speaker_queue::{SpeakerQueue, PCM_FRAME_BYTES, PCM_PACKET_BYTES};
 
 enum SpeakerFormat {
@@ -129,11 +131,15 @@ enum SpeakerFormat {
 }
 
 impl SpeakerFormat {
-    fn negotiate(kind: MediaKind, chunks: bool, opus: bool, prefer_opus: bool) -> Self {
-        if kind == MediaKind::Speaker && opus && prefer_opus {
-            match SpeakerOpusEncoder::open() {
-                Ok(encoder) => return Self::Opus(encoder),
-                Err(error) => tracing::debug!("Bluetooth speaker falls back to PCM: {error:#}"),
+    fn negotiate(kind: MediaKind, chunks: bool, opus: bool, opus_72: bool, prefer_opus: bool) -> Self {
+        if kind == MediaKind::Speaker && prefer_opus {
+            for mode in [opus_72.then_some(SpeakerOpusMode::Pan72), opus.then_some(SpeakerOpusMode::Legacy)]
+                .into_iter().flatten()
+            {
+                match SpeakerOpusEncoder::open(mode) {
+                    Ok(encoder) => return Self::Opus(encoder),
+                    Err(error) => tracing::debug!("Could not open offered Bluetooth Opus mode: {error:#}"),
+                }
             }
         }
         Self::Pcm { chunks: kind == MediaKind::Speaker && chunks }
@@ -142,7 +148,10 @@ impl SpeakerFormat {
     fn capability(&self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Pcm { chunks: true } => Some(("speaker_chunks", ":speaker-chunks")),
-            Self::Opus(_) => Some(("speaker_opus", ":speaker-opus-10ms")),
+            Self::Opus(encoder) => Some(match encoder.mode() {
+                SpeakerOpusMode::Legacy => ("speaker_opus", ":speaker-opus-10ms"),
+                SpeakerOpusMode::Pan72 => ("speaker_opus_72", ":speaker-opus-10ms-72kbps"),
+            }),
             Self::Pcm { chunks: false } => None,
         }
     }
@@ -210,12 +219,12 @@ async fn authenticate(
     prefer_opus: bool,
 ) -> Result<AuthenticatedMedia> {
     let secret = secret.context("Media authentication is disabled")?;
-    let Hello::Hello { nonce, speaker_chunks, speaker_opus } = auth_message(ws).await?;
+    let Hello::Hello { nonce, speaker_chunks, speaker_opus, speaker_opus_72 } = auth_message(ws).await?;
     if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("Invalid media nonce");
     }
     let host_nonce = crate::runtime::random_hex()?;
-    let speaker = SpeakerFormat::negotiate(kind, speaker_chunks, speaker_opus, prefer_opus);
+    let speaker = SpeakerFormat::negotiate(kind, speaker_chunks, speaker_opus, speaker_opus_72, prefer_opus);
     // Bind the framing mode to both proofs while preserving the legacy transcript.
     let capability = speaker.capability();
     let framing = capability.map_or("", |(_, suffix)| suffix);
@@ -364,6 +373,7 @@ async fn capture_speaker_opus(
     mut encoder: SpeakerOpusEncoder,
 ) -> Result<()> {
     let mut pcm = [0; speaker_opus::PCM_BYTES];
+    let mode = encoder.mode();
     // PipeWire delivers PCM in graph quanta, which can arrive more than one
     // Opus frame apart. Only pad after a gap in input, restarting the timeout
     // on every successful read so normal quanta form a continuous sample stream.
@@ -396,7 +406,7 @@ async fn capture_speaker_opus(
         tail[..remainder].copy_from_slice(&pcm[complete..buffered]);
         pcm[complete..].fill(0);
         // Every captured frame advances the source clock, including silence.
-        audio.push_opus(encoder.encode(&pcm)?);
+        audio.push_opus(encoder.encode(&pcm)?, mode);
         pcm[..remainder].copy_from_slice(&tail[..remainder]);
         buffered = remainder;
         // The encoder retains some of the last samples even after an exact
@@ -809,16 +819,19 @@ mod tests {
         let sessions = MediaSessions::default();
         let _speaker = sessions.speaker.lock().await;
         let _microphone = sessions.microphone.lock().await;
-        let opus_available = SpeakerOpusEncoder::open().is_ok();
+        let legacy_opus_available = SpeakerOpusEncoder::open(SpeakerOpusMode::Legacy).is_ok();
+        let pan_72_available = SpeakerOpusEncoder::open(SpeakerOpusMode::Pan72).is_ok();
         use SpeakerRoute::{BluetoothPan as Pan, ConfirmedNetwork as Network, Unspecified};
-        for (kind, valid_proof, retryable, route, chunks, opus) in [
-            (MediaKind::Speaker, false, false, Network, true, true),
-            (MediaKind::Speaker, false, false, Pan, true, true),
-            (MediaKind::Speaker, true, true, Pan, false, false),
-            (MediaKind::Speaker, true, true, Unspecified, true, true),
-            (MediaKind::Speaker, true, true, Network, true, true),
-            (MediaKind::Speaker, true, true, Pan, true, true),
-            (MediaKind::Microphone, true, false, Network, true, true),
+        for (kind, valid_proof, retryable, route, chunks, opus, opus_72) in [
+            (MediaKind::Speaker, false, false, Network, true, true, false),
+            (MediaKind::Speaker, false, false, Pan, true, true, false),
+            (MediaKind::Speaker, true, true, Pan, false, false, false),
+            (MediaKind::Speaker, true, true, Unspecified, true, true, true),
+            (MediaKind::Speaker, true, true, Network, true, true, true),
+            (MediaKind::Speaker, true, true, Pan, true, true, false),
+            (MediaKind::Speaker, true, true, Pan, true, true, true),
+            (MediaKind::Speaker, false, false, Pan, true, true, true),
+            (MediaKind::Microphone, true, false, Pan, true, true, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -835,21 +848,29 @@ mod tests {
                 let mut hello = serde_json::json!({"type": "hello", "nonce": nonce});
                 if chunks { hello["speaker_chunks"] = true.into(); }
                 if opus { hello["speaker_opus"] = true.into(); }
+                if opus_72 { hello["speaker_opus_72"] = true.into(); }
                 ws.send(Message::Text(hello.to_string())).await.unwrap();
                 let challenge: serde_json::Value = auth_message(&mut ws).await.unwrap();
                 assert_eq!(challenge["status"], "challenge");
                 assert!(challenge.get("speaker_buffer_ms").is_none());
                 let host_nonce = challenge["nonce"].as_str().unwrap();
-                let agreed_opus = opus_available && kind == MediaKind::Speaker && route.is_pan() && opus;
-                let agreed_chunks = kind == MediaKind::Speaker && chunks && !agreed_opus;
+                let can_use_opus = kind == MediaKind::Speaker && route.is_pan();
+                let agreed_72 = can_use_opus && pan_72_available && opus_72;
+                let agreed_opus = can_use_opus && legacy_opus_available && opus && !agreed_72;
+                let agreed_chunks = kind == MediaKind::Speaker && chunks && !agreed_opus && !agreed_72;
+                assert_eq!(challenge["speaker_opus_72"].as_bool(), agreed_72.then_some(true));
                 assert_eq!(challenge["speaker_opus"].as_bool(), agreed_opus.then_some(true));
                 assert_eq!(challenge["speaker_chunks"].as_bool(), agreed_chunks.then_some(true));
-                let framing = if agreed_opus { ":speaker-opus-10ms" }
+                let framing = if agreed_72 { ":speaker-opus-10ms-72kbps" }
+                    else if agreed_opus { ":speaker-opus-10ms" }
                     else if agreed_chunks { ":speaker-chunks" } else { "" };
                 let transcript = format!("uscreen-media-v1:{}:{nonce}:{host_nonce}{framing}", kind.wire_name());
                 assert_eq!(challenge["proof"], mac_hex(secret, &format!("{transcript}:host")));
                 let proof = if valid_proof {
                     mac_hex(secret, &format!("{transcript}:tablet:0"))
+                } else if agreed_72 {
+                    let old_transcript = transcript.replace(":speaker-opus-10ms-72kbps", ":speaker-opus-10ms");
+                    mac_hex(secret, &format!("{old_transcript}:tablet:0"))
                 } else {
                     "0".repeat(64)
                 };
@@ -867,12 +888,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn opus_preserves_pipewire_sample_count_across_normal_capture_quanta() {
-        for quantum_frames in [512usize, 1024] {
+        use SpeakerOpusMode::{Legacy, Pan72};
+        for (mode, quantum_frames) in [(Legacy, 512usize), (Legacy, 1024), (Pan72, 512), (Pan72, 1024)] {
             let block = vec![27; quantum_frames * PCM_FRAME_BYTES];
             let (mut writer, reader) = tokio::io::duplex(block.len() * 2);
             let packets = Arc::new(SpeakerQueue::new(0));
             let audio = packets.clone();
-            let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
+            let Ok(encoder) = SpeakerOpusEncoder::open(mode) else { continue };
             let mut capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
 
             // Both inputs contain a whole number of 480-sample Opus frames.
@@ -896,7 +918,8 @@ mod tests {
                 tokio::select! {
                     biased;
                     packet = packets.recv() => {
-                        assert_eq!(packet.bytes.len(), speaker_opus::PACKET_BYTES);
+                        assert_eq!(packet.bytes.len(), mode.packet_bytes());
+                        assert_eq!(packet.frames, 480);
                         count += 1;
                     }
                     result = &mut capture => {
@@ -912,19 +935,20 @@ mod tests {
 
     #[tokio::test]
     async fn opus_sends_a_short_speaker_burst_when_pipewire_goes_idle() {
-        let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
+        let mode = SpeakerOpusMode::Legacy;
+        let Ok(encoder) = SpeakerOpusEncoder::open(mode) else { return };
         let (mut writer, reader) = tokio::io::duplex(16);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();
         let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
         writer.write_all(&[1, 2, 3, 4, 5]).await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
-        assert_eq!(first.bytes.len(), speaker_opus::PACKET_BYTES);
+        assert_eq!(first.bytes.len(), mode.packet_bytes());
         writer.write_all(&[6, 7, 8]).await.unwrap();
         let second = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
-        assert_eq!(second.bytes.len(), speaker_opus::PACKET_BYTES);
+        assert_eq!(second.bytes.len(), mode.packet_bytes());
         let lookahead = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
-        assert_eq!(lookahead.bytes.len(), speaker_opus::PACKET_BYTES);
+        assert_eq!(lookahead.bytes.len(), mode.packet_bytes());
         assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
         drop(writer);
         assert!(capture.await.unwrap().is_err());
@@ -932,8 +956,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn opus_preserves_source_silence_and_stops_when_capture_goes_idle() {
-        let Ok(encoder) = SpeakerOpusEncoder::open() else { return };
-        let mut reference = SpeakerOpusEncoder::open().unwrap();
+        let mode = SpeakerOpusMode::Legacy;
+        let Ok(encoder) = SpeakerOpusEncoder::open(mode) else { return };
+        let mut reference = SpeakerOpusEncoder::open(mode).unwrap();
         let (mut writer, reader) = tokio::io::duplex(speaker_opus::PCM_BYTES);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();

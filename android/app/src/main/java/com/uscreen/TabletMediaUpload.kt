@@ -84,7 +84,7 @@ internal class TabletMediaUpload(
         upload = CoroutineScope(Dispatchers.IO).launch {
             var nextRetryMs = SPEAKER_INITIAL_RETRY_MS
             var publisherFailures = 0
-            var offerOpus = kind == TabletMediaKind.SPEAKER && SpeakerOpusDecoder.supported
+            var offerOpus = if (kind == TabletMediaKind.SPEAKER && SpeakerOpusDecoder.supported) SpeakerOpusMode.PAN_72 else null
             while (true) {
                 var activeSince: Long? = null
                 val failure = try {
@@ -97,10 +97,10 @@ internal class TabletMediaUpload(
                     MediaConnectionLost("Timed out starting ${kind.title.lowercase()} sharing")
                 } catch (error: SpeakerOpusDecoder.Unavailable) {
                     currentCoroutineContext().ensureActive()
-                    if (!offerOpus) throw error
-                    Log.w("UScreenMedia", "Retrying tablet speaker with PCM after Opus decoder failure", error)
+                    if (offerOpus == null) throw error
+                    offerOpus = error.mode.fallback()
+                    Log.w("UScreenMedia", "Retrying tablet speaker after ${error.mode.bitrateKbps} kbit/s Opus decoder failure", error)
                     onFailure(error.message.orEmpty(), true)
-                    offerOpus = false
                     continue
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -127,11 +127,11 @@ internal class TabletMediaUpload(
     private class MediaConnectionLost(message: String, val publisherFailed: Boolean = false) : IOException(message)
     private data class Ready(
         val device: String,
-        val speakerOpus: Boolean,
+        val speakerOpus: SpeakerOpusMode?,
         val speakerBuffer: SpeakerBufferProfile,
     )
 
-    private suspend fun shareOnce(offerOpus: Boolean, onActive: (String) -> Unit) {
+    private suspend fun shareOnce(offerOpus: SpeakerOpusMode?, onActive: (String) -> Unit) {
         val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
         currentCoroutineContext().ensureActive()
         val ready = CompletableDeferred<Ready>()
@@ -148,12 +148,13 @@ internal class TabletMediaUpload(
                 private var hostVerified = false
                 private var speakerReady = false
                 private var speakerChunks = false
-                private var speakerOpus = false
+                private var speakerOpus: SpeakerOpusMode? = null
 
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     val hello = JSONObject().put("type", "hello").put("nonce", nonce)
                     if (kind == TabletMediaKind.SPEAKER) hello.put("speaker_chunks", true)
-                    if (offerOpus) hello.put("speaker_opus", true)
+                    if (offerOpus != null) hello.put(SpeakerOpusMode.LEGACY.capability, true)
+                    if (offerOpus == SpeakerOpusMode.PAN_72) hello.put(offerOpus.capability, true)
                     if (!webSocket.send(hello.toString())) {
                         fail(MediaConnectionLost("Could not authenticate with the host"))
                     }
@@ -165,16 +166,16 @@ internal class TabletMediaUpload(
                         "challenge" -> {
                             val hostNonce = reply.optString("nonce")
                             val chunks = kind == TabletMediaKind.SPEAKER && reply.optBoolean("speaker_chunks")
-                            val opus = reply.optBoolean("speaker_opus")
-                            if (opus && (!offerOpus || chunks)) {
+                            val opus = try {
+                                SpeakerOpusMode.fromChallenge(
+                                    offerOpus, reply.optBoolean(SpeakerOpusMode.LEGACY.capability),
+                                    reply.optBoolean(SpeakerOpusMode.PAN_72.capability), chunks,
+                                )
+                            } catch (_: IllegalArgumentException) {
                                 fail(IllegalStateException("Unsupported UScreen speaker format"))
                                 return
                             }
-                            val framing = when {
-                                opus -> ":speaker-opus-10ms"
-                                chunks -> ":speaker-chunks"
-                                else -> ""
-                            }
+                            val framing = opus?.challengeSuffix ?: if (chunks) ":speaker-chunks" else ""
                             val challenge = "uscreen-media-v1:${kind.path}:$nonce:$hostNonce$framing"
                             if (hostVerified || !hostNonce.matches(Regex("[a-f0-9]{64}")) ||
                                 !MessageDigest.isEqual(
@@ -204,7 +205,7 @@ internal class TabletMediaUpload(
                                 // Publish the authenticated limits before the playback coroutine can resume.
                                 speakerFrames?.configure(
                                     profile,
-                                    if (speakerOpus) SpeakerOpusDecoder.PCM_BYTES else null,
+                                    speakerOpus?.let { SpeakerOpusDecoder.PCM_BYTES },
                                 )
                                 if (ready.complete(Ready(reply.optString("device", kind.title), speakerOpus, profile))) {
                                     speakerReady = speakerFrames != null
@@ -231,7 +232,7 @@ internal class TabletMediaUpload(
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    val validSize = if (speakerOpus) bytes.size == SpeakerOpusDecoder.PACKET_BYTES else {
+                    val validSize = speakerOpus?.let { bytes.size == it.packetBytes } ?: run {
                         bytes.size == SPEAKER_PACKET_BYTES ||
                             (speakerChunks && bytes.size in SPEAKER_FRAME_BYTES until SPEAKER_PACKET_BYTES &&
                                 bytes.size % SPEAKER_FRAME_BYTES == 0)
@@ -269,9 +270,10 @@ internal class TabletMediaUpload(
             currentCoroutineContext().ensureActive()
             val (device, speakerOpus, speakerBuffer) = withTimeout(6000) { ready.await() }
             if (speakerFrames != null) {
-                val decoder = if (speakerOpus) SpeakerOpusDecoder.open() else null
+                val decoder = speakerOpus?.let { SpeakerOpusDecoder.open(it) }
                 decoder.use {
-                    Log.i("UScreenMedia", "Tablet speaker ready, mode=${if (speakerOpus) "opus" else "pcm"}")
+                    val profile = speakerOpus?.let { "opus bitrateKbps=${it.bitrateKbps}" } ?: "pcm"
+                    Log.i("UScreenMedia", "Tablet speaker ready, mode=$profile")
                     streamSpeaker(speakerFrames, decoder, speakerBuffer) { onActive(device) }
                 }
                 return

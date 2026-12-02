@@ -77,21 +77,23 @@ class SpeakerPcmQueueTest {
     }
 
     @Test fun compressedPacketsAreLimitedByDecodedDuration() = runBlocking {
-        val queue = standardQueue(SpeakerOpusDecoder.PCM_BYTES)
-        val packets = (0..32).map { id -> ByteArray(SpeakerOpusDecoder.PACKET_BYTES) { id.toByte() }.toByteString() }
+        for (mode in SpeakerOpusMode.entries) {
+            val queue = standardQueue(SpeakerOpusDecoder.PCM_BYTES)
+            val packets = (0..32).map { id -> ByteArray(mode.packetBytes) { id.toByte() }.toByteString() }
 
-        packets.forEach(queue::offer)
+            packets.forEach(queue::offer)
 
-        for (packet in packets.drop(1)) assertEquals(packet, queue.receiveWithin(50))
-        assertNull(queue.receiveWithin(0))
-        val firstWindow = queue.takeArrivalStats()
-        assertEquals(packets.size, firstWindow.packets)
-        assertEquals(packets.size.toLong() * SpeakerOpusDecoder.PCM_BYTES, firstWindow.pcmBytes)
-        assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), firstWindow.discardedPcmBytes)
-        assertEquals(
-            SpeakerPcmQueue.ArrivalStats(0, 0, 0, firstWindow.discardedPcmBytes),
-            queue.takeArrivalStats(),
-        )
+            for (packet in packets.drop(1)) assertEquals(packet, queue.receiveWithin(50))
+            assertNull(queue.receiveWithin(0))
+            val firstWindow = queue.takeArrivalStats()
+            assertEquals(packets.size, firstWindow.packets)
+            assertEquals(packets.size.toLong() * SpeakerOpusDecoder.PCM_BYTES, firstWindow.pcmBytes)
+            assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), firstWindow.discardedPcmBytes)
+            assertEquals(
+                SpeakerPcmQueue.ArrivalStats(0, 0, 0, firstWindow.discardedPcmBytes),
+                queue.takeArrivalStats(),
+            )
+        }
     }
 
     @Test fun fragmentedPcmCanUseTheFullJitterBudget() = runBlocking {
