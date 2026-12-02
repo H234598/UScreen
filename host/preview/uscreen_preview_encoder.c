@@ -106,8 +106,11 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
     uint8_t damage[BLOCK_ROWS][BLOCK_COLUMNS] = {0};
     unsigned changed = 0;
     for (int y = 0; y < HEIGHT; ++y) {
+        int row = y * WIDTH;
+        if (memcmp(previous + row, pixels + row, WIDTH) == 0)
+            continue;
         for (int x = 0; x < WIDTH; ++x) {
-            int index = y * WIDTH + x;
+            int index = row + x;
             if (abs((int)pixels[index] - previous[index]) < MIN_LUMA_CHANGE)
                 continue;
             if (++changed > MAX_LUMA_DAMAGE)
@@ -139,8 +142,12 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
     return count;
 }
 
-static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t *pixels)
+static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t *pixels, bool unchanged)
 {
+    av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
+    // The encoder reads the submitted pixels. Only changed input needs a writable buffer.
+    if (unchanged)
+        return true;
     if (!av_ok(av_frame_make_writable(frame), "prepare NV12 frame"))
         return false;
     /* Scale across the whole visible surface so normalized mirror input
@@ -154,7 +161,6 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
         memcpy(frame->data[1] + y * frame->linesize[1], pixels + LUMA_BYTES + source_y * WIDTH, WIDTH);
     }
 
-    av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
     if (!previous || memcmp(previous, pixels, LUMA_BYTES) == 0)
         return true;
     AVRegionOfInterest regions[MAX_REGIONS];
@@ -244,7 +250,7 @@ static bool encode(AVCodecContext *codec)
             same_picture_frames = 1;
         else if (same_picture_frames < GOP)
             ++same_picture_frames;
-        if (!prepare_frame(frame, index ? previous : NULL, pixels)
+        if (!prepare_frame(frame, index ? previous : NULL, pixels, unchanged)
                 || !write_picture(codec, muxer, frame, packet))
             goto done;
         uint8_t *swap = pixels;
