@@ -273,6 +273,8 @@ pub enum InputEvent {
         mirror_video_pause: bool,
         #[serde(default)]
         mirror_video_restart: bool,
+        #[serde(default)]
+        role_epoch: Option<String>,
     },
     #[serde(rename = "mirror_video_paused")]
     MirrorVideoPaused { request: u64, ready: bool },
@@ -825,6 +827,7 @@ impl Drop for UInputDevice {
 #[cfg_attr(test, derive(Default))]
 struct InjectDevices {
     session_generation: u64,
+    role_epoch: Option<String>,
     external: external::ExternalInput,
     touch: Option<UInputDevice>,
     pen: Option<UInputDevice>,
@@ -883,6 +886,12 @@ impl InputSession {
     fn lock_current(&self) -> Option<MutexGuard<'_, InjectDevices>> {
         self.devices.lock().ok().filter(|state| state.session_generation == self.generation)
     }
+
+    fn offer_role_epoch(&self, epoch: Option<String>) {
+        if let Some(mut state) = self.lock_current() {
+            state.set_role_epoch(epoch);
+        }
+    }
 }
 
 impl Drop for InputSession {
@@ -894,9 +903,16 @@ impl Drop for InputSession {
 }
 
 impl InjectDevices {
+    fn set_role_epoch(&mut self, epoch: Option<String>) {
+        self.role_epoch = epoch.filter(|value| value.len() == 32 && value.bytes().all(|byte| {
+            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+        }));
+    }
+
     fn new(ident: &DeviceIdentity) -> Self {
         Self {
             session_generation: 0,
+            role_epoch: None,
             external: external::ExternalInput::default(),
             touch: None,
             pen: None,
@@ -963,6 +979,7 @@ impl InjectDevices {
         self.external.disable();
         self.release_all();
         self.session_generation = self.session_generation.wrapping_add(1);
+        self.role_epoch = None;
         self.session_generation
     }
 
@@ -1584,6 +1601,35 @@ impl InputDeviceSlot {
     pub(crate) fn new(instance: u32) -> Self {
         Self(Arc::new(Mutex::new(InjectDevices::new(&DeviceIdentity::for_instance(instance)))))
     }
+
+    pub(crate) fn role_epoch(&self) -> Option<RoleControlLease> {
+        let state = self.0.lock().ok()?;
+        Some(RoleControlLease { slot: self.clone(), generation: state.session_generation,
+            nonce: state.role_epoch.clone()? })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn role_fixture(nonce: &str) -> Result<(Self, impl Drop)> {
+        let slot = Self::new(0);
+        let session = InputSession::claim(slot.0.clone())?;
+        session.offer_role_epoch(Some(nonce.to_owned()));
+        Ok((slot, session))
+    }
+}
+
+pub(crate) struct RoleControlLease {
+    slot: InputDeviceSlot,
+    generation: u64,
+    nonce: String,
+}
+
+impl RoleControlLease {
+    pub(crate) fn nonce(&self) -> &str { &self.nonce }
+
+    pub(crate) fn current(&self) -> bool {
+        self.slot.0.lock().ok().is_some_and(|state| state.session_generation == self.generation
+            && state.role_epoch.as_deref() == Some(&self.nonce))
+    }
 }
 
 pub struct InputServer {
@@ -2047,7 +2093,8 @@ pub async fn serve_mirror(
             ws.send(Message::Text(greeting.to_string())).await?;
             if privileged {
                 return handle_mirror_input(ws, config, devices, mapping_serial,
-                    auth.mirror_video_pause, auth.mirror_video_restart, apply_mirror_mapping, admission).await;
+                    auth.mirror_video_pause, auth.mirror_video_restart, auth.role_epoch,
+                    apply_mirror_mapping, admission).await;
             }
             // An older Android client can start its decoder using the video
             // credential, with no access to mirror controls.
@@ -2068,6 +2115,7 @@ async fn handle_mirror_input<Apply, Applied>(
     mapping_serial: Arc<tokio::sync::Mutex<()>>,
     supports_video_pause: bool,
     supports_video_restart: bool,
+    role_epoch: Option<String>,
     apply_mapping: Apply,
     admission: Admission,
 ) -> Result<()>
@@ -2080,7 +2128,8 @@ where
     let session = InputSession::claim(devices)?;
     let latency = config.latency;
     let (mut switches, preview_control) = {
-        let Some(_current) = session.lock_current() else { return Ok(()) };
+        let Some(mut current) = session.lock_current() else { return Ok(()) };
+        current.set_role_epoch(role_epoch);
         let switches = config.video_switch.attach(supports_video_pause, supports_video_restart);
         let preview_control = latency.begin_mirror_control(config.speaker_route.clone(), config.codec.clone(),
             supports_video_restart);
@@ -2353,14 +2402,15 @@ async fn authenticate_input(
         Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
     > + Unpin),
     expected: &str,
-) -> bool {
-    receive_input_auth(stream).await.is_some_and(|auth| crate::runtime::token_matches(expected, &auth.token))
+) -> Option<InputAuth> {
+    receive_input_auth(stream).await.filter(|auth| crate::runtime::token_matches(expected, &auth.token))
 }
 
 struct InputAuth {
     token: String,
     mirror_video_pause: bool,
     mirror_video_restart: bool,
+    role_epoch: Option<String>,
 }
 
 async fn receive_input_auth(
@@ -2370,8 +2420,8 @@ async fn receive_input_auth(
 ) -> Option<InputAuth> {
     match tokio::time::timeout(std::time::Duration::from_secs(3), stream.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str(&text).ok()? {
-            InputEvent::Auth { token, mirror_video_pause, mirror_video_restart } =>
-                Some(InputAuth { token, mirror_video_pause, mirror_video_restart }),
+            InputEvent::Auth { token, mirror_video_pause, mirror_video_restart, role_epoch } =>
+                Some(InputAuth { token, mirror_video_pause, mirror_video_restart, role_epoch }),
             _ => None,
         },
         _ => None,
@@ -2558,8 +2608,9 @@ async fn handle_connection(
     };
 
     // Authenticate before anything else happens: no greeting, no events.
+    let mut role_epoch = None;
     if let Some(expected) = config.token.as_deref() {
-        if !authenticate_input(&mut ws_receiver, expected).await {
+        let Some(auth) = authenticate_input(&mut ws_receiver, expected).await else {
             // The app reconnects every two seconds; after a handful of these
             // the log has made its point.
             static DROPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2574,7 +2625,8 @@ async fn handle_connection(
             relaunch.send_replace(());
             let _ = ws_sender.send(Message::Close(None)).await;
             return Ok(());
-        }
+        };
+        role_epoch = auth.role_epoch;
     }
 
     let codec_name = |codec: Option<crate::capture::Codec>| {
@@ -2605,6 +2657,7 @@ async fn handle_connection(
         .send(Message::Text(serde_json::to_string(&resp)?))
         .await?;
     let input_session = InputSession::claim(uinput)?;
+    input_session.offer_role_epoch(role_epoch);
     let mut resolution_checks = JoinSet::new();
     let mut pending_resolution: Option<ReportedResolution> = None;
     let mut external_setup = JoinSet::new();
@@ -3279,6 +3332,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_current_privileged_mirror_socket_owns_role_epoch_and_pan_credit() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (stop, shutdown) = watch::channel(false);
+            let (_codec, codec) = watch::channel(Some(crate::capture::Codec::H264));
+            let (_route, speaker_route) = watch::channel(SpeakerRoute::BluetoothPan);
+            let (_target, target) = watch::channel(None);
+            let (_monitors, monitors) = watch::channel(MirrorMonitors::default());
+            let latency = crate::latency::LatencyTracker::for_mirror(0);
+            let config = MirrorInputConfig {
+                token: "a".repeat(64), input_token: "b".repeat(64), speaker_token: "c".repeat(64),
+                codec, instance: 0, speaker_route, target, monitors, selection: Arc::default(),
+                wake: Arc::default(), video_switch: Arc::default(), latency: latency.clone(),
+            };
+            let slot = InputDeviceSlot::new(config.instance);
+            let server = tokio::spawn(serve_mirror(listener, config.clone(), shutdown, slot.clone(), Admission::default()));
+            let connect = async |token: &str, epoch: &str, privileged: bool| {
+                let (mut client, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+                client.send(Message::Text(serde_json::json!({
+                    "type": "auth", "token": token, "role_epoch": epoch, "mirror_video_restart": true,
+                }).to_string())).await.unwrap();
+                let hello = client.next().await.unwrap().unwrap();
+                let hello: serde_json::Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
+                assert_eq!(hello["mirror_control"].as_bool().unwrap_or(false), privileged);
+                if privileged {
+                    // This reply can only arrive after control registration.
+                    client.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+                    assert!(client.next().await.unwrap().unwrap().is_text());
+                }
+                client
+            };
+            let ack = |seq| Message::Text(serde_json::json!({"type":"rendered", "seq":seq}).to_string());
+            let first_epoch = "01".repeat(16);
+            let next_epoch = "02".repeat(16);
+            let mut legacy = connect(&config.token, &first_epoch, false).await;
+            assert!(slot.role_epoch().is_none());
+            assert!(!latency.begin_constrained_preview().has_bounded_bootstrap());
+
+            let mut old = connect(&config.input_token, &first_epoch, true).await;
+            let previous = slot.role_epoch().unwrap();
+            assert_eq!(previous.nonce(), first_epoch);
+            let initial = latency.begin_constrained_preview();
+            old.send(ack(initial.frame_sequence_for_preview(std::time::Instant::now(), 1024))).await.unwrap();
+            old.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+            assert!(old.next().await.unwrap().unwrap().is_text());
+            assert!(latency.begin_constrained_preview().has_bounded_bootstrap());
+
+            let mut current = connect(&config.input_token, &next_epoch, true).await;
+            assert!(!previous.current());
+            assert_eq!(slot.role_epoch().unwrap().nonce(), next_epoch);
+            let preview = latency.begin_constrained_preview();
+            let seq = preview.frame_sequence_for_preview(std::time::Instant::now(), 1024);
+            assert!(!preview.has_bounded_bootstrap());
+            old.send(ack(seq)).await.unwrap();
+            assert!(!matches!(old.next().await, Some(Ok(message)) if !message.is_close()));
+            assert!(!latency.begin_constrained_preview().has_bounded_bootstrap());
+
+            current.send(ack(seq)).await.unwrap();
+            current.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
+            assert!(current.next().await.unwrap().unwrap().is_text());
+            assert!(latency.begin_constrained_preview().has_bounded_bootstrap());
+            assert_eq!(slot.role_epoch().unwrap().nonce(), next_epoch);
+            legacy.close(None).await.unwrap();
+            current.close(None).await.unwrap();
+            stop.send_replace(true);
+            server.await.unwrap().unwrap();
+        }).await.expect("mirror sessions must register and acknowledge promptly");
+    }
+
+    #[tokio::test]
     async fn changing_mirror_speaker_route_closes_the_old_handshake() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/media/speaker", listener.local_addr().unwrap());
@@ -3348,7 +3472,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();
                 let ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-                handle_mirror_input(ws, config, owned_devices, Arc::default(), true, true,
+                handle_mirror_input(ws, config, owned_devices, Arc::default(), true, true, None,
                     |request| {
                         let started = started.clone();
                         async move {
