@@ -3838,7 +3838,7 @@ impl MirrorReconnect {
         let mut shared = self.shared.lock().unwrap();
         let previous_count = shared.usb_standby.len();
         shared.usb_standby.retain(|serial, usb| transport == "auto" && detected.iter().any(|device| {
-            device.serial == *serial && device.transport_id == Some(usb.transport_id)
+            device.has_usb_path && device.serial == *serial && device.transport_id == Some(usb.transport_id)
         }));
         if shared.usb_standby.len() != previous_count {
             // A previously wired tablet may need its WLAN route now.
@@ -3847,7 +3847,8 @@ impl MirrorReconnect {
         if transport == "auto" {
             for device in detected {
                 if let Some(transport_id) = device.transport_id
-                    .filter(|_| !is_network_serial(&device.serial) && known_hardware.contains(&device.serial))
+                    .filter(|_| device.has_usb_path && !is_network_serial(&device.serial)
+                        && known_hardware.contains(&device.serial))
                 {
                     shared.usb_standby.entry(device.serial.clone()).or_insert_with(|| UsbStandby {
                         transport_id, retry_after: HashMap::new(),
@@ -4366,11 +4367,13 @@ fn dedupe_by_hardware(
 struct AdbDevice {
     serial: String,
     transport_id: Option<u64>,
+    has_usb_path: bool,
 }
 
 fn ready_adb_device(line: &str) -> Option<AdbDevice> {
     let mut tail = line.trim_end();
     let mut transport_id = None;
+    let mut has_usb_path = false;
     loop {
         let (prefix, field) = tail.rsplit_once(char::is_whitespace)?;
         if field == "device" {
@@ -4382,7 +4385,7 @@ fn ready_adb_device(line: &str) -> Option<AdbDevice> {
             {
                 return None;
             }
-            return Some(AdbDevice { serial: serial.to_owned(), transport_id });
+            return Some(AdbDevice { serial: serial.to_owned(), transport_id, has_usb_path });
         }
         let (name, value) = field.split_once(':')?;
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) {
@@ -4390,6 +4393,8 @@ fn ready_adb_device(line: &str) -> Option<AdbDevice> {
         }
         if name == "transport_id" {
             transport_id = value.parse().ok();
+        } else if name == "usb" && !value.is_empty() {
+            has_usb_path = true;
         }
         tail = prefix.trim_end();
     }
@@ -4901,6 +4906,48 @@ esac
         let mut shared = reconnect.shared.lock().unwrap();
         shared.defer_failed_standby(&route, Some(7), MirrorProbe::Unavailable, now);
         assert!(!shared.standby_retry_deferred(&offer, now));
+    }
+
+    #[test]
+    fn wlan_standby_requires_positive_adb_usb_metadata() {
+        let now = Instant::now();
+        let mut reconnect = MirrorReconnect::default();
+        for row in [
+            "emulator-5554 device transport_id:7",
+            "PAD device transport_id:7",
+            "PAD device usb: transport_id:7",
+        ] {
+            let device = ready_adb_device(row).unwrap();
+            let hardware = HashSet::from([device.serial.clone()]);
+            let offer = adb_mdns::Offer {
+                hardware: device.serial.clone(), service: format!("adb-{}-token", device.serial),
+                endpoint: "192.0.2.1:1234".parse().unwrap(),
+            };
+            reconnect.observe_usb_transports("auto", &[device], &hardware);
+            let mut shared = reconnect.shared.lock().unwrap();
+            shared.defer_failed_standby(&MirrorReconnectTarget::Discovery(offer.clone()),
+                Some(7), MirrorProbe::Unavailable, now);
+            assert!(!shared.standby_retry_deferred(&offer, now), "{row}");
+        }
+
+        let offer = adb_mdns::Offer {
+            hardware: "PAD".into(), service: "adb-PAD-token".into(),
+            endpoint: "192.0.2.1:1234".parse().unwrap(),
+        };
+        let hardware = HashSet::from(["PAD".into()]);
+        let confirmed = ready_adb_device("PAD device usb:1-1 transport_id:7").unwrap();
+        reconnect.observe_usb_transports("auto", &[confirmed], &hardware);
+        {
+            let mut shared = reconnect.shared.lock().unwrap();
+            shared.defer_failed_standby(&MirrorReconnectTarget::Discovery(offer.clone()),
+                Some(7), MirrorProbe::Unavailable, now);
+            assert!(shared.standby_retry_deferred(&offer, now));
+        }
+        reconnect.last_scan = Some(now);
+        let unconfirmed = ready_adb_device("PAD device transport_id:7").unwrap();
+        reconnect.observe_usb_transports("auto", &[unconfirmed], &hardware);
+        assert!(reconnect.discovery_due(now));
+        assert!(!reconnect.shared.lock().unwrap().standby_retry_deferred(&offer, now));
     }
 
     #[test]
@@ -5730,8 +5777,11 @@ esac
         let parsed = ready_adb_device(&row).unwrap();
         assert_eq!(parsed.serial, alias);
         assert_eq!(parsed.transport_id, Some(18));
+        assert!(!parsed.has_usb_path);
         assert_eq!(transport_of(&parsed.serial), Transport::Network);
         assert_eq!(ready_adb_device("5bd76a8e\tdevice").unwrap().serial, "5bd76a8e");
+        assert!(ready_adb_device("PAD device usb:1-1 transport_id:7").unwrap().has_usb_path);
+        assert!(!ready_adb_device("PAD device usb: transport_id:7").unwrap().has_usb_path);
         assert!(ready_adb_device(&format!("{alias} unauthorized transport_id:18")).is_none());
         assert!(ready_adb_device("List of devices attached").is_none());
     }
