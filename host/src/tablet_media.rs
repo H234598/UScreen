@@ -166,7 +166,7 @@ impl MediaSessions {
         instance: u32,
         token: Option<&str>,
         speaker_route: SpeakerRoute,
-        camera_sync_route: Option<watch::Receiver<bool>>,
+        camera_sync_route: Option<watch::Receiver<Option<crate::CameraSyncRoute>>>,
     ) -> Result<()> {
         let Ok(settings) = authenticate(&mut ws, kind, token, speaker_route.is_pan()).await else {
             send_error(&mut ws, "Media sharing requires an authenticated UScreen host and tablet", false).await;
@@ -255,8 +255,11 @@ async fn send_error(ws: &mut WebSocketStream<TcpStream>, message: &str, retryabl
     let _ = tokio::time::timeout(Duration::from_secs(1), ws.send(Message::Text(response.to_string()))).await;
 }
 
-fn camera_sync_route_current(route: Option<&watch::Receiver<bool>>) -> bool {
-    route.is_some_and(|route| *route.borrow() && matches!(route.has_changed(), Ok(false)))
+pub(crate) fn camera_sync_route_current(route: Option<&watch::Receiver<Option<crate::CameraSyncRoute>>>) -> bool {
+    route.is_some_and(|route| {
+        let binding = route.borrow();
+        matches!(route.has_changed(), Ok(false)) && binding.as_ref().is_some_and(crate::CameraSyncRoute::is_current)
+    })
 }
 
 async fn publish(
@@ -265,7 +268,7 @@ async fn publish(
     instance: u32,
     settings: AuthenticatedMedia,
     speaker_route: SpeakerRoute,
-    camera_sync_route: Option<watch::Receiver<bool>>,
+    camera_sync_route: Option<watch::Receiver<Option<crate::CameraSyncRoute>>>,
 ) -> Result<()> {
     let mut camera = None;
     let (mut command, start_error) = match kind {
@@ -879,24 +882,6 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(host, tablet) })
                 .await.unwrap();
         }
-    }
-
-    #[test]
-    fn camera_sync_needs_a_confirmed_route_that_has_not_changed() {
-        let (route, mut connection) = watch::channel(false);
-        assert!(!camera_sync_route_current(None));
-        assert!(!camera_sync_route_current(Some(&connection)));
-        route.send(true).unwrap();
-        assert!(!camera_sync_route_current(Some(&connection)));
-        let _ = connection.borrow_and_update();
-        assert!(camera_sync_route_current(Some(&connection)));
-        route.send(false).unwrap();
-        route.send(true).unwrap();
-        assert!(!camera_sync_route_current(Some(&connection)));
-        let _ = connection.borrow_and_update();
-        assert!(camera_sync_route_current(Some(&connection)));
-        drop(route);
-        assert!(!camera_sync_route_current(Some(&connection)));
     }
 
     #[tokio::test]

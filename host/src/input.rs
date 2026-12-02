@@ -338,7 +338,7 @@ pub struct InputConfig {
     /// Session token the client must present first; `None` disables it.
     pub token: Option<String>,
     pub media_token: Option<String>,
-    pub(crate) camera_sync_route: Option<watch::Receiver<bool>>,
+    pub(crate) camera_sync_route: Option<watch::Receiver<Option<crate::CameraSyncRoute>>>,
     /// Bitstream the encoder produces, so connecting clients can be told.
     pub codec: String,
     pub virtual_width: u32,
