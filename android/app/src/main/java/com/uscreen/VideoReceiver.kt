@@ -382,7 +382,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             val info = MediaCodec.BufferInfo()
             while (codecAlive && mediaCodec === codec) {
                 try {
-                    val index = codec.dequeueOutputBuffer(info, 10_000) // 10ms
+                    // A ready buffer ends the wait immediately. Reduce idle
+                    // wakeups while keeping the watchdog's active cadence.
+                    val timeoutUs = if (queuedSinceOutput.get() == 0) 20_000L else 10_000L
+                    val index = codec.dequeueOutputBuffer(info, timeoutUs)
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)
                         if (!renderOutput(codec, index, seq, info.flags, timings, oled)) break
