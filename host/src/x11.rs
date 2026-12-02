@@ -292,19 +292,30 @@ pub(crate) async fn prepare_daemon_shutdown(restart_layout: Option<tokio::task::
     }
 }
 
-fn owned_capture_targets(encoded_helpers: &str) -> anyhow::Result<Vec<Target>> {
+enum CapturePurpose { Quiesce, Restore }
+
+fn owned_capture_targets(encoded_helpers: &str, purpose: CapturePurpose) -> anyhow::Result<Vec<Target>> {
     let helpers: Vec<(u32, u32, u64)> = serde_json::from_str(encoded_helpers)?;
     let owner = unsafe { libc::getppid() } as u32;
-    Ok(crate::vdisplay::evdi_connectors().into_iter()
+    Ok(select_owned_capture_targets(&helpers, owner, crate::vdisplay::evdi_connectors(), purpose))
+}
+
+fn select_owned_capture_targets(helpers: &[(u32, u32, u64)], owner: u32,
+    connectors: Vec<crate::vdisplay::EvdiConnector>, purpose: CapturePurpose,
+) -> Vec<Target> {
+    connectors.into_iter()
+        // RandR can still show the last EDID and mode after the kernel
+        // disconnected a tablet whose helper has not exited yet.
+        .filter(|connector| connector.connected || matches!(purpose, CapturePurpose::Quiesce))
         .filter(|connector| helpers.iter().any(|&(card, pid, start)| {
             card == connector.card && helper_start_tick(pid, owner) == Some(start)
         }))
         .map(|connector| Target { name: connector.name, edid: connector.edid })
-        .collect())
+        .collect()
 }
 
 pub(crate) fn quiesce_in_child(encoded_helpers: &str, restart: Option<&str>) -> anyhow::Result<()> {
-    let targets = owned_capture_targets(encoded_helpers)?;
+    let targets = owned_capture_targets(encoded_helpers, CapturePurpose::Quiesce)?;
     if !targets.is_empty() {
         let restart = restart.and_then(|job| restart_layout::BeforeStop::read(job).ok());
         disable_owned_crtcs(&targets, restart)?;
@@ -403,7 +414,7 @@ pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
         anyhow::ensure!(permit == [b'Y'], "Cinnamon restore was not authorized by the daemon");
         Ok(())
     };
-    match restart_layout::restore(|| owned_capture_targets(helpers), authorize)? {
+    match restart_layout::restore(|| owned_capture_targets(helpers, CapturePurpose::Restore), authorize)? {
         restart_layout::Outcome::Done => println!("restored"),
         restart_layout::Outcome::Pending => println!("pending"),
         restart_layout::Outcome::Changed => {}
@@ -1054,6 +1065,23 @@ pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restore_requires_a_connected_connector_even_with_a_live_helper_and_edid() {
+        let mut helper = tokio::process::Command::new("sleep").arg("30").kill_on_drop(true).spawn().unwrap();
+        let pid = helper.id().unwrap();
+        let owner = std::process::id();
+        let start = helper_start_tick(pid, owner).unwrap();
+        let helpers = [(2, pid, start)];
+        let connector = |connected| vec![crate::vdisplay::EvdiConnector {
+            name: "DVI-I-1".into(), card: 2, connected, edid: vec![1; 128],
+        }];
+        assert_eq!(select_owned_capture_targets(&helpers, owner, connector(true), CapturePurpose::Restore).len(), 1);
+        assert!(select_owned_capture_targets(&helpers, owner, connector(false), CapturePurpose::Restore).is_empty());
+        assert_eq!(select_owned_capture_targets(&helpers, owner, connector(false), CapturePurpose::Quiesce).len(), 1);
+        helper.kill().await.unwrap();
+        assert!(select_owned_capture_targets(&helpers, owner, connector(true), CapturePurpose::Restore).is_empty());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_keeps_capture_alive_through_an_admitted_restart_rollback() {
