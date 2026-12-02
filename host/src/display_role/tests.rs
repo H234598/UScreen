@@ -441,13 +441,13 @@ async fn role_commit_remains_fenced_after_preparing_under_an_old_owner() -> Resu
         role_shell(stub.listener.as_ref().unwrap(), "0:mirror:capability:none:none", &pending),
     );
     sent?;
-    let result = receipt?.apply(|desired| async move {
+    let result = receipt?.apply(&mut (), async |_, desired| {
         assert_eq!(desired, Role::Extended);
         tokio::task::yield_now().await;
         owner.send_replace(None);
         owner.send_replace(Some(route));
         Ok(Preparation::Ready(()))
-    }, |_, _| panic!("A role prepared across an owner ABA reached commit")).await;
+    }, |_, _, _| panic!("A role prepared across an owner ABA reached commit")).await;
     assert!(result.unwrap_err().to_string().contains("owner changed"));
     assert_eq!(record.checkpoint.wire(), "0:mirror:capability:none:none");
     Ok(())
@@ -497,16 +497,16 @@ async fn both_direction_commits_keep_the_same_tablet_managed() -> Result<()> {
         );
         sent?;
         let (committed, sent) = tokio::join!(
-            receipt?.apply(|role| async move {
+            receipt?.apply(&mut active, async |_, role| {
                 tokio::task::yield_now().await;
                 assert_eq!(role, desired);
                 Ok(Preparation::Ready(role))
-            }, |staged, checkpoint| {
+            }, |active, staged, checkpoint| {
                 assert_eq!(staged, Some(desired));
                 assert_eq!(checkpoint.wire(), expected);
-                assert_eq!(active, from);
-                active = desired;
-                cfg.tablets.get_mut(HARDWARE).unwrap().mirror_source = (active == Role::Mirror).then(|| "Desk".into());
+                assert_eq!(*active, from);
+                *active = desired;
+                cfg.tablets.get_mut(HARDWARE).unwrap().mirror_source = (*active == Role::Mirror).then(|| "Desk".into());
                 Ok(())
             }),
             role_shell(listener, &wire, &pending),
@@ -536,8 +536,9 @@ async fn unavailable_routes_keep_the_old_role_and_only_commit_terminal_status() 
             role_shell(listener, &wire, &pending),
         );
         sent?;
+        let mut actor = ();
         let (committed, sent) = tokio::join!(
-            receipt?.apply(|_| std::future::ready(Ok(preparation)), |staged, checkpoint| {
+            receipt?.apply(&mut actor, async move |_, _| Ok(preparation), |_, staged, checkpoint| {
                 assert!(staged.is_none());
                 assert_eq!(checkpoint.wire(), format!("1:mirror:{status}:{ID}:extended"));
                 Ok(())
@@ -563,8 +564,148 @@ async fn legacy_request_cannot_start_preparation_or_commit() -> Result<()> {
         shell_reply(stub.listener.as_ref().unwrap(), NET_SELECTOR, 18, &expected),
     );
     sent?;
-    assert!(!receipt?.apply::<(), _>(|_| async { panic!("Legacy request reached prepare") },
-        |_, _| panic!("Legacy request reached commit")).await?);
+    assert!(!receipt?.apply::<(), ()>(&mut (), async |_, _| { panic!("Legacy request reached prepare") },
+        |_, _, _| panic!("Legacy request reached commit")).await?);
     assert_eq!(record.checkpoint.wire(), "0:mirror:capability:none:none");
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Result<()> {
+    use crate::{admission::Admission, config_store::ConfigStore, role_relay::{RoleRelay, RoleTargets}, DirectListeners};
+
+    let stub = Stub::start(NET).await?;
+    let listener = stub.listener.as_ref().unwrap();
+    let mirror = DirectListeners::bind(0, 0).await?;
+    let extended = DirectListeners::bind(0, 0).await?;
+    let (_stop, shutdown) = watch::channel(false);
+    let mut relay = RoleRelay::start(DirectListeners::bind(0, 0).await?,
+        RoleTargets::from_listeners(&mirror.video, &mirror.input)?, shutdown).await?;
+    let ports = relay.ports();
+    let path = tempfile::tempdir()?;
+    let store = ConfigStore::lock(path.path().join("role.toml"))?;
+    let admission = Admission::default();
+    let mut record = record()?;
+    store.publish(record.checkpoint.wire().as_bytes())?;
+
+    async fn accept_probes(destination: &DirectListeners) -> Result<()> {
+        let ((mut video, _), (mut control, _)) = timeout_at(deadline(), async {
+            tokio::try_join!(destination.video.accept(), destination.input.accept())
+        }).await??;
+        assert_eq!(timeout_at(deadline(), video.read(&mut [0])).await??, 0);
+        assert_eq!(timeout_at(deadline(), control.read(&mut [0])).await??, 0);
+        Ok(())
+    }
+
+    // Both destinations retain the observed peer evidence for each visit.
+    async fn pair_connected(relay_ports: crate::role_relay::RolePorts, destination: &DirectListeners) -> Result<()> {
+        let (mut video, mut control) = tokio::try_join!(
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, relay_ports.video)),
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, relay_ports.control)),
+        )?;
+        video.write_u8(7).await?;
+        control.write_u8(11).await?;
+        let ((mut video, _), (mut control, _)) = timeout_at(deadline(), async {
+            tokio::try_join!(destination.video.accept(), destination.input.accept())
+        }).await??;
+        assert_eq!(timeout_at(deadline(), video.read_u8()).await??, 7);
+        assert_eq!(timeout_at(deadline(), control.read_u8()).await??, 11);
+        Ok(())
+    }
+    accept_probes(&mirror).await?;
+    pair_connected(ports, &mirror).await?;
+
+    let (_owner, selected) = watch::channel(Some(selected(NET)));
+    for (role, destination, id, revision, expected) in [
+        (Role::Extended, &extended, ID, 0, "1:extended:confirmed:03030303030303030303030303030303:extended"),
+        (Role::Mirror, &mirror, "06060606060606060606060606060606", 1, "2:mirror:confirmed:06060606060606060606060606060606:mirror"),
+    ] {
+        let wire = record.checkpoint.wire();
+        let pending = format!("{id}:{}:{revision}", role.wire());
+        let mut ticket = stub.ticket(selected.clone())?;
+        let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
+        ticket.control = slot.role_epoch();
+        let (receipt, sent) = tokio::join!(
+            poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        let before = relay.revision();
+        let (committed, sent) = tokio::join!(
+            receipt?.apply(&mut relay, async |relay, desired| {
+                assert_eq!(role, desired);
+                let admission = admission.enter().await.context("Role actor admission paused")?;
+                let pair = relay.prepare(relay.revision(),
+                    RoleTargets::from_listeners(&destination.video, &destination.input)?).await?;
+                accept_probes(destination).await?;
+                Ok(Preparation::Ready((pair, admission)))
+            }, |relay, prepared, checkpoint| {
+                let (pair, _admission) = prepared.context("No role pair prepared")?;
+                relay.publish_if_current(pair, || {
+                    assert_eq!(checkpoint.wire(), expected);
+                    assert_eq!(store.read()?, wire.as_bytes());
+                    store.publish(checkpoint.wire().as_bytes())?;
+                    fs::File::open(path.path())?.sync_all()?;
+                    Ok(())
+                })?;
+                Ok(())
+            }),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        assert!(committed?);
+        assert_ne!(relay.revision(), before);
+        assert_eq!(relay.ports(), ports);
+        assert_eq!(store.read()?, expected.as_bytes());
+        pair_connected(ports, destination).await?;
+    }
+
+    // The target accept task is gone after it has consumed both probes. The
+    // prepared pair still owns the listener FDs, so connects alone succeed.
+    let abandoned = DirectListeners::bind(0, 0).await?;
+    let abandoned_address = abandoned.video.local_addr()?;
+    let targets = RoleTargets::from_listeners(&abandoned.video, &abandoned.input)?;
+    let (observed, probes) = tokio::sync::oneshot::channel();
+    let backend = tokio::spawn(async move {
+        let accepted = accept_probes(&abandoned).await;
+        let _ = observed.send(accepted);
+    });
+    let wire = record.checkpoint.wire();
+    let desired = "07070707070707070707070707070707:extended:2";
+    let mut ticket = stub.ticket(selected)?;
+    let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
+    ticket.control = slot.role_epoch();
+    let (receipt, sent) = tokio::join!(
+        poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+        role_shell(listener, &wire, desired),
+    );
+    sent?;
+    let before = relay.revision();
+    let mut actor = (&mut relay, backend);
+    let (committed, sent) = tokio::join!(
+        receipt?.apply(&mut actor, async |(relay, backend), _| {
+            let admission = admission.enter().await.context("Role actor admission paused")?;
+            let pair = relay.prepare(relay.revision(), targets).await?;
+            probes.await??;
+            backend.await?;
+            let _retired = TcpStream::connect(abandoned_address).await?;
+            Ok(Preparation::Ready((pair, admission)))
+        }, |(relay, backend), prepared, checkpoint| {
+            let (pair, _admission) = prepared.context("No pair prepared")?;
+            relay.publish_if_current(pair, || {
+                ensure!(!backend.is_finished(), "Backend accept task ended");
+                store.publish(checkpoint.wire().as_bytes())?;
+                Ok(())
+            })?;
+            Ok(())
+        }),
+        role_shell(listener, &wire, desired),
+    );
+    sent?;
+    assert_eq!(committed.unwrap_err().to_string(), "Backend accept task ended");
+    assert_eq!(record.checkpoint.wire(), wire);
+    assert_eq!(store.read()?, wire.as_bytes());
+    assert_eq!(relay.revision(), before);
+    pair_connected(ports, &mirror).await?;
     Ok(())
 }

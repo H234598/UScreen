@@ -371,9 +371,9 @@ impl PollReceipt<'_> {
 
     /// Preparation owns only tentative resources. Keep the authenticated
     /// request and its mutable checkpoint borrow through the final owner check.
-    pub(super) async fn apply<T, F>(self, prepare: impl FnOnce(Role) -> F,
-        commit: impl FnOnce(Option<T>, &Checkpoint) -> Result<()>) -> Result<bool>
-    where F: std::future::Future<Output = Result<Preparation<T>>> {
+    pub(super) async fn apply<A, T>(self, actor: &mut A,
+        prepare: impl AsyncFnOnce(&mut A, Role) -> Result<Preparation<T>>,
+        commit: impl FnOnce(&mut A, Option<T>, &Checkpoint) -> Result<()>) -> Result<bool> {
         let record = self.record;
         let ticket = self.ticket;
         let deadline = self.deadline;
@@ -385,7 +385,7 @@ impl PollReceipt<'_> {
         }
         let (request, prepared, outcome) = match &reply {
             Reply::Current(request) => {
-                let prepared = timeout_at(deadline, prepare(request.role())).await
+                let prepared = timeout_at(deadline, prepare(actor, request.role())).await
                     .context("Display role preparation expired")??;
                 let (prepared, outcome) = match prepared {
                     Preparation::Ready(value) => (Some(value), Outcome::Confirmed),
@@ -402,7 +402,7 @@ impl PollReceipt<'_> {
         ensure!(rechecked == reply, "Display role request changed during preparation");
         let next = record.checkpoint.resolve(request, outcome)?;
         ticket.check(&record.authority, sysfs, deadline)?;
-        commit(prepared, &next)?;
+        commit(actor, prepared, &next)?;
         record.checkpoint = next;
         Ok(true)
     }
