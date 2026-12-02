@@ -1567,9 +1567,9 @@ impl CaptureManager {
                 crate::encoders::vaapi_device(encoder),
             ]);
         }
-        if cached_keyframe_encoder(encoder, fps, bitrate).is_some() {
-            // Probing the known raw input with nobuffer would consume the
-            // first frame and leave an idle viewer waiting for a keepalive.
+        if vaapi || encoder == "libx264" {
+            // Probing the known raw input with nobuffer can consume the first
+            // frames, regardless of whether the encoder caches keyframes.
             encoder_args.push("-nofind_stream_info".into());
         }
 
@@ -3075,6 +3075,50 @@ mod tests {
         assert!(tested.reject_low_power(&mut cached));
         assert!(!tested.reject_low_power(&mut cached));
         assert!(cached.is_some_and(|(mode, passed)| mode == tested && !passed));
+    }
+
+    #[tokio::test]
+    async fn fast_x264_delivers_the_first_raw_fifo_frame_without_waiting_for_more() -> Result<()> {
+        if !crate::preview::x264_available().await {
+            return Ok(());
+        }
+        let config = CaptureConfig {
+            encoder: "libx264".into(), fps: 90, bitrate: 60_000, quality: 22,
+            ..CaptureConfig::default()
+        };
+        let size = (320, 240);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("capture.fifo");
+        let fifo = path.to_str().context("test FIFO path")?;
+        CaptureManager::ensure_fifo(fifo)?;
+        let mut writer = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true).open_sender(&path)?;
+        let mut child = CaptureManager::spawn_external_encoder(&config, size, fifo.into(), &mut None, false).await?;
+        let mut stdout = child.stdout.take().context("missing encoder stdout")?;
+
+        let luma_bytes = (size.0 * size.1) as usize;
+        let mut frame = vec![128; luma_bytes * 3 / 2];
+        frame[..luma_bytes].fill(64);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            writer.write_all(&frame).await?;
+            writer.flush().await?;
+            let mut avi = crate::avi::AviDemuxer::default();
+            let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+            let mut buf = [0; 8192];
+            loop {
+                let count = stdout.read(&mut buf).await?;
+                anyhow::ensure!(count != 0, "encoder exited before the first FIFO frame");
+                for chunk in avi.push(&buf[..count])? {
+                    let packets = packetizer.push_frame(chunk);
+                    if let Some(first) = packets.first() {
+                        assert!(first.is_idr && first.codec_config.is_some());
+                        return Ok::<(), anyhow::Error>(());
+                    }
+                }
+            }
+        }).await.context("first raw FIFO frame was not delivered")??;
+        child.kill().await?;
+        Ok(())
     }
 
     #[tokio::test]
