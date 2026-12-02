@@ -463,15 +463,23 @@ pub(crate) async fn restore_restart_layout(admission: crate::admission::Admissio
                 // rollback even during shutdown instead of killing a partial apply.
                 drop(stdin);
                 status.clear();
-                let finished = stdout.read_line(&mut status).await.is_ok() && status == "restored\n";
-                if child.wait().await.is_ok_and(|status| status.success()) && finished {
-                    info!("Restored the Cinnamon layout from the same UScreen restart");
+                let read = stdout.read_line(&mut status).await;
+                let exit = child.wait().await;
+                match (read.is_ok() && exit.as_ref().is_ok_and(|status| status.success()), status.as_str()) {
+                    (true, "restored\n") => info!("Restored the Cinnamon layout from the same UScreen restart"),
+                    (true, "changed\n") => warn!("Cinnamon restart layout changed after the permit"),
+                    _ => warn!(?exit, "Cinnamon layout restore failed after the permit"),
                 }
                 return;
             }
             drop(stdin);
             match tokio::time::timeout_at(prepare_deadline, child.wait()).await {
-                Ok(Ok(exit)) if exit.success() => status == "pending\n",
+                Ok(Ok(exit)) if exit.success() => {
+                    if status == "changed\n" {
+                        info!("Cinnamon restart layout changed before the permit");
+                    }
+                    status == "pending\n"
+                }
                 Ok(Ok(exit)) if status.is_empty() => {
                     tracing::debug!(%exit, "Cinnamon layout preparation exited before sending a result");
                     true

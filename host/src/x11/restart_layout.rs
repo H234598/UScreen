@@ -11,7 +11,8 @@ use x11rb::{connection::Connection, protocol::{
 }, rust_connection::RustConnection, x11_utils::Serialize as _};
 
 const MAX_SNAPSHOT_BYTES: u64 = 65536;
-const SNAPSHOT_LIFETIME_MS: u64 = 30_000;
+const CLAIM_LIFETIME_MS: u64 = 30_000;
+const RESTORE_LIFETIME_MS: u64 = 45_000;
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const UNIT: &str = "/org/freedesktop/systemd1/unit/uscreen_2eservice";
 
@@ -93,20 +94,24 @@ struct Snapshot {
 
 impl Snapshot {
     fn expired(&self, now: u64) -> bool {
-        now >= self.expires_ms || self.expires_ms - now > SNAPSHOT_LIFETIME_MS
+        let lifetime = if self.claimed.is_some() { RESTORE_LIFETIME_MS } else { CLAIM_LIFETIME_MS };
+        now >= self.expires_ms || self.expires_ms - now > lifetime
     }
 
     fn fingerprint(&self) -> Result<[u8; 32]> {
         Ok(Sha256::digest(serde_json::to_vec(self)?).into())
     }
 
-    fn claim(&mut self, job: Job) -> bool {
+    fn claim(&mut self, job: Job, now: u64) -> bool {
         if self.claimed.is_some() || self.stopped.id != job.id || self.stopped.manager != job.manager
             || self.stopped.bus != job.bus || self.stopped.invocation == job.invocation
+            || self.expired(now)
         {
             return false;
         }
         self.claimed = Some(job.invocation);
+        // The same invocation gets one bounded window for its displays to return.
+        self.expires_ms = now + RESTORE_LIFETIME_MS;
         true
     }
     fn matches_saved_layout(&self, xml: &[u8]) -> bool {
@@ -168,6 +173,8 @@ fn load_snapshot(path: &Path) -> Result<Option<Snapshot>> {
     let snapshot: Snapshot = serde_json::from_slice(&data)?;
     if snapshot.expired(monotonic_ms()?) {
         std::fs::remove_file(path)?;
+        // The restore child uses stdout for its permit protocol.
+        eprintln!("Cinnamon restart layout snapshot expired");
         return Ok(None);
     }
     Ok(Some(snapshot))
@@ -217,7 +224,7 @@ impl BeforeStop {
             .map(|out| out.signature.id).collect();
         let snapshot = Snapshot {
             stopped: self.job, claimed: None, server: current_server(conn, screen)?,
-            expires_ms: monotonic_ms()? + SNAPSHOT_LIFETIME_MS, config_sha: Sha256::digest(&self.xml).into(),
+            expires_ms: monotonic_ms()? + CLAIM_LIFETIME_MS, config_sha: Sha256::digest(&self.xml).into(),
             frame: scene.frame, primary: scene.primary, placements, virtual_ids,
         };
         ensure!(snapshot.matches_saved_layout(&self.xml), "Active outputs do not match one saved Cinnamon layout");
@@ -231,7 +238,7 @@ pub(super) fn claim(job: Job) -> Result<()> {
     if let Some(mut snapshot) = load_snapshot(&path)? {
         // Xorg may still be busy with hotplug during ExecStartPre. The
         // restore child verifies the recorded X server before seeking a permit.
-        if snapshot.claim(job) {
+        if snapshot.claim(job, monotonic_ms()?) {
             save_snapshot(&path, &snapshot)?;
         }
     }
@@ -491,7 +498,7 @@ mod tests {
     fn stopped() -> Snapshot {
         Snapshot {
             stopped: job(42, ":1.0", "old"), claimed: None, config_sha: [0; 32],
-            server: XServer { pid: 100, start_tick: 10, root: 23 }, expires_ms: SNAPSHOT_LIFETIME_MS + 10,
+            server: XServer { pid: 100, start_tick: 10, root: 23 }, expires_ms: 30_010,
             frame: Frame { width: 7680, height: 2400, mm_width: 2032, mm_height: 635 }, primary: 2,
             placements: [(1, 1920, 1200), (2, 3840, 1200), (3, 5760, 1200),
                 (4, 834, 0), (5, 2754, 0), (6, 4674, 0), (7, 0, 1200)].into_iter()
@@ -503,17 +510,23 @@ mod tests {
     #[test]
     fn only_a_new_invocation_of_the_same_manager_restart_claims() {
         let mut snapshot = stopped();
-        assert!(!snapshot.claim(job(43, ":1.0", "new"))); // Separate stop and start.
-        assert!(!snapshot.claim(job(42, ":1.1", "new"))); // Restarted manager.
+        assert!(!snapshot.claim(job(43, ":1.0", "new"), 10)); // Separate stop and start.
+        assert!(!snapshot.claim(job(42, ":1.1", "new"), 10)); // Restarted manager.
         let mut different_bus = job(42, ":1.0", "new");
         different_bus.bus = "other-bus".into();
-        assert!(!snapshot.claim(different_bus));
-        assert!(!snapshot.claim(job(42, ":1.0", "old")));
-        assert!(snapshot.claim(job(42, ":1.0", "new")));
-        assert!(!snapshot.claim(job(42, ":1.0", "later")));
+        assert!(!snapshot.claim(different_bus, 10));
+        assert!(!snapshot.claim(job(42, ":1.0", "old"), 10));
         assert!(!snapshot.expired(10));
         assert!(snapshot.expired(9));
-        assert!(snapshot.expired(SNAPSHOT_LIFETIME_MS + 10));
+        assert!(!stopped().claim(job(42, ":1.0", "new"), 30_010));
+
+        assert!(snapshot.claim(job(42, ":1.0", "new"), 30_009));
+        let digest = snapshot.fingerprint().unwrap();
+        assert!(!snapshot.claim(job(42, ":1.0", "new"), 31_000));
+        assert!(!snapshot.claim(job(42, ":1.0", "later"), 31_000));
+        assert_eq!(snapshot.fingerprint().unwrap(), digest);
+        assert!(!snapshot.expired(75_008));
+        assert!(snapshot.expired(75_009));
     }
 
     #[test]
