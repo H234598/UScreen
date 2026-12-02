@@ -140,6 +140,62 @@ class SpeakerPcmQueueTest {
         }
     }
 
+    @Test fun earlyRecoveryPacketDoesNotSpendTheRemainingFreeTrack() = runBlocking {
+        for (packetBytes in listOf(90, 120, 1920)) {
+            val queue = highJitterQueue(opus = packetBytes != 1920)
+            val packets = (0..160).map { id -> ByteArray(packetBytes) { id.toByte() }.toByteString() }
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(0, 0, 32_640) }
+            }
+            queue.offer(packets[0])
+            assertEquals(packets[0], first.await())
+            queue.completeTrackWrite()
+
+            val second = async(start = CoroutineStart.UNDISPATCHED) {
+                queue.receiveWithIdleTrackSpace(60_000) { error("The split burst arrives before the next idle sample") }
+            }
+            packets.drop(1).forEach(queue::offer)
+            // One packet already occupies the track. 157 of the next 160 fit
+            // in the original combined 1,580 ms, including the pending write.
+            assertEquals(3L * 1920, queue.takeArrivalStats().discardedPcmBytes)
+            assertEquals(packets[4], second.await())
+            queue.completeTrackWrite()
+            for (packet in packets.drop(5)) {
+                assertEquals(packet, queue.receiveWithin(0))
+                queue.completeTrackWrite()
+            }
+            assertNull(queue.receiveWithin(0))
+        }
+    }
+
+    @Test fun aNewIdleTrackSampleReplacesUnspentCredit() = runBlocking {
+        val head = Int.MAX_VALUE - 100
+        val writtenAcrossWrap = (head.toLong() + 28_800).toInt()
+        for ((track, firstIndex) in listOf(
+            SpeakerTrackSnapshot(writtenAcrossWrap, head, 32_640) to 3,
+            SpeakerTrackSnapshot(32_640, 0, 32_640) to 11,
+            SpeakerTrackSnapshot(0, 1, 32_640) to 11,
+            SpeakerTrackSnapshot(0, 0, 32_641) to 11,
+            null to 11,
+        )) {
+            val queue = highJitterQueue(opus = true)
+            val packets = recoveryBurst(opus = true).take(101)
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(0, 0, 32_640) }
+            }
+            queue.offer(packets[0])
+            assertEquals(packets[0], first.await())
+            queue.completeTrackWrite()
+
+            val second = async(start = CoroutineStart.UNDISPATCHED) {
+                queue.receiveWithIdleTrackSpace(0) { track }
+            }
+            packets.drop(1).forEach(queue::offer)
+            assertEquals((firstIndex - 1) * 1920L, queue.takeArrivalStats().discardedPcmBytes)
+            assertEquals(packets[firstIndex], second.await())
+        }
+    }
+
     @Test fun borrowedSpaceDependsOnNativeOccupancyAcrossHeadWrap() = runBlocking {
         for ((pending, firstIndex) in listOf(9_600 to 45, 32_640 to 93, -1 to 93, 32_641 to 93)) {
             val queue = highJitterQueue(opus = true)

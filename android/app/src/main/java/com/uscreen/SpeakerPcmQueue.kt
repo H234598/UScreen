@@ -106,13 +106,15 @@ internal class SpeakerPcmQueue {
         currentCoroutineContext().ensureActive()
         val track = snapshotTrack()
         currentCoroutineContext().ensureActive()
-        track?.let(::borrowFromIdleTrack)
+        updateIdleTrackSpace(track)
         return receive()
     }
 
     @Synchronized
-    private fun borrowFromIdleTrack(track: SpeakerTrackSnapshot) {
+    private fun updateIdleTrackSpace(track: SpeakerTrackSnapshot?) {
         if (failure != null || packets.isNotEmpty()) return
+        borrowedBytes = null
+        if (track == null) return
         val profile = checkNotNull(configuration).profile
         if (profile != SpeakerBufferProfile.HIGH_JITTER || track.capacityFrames !in 1..profile.trackFrames) return
         // The outstanding span is small even when the 32-bit playback head wraps.
@@ -140,8 +142,9 @@ internal class SpeakerPcmQueue {
     @Synchronized
     fun completeTrackWrite() {
         val balance = borrowedBytes ?: return
-        // The entire packet now fits in the native track. Keep charging new writes until the burst drains.
-        borrowedBytes = if (packets.isEmpty()) null else balance.coerceAtLeast(0)
+        // A sparse prefix can empty the receive queue before the rest of a burst arrives.
+        // Preserve the measured space left after this write until it is spent or resampled.
+        borrowedBytes = if (packets.isEmpty()) balance.takeIf { it > 0 } else balance.coerceAtLeast(0)
     }
 
     private fun discardOldest(config: Configuration) {
