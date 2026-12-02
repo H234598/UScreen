@@ -83,7 +83,10 @@ impl SpeakerRoute {
     }
 
     fn buffer_ms(self) -> Option<u64> {
-        (self == Self::ConfirmedNetwork).then_some(680)
+        match self {
+            Self::BluetoothPan | Self::ConfirmedNetwork => Some(680),
+            Self::Unspecified => None,
+        }
     }
 }
 
@@ -669,13 +672,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_confirmed_network_speaker_ready_carries_the_buffer_hint() {
+    fn only_confirmed_wireless_speaker_ready_carries_the_buffer_hint() {
         for kind in [MediaKind::Speaker, MediaKind::Microphone, MediaKind::Camera] {
             for route in [SpeakerRoute::Unspecified, SpeakerRoute::BluetoothPan, SpeakerRoute::ConfirmedNetwork] {
                 let ready = ready_response(kind, 0, route);
                 assert_eq!(ready["status"], "ready");
                 assert_eq!(ready["device"], kind.label(0));
-                if kind == MediaKind::Speaker && route == SpeakerRoute::ConfirmedNetwork {
+                if kind == MediaKind::Speaker && route != SpeakerRoute::Unspecified {
                     assert_eq!(ready["speaker_buffer_ms"].as_u64(), Some(680));
                 } else {
                     assert!(ready.get("speaker_buffer_ms").is_none());
@@ -696,6 +699,7 @@ mod tests {
         use SpeakerRoute::{BluetoothPan as Pan, ConfirmedNetwork as Network, Unspecified};
         for (kind, valid_proof, retryable, route, chunks, opus) in [
             (MediaKind::Speaker, false, false, Network, true, true),
+            (MediaKind::Speaker, false, false, Pan, true, true),
             (MediaKind::Speaker, true, true, Pan, false, false),
             (MediaKind::Speaker, true, true, Unspecified, true, true),
             (MediaKind::Speaker, true, true, Network, true, true),
