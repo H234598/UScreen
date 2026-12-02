@@ -417,7 +417,7 @@ pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
     match restart_layout::restore(|| owned_capture_targets(helpers, CapturePurpose::Restore), authorize)? {
         restart_layout::Outcome::Done => println!("restored"),
         restart_layout::Outcome::Pending => println!("pending"),
-        restart_layout::Outcome::Changed => {}
+        restart_layout::Outcome::Changed => println!("changed"),
     }
     Ok(())
 }
@@ -425,14 +425,20 @@ pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
 pub(crate) async fn restore_restart_layout(admission: crate::admission::Admission) {
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    if !cinnamon::active() || std::env::var_os("INVOCATION_ID").is_none() {
+    if !cinnamon::active() {
         return;
     }
+    let mut original_claim = None;
     loop {
         let _change = LAYOUT_CHANGE.lock().await;
         if LAYOUT_CLOSING.load(Ordering::Acquire) {
             return;
         }
+        let Ok(Some(claim)) = restart_layout::claimed_snapshot() else { return };
+        if original_claim.is_some_and(|original| original != claim) {
+            return;
+        }
+        original_claim = Some(claim);
         // Reload drains admitted operations before it enumerates children.
         // Keep this lease until the child is reaped, and release it before retrying.
         let Some(activity) = admission.enter().await else { return };
@@ -446,30 +452,40 @@ pub(crate) async fn restore_restart_layout(admission: crate::admission::Admissio
         let prepare_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut stdout = BufReader::new(child.stdout.take().expect("piped restart check output"));
         let mut status = String::new();
-        if !matches!(tokio::time::timeout_at(prepare_deadline, stdout.read_line(&mut status)).await, Ok(Ok(_))) {
-            let _ = child.kill().await;
-            return;
-        }
-        let mut stdin = child.stdin.take().expect("piped restart permit input");
-        let permitted = status == "ready\n" && !*paused.borrow()
-            && LAYOUT_CLOSING.compare_exchange(false, false, Ordering::AcqRel, Ordering::Acquire).is_ok();
-        if permitted && stdin.write_all(b"Y").await.is_ok() {
-            // After the permit the child may be moving CRTCs. Wait through its
-            // rollback even during shutdown instead of killing a partial apply.
-            drop(stdin);
-            status.clear();
-            let finished = stdout.read_line(&mut status).await.is_ok() && status == "restored\n";
-            if child.wait().await.is_ok_and(|status| status.success()) && finished {
-                info!("Restored the Cinnamon layout from the same UScreen restart");
+        let prepared = tokio::time::timeout_at(prepare_deadline, stdout.read_line(&mut status)).await;
+        let retry = if matches!(prepared, Ok(Ok(_))) {
+            let mut stdin = child.stdin.take().expect("piped restart permit input");
+            let permitted = status == "ready\n" && !*paused.borrow()
+                && LAYOUT_CLOSING.compare_exchange(false, false, Ordering::AcqRel, Ordering::Acquire).is_ok();
+            if permitted && stdin.write_all(b"Y").await.is_ok() {
+                // After the permit the child may be moving CRTCs. Wait through its
+                // rollback even during shutdown instead of killing a partial apply.
+                drop(stdin);
+                status.clear();
+                let finished = stdout.read_line(&mut status).await.is_ok() && status == "restored\n";
+                if child.wait().await.is_ok_and(|status| status.success()) && finished {
+                    info!("Restored the Cinnamon layout from the same UScreen restart");
+                }
+                return;
             }
-            return;
-        }
-        drop(stdin);
-        if tokio::time::timeout_at(prepare_deadline, child.wait()).await.is_err() {
-            let _ = child.kill().await;
-            return;
-        }
-        if status != "pending\n" { return; }
+            drop(stdin);
+            match tokio::time::timeout_at(prepare_deadline, child.wait()).await {
+                Ok(Ok(exit)) if exit.success() => status == "pending\n",
+                Ok(Ok(exit)) if status.is_empty() => {
+                    tracing::debug!(%exit, "Cinnamon layout preparation exited before sending a result");
+                    true
+                }
+                Ok(_) => false,
+                Err(_) => {
+                    let reaped = child.kill().await.is_ok();
+                    reaped && matches!(status.as_str(), "" | "pending\n")
+                }
+            }
+        } else {
+            warn!(result = ?prepared, "Cinnamon layout preparation did not return a result before the permit");
+            child.kill().await.is_ok()
+        };
+        if !retry { return; }
         drop(activity);
         drop(_change);
         tokio::time::sleep(Duration::from_millis(300)).await;

@@ -169,6 +169,15 @@ fn load_snapshot(path: &Path) -> Result<Option<Snapshot>> {
     Ok(Some(snapshot))
 }
 
+pub(super) fn claimed_snapshot() -> Result<Option<[u8; 32]>> {
+    let Some(invocation) = invocation() else { return Ok(None) };
+    let Some(snapshot) = load_snapshot(&snapshot_path()?)? else { return Ok(None) };
+    if snapshot.claimed.as_ref() != Some(&invocation) { return Ok(None) }
+    // Include the complete claim and its original boottime expiry. A retry
+    // cannot adopt a replacement snapshot or inherit a later lifetime.
+    Ok(Some(Sha256::digest(serde_json::to_vec(&snapshot)?).into()))
+}
+
 fn save_snapshot(path: &Path, snapshot: &Snapshot) -> Result<()> {
     let data = serde_json::to_vec(snapshot)?;
     ensure!(data.len() as u64 <= MAX_SNAPSHOT_BYTES, "Too many outputs for a Cinnamon restart snapshot");
