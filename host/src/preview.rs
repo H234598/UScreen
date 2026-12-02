@@ -9,12 +9,13 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::sync::{broadcast, mpsc, watch, Mutex, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, OnceCell, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -384,6 +385,10 @@ impl PreviewServer {
         };
         let encoder = Arc::new(SharedEncoder::new(self.source, self.admission.clone()));
         let mut clients = tokio::task::JoinSet::new();
+        if let (Some(_), Source::Evdi { raw, .. }) = (&higher_quality, &*encoder.source) {
+            clients.spawn(HIGH_QUALITY_NATIVE.warmup(raw.size.clone(), self.admission.clone(),
+                probe_native_preview_encoder(EvdiRendition::HighQuality)));
+        }
         let result = loop {
             let accepted = tokio::select! {
                 _ = shutdown.wait_for(|stop| *stop) => break Ok(()),
@@ -650,39 +655,78 @@ struct NativePreviewEncoder {
     resumes_with_idr: bool,
 }
 
+struct NativePreviewWarmup {
+    encoder: OnceCell<Option<NativePreviewEncoder>>,
+    started: AtomicBool,
+}
+
+impl NativePreviewWarmup {
+    const fn new() -> Self {
+        Self { encoder: OnceCell::const_new(), started: AtomicBool::new(false) }
+    }
+
+    async fn warmup(&self, mut source_size: watch::Receiver<Option<FrameSize>>,
+        admission: crate::admission::Admission,
+        probe: impl std::future::Future<Output = Option<NativePreviewEncoder>>,
+    ) {
+        let mut pause = admission.subscribe();
+        tokio::select! {
+            biased;
+            _ = crate::admission::wait_paused(&mut pause) => {},
+            _ = async {
+                if source_size.wait_for(|mode| mode.is_some_and(|size| dimensions(size) == EVDI_PREVIEW_DIMENSIONS))
+                    .await.is_err()
+                {
+                    return;
+                }
+                let Some(_activity) = admission.enter().await else { return };
+                if self.encoder.get().is_some() || self.started.swap(true, Ordering::Relaxed) {
+                    return;
+                }
+                // Only a successful speculative check fills the cell. The
+                // first viewer keeps the ordinary probe and fallback if it fails.
+                let _ = self.encoder.get_or_try_init(|| async { probe.await.map(Some).ok_or(()) }).await;
+            } => {},
+        }
+    }
+}
+
+static HIGH_QUALITY_NATIVE: NativePreviewWarmup = NativePreviewWarmup::new();
+
 async fn native_preview_encoder(dimensions: FrameSize, rendition: EvdiRendition) -> Option<&'static NativePreviewEncoder> {
     if dimensions != EVDI_PREVIEW_DIMENSIONS {
         return None;
     }
-    static CONSTRAINED: tokio::sync::OnceCell<Option<NativePreviewEncoder>> = tokio::sync::OnceCell::const_new();
-    static HIGH_QUALITY: tokio::sync::OnceCell<Option<NativePreviewEncoder>> = tokio::sync::OnceCell::const_new();
+    static CONSTRAINED: OnceCell<Option<NativePreviewEncoder>> = OnceCell::const_new();
     let cache = match rendition {
         EvdiRendition::Constrained => &CONSTRAINED,
-        EvdiRendition::HighQuality => &HIGH_QUALITY,
+        EvdiRendition::HighQuality => &HIGH_QUALITY_NATIVE.encoder,
     };
-    cache.get_or_init(|| async {
-        let exe = std::env::current_exe().ok()?;
-        let dir = exe.parent()?;
-        let prefix = dir.parent()?;
-        for path in [dir.join("uscreen-preview-encoder"),
-                     prefix.join("lib/uscreen/uscreen-preview-encoder"),
-                     prefix.join("lib64/uscreen/uscreen-preview-encoder")] {
-            if !path.is_file() {
-                continue;
-            }
-            let mut command = native_command(&path, rendition);
-            let check = command.arg("--check").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
-            if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), check).await {
-                if output.status.success() {
-                    return Some(NativePreviewEncoder {
-                        path, resumes_with_idr: output.stdout == b"static-resume-v1\n",
-                    });
-                }
-            }
-            warn!(path = %path.display(), "Native preview encoder check failed; using FFmpeg");
+    cache.get_or_init(|| probe_native_preview_encoder(rendition)).await.as_ref()
+}
+
+async fn probe_native_preview_encoder(rendition: EvdiRendition) -> Option<NativePreviewEncoder> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let prefix = dir.parent()?;
+    for path in [dir.join("uscreen-preview-encoder"),
+                 prefix.join("lib/uscreen/uscreen-preview-encoder"),
+                 prefix.join("lib64/uscreen/uscreen-preview-encoder")] {
+        if !path.is_file() {
+            continue;
         }
-        None
-    }).await.as_ref()
+        let mut command = native_command(&path, rendition);
+        let check = command.arg("--check").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
+        if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), check).await {
+            if output.status.success() {
+                return Some(NativePreviewEncoder {
+                    path, resumes_with_idr: output.stdout == b"static-resume-v1\n",
+                });
+            }
+        }
+        warn!(path = %path.display(), "Native preview encoder check failed");
+    }
+    None
 }
 
 fn native_command(path: &std::path::Path, rendition: EvdiRendition) -> Command {
@@ -709,9 +753,19 @@ async fn encode(source: &Source, frames: broadcast::Sender<PreviewFrame>, mut id
             };
             let preview_size = dimensions(raw_size);
             let Some(lease) = raw.subscribe(raw_size, admission.clone()).await else { return Ok(()) };
-            let native = native_preview_encoder(preview_size, *rendition).await.map(|native| (native, *rendition));
-            let result = run_encoder(encoder_args(preview_size, *rendition), native, Some((size, raw_size)),
-                Some(lease), idle, frames, ready, pause).await;
+            let probe = tokio::select! {
+                biased;
+                _ = crate::admission::wait_paused(&mut pause) => None,
+                _ = idle.changed() => None,
+                native = native_preview_encoder(preview_size, *rendition) => Some(native.map(|native| (native, *rendition))),
+            };
+            let result = if let Some(native) = probe {
+                run_encoder(encoder_args(preview_size, *rendition), native, Some((size, raw_size)),
+                    Some(lease), idle, frames, ready, pause).await
+            } else {
+                drop(lease);
+                Ok(())
+            };
             raw.reap_idle().await;
             result
         }
@@ -1035,6 +1089,131 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn high_quality_listener_checks_native_encoder_before_its_first_viewer() {
+        const FIXTURE: &str = "USCREEN_TEST_HQ_PREVIEW_WARMUP";
+        const TEST: &str = "preview::tests::high_quality_listener_checks_native_encoder_before_its_first_viewer";
+        let Some(fixture) = std::env::var_os(FIXTURE) else {
+            use std::os::unix::fs::PermissionsExt;
+            let fixture = tempfile::tempdir().unwrap();
+            let current = std::env::current_exe().unwrap();
+            let executable = fixture.path().join("uscreen-test");
+            std::fs::hard_link(&current, &executable)
+                .or_else(|_| std::fs::copy(&current, &executable).map(|_| ())).unwrap();
+            let encoder = fixture.path().join("uscreen-preview-encoder");
+            std::fs::write(&encoder, r#"#!/bin/sh
+test "$*" = '--high-quality --check' || exit 1
+fixture="$USCREEN_TEST_HQ_PREVIEW_WARMUP"
+if test -p "$fixture/probe-gate"; then
+    : > "$fixture/blocked"
+    read -r _ < "$fixture/probe-gate"
+fi
+printf 'check\n' >> "$fixture/probes"
+printf 'static-resume-v1\n'
+"#).unwrap();
+            std::fs::set_permissions(&encoder, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let result = std::process::Command::new(executable)
+                .args(["--exact", TEST, "--nocapture"]).env(FIXTURE, fixture.path()).output().unwrap();
+            assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+            return;
+        };
+
+        let fixture = PathBuf::from(fixture);
+        cancelled_native_probe_reaps_raw_fifo(&fixture).await;
+        let (size, source_size) = watch::channel(None);
+        let (stop, shutdown) = watch::channel(false);
+        let mirrors = MirrorViewers::new(["wired".into()].into_iter(), 3).unwrap();
+        let admission = crate::admission::Admission::default();
+        let start = || PreviewServer::spawn(evdi_source(source_size.clone(), fixture.join("unused.fifo")),
+            &mirrors, 1, shutdown.clone(), admission.clone(), true).unwrap().1;
+        let first = start();
+        let second = start();
+        size.send_replace(Some((1920, 1200)));
+        let probes = fixture.join("probes");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !probes.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the first native check must start before any viewer arrives");
+        let native = native_preview_encoder(EVDI_PREVIEW_DIMENSIONS, EvdiRendition::HighQuality).await.unwrap();
+        assert!(native.resumes_with_idr);
+        assert_eq!(std::fs::read_to_string(probes).unwrap(), "check\n");
+        stop.send_replace(true);
+        first.await.unwrap();
+        second.await.unwrap();
+    }
+
+    async fn cancelled_native_probe_reaps_raw_fifo(fixture: &std::path::Path) {
+        let probe_gate = FifoLease::create(fixture.join("probe-gate")).unwrap();
+        let (_size, mode) = watch::channel(Some((1920, 1200)));
+        let fifo_base = fixture.join("cancelled.fifo");
+        let fifo = sized_fifo(&fifo_base, EVDI_PREVIEW_DIMENSIONS);
+        let raw = Arc::new(EvdiPreviewSource::new(mode, fifo_base));
+        let source = Source::Evdi { raw: raw.clone(), rendition: EvdiRendition::HighQuality };
+        let (viewer, idle) = watch::channel(());
+        let (frames, _pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (ready, _encoder) = watch::channel(false);
+        let encoding = encode(&source, frames, idle, &ready, crate::admission::Admission::default());
+        tokio::pin!(encoding);
+        tokio::select! {
+            result = &mut encoding => panic!("native probe ended before cancellation: {result:?}"),
+            started = tokio::time::timeout(Duration::from_secs(3), async {
+                while !fixture.join("blocked").exists() || !fifo.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => started.expect("the first viewer must open its raw FIFO and start the native probe"),
+        }
+        drop(viewer);
+        encoding.await.unwrap();
+        assert!(raw.run.lock().await.is_none());
+        assert!(!fifo.exists());
+        drop(probe_gate);
+    }
+
+    #[tokio::test]
+    async fn unsuccessful_native_warmup_leaves_the_first_viewer_its_normal_fallback() {
+        let warmup = NativePreviewWarmup::new();
+        let admission = crate::admission::Admission::default();
+        let (_size, mode) = watch::channel(Some((1920, 1200)));
+        let attempts = std::cell::Cell::new(0);
+        let unavailable = || async {
+            attempts.set(attempts.get() + 1);
+            None
+        };
+        warmup.warmup(mode.clone(), admission.clone(), unavailable()).await;
+        warmup.warmup(mode, admission, unavailable()).await;
+        assert_eq!(attempts.get(), 1);
+        assert!(warmup.encoder.get().is_none());
+        assert!(warmup.encoder.get_or_init(unavailable).await.is_none());
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn native_warmup_waits_for_a_supported_size_and_releases_admission_on_reload() {
+        let warmup = NativePreviewWarmup::new();
+        let admission = crate::admission::Admission::default();
+        let (size, mode) = watch::channel(Some((1280, 720)));
+        let started = std::cell::Cell::new(false);
+        let warm = warmup.warmup(mode, admission.clone(), async {
+            started.set(true);
+            std::future::pending().await
+        });
+        tokio::pin!(warm);
+        assert!(futures_util::poll!(&mut warm).is_pending());
+        assert!(!started.get());
+
+        size.send_replace(Some((1920, 1200)));
+        assert!(futures_util::poll!(&mut warm).is_pending());
+        assert!(started.get());
+        let pause = admission.pause();
+        tokio::pin!(pause);
+        assert!(futures_util::poll!(&mut pause).is_pending());
+        assert!(futures_util::poll!(&mut warm).is_ready());
+        assert!(futures_util::poll!(&mut pause).is_ready());
+        assert!(warmup.encoder.get().is_none());
+    }
 
     #[test]
     fn cli_encoder_aligns_only_unaligned_high_quality_preview() {
