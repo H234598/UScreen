@@ -15,6 +15,7 @@ use tracing::{info, warn};
 use x11rb::protocol::randr::{GetCrtcInfoReply, Rotation};
 
 mod cinnamon;
+mod restart_layout;
 pub mod text_input;
 
 // All tablet sessions share one RandR screen, including its framebuffer.
@@ -264,10 +265,13 @@ pub(crate) async fn prepare_daemon_shutdown() {
         // A separate connection in a kill-on-drop subprocess bounds the
         // server grab even when Xorg never answers a synchronous X11 request.
         // /proc/self/exe remains valid when replacing the daemon's RPM.
-        tokio::process::Command::new("/proc/self/exe")
-            .arg("x11-quiesce")
-            .arg(serde_json::to_string(&helpers).expect("integer helper identities serialize"))
-            .kill_on_drop(true).output().await
+        let mut command = tokio::process::Command::new("/proc/self/exe");
+        command.arg("x11-quiesce")
+            .arg(serde_json::to_string(&helpers).expect("integer helper identities serialize"));
+        if let Some(job) = restart_layout::systemd_job("restart").await {
+            command.arg(serde_json::to_string(&job).expect("restart job serializes"));
+        }
+        command.kill_on_drop(true).output().await
     }).await;
     match result {
         Ok(Ok(output)) if output.status.success() => {
@@ -283,22 +287,27 @@ pub(crate) async fn prepare_daemon_shutdown() {
     }
 }
 
-pub(crate) fn quiesce_in_child(encoded_helpers: &str) -> anyhow::Result<()> {
+fn owned_capture_targets(encoded_helpers: &str) -> anyhow::Result<Vec<Target>> {
     let helpers: Vec<(u32, u32, u64)> = serde_json::from_str(encoded_helpers)?;
     let owner = unsafe { libc::getppid() } as u32;
-    let targets: Vec<_> = crate::vdisplay::evdi_connectors().into_iter()
+    Ok(crate::vdisplay::evdi_connectors().into_iter()
         .filter(|connector| helpers.iter().any(|&(card, pid, start)| {
             card == connector.card && helper_start_tick(pid, owner) == Some(start)
         }))
         .map(|connector| Target { name: connector.name, edid: connector.edid })
-        .collect();
+        .collect())
+}
+
+pub(crate) fn quiesce_in_child(encoded_helpers: &str, restart: Option<&str>) -> anyhow::Result<()> {
+    let targets = owned_capture_targets(encoded_helpers)?;
     if !targets.is_empty() {
-        disable_owned_crtcs(&targets)?;
+        let restart = restart.and_then(|job| restart_layout::BeforeStop::read(job).ok());
+        disable_owned_crtcs(&targets, restart)?;
     }
     Ok(())
 }
 
-fn disable_owned_crtcs(targets: &[Target]) -> anyhow::Result<()> {
+fn disable_owned_crtcs(targets: &[Target], restart: Option<restart_layout::BeforeStop>) -> anyhow::Result<()> {
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
@@ -342,6 +351,11 @@ fn disable_owned_crtcs(targets: &[Target]) -> anyhow::Result<()> {
     if !indices.iter().all(|&i| crtcs[i].2.iter().copied().all(outputs_only)) {
         return Ok(()); // A cloned physical output shares one of these CRTCs.
     }
+    if let Some(restart) = restart {
+        if let Err(error) = restart.capture(&conn, screen, &names) {
+            tracing::debug!(%error, "No verified Cinnamon layout to retain across restart");
+        }
+    }
 
     let mut pending = std::collections::BTreeSet::new();
     for &index in &indices {
@@ -360,6 +374,60 @@ fn disable_owned_crtcs(targets: &[Target]) -> anyhow::Result<()> {
     conn.ungrab_server()?.check()?;
     println!("{}", names.join(", "));
     Ok(())
+}
+
+pub(crate) async fn restart_pre(job: Option<&str>) -> anyhow::Result<()> {
+    if let Some(job) = job {
+        return restart_layout::claim(serde_json::from_str(job)?);
+    }
+    let Some(job) = restart_layout::systemd_job("start").await else { return Ok(()) };
+    let status = tokio::time::timeout(std::time::Duration::from_secs(1),
+        tokio::process::Command::new("/proc/self/exe").arg("x11-restart-pre")
+            .arg(serde_json::to_string(&job)?).kill_on_drop(true).status()).await??;
+    anyhow::ensure!(status.success(), "Could not claim the Cinnamon restart layout");
+    Ok(())
+}
+
+pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
+    match restart_layout::restore(&owned_capture_targets(helpers)?)? {
+        restart_layout::Outcome::Done => println!("restored"),
+        restart_layout::Outcome::Pending => println!("pending"),
+        restart_layout::Outcome::Changed => {}
+    }
+    Ok(())
+}
+
+pub(crate) async fn restore_restart_layout() {
+    use std::time::Duration;
+    if !cinnamon::active() || std::env::var_os("INVOCATION_ID").is_none() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
+    while tokio::time::Instant::now() < deadline {
+        let _change = LAYOUT_CHANGE.lock().await;
+        if LAYOUT_CLOSING.load(Ordering::Acquire) {
+            return;
+        }
+        let helpers = CAPTURE_HELPERS.lock().unwrap().clone();
+        let result = tokio::time::timeout(Duration::from_secs(3), tokio::process::Command::new("/proc/self/exe")
+            .arg("x11-restart-restore")
+            .arg(serde_json::to_string(&helpers).expect("integer helper identities serialize"))
+            .kill_on_drop(true).output()).await;
+        drop(_change);
+        match result {
+            Ok(Ok(output)) if output.status.success() && output.stdout == b"pending\n" => {}
+            Ok(Ok(output)) if output.status.success() && output.stdout == b"restored\n" => {
+                info!("Restored the Cinnamon layout from the same UScreen restart");
+                return;
+            }
+            Ok(Ok(output)) if !output.status.success() => {
+                warn!(error = %String::from_utf8_lossy(&output.stderr).trim(), "Could not restore the Cinnamon restart layout");
+                return;
+            }
+            _ => return,
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
 }
 
 /// `1920x1080+0+0` → (1920, 1080, 0, 0).

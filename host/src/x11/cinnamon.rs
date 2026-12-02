@@ -150,20 +150,35 @@ fn preferred_size(output: &Output) -> Option<(i64, i64)> {
     Some((width, height))
 }
 
-pub(super) async fn saved_layout() -> Option<MonitorStore> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok()?;
-    if !desktop.split(':').any(|name| {
+pub(super) fn active() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.split(':').any(|name| {
         name.eq_ignore_ascii_case("X-Cinnamon") || name.eq_ignore_ascii_case("Cinnamon")
-    }) {
+    }))
+}
+
+fn saved_path() -> Option<PathBuf> {
+    if !active() {
         return None;
     }
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
-    let xml = tokio::fs::read_to_string(config_dir.join("cinnamon-monitors.xml")).await.ok()?;
-    let store: MonitorStore = quick_xml::de::from_str(&xml).ok()?;
+    Some(config_dir.join("cinnamon-monitors.xml"))
+}
+
+pub(super) async fn saved_layout() -> Option<MonitorStore> {
+    let xml = tokio::fs::read_to_string(saved_path()?).await.ok()?;
+    parse_saved_layout(&xml)
+}
+
+pub(super) fn parse_saved_layout(xml: &str) -> Option<MonitorStore> {
+    let store: MonitorStore = quick_xml::de::from_str(xml).ok()?;
     (store.version == 2).then_some(store)
+}
+
+pub(super) fn saved_layout_bytes() -> Option<Vec<u8>> {
+    std::fs::read(saved_path()?).ok()
 }
 
 pub(super) fn has_saved_tablet(store: &MonitorStore, target: &Output) -> bool {

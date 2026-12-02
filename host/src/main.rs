@@ -167,7 +167,12 @@ enum Commands {
     #[command(hide = true)]
     X11Quiesce {
         helpers: String,
+        restart: Option<String>,
     },
+    #[command(hide = true)]
+    X11RestartPre { job: Option<String> },
+    #[command(hide = true)]
+    X11RestartRestore { helpers: String },
 }
 
 type IncomingHandover = reexec::Inherited<serde_json::Value>;
@@ -213,7 +218,9 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
         Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,
         Some(Commands::Doctor) => doctor::run().await?,
-        Some(Commands::X11Quiesce { helpers }) => x11::quiesce_in_child(helpers)?,
+        Some(Commands::X11Quiesce { helpers, restart }) => x11::quiesce_in_child(helpers, restart.as_deref())?,
+        Some(Commands::X11RestartPre { job }) => x11::restart_pre(job.as_deref()).await?,
+        Some(Commands::X11RestartRestore { helpers }) => x11::restore_restart_in_child(helpers)?,
         Some(Commands::ApplyRates { frame_rate, video_bitrate, video_quality }) => {
             live_rates::request(live_rates::RateEdits {
                 fps: *frame_rate, bitrate: *video_bitrate, quality: *video_quality,
@@ -526,6 +533,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let layout_handle = x11::active().then(|| {
         tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
     });
+    let restart_layout = x11::active().then(|| tokio::spawn(x11::restore_restart_layout()));
     let card_rx = capture_mgr.card_rx();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = capture_mgr.stream_size_rx();
@@ -907,6 +915,9 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     // actually reap its children before pulling the rug out.
     let _ = shutdown_tx.send(true);
     if let Some(handle) = layout_handle {
+        handle.abort();
+    }
+    if let Some(handle) = restart_layout {
         handle.abort();
     }
     if tokio::time::timeout(std::time::Duration::from_secs(5), cap_handle)
