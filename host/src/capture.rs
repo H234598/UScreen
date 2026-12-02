@@ -50,6 +50,12 @@ fn low_rate_x264(encoder: &str, fps: u32, bitrate: u32) -> bool {
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
+fn early_still_repeat(encoder: &str, fps: u32, bitrate: u32) -> bool {
+    // Both the 4 Mbit/s veryfast and 5 Mbit/s superfast profiles benefit.
+    low_rate_x264(encoder, fps, bitrate) && bitrate >= LOW_BITRATE_AVC_KBPS
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
 fn track_raw_revision(encoder: &str, fps: u32, bitrate: u32) -> bool {
     (matches!(encoder, "h264_vaapi" | "vaapih264enc")
         && fps <= 30 && bitrate <= LOW_BITRATE_AVC_KBPS)
@@ -505,6 +511,10 @@ pub struct DetectedMode {
 }
 
 const CAPTURE_STATE_QUERY: u8 = 243;
+#[cfg(not(feature = "inproc-encoder"))]
+const CAPTURE_EARLY_REPEAT_ENABLE: u8 = 244;
+#[cfg(not(feature = "inproc-encoder"))]
+const CAPTURE_EARLY_REPEAT_DISABLE: u8 = 245;
 
 struct RunningHelper {
     process: HelperProcess,
@@ -1308,6 +1318,9 @@ impl CaptureManager {
         if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
             cmd.env("USCREEN_CAPTURE_FRAME_METADATA", "1");
         }
+        #[cfg(not(feature = "inproc-encoder"))]
+        cmd.env("USCREEN_CAPTURE_EARLY_STILL_REPEAT",
+            if early_still_repeat(&self.config.encoder, self.config.fps, self.config.bitrate) { "1" } else { "0" });
         if let Some(card) = self.config.card {
             cmd.args(["--card", &card.to_string()]);
         }
@@ -1815,7 +1828,7 @@ impl CaptureManager {
                     }
                 } else {
                     if let Some(stdin) = self.helper_child.as_mut().map(|helper| &mut helper.control) {
-                        let mut command = [0; 2];
+                        let mut command = [0; 3];
                         let mut count = 0;
                         if s.fps != self.config.fps {
                             command[count] = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
@@ -1827,6 +1840,12 @@ impl CaptureManager {
                             let after = track_raw_revision(s.effective_encoder(), s.fps, s.bitrate);
                             if before != after {
                                 command[count] = if after { 241 } else { 242 };
+                                count += 1;
+                            }
+                            let before = early_still_repeat(&self.config.encoder, self.config.fps, self.config.bitrate);
+                            let after = early_still_repeat(s.effective_encoder(), s.fps, s.bitrate);
+                            if before != after {
+                                command[count] = if after { CAPTURE_EARLY_REPEAT_ENABLE } else { CAPTURE_EARLY_REPEAT_DISABLE };
                                 count += 1;
                             }
                         }
@@ -3032,6 +3051,18 @@ mod tests {
         }
         assert!(!low_rate_x264("h264_vaapi", 30, 4_000));
         assert_eq!(cached_keyframe_encoder("h264_vaapi", 60, 44_000), Some("VAAPI"));
+        for (encoder, fps, bitrate, eligible) in [
+            ("libx264", 30, 3_999, false),
+            ("libx264", 30, 4_000, true),
+            ("libx264", 30, 4_001, true),
+            ("libx264", 30, 5_000, true),
+            ("libx264", 30, 5_001, false),
+            ("libx264", 31, 5_000, false),
+            ("h264_vaapi", 30, 4_000, false),
+            ("h264_vaapi", 30, 5_000, false),
+        ] {
+            assert_eq!(early_still_repeat(encoder, fps, bitrate), eligible);
+        }
     }
 
     #[test]

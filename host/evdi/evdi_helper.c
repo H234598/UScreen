@@ -31,12 +31,15 @@ static int g_capture_fifo_fd = -1;
 static const char *g_fifo_path = NULL;
 static atomic_uint g_fps = 60;
 static atomic_bool g_capture_frame_metadata = false;
+static atomic_bool g_early_still_repeat = false;
 static unsigned int g_display_refresh = 0;
 
 enum {
     CAPTURE_METADATA_ENABLE = 241,
     CAPTURE_METADATA_DISABLE = 242,
     CAPTURE_STATE_QUERY = 243,
+    CAPTURE_EARLY_REPEAT_ENABLE = 244,
+    CAPTURE_EARLY_REPEAT_DISABLE = 245,
 };
 
 /* EVDI-registered framebuffer (stride-padded, written by the kernel) */
@@ -136,6 +139,7 @@ static volatile int g_buffers_ready = 0;
    The real fix is requesting an IDR on demand, which needs the in-process
    encoder rather than a pipe into the ffmpeg CLI. */
 #define IDLE_KEEPALIVE_MS 200
+#define FIRST_STILL_REPEAT_MS 100
 #define FIFO_WRITE_STALL_MS 250
 
 static long long now_us(void);
@@ -1530,6 +1534,8 @@ static void *writer_thread(void *arg) {
     long long next_allowed_ns = 0;
     long long last_write_ns = 0;
     long long last_paced_write_ns = 0;
+    long long early_repeat_at_ns = 0;
+    bool previous_regular_repeat = false;
     long long next_progress_ms = 0;
     uint64_t ordinal = 0;
     uint64_t revision = 0;
@@ -1547,6 +1553,7 @@ static void *writer_thread(void *arg) {
 
     while (g_running) {
         int opened_fifo = 0;
+        bool early_repeat = false;
         const int resuming_after_keepalive = last_write_ns != last_paced_write_ns;
         pthread_mutex_lock(&g_swap_mutex);
         while (g_running) {
@@ -1558,6 +1565,8 @@ static void *writer_thread(void *arg) {
             if (frame_generation != g_mode_generation) {
                 frame_generation = g_mode_generation;
                 have_frame = 0;
+                early_repeat_at_ns = 0;
+                previous_regular_repeat = false;
             }
             if (!g_buffers_ready || (!g_latest_valid && !have_frame)) {
                 wait_for_writer_event(-1);
@@ -1585,6 +1594,8 @@ static void *writer_thread(void *arg) {
                     fifo_h = height;
                     awaiting_replacement = 0;
                     stall_report_pending = false;
+                    early_repeat_at_ns = 0;
+                    previous_regular_repeat = false;
                     opened_fifo = 1;
                     next_progress_ms = 0;
                 }
@@ -1592,12 +1603,21 @@ static void *writer_thread(void *arg) {
                 continue;
             }
             long long deadline = next_allowed_ns;
+            early_repeat = false;
             /* Seed a replacement encoder immediately at the next slot.
                Cap keepalives at the configured rate even below 5 fps.
                A keepalive does not reserve a slot for pending damage. */
             if (!g_latest_valid && !opened_fifo) {
                 const long long idle_interval_ns = period_ns > keepalive_ns ? period_ns : keepalive_ns;
-                const long long idle_deadline_ns = last_write_ns + idle_interval_ns;
+                long long idle_deadline_ns = last_write_ns + idle_interval_ns;
+                if (early_repeat_at_ns && atomic_load(&g_early_still_repeat)) {
+                    const long long pace_ns = last_write_ns + period_ns;
+                    const long long early_deadline_ns = early_repeat_at_ns > pace_ns ? early_repeat_at_ns : pace_ns;
+                    if (early_deadline_ns < idle_deadline_ns) {
+                        idle_deadline_ns = early_deadline_ns;
+                        early_repeat = true;
+                    }
+                }
                 if (deadline < idle_deadline_ns)
                     deadline = idle_deadline_ns;
             }
@@ -1605,6 +1625,15 @@ static void *writer_thread(void *arg) {
             clock_gettime(CLOCK_MONOTONIC, &now);
             long long now_ns = now.tv_sec * ns_per_second + now.tv_nsec;
             if (now_ns >= deadline) {
+                if (early_repeat) {
+                    // Skip the earlier slot if this frame cannot start now.
+                    // Once started, finish it through the normal write path.
+                    struct pollfd fifo = { .fd = g_capture_fifo_fd, .events = POLLOUT };
+                    if (poll(&fifo, 1, 0) != 1 || fifo.revents != POLLOUT) {
+                        early_repeat_at_ns = 0;
+                        continue;
+                    }
+                }
                 last_write_ns = now_ns;
                 break;
             }
@@ -1700,6 +1729,12 @@ static void *writer_thread(void *arg) {
         if (awaiting_replacement && stall_report_pending)
             stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo);
         if (remaining == 0 && g_capture_fifo_fd >= 0) {
+            /* Arm once after real damage breaks a regular idle cadence. Start
+               at completion so a slow FIFO write cannot trigger catch-up. */
+            early_repeat_at_ns = previous_regular_repeat && fresh && frame_revision
+                    && atomic_load(&g_early_still_repeat)
+                ? (now_us() + FIRST_STILL_REPEAT_MS * 1000LL) * 1000LL : 0;
+            previous_regular_repeat = !fresh && !opened_fifo && !early_repeat;
             ordinal++;
             long long now = now_ms();
             if (now >= next_progress_ms && have_fifo_identity) {
@@ -1714,6 +1749,7 @@ static void *writer_thread(void *arg) {
 
 static void apply_capture_controls(const unsigned char *controls, size_t count, int card) {
     unsigned int fps = atomic_load(&g_fps);
+    bool early_repeat = atomic_load(&g_early_still_repeat);
     bool report_state = false;
     for (size_t i = 0; i < count; i++) {
         if (controls[i] >= 1 && controls[i] <= 240)
@@ -1722,12 +1758,16 @@ static void apply_capture_controls(const unsigned char *controls, size_t count, 
             atomic_store(&g_capture_frame_metadata, controls[i] == CAPTURE_METADATA_ENABLE);
         else if (controls[i] == CAPTURE_STATE_QUERY)
             report_state = true;
+        else if (controls[i] == CAPTURE_EARLY_REPEAT_ENABLE || controls[i] == CAPTURE_EARLY_REPEAT_DISABLE)
+            early_repeat = controls[i] == CAPTURE_EARLY_REPEAT_ENABLE;
     }
     if (fps != atomic_load(&g_fps)) {
         atomic_store(&g_fps, fps);
         notify_writer();
         fprintf(stderr, "[evdi-helper] Capture rate: %u fps card=%d\n", fps, card);
     }
+    if (early_repeat != atomic_exchange(&g_early_still_repeat, early_repeat))
+        notify_writer();
     if (report_state) {
         /* Answer from the event thread, where geometry and buffer registration
            change together. A controller reopening its event reader can learn
@@ -2070,6 +2110,8 @@ int main(int argc, char *argv[]) {
     if (fifo_path) {
         const char *frame_metadata = getenv("USCREEN_CAPTURE_FRAME_METADATA");
         atomic_store(&g_capture_frame_metadata, frame_metadata && strcmp(frame_metadata, "1") == 0);
+        const char *early_repeat = getenv("USCREEN_CAPTURE_EARLY_STILL_REPEAT");
+        atomic_store(&g_early_still_repeat, early_repeat && strcmp(early_repeat, "1") == 0);
         g_fifo_path = fifo_path;
         conv_pool_init();   /* spawn NV12 conversion workers before first grab */
         fprintf(stderr, "[evdi-helper] Capture FIFO: %s (opened on demand)\n", fifo_path);

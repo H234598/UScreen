@@ -472,6 +472,7 @@ static void fifo_keepalive(void) {
 }
 
 static void fifo_reopen_replays_static_frame(void) {
+    apply_capture_controls((const unsigned char[]){244}, 1, 0);
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], path[PATH_MAX];
     int len = snprintf(dir, sizeof(dir), "%s/uscreen-fifo.XXXXXX", tmp ? tmp : "/tmp");
@@ -499,6 +500,13 @@ static void fifo_reopen_replays_static_frame(void) {
     assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
     assert(read(original[0], first, sizeof(first)) == (ssize_t)sizeof(first));
     assert(first[0] == 235);
+    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    assert(read(original[0], first, sizeof(first)) == (ssize_t)sizeof(first));
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+    assert(read(original[0], first, sizeof(first)) == (ssize_t)sizeof(first));
+    assert(first[0] == 16);  /* The old reader now has an armed repeat. */
     long long start = now_ms();
     close(original[0]);
 
@@ -507,7 +515,7 @@ static void fifo_reopen_replays_static_frame(void) {
     assert(read(next_reader, replay, sizeof(replay)) == (ssize_t)sizeof(replay));
     long long replay_ms = now_ms() - start;
     assert(memcmp(first, replay, sizeof(first)) == 0);
-    assert(poll(&ready, 1, 50) == 0 && "the static replay must not become a burst");
+    assert(poll(&ready, 1, 150) == 0 && "the replacement starts on the normal timer");
 
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
@@ -517,6 +525,7 @@ static void fifo_reopen_replays_static_frame(void) {
     close(g_capture_fifo_fd);
     g_capture_fifo_fd = -1;
     g_fifo_path = NULL;
+    apply_capture_controls((const unsigned char[]){245}, 1, 0);
     close(next_reader);
     assert(unlink(path) == 0 && rmdir(dir) == 0);
     fprintf(stderr, "FIFO: previous reader closed to static replay took %lld ms\n", replay_ms);
@@ -629,6 +638,120 @@ static unsigned char read_test_frame(int fd) {
     assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
     assert(read(fd, nv12, sizeof(nv12)) == (ssize_t)sizeof(nv12));
     return nv12[0];
+}
+
+static void fifo_advances_only_first_still_repeat_after_idle(void) {
+    /* Exercise the capture helper's control pipe and the real frame FIFO. */
+    const unsigned int fps = atomic_load(&g_fps);
+    apply_capture_controls((const unsigned char[]){30, 244}, 2, 0);
+    mode(8, 2, FOURCC('X','R','2','4'));
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    struct pollfd ready = { .fd = pipes[0], .events = POLLIN };
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    /* The initial mode seed still uses the normal keepalive period. */
+    assert(read_test_frame(pipes[0]) == 37);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 37);
+
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    long long changed_at = now_ms();
+    assert(read_test_frame(pipes[0]) == 235);
+    long long first_repeat_ms = now_ms() - changed_at;
+    fprintf(stderr, "FIFO: first still repeat after idle took %lld ms\n", first_repeat_ms);
+    assert(first_repeat_ms >= 70 && first_repeat_ms < 175);
+    assert(poll(&ready, 1, 150) == 0 && "the first repeat must not start a fast train");
+    assert(read_test_frame(pipes[0]) == 235);
+
+    /* An isolated change can get one early repeat. Equal 150-ms changes
+       after that must release the new picture without another early repeat. */
+    for (int i = 0; i < 5; i++) {
+        bool white = i % 2 != 0;
+        memset(g_framebuffer, white ? 255 : 0, (size_t)g_fb_size);
+        grab_now();
+        const unsigned char y = white ? 235 : 16;
+        assert(read_test_frame(pipes[0]) == y);
+        long long at = now_ms();
+        if (i == 0) {
+            assert(read_test_frame(pipes[0]) == y);
+            assert(now_ms() - at < 140);
+        }
+        int until_next = (int)(at + 150 - now_ms());
+        assert(until_next > 0);
+        assert(poll(&ready, 1, until_next) == 0);
+    }
+
+    /* Turning off the profile after a qualified change cancels its early
+       deadline and leaves the pending picture on the regular timer. */
+    assert(read_test_frame(pipes[0]) == 16);
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    apply_capture_controls((const unsigned char[]){245}, 1, 0);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 235);
+
+    /* A new geometry publishes its own seed without a repeat from the old mode. */
+    apply_capture_controls((const unsigned char[]){244}, 1, 0);
+    mode(2, 8, FOURCC('X','R','2','4'));
+    assert(read_test_frame(pipes[0]) == 37);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 37);
+
+    g_running = 0;
+    notify_writer();
+    pthread_join(writer, NULL);
+    close(pipes[0]);
+    close(pipes[1]);
+    g_capture_fifo_fd = -1;
+    apply_capture_controls((const unsigned char[]){fps, 245}, 2, 0);
+}
+
+static void full_fifo_keeps_new_damage_ahead_of_early_repeat(void) {
+    apply_capture_controls((const unsigned char[]){244}, 1, 0);
+    mode(96, 24, FOURCC('X','R','2','4'));
+    unsigned char frame[96 * 24 * 3 / 2];
+    assert((size_t)g_packed_size == sizeof(frame));
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    assert(fcntl(pipes[1], F_SETPIPE_SZ, 1) >= (int)sizeof(frame));
+    struct pollfd read_ready = { .fd = pipes[0], .events = POLLIN };
+    struct pollfd write_ready = { .fd = pipes[1], .events = POLLOUT };
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    for (int i = 0; i < 2; i++) {
+        assert(poll(&read_ready, 1, 1000) == 1);
+        assert(read(pipes[0], frame, sizeof(frame)) == (ssize_t)sizeof(frame) && frame[0] == 37);
+    }
+
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(poll(&read_ready, 1, 1000) == 1);
+    assert(poll(&write_ready, 1, 0) == 0);
+    /* The old white frame still fills the pipe when the early repeat is due. */
+    usleep(130000);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(read(pipes[0], frame, sizeof(frame)) == (ssize_t)sizeof(frame) && frame[0] == 235);
+    assert(poll(&read_ready, 1, 1000) == 1);
+    assert(read(pipes[0], frame, sizeof(frame)) == (ssize_t)sizeof(frame));
+    assert(frame[0] == 16 && "an early repeat must not block real damage behind a full pipe");
+
+    g_running = 0;
+    notify_writer();
+    pthread_join(writer, NULL);
+    close(pipes[0]);
+    close(pipes[1]);
+    g_capture_fifo_fd = -1;
+    apply_capture_controls((const unsigned char[]){245}, 1, 0);
 }
 
 static FILE *capture_metadata_stdout(int *saved_stdout) {
@@ -1342,6 +1465,8 @@ int main(int argc, char **argv) {
         vectorized_colour_blocks();
     }
     fifo_keepalive();
+    fifo_advances_only_first_still_repeat_after_idle();
+    full_fifo_keeps_new_damage_ahead_of_early_repeat();
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
     fifo_uses_latest_frame_at_pacing_deadline();
