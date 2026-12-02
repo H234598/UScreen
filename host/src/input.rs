@@ -2087,6 +2087,8 @@ where
         owner: Some(MappingOwner { devices: session.devices.clone(), generation: session.generation }),
     };
     let latency = config.latency;
+    let preview_control = latency.begin_mirror_control(config.speaker_route.clone(), config.codec.clone(),
+        supports_video_restart);
     let mut ident = DeviceIdentity::for_instance(config.instance);
     ident.device_count = 2;
     let mut mapped = false;
@@ -2230,11 +2232,7 @@ where
             InputEvent::MirrorVideoReady { request, ready } =>
                 acknowledge_mirror_video(&mut pending_video, request, false, ready),
             InputEvent::Rendered { seq, decode_us, surface_us, release_us, presented } => {
-                if presented == Some(false) {
-                    latency.on_decoded(seq);
-                } else {
-                    latency.on_rendered(seq, decode_us, surface_us, release_us);
-                }
+                preview_control.acknowledge(seq, decode_us, surface_us, release_us, presented != Some(false));
             }
             InputEvent::TextMonitors => {
                 let selected = config.monitors.borrow().text_override(text_override.as_ref());

@@ -30,6 +30,7 @@ const PREVIEW_QUEUE: usize = 4;
 const MAX_PENDING_AGE: Duration = Duration::from_millis(500);
 const MAX_UNACKNOWLEDGED_FRAMES: usize = 4;
 const MAX_UNACKNOWLEDGED_BYTES: usize = 16 * 1024;
+const PAN_REOPEN_DECODER_PREFIX: usize = 4;
 const EVDI_PREVIEW_FPS: u32 = 9;
 const EVDI_PREVIEW_GOP: u32 = 8;
 const EVDI_PREVIEW_DIMENSIONS: (u32, u32) = (960, 600);
@@ -537,12 +538,19 @@ fn encoder_args(size: FrameSize, rendition: EvdiRendition) -> Vec<String> {
     args
 }
 
-async fn authenticate(socket: &mut (impl AsyncRead + Unpin), mirrors: &MirrorViewers, preview: bool) -> Result<MirrorVideoTiming> {
+async fn authenticate(socket: &mut (impl AsyncRead + Unpin), mirrors: &MirrorViewers, preview: bool,
+    constrained: bool) -> Result<MirrorVideoTiming> {
     let mut presented = [0u8; 64];
     tokio::time::timeout(AUTH_TIMEOUT, socket.read_exact(&mut presented)).await??;
     let claimed = std::str::from_utf8(&presented).unwrap_or("");
     let viewer = mirrors.authenticate(claimed).context("invalid mirror video credential")?;
-    Ok(if preview { viewer.latency.begin_mirror_preview() } else { viewer.latency.begin_mirror_video() })
+    Ok(if constrained {
+        viewer.latency.begin_constrained_preview()
+    } else if preview {
+        viewer.latency.begin_mirror_preview()
+    } else {
+        viewer.latency.begin_mirror_video()
+    })
 }
 
 fn desktop_encoder_args(region: crate::x11::DesktopRegion, preview: bool, deduplicate: bool,
@@ -622,7 +630,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         Source::Evdi { rendition, .. } => Some(*rendition),
         Source::Desktop { .. } => None,
     };
-    let timing = authenticate(&mut socket, mirrors, preview).await?;
+    let constrained = preview && rendition != Some(EvdiRendition::HighQuality);
+    let timing = authenticate(&mut socket, mirrors, preview, constrained).await?;
     let (mut read, write) = tokio::io::split(socket);
     let mut peer_read = [0; 1];
     tokio::select! {
@@ -1118,7 +1127,16 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
     let mut presentation = PreviewPresentation::default();
     let mut static_pulse_at = Instant::now();
     let mut frame_deadline = static_pulse_at + START_TIMEOUT;
+    let mut bootstrap_left = timing.has_bounded_bootstrap().then_some(PAN_REOPEN_DECODER_PREFIX);
     loop {
+        if bootstrap_left == Some(0) {
+            // Preserve a full decoder prefix regardless of the initial IDR's
+            // size. A delayed ACK has its own budget once those AUs are sent.
+            if timing.wait_for_bootstrap_ack(START_TIMEOUT).await? {
+                frame_deadline = Instant::now() + FRAME_TIMEOUT;
+            }
+            bootstrap_left = None;
+        }
         let (frame, seed_source) = match join.take() {
             Some(join) => (join.frame, Some(join.source)),
             None => match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
@@ -1209,6 +1227,9 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         timing.maybe_report();
         if config.is_some() {
             last_sent_config = config;
+        }
+        if let Some(left) = &mut bootstrap_left {
+            *left -= 1;
         }
         let written_at = Instant::now();
         static_pulse_at = written_at + STATIC_PREVIEW_PULSE;
@@ -1769,6 +1790,58 @@ printf 'static-resume-v1\n'
             assert_eq!(frame[5..], [5; 512]);
             writer.abort();
         }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acknowledged_pan_reopen_allows_decoder_prefix_and_waits_for_a_late_ack() {
+        use crate::tablet_media::SpeakerRoute;
+
+        for delay in [Duration::from_millis(5_600), Duration::from_secs(8)] {
+            let latency = crate::latency::LatencyTracker::for_mirror(0);
+            let (_route, route_rx) = watch::channel(SpeakerRoute::BluetoothPan);
+            let (_codec, codec_rx) = watch::channel(Some(Codec::H264));
+            let control = latency.begin_mirror_control(route_rx, codec_rx, true);
+            let first = latency.begin_constrained_preview();
+            control.acknowledge(first.frame_sequence_for_preview(Instant::now().into_std(), 256), 0, None, None, true);
+            drop(first);
+
+            let (mut client, server) = tokio::io::duplex(128 * 1024);
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_constrained_preview(),
+                Some(EvdiRendition::Constrained), None));
+            let publish = |seq: u32, size, is_idr: bool| {
+                let packet = VideoPacket {
+                    codec: Codec::H264,
+                    data: bytes::Bytes::from(vec![seq as u8; size]),
+                    is_idr, generation: 0, encoded_at: Instant::now().into_std(), raw_revision: None, seq,
+                    codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                };
+                frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).unwrap_or_else(|_| panic!("preview ended"));
+            };
+            let started = Instant::now();
+            publish(0, 18 * 1024, true);
+            assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            let first_packet = read_packet(&mut client).await.unwrap();
+            assert_eq!(first_packet.len(), 18 * 1024 + 5);
+            let first_seq = u32::from_be_bytes(first_packet[1..5].try_into().unwrap());
+            for seq in 1..4 {
+                tokio::time::advance(Duration::from_millis(111)).await;
+                publish(seq, 4 * 1024, false);
+                assert_eq!(read_packet(&mut client).await.unwrap()[5], seq as u8);
+            }
+            publish(4, 1024, false);
+            assert!(tokio::time::timeout(Duration::from_millis(1), read_packet(&mut client)).await.is_err(),
+                "the fifth AU must stay out of the transport until a matching ACK");
+
+            tokio::time::advance(delay.saturating_sub(started.elapsed())).await;
+            tokio::task::yield_now().await;
+            assert!(!writer.is_finished(), "a slow, ACK-capable decoder should not restart before its first ACK");
+            control.acknowledge(first_seq, 0, None, None, true);
+            publish(5, 1024, false);
+            publish(6, 1024, true);
+            assert_eq!(read_packet(&mut client).await.unwrap()[5], 6, "resume at a fresh independent frame");
+            writer.abort();
+        }
     }
 
     #[tokio::test(start_paused = true)]

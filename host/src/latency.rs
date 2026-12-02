@@ -17,8 +17,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tracing::info;
+
+use crate::{capture::Codec, tablet_media::SpeakerRoute};
 
 /// How many in-flight frames to remember. At 60 fps this is ~4s of history,
 /// far more than any sane round trip, and bounded so a tablet that stops
@@ -40,6 +42,7 @@ struct PreviewWindow {
     has_acknowledged: bool,
     sent: VecDeque<(u32, usize)>,
     room_changed: Arc<Notify>,
+    control: Option<u64>,
 }
 
 impl PreviewWindow {
@@ -91,10 +94,26 @@ struct Inner {
     video_generation: u64,
     /// Flow control must survive eviction from the separate telemetry history.
     preview_windows: HashMap<u64, PreviewWindow>,
+    control_generation: u64,
+    preview_control: Option<PreviewControl>,
     output: ReportWindow,
     last_direct_rendered: Option<u32>,
     /// Two sources can overlap while a mirror switches. Keep their samples separate.
     mirror_reports: HashMap<u64, ReportWindow>,
+}
+
+struct PreviewControl {
+    generation: u64,
+    route: watch::Receiver<SpeakerRoute>,
+    codec: watch::Receiver<Option<Codec>>,
+    proven: bool,
+    failed: bool,
+}
+
+impl PreviewControl {
+    fn is_current(&self) -> bool {
+        matches!(self.route.has_changed(), Ok(false)) && matches!(self.codec.has_changed(), Ok(false))
+    }
 }
 
 #[derive(Default)]
@@ -188,25 +207,51 @@ impl LatencyTracker {
     }
 
     pub fn begin_mirror_video(&self) -> MirrorVideoTiming {
-        self.begin_mirror(false)
+        self.begin_mirror(false, false)
     }
 
     pub fn begin_mirror_preview(&self) -> MirrorVideoTiming {
-        self.begin_mirror(true)
+        self.begin_mirror(true, false)
     }
 
-    fn begin_mirror(&self, preview: bool) -> MirrorVideoTiming {
+    pub(crate) fn begin_constrained_preview(&self) -> MirrorVideoTiming {
+        self.begin_mirror(true, true)
+    }
+
+    pub(crate) fn begin_mirror_control(&self, mut route: watch::Receiver<SpeakerRoute>,
+        mut codec: watch::Receiver<Option<Codec>>, supports_video_restart: bool) -> MirrorControlTiming {
+        let pan = route.borrow_and_update().is_pan();
+        let avc = *codec.borrow_and_update() == Some(Codec::H264);
+        let mut g = self.inner.lock().unwrap();
+        g.control_generation = g.control_generation.wrapping_add(1);
+        let generation = g.control_generation;
+        if let Some(old) = &g.preview_control {
+            for window in g.preview_windows.values().filter(|w| w.control == Some(old.generation)) {
+                window.room_changed.notify_waiters();
+            }
+        }
+        g.preview_control = (pan && avc && supports_video_restart).then_some(PreviewControl {
+            generation, route, codec, proven: false, failed: false,
+        });
+        MirrorControlTiming { tracker: self.clone(), generation }
+    }
+
+    fn begin_mirror(&self, preview: bool, constrained: bool) -> MirrorVideoTiming {
         let mut g = self.inner.lock().unwrap();
         g.video_generation = g.video_generation.wrapping_add(1);
         let generation = g.video_generation;
         g.mirror_reports.insert(generation, ReportWindow::default());
+        let control = g.preview_control.as_ref().filter(|c| constrained && c.is_current());
+        let control_generation = control.map(|c| c.generation);
+        let bootstrap = control.filter(|c| c.proven && !c.failed)
+            .map(|c| (c.generation, c.route.clone(), c.codec.clone()));
         let preview_room = preview.then(|| {
-            let window = PreviewWindow::default();
+            let window = PreviewWindow { control: control_generation, ..PreviewWindow::default() };
             let room_changed = Arc::clone(&window.room_changed);
             g.preview_windows.insert(generation, window);
             room_changed
         });
-        MirrorVideoTiming { tracker: self.clone(), generation, preview_room }
+        MirrorVideoTiming { tracker: self.clone(), generation, preview_room, bootstrap }
     }
 
     /// An access unit just left the encoder.
@@ -219,12 +264,12 @@ impl LatencyTracker {
 
     /// The tablet reports that this frame is on screen.
     pub fn on_rendered(&self, seq: u32, callback_us: i64, codec_us: Option<i64>, release_us: Option<i64>) {
-        self.acknowledge_frame(seq, Some((callback_us, codec_us, release_us)));
+        self.acknowledge_frame(seq, Some((callback_us, codec_us, release_us)), None);
     }
 
     /// Record decoder progress without counting a presentation that did not happen.
     pub fn on_decoded(&self, seq: u32) {
-        self.acknowledge_frame(seq, None);
+        self.acknowledge_frame(seq, None, None);
     }
 
     /// Only actual direct presentation can justify retaining a picture.
@@ -236,11 +281,18 @@ impl LatencyTracker {
                 .is_some_and(|seq| seq.wrapping_sub(first) <= span)
     }
 
-    fn acknowledge_frame(&self, seq: u32, presented: Option<(i64, Option<i64>, Option<i64>)>) {
+    fn acknowledge_frame(&self, seq: u32, presented: Option<(i64, Option<i64>, Option<i64>)>, control: Option<u64>) {
         let Ok(mut g) = self.inner.lock() else { return };
+        let mut observed = None;
         for window in g.preview_windows.values_mut() {
             if window.acknowledge(seq) {
+                observed = window.control;
                 break;
+            }
+        }
+        if let Some(active) = g.preview_control.as_mut() {
+            if control == Some(active.generation) && observed == control && active.is_current() {
+                active.proven = true;
             }
         }
         // Everything queued before this frame is now known to be behind it;
@@ -396,6 +448,31 @@ impl LatencyTracker {
     }
 }
 
+pub(crate) struct MirrorControlTiming {
+    tracker: LatencyTracker,
+    generation: u64,
+}
+
+impl MirrorControlTiming {
+    pub(crate) fn acknowledge(&self, seq: u32, callback_us: i64, codec_us: Option<i64>, release_us: Option<i64>,
+        presented: bool) {
+        self.tracker.acknowledge_frame(seq, presented.then_some((callback_us, codec_us, release_us)),
+            Some(self.generation));
+    }
+}
+
+impl Drop for MirrorControlTiming {
+    fn drop(&mut self) {
+        let mut g = self.tracker.inner.lock().unwrap();
+        if g.preview_control.as_ref().is_some_and(|control| control.generation == self.generation) {
+            g.preview_control = None;
+            for window in g.preview_windows.values().filter(|w| w.control == Some(self.generation)) {
+                window.room_changed.notify_waiters();
+            }
+        }
+    }
+}
+
 /// Owns a single authenticated mirror video connection. Wire sequences are
 /// shared across that tablet's routes. Each connection owns its pending
 /// frames, so opening or closing a socket does not clear another's history.
@@ -403,9 +480,58 @@ pub struct MirrorVideoTiming {
     tracker: LatencyTracker,
     generation: u64,
     preview_room: Option<Arc<Notify>>,
+    bootstrap: Option<(u64, watch::Receiver<SpeakerRoute>, watch::Receiver<Option<Codec>>)>,
 }
 
 impl MirrorVideoTiming {
+    pub(crate) fn has_bounded_bootstrap(&self) -> bool {
+        self.bootstrap.is_some()
+    }
+
+    /// Once the same control session has proven preview ACKs, limit the next
+    /// attempt after it has sent the full initial decoder prefix.
+    pub(crate) async fn wait_for_bootstrap_ack(&self, duration: std::time::Duration) -> anyhow::Result<bool> {
+        let (Some((generation, route, codec)), Some(room)) = (&self.bootstrap, &self.preview_room) else {
+            return Ok(false);
+        };
+        let mut route = route.clone();
+        let mut codec = codec.clone();
+        let mut waited = false;
+        let still_waiting = |g: &Inner| {
+            g.preview_control.as_ref().is_some_and(|c| c.generation == *generation && !c.failed && c.is_current())
+                && g.preview_windows.get(&self.generation).is_some_and(|w| !w.has_acknowledged)
+        };
+        let wait = async {
+            loop {
+                let changed = room.notified();
+                if !still_waiting(&self.tracker.inner.lock().unwrap()) {
+                    return;
+                }
+                waited = true;
+                tokio::select! {
+                    _ = changed => {},
+                    _ = route.changed() => return,
+                    _ = codec.changed() => return,
+                }
+            }
+        };
+        if tokio::time::timeout(duration, wait).await.is_err() {
+            let mut g = self.tracker.inner.lock().unwrap();
+            if still_waiting(&g) {
+                // Give an unresponsive or deeper decoder the original start
+                // path on the next attempt, until a fresh control session.
+                if let Some(control) = g.preview_control.as_mut() {
+                    control.failed = true;
+                }
+                for window in g.preview_windows.values().filter(|w| w.control == Some(*generation)) {
+                    window.room_changed.notify_waiters();
+                }
+                anyhow::bail!("mirror tablet did not acknowledge the preview decoder prefix");
+            }
+        }
+        Ok(waited)
+    }
+
     pub fn frame_sequence(&self, encoded_at: Option<Instant>) -> u32 {
         let mut g = self.tracker.inner.lock().unwrap();
         self.track_frame(&mut g, encoded_at)
@@ -602,6 +728,89 @@ mod tests {
         let g = tracker.inner.lock().unwrap();
         assert!(!g.preview_windows.contains_key(&generation));
         assert!(g.preview_windows.contains_key(&other.generation));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pan_reopen_proof_is_scoped_to_the_current_control_route_and_codec() {
+        use std::time::Duration;
+
+        let tracker = LatencyTracker::for_mirror(0);
+        let (route, route_rx) = watch::channel(SpeakerRoute::BluetoothPan);
+        let (codec, codec_rx) = watch::channel(Some(Codec::H264));
+        let register = |restart| tracker.begin_mirror_control(route_rx.clone(), codec_rx.clone(), restart);
+        let report_one = |control: &MirrorControlTiming, video: &MirrorVideoTiming| {
+            let seq = video.frame_sequence_for_preview(Instant::now(), 1);
+            control.acknowledge(seq, 0, None, None, true);
+        };
+
+        let legacy = register(false);
+        report_one(&legacy, &tracker.begin_constrained_preview());
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+        let stable = register(true);
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+        report_one(&stable, &tracker.begin_mirror_preview());
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+        report_one(&legacy, &tracker.begin_constrained_preview());
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+        report_one(&stable, &tracker.begin_constrained_preview());
+        assert!(!tracker.begin_mirror_preview().has_bounded_bootstrap());
+        assert!(!tracker.begin_mirror_video().has_bounded_bootstrap());
+
+        let bounded = tracker.begin_constrained_preview();
+        let mut wait = std::pin::pin!(bounded.wait_for_bootstrap_ack(Duration::from_secs(8)));
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        codec.send_replace(Some(Codec::Hevc));
+        codec.send_replace(Some(Codec::H264));
+        assert!(wait.await.unwrap());
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+
+        let current = register(true);
+        report_one(&current, &tracker.begin_constrained_preview());
+        let bounded = tracker.begin_constrained_preview();
+        let mut wait = std::pin::pin!(bounded.wait_for_bootstrap_ack(Duration::from_secs(8)));
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        let replacement = register(true);
+        assert!(wait.await.unwrap());
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+        report_one(&replacement, &tracker.begin_constrained_preview());
+        drop(current);
+        assert!(tracker.begin_constrained_preview().has_bounded_bootstrap());
+        route.send_replace(SpeakerRoute::ConfirmedNetwork);
+        route.send_replace(SpeakerRoute::BluetoothPan);
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pan_reopen_without_an_ack_reverts_until_new_control_confirmation() {
+        use std::time::Duration;
+
+        let tracker = LatencyTracker::for_mirror(0);
+        let (_route, route) = watch::channel(SpeakerRoute::BluetoothPan);
+        let (_codec, codec) = watch::channel(Some(Codec::H264));
+        let control = tracker.begin_mirror_control(route.clone(), codec.clone(), true);
+        let preview = tracker.begin_constrained_preview();
+        let seq = preview.frame_sequence_for_preview(Instant::now(), 1);
+        control.acknowledge(seq, 0, None, None, true);
+
+        let reopen = tracker.begin_constrained_preview();
+        assert!(reopen.has_bounded_bootstrap());
+        let start = tokio::time::Instant::now();
+        let result = reopen.wait_for_bootstrap_ack(Duration::from_secs(8)).await;
+        assert!(result.unwrap_err().to_string().contains("did not acknowledge the preview decoder prefix"));
+        assert!((Duration::from_secs(8)..Duration::from_millis(8_002)).contains(&start.elapsed()));
+        drop(reopen);
+        let fallback = tracker.begin_constrained_preview();
+        assert!(!fallback.has_bounded_bootstrap());
+        let seq = fallback.frame_sequence_for_preview(Instant::now(), 1);
+        control.acknowledge(seq, 0, None, None, true);
+        assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+
+        let current = tracker.begin_mirror_control(route, codec, true);
+        let preview = tracker.begin_constrained_preview();
+        assert!(!preview.has_bounded_bootstrap());
+        let seq = preview.frame_sequence_for_preview(Instant::now(), 1);
+        current.acknowledge(seq, 0, None, None, false);
+        assert!(tracker.begin_constrained_preview().has_bounded_bootstrap());
     }
 
     #[test]
