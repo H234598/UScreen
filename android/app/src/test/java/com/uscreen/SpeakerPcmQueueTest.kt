@@ -1,5 +1,8 @@
 package com.uscreen
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okio.ByteString.Companion.toByteString
@@ -112,6 +115,168 @@ class SpeakerPcmQueueTest {
         assertEquals(0L, queue.takeArrivalStats().discardedPcmBytes)
         for (packet in chunks) assertEquals(packet, queue.receiveWithin(50))
         assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun emptyTrackKeepsMoreOfAPanRecoveryBurst() = runBlocking {
+        for (opus in listOf(false, true)) {
+            val queue = highJitterQueue(opus)
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(32_640, 32_640, 32_640) }
+            }
+            // Model the late arrival of 1.83 seconds of audio before playout resumes.
+            val packets = recoveryBurst(opus)
+            packets.forEach(queue::offer)
+
+            assertEquals(25L * 1920, queue.takeArrivalStats().discardedPcmBytes)
+            assertEquals(packets[25], first.await())
+            queue.completeTrackWrite()
+            for (packet in packets.drop(26)) {
+                assertEquals(packet, queue.receiveWithin(0))
+                queue.completeTrackWrite()
+            }
+            assertNull(queue.receiveWithin(0))
+        }
+    }
+
+    @Test fun borrowedSpaceDependsOnNativeOccupancyAcrossHeadWrap() = runBlocking {
+        for ((pending, firstIndex) in listOf(9_600 to 45, 32_640 to 93, -1 to 93, 32_641 to 93)) {
+            val queue = highJitterQueue(opus = true)
+            val head = Int.MAX_VALUE - 100
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(head + pending, head, 32_640) }
+            }
+            val packets = recoveryBurst(opus = true)
+            packets.forEach(queue::offer)
+            assertEquals(firstIndex * 1920L, queue.takeArrivalStats().discardedPcmBytes)
+            assertEquals(packets[firstIndex], first.await())
+        }
+    }
+
+    @Test fun dequeuedPacketAndPaddingConsumeTheSameTrackSpace() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(0, 0, 32_640) }
+        }
+        val packets = recoveryBurst(opus = true)
+        packets.take(158).forEach(queue::offer)
+        assertEquals(packets[0], first.await())
+
+        // The first packet has left software storage but is not written yet.
+        queue.offer(packets[158])
+        queue.completeTrackWrite()
+        queue.reserveTrackPadding(1920)
+        assertEquals(2L * 1920, queue.takeArrivalStats().discardedPcmBytes)
+        queue.completeTrackWrite()
+        assertEquals(packets[3], queue.receiveWithin(0))
+    }
+
+    @Test fun partialTrackCreditStillAccountsForTheFullPacketInFlight() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(32_400, 0, 32_640) }
+        }
+        val packets = (0..47).map { id -> ByteArray(SPEAKER_PACKET_BYTES) { id.toByte() }.toByteString() }
+        packets.take(46).forEach(queue::offer)
+        assertEquals(packets[1], first.await())
+        // The track had 5 ms free and can still be writing this 20 ms packet.
+        queue.offer(packets[46])
+        assertEquals(2L * SPEAKER_PACKET_BYTES, queue.takeArrivalStats().discardedPcmBytes)
+        queue.completeTrackWrite()
+        queue.offer(packets[47])
+        assertEquals(2L * SPEAKER_PACKET_BYTES, queue.takeArrivalStats().discardedPcmBytes)
+        assertEquals(packets[3], queue.receiveWithin(0))
+    }
+
+    @Test fun paddingCanClearAnOversizedInternalPacketAndLeaveTheNextWakeValid() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(31_680, 0, 32_640) }
+        }
+        val normalPacket = ByteArray(SPEAKER_PACKET_BYTES) { 7 }.toByteString()
+        queue.offer(normalPacket)
+        assertEquals(normalPacket, first.await())
+
+        // The socket validates at most 20 ms per packet. Exercise the queue's
+        // larger internal API limit too, including a trim of the last entry.
+        val oversized = ByteArray(SpeakerBufferProfile.HIGH_JITTER.receiveBytes).toByteString()
+        queue.offer(oversized)
+        queue.completeTrackWrite()
+        queue.reserveTrackPadding(32_640 * SPEAKER_FRAME_BYTES)
+        assertNull(queue.receiveWithin(0))
+        queue.offer(oversized)
+        assertNull(queue.receiveWithin(0))
+        queue.offer(normalPacket)
+        assertEquals(2L * oversized.size, queue.takeArrivalStats().discardedPcmBytes)
+        queue.completeTrackWrite()
+        assertEquals(normalPacket, queue.receiveWithin(0))
+    }
+
+    @Test fun readyAudioNeverWaitsForAnIdleTrackSnapshot() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        for (packet in recoveryBurst(opus = true)) {
+            queue.offer(packet)
+            val next = queue.receiveWithIdleTrackSpace(0) { error("Ready audio must win") }
+            assertEquals(packet, next)
+        }
+        assertEquals(0L, queue.takeArrivalStats().discardedPcmBytes)
+
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.receiveWithIdleTrackSpace(60_000) { error("Ordinary audio must wake the writer") }
+        }
+        val packet = recoveryBurst(opus = true).first()
+        queue.offer(packet)
+        assertEquals(packet, withTimeout(1000) { waiting.await() })
+    }
+
+    @Test fun audioArrivingDuringTheIdleSnapshotKeepsNormalAdmission() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val packets = recoveryBurst(opus = true)
+        val first = queue.receiveWithIdleTrackSpace(0) {
+            packets.take(90).forEach(queue::offer)
+            SpeakerTrackSnapshot(0, 0, 32_640)
+        }
+        assertEquals(packets[0], first)
+        packets.drop(90).forEach(queue::offer)
+        assertEquals(92L * 1920, queue.takeArrivalStats().discardedPcmBytes)
+        assertEquals(packets[93], queue.receiveWithin(0))
+    }
+
+    @Test fun cancellationDuringTheIdleSnapshotDoesNotGrantBudget() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val result = runCatching {
+            queue.receiveWithIdleTrackSpace(0) {
+                queue.cancel()
+                SpeakerTrackSnapshot(0, 0, 32_640)
+            }
+        }
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        recoveryBurst(opus = true).forEach(queue::offer)
+        assertEquals(0, queue.takeArrivalStats().packets)
+    }
+
+    @Test fun completedShortClipReturnsToIdleTrackWaiting() = runBlocking {
+        for (played in listOf(false, true)) {
+            val queue = highJitterQueue(opus = true)
+            var head = 0
+            var threshold = 32_640
+            var now = 0L
+            var padding = false
+            val clip = SpeakerShortClipThreshold({ head }, { threshold }, { threshold = it; it }, { now })
+            assertTrue(clip.lower(480, 0))
+            if (played) head = 480 else now = 41_000_000L
+
+            val first = async(start = CoroutineStart.UNDISPATCHED) {
+                clip.receive(queue, receiveAfterRestore = {
+                    assertEquals(32_640, threshold)
+                    assertEquals(!played, padding)
+                    queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(32_640, 32_640, 32_640) }
+                }) { padding = true }
+            }
+            val packets = recoveryBurst(opus = true)
+            packets.forEach(queue::offer)
+            assertEquals(25L * 1920, queue.takeArrivalStats().discardedPcmBytes)
+            assertEquals(packets[25], first.await())
+        }
     }
 
     @Test fun playbackStartsWithTheConfiguredReservoirAndPreservesTheSplitPacket() = runBlocking {
@@ -262,4 +427,12 @@ class SpeakerPcmQueueTest {
 
     private fun standardQueue(decodedPacketBytes: Int? = null) =
         SpeakerPcmQueue().apply { configure(SpeakerBufferProfile.STANDARD, decodedPacketBytes) }
+
+    private fun highJitterQueue(opus: Boolean) = SpeakerPcmQueue().apply {
+        configure(SpeakerBufferProfile.HIGH_JITTER, if (opus) SpeakerOpusDecoder.PCM_BYTES else null)
+    }
+
+    private fun recoveryBurst(opus: Boolean) = (0 until 183).map { id ->
+        ByteArray(if (opus) 120 else 1920) { id.toByte() }.toByteString()
+    }
 }

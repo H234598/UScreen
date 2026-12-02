@@ -3,6 +3,8 @@ package com.uscreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import okio.ByteString
@@ -30,6 +32,8 @@ internal enum class SpeakerBufferProfile(
     }
 }
 
+internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int)
+
 /** Buffers one WebSocket's speaker packets by their decoded PCM size. */
 internal class SpeakerPcmQueue {
     data class ArrivalStats(
@@ -46,6 +50,8 @@ internal class SpeakerPcmQueue {
     private val packets = ArrayDeque<ByteString>()
     private val ready = Channel<Unit>(Channel.CONFLATED)
     private var bufferedBytes = 0
+    // A negative balance reserves the portion of a current write beyond measured spare capacity.
+    private var borrowedBytes: Int? = null
     private var discardedBytes = 0L
     private var lastArrivalNs = 0L
     private var receivedPackets = 0
@@ -75,11 +81,13 @@ internal class SpeakerPcmQueue {
         lastArrivalNs = now
         receivedPackets++
         receivedBytes += decodedBytes
-        while (bufferedBytes + decodedBytes > profile.receiveBytes || packets.size >= profile.packetLimit) {
-            val removed = config.decodedSize(packets.removeFirst())
-            bufferedBytes -= removed
-            discardedBytes += removed
+        val receiveLimit = profile.receiveBytes + (borrowedBytes ?: 0)
+        if (decodedBytes > receiveLimit) {
+            discardedBytes += decodedBytes
+            return
         }
+        while (bufferedBytes + decodedBytes > receiveLimit || packets.size >= profile.packetLimit)
+            discardOldest(config)
         packets.addLast(packet)
         bufferedBytes += decodedBytes
         if (wasEmpty) ready.trySend(Unit)
@@ -88,6 +96,58 @@ internal class SpeakerPcmQueue {
     suspend fun receive(): ByteString {
         ready.receive()
         return dequeue()
+    }
+
+    /** Sample the running track once after an idle wait, on its playback coroutine. */
+    suspend fun receiveWithIdleTrackSpace(idleMillis: Long, snapshotTrack: () -> SpeakerTrackSnapshot?): ByteString {
+        if (ready.tryReceive().isSuccess) return dequeue()
+        receiveWithin(idleMillis)?.let { return it }
+        if (ready.tryReceive().isSuccess) return dequeue()
+        currentCoroutineContext().ensureActive()
+        val track = snapshotTrack()
+        currentCoroutineContext().ensureActive()
+        track?.let(::borrowFromIdleTrack)
+        return receive()
+    }
+
+    @Synchronized
+    private fun borrowFromIdleTrack(track: SpeakerTrackSnapshot) {
+        if (failure != null || packets.isNotEmpty()) return
+        val profile = checkNotNull(configuration).profile
+        if (profile != SpeakerBufferProfile.HIGH_JITTER || track.capacityFrames !in 1..profile.trackFrames) return
+        // The outstanding span is small even when the 32-bit playback head wraps.
+        val pending = track.writtenFrames - track.playbackHead
+        if (pending in 0 until track.capacityFrames) {
+            borrowedBytes = (track.capacityFrames - pending) * SPEAKER_FRAME_BYTES
+        }
+    }
+
+    @Synchronized
+    fun reserveTrackPadding(bytes: Int) {
+        val balance = borrowedBytes?.minus(bytes) ?: return
+        val config = checkNotNull(configuration)
+        // A larger native buffer after rerouting can require larger padding. Its old loan is invalid.
+        borrowedBytes = balance.takeIf { it >= -config.profile.trackFrames * SPEAKER_FRAME_BYTES }
+        val receiveLimit = config.profile.receiveBytes + (borrowedBytes ?: 0)
+        while (bufferedBytes > receiveLimit) discardOldest(config)
+        if (packets.isEmpty()) {
+            // Only the playback owner can pad, so no receiver holds this wake-up.
+            ready.tryReceive()
+            failure?.let { ready.close(it) }
+        }
+    }
+
+    @Synchronized
+    fun completeTrackWrite() {
+        val balance = borrowedBytes ?: return
+        // The entire packet now fits in the native track. Keep charging new writes until the burst drains.
+        borrowedBytes = if (packets.isEmpty()) null else balance.coerceAtLeast(0)
+    }
+
+    private fun discardOldest(config: Configuration) {
+        val removed = config.decodedSize(packets.removeFirst())
+        bufferedBytes -= removed
+        discardedBytes += removed
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -108,8 +168,11 @@ internal class SpeakerPcmQueue {
 
     @Synchronized
     private fun dequeue(): ByteString {
-        val packet = packets.removeFirst()
-        bufferedBytes -= checkNotNull(configuration).decodedSize(packet)
+        val packet = packets.removeFirstOrNull() ?: throw checkNotNull(failure)
+        val decodedBytes = checkNotNull(configuration).decodedSize(packet)
+        bufferedBytes -= decodedBytes
+        // Reserve the entire packet before releasing the lock for decode or a partial track write.
+        borrowedBytes = borrowedBytes?.minus(decodedBytes)
         if (packets.isNotEmpty()) ready.trySend(Unit)
         else failure?.let { ready.close(it) }
         return packet
@@ -127,6 +190,7 @@ internal class SpeakerPcmQueue {
         failure = failure ?: CancellationException()
         packets.clear()
         bufferedBytes = 0
+        borrowedBytes = null
         ready.cancel()
     }
 }
@@ -164,12 +228,17 @@ internal class SpeakerShortClipThreshold(
         return true
     }
 
-    suspend fun receive(frames: SpeakerPcmQueue, padIfUnplayed: suspend (head: Int) -> Unit): ByteString {
-        val pending = temporary ?: return frames.receive()
+    suspend fun receive(
+        frames: SpeakerPcmQueue,
+        receiveAfterRestore: (suspend () -> ByteString)? = null,
+        padIfUnplayed: suspend (head: Int) -> Unit,
+    ): ByteString {
+        suspend fun receiveNormal() = receiveAfterRestore?.invoke() ?: frames.receive()
+        val pending = temporary ?: return receiveNormal()
         // A signed difference works across the playback head's 32-bit wrap.
         if (playbackHead() - pending.head > 0) {
             restore(pending)
-            return frames.receive()
+            return receiveNormal()
         }
 
         // The mixer can still require a whole block. Keep accepting real
@@ -185,7 +254,7 @@ internal class SpeakerShortClipThreshold(
             restore(pending)
             if (next == null && playbackHead() == pending.head) padIfUnplayed(pending.head)
         }
-        return next ?: frames.receive()
+        return next ?: receiveNormal()
     }
 
     private fun restore(pending: TemporaryThreshold) {

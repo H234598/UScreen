@@ -347,8 +347,10 @@ internal class TabletMediaUpload(
                 val event = SpeakerPaddingEvent(System.nanoTime(), writtenBefore, bytes / SPEAKER_FRAME_BYTES)
                 val headBefore = playback.playbackHeadPosition
                 val thresholdBefore = speakerStartFrames(playback)
+                frames.reserveTrackPadding(bytes)
                 writeSpeakerPcm(playback, ByteArray(bytes))
                 val completedNs = System.nanoTime()
+                frames.completeTrackWrite()
                 paddingFrames += event.frames
                 pendingPadding = event
                 val routedType = runCatching { playback.routedDevice?.type }.getOrNull()
@@ -387,6 +389,16 @@ internal class TabletMediaUpload(
             var primingHead: Int? = null
             frames.takeArrivalStats()
             var lastBufferReportNs = System.nanoTime()
+            val snapshotTrack = {
+                if (playback.state == AudioTrack.STATE_INITIALIZED && playback.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    SpeakerTrackSnapshot(writtenFrames, playback.playbackHeadPosition, playback.bufferSizeInFrames)
+                } else null
+            }
+            val receiveSpeakerPacket: suspend () -> ByteString = {
+                if (profile == SpeakerBufferProfile.HIGH_JITTER) {
+                    frames.receiveWithIdleTrackSpace(profile.trackMs.toLong(), snapshotTrack)
+                } else frames.receive()
+            }
             while (true) {
                 val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
                 val underrun = currentUnderruns != underruns
@@ -416,7 +428,8 @@ internal class TabletMediaUpload(
                         }
                     }
                 }
-                val packet = next ?: shortClip?.receive(frames, padAfterThresholdTimeout) ?: frames.receive()
+                val packet = next ?: shortClip?.receive(frames, receiveSpeakerPacket, padAfterThresholdTimeout)
+                    ?: receiveSpeakerPacket()
                 val pcm = decode(packet)
                 val padding = pendingPadding
                 if (padding == null) {
@@ -432,6 +445,7 @@ internal class TabletMediaUpload(
                         "padAheadFrames=${padding.remainingAt(headBefore)}, routedType=${routedType ?: "unknown"}")
                 }
                 writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
+                frames.completeTrackWrite()
                 val now = System.nanoTime()
                 if (now - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
                     val stats = frames.takeArrivalStats()
