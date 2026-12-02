@@ -319,6 +319,25 @@ struct DeviceSnapshot {
     generation: u64,
 }
 
+#[derive(Clone)]
+pub(crate) struct TrackedDevices(watch::Receiver<DeviceSnapshot>);
+
+impl TrackedDevices {
+    pub(crate) fn matches(&self, generation: u64, check: impl FnOnce(&[u8]) -> bool) -> bool {
+        let snapshot = self.0.borrow();
+        self.0.has_changed().is_ok() && snapshot.generation == generation
+            && snapshot.rows.as_deref().is_some_and(check)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(rows: &[u8]) -> (Self, impl Fn(u64, &[u8])) {
+        let (tx, rx) = watch::channel(DeviceSnapshot { rows: Some(rows.to_vec()), generation: 0 });
+        (Self(rx), move |generation, rows| {
+            tx.send_replace(DeviceSnapshot { rows: Some(rows.to_vec()), generation });
+        })
+    }
+}
+
 impl DeviceEvents {
     pub fn start() -> Self {
         let (wake, changes) = watch::channel(DeviceSnapshot::default());
@@ -335,6 +354,10 @@ impl DeviceEvents {
 
     pub fn generation(&self) -> u64 {
         self.changes.borrow().generation
+    }
+
+    pub(crate) fn tracked(&self) -> TrackedDevices {
+        TrackedDevices(self.changes.clone())
     }
 
     pub fn record_listing(&mut self, rows: Vec<u8>) {

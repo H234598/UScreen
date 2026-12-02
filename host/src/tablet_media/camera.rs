@@ -43,17 +43,14 @@ impl Activity {
         })
     }
 
-    pub(super) async fn changed(camera: &mut Option<Self>) -> Vec<bytes::Bytes> {
+    pub(super) async fn changed(camera: &mut Option<Self>) -> (Vec<bytes::Bytes>, bool) {
         let Some(state) = camera else { return std::future::pending().await };
         let Some(readers) = &mut state.readers else { return std::future::pending().await };
         match readers.changed().await {
-            Ok(()) => {
-                state.gate.readers(readers.active);
-                Vec::new()
-            }
+            Ok(()) => (Vec::new(), state.gate.readers(readers.active)),
             Err(error) => {
                 tracing::debug!("Camera reader events unavailable: {error}");
-                state.continuous()
+                (state.continuous(), false)
             }
         }
     }

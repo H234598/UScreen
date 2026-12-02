@@ -471,6 +471,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         retained_inputs.remove(&input::handover::Owner::Display { slot })
             .unwrap_or_else(|| input::InputDeviceSlot::new(slot))
     }).collect();
+    let camera_sync_routes: Vec<_> = input_slots.iter().map(|_| watch::Sender::new(None)).collect();
     let (primary_display, primary_capture) = resumed_displays.remove(&0)
         .map_or((None, None), |active| (Some(active.display), Some(active.capture)));
 
@@ -479,6 +480,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         instance: 0,
         token: token.clone(),
         media_token: media_token.clone(),
+        camera_sync_route: Some(camera_sync_routes[0].subscribe()),
         codec: capture::Codec::from_encoder(&encoder).name().to_string(),
         virtual_width: width,
         virtual_height: height,
@@ -807,6 +809,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         assigned_tablets,
         evdi_cards,
         input_slots: input_slots.clone(),
+        camera_sync_routes,
         admission,
         pointer_handoff: file_cfg.pointer_handoff,
         mirror_sources,
@@ -1134,6 +1137,7 @@ struct ExtraSessionTemplate {
     assigned_tablets: watch::Sender<Vec<u32>>,
     evdi_cards: Vec<u32>,
     input_slots: Vec<input::InputDeviceSlot>,
+    camera_sync_routes: Vec<watch::Sender<Option<CameraSyncRoute>>>,
     admission: admission::Admission,
     pointer_handoff: bool,
     mirror_sources: std::collections::HashMap<String, String>,
@@ -1382,6 +1386,7 @@ fn spawn_extra_session(
             instance,
             token: t.token.clone(),
             media_token: t.media_token.clone(),
+            camera_sync_route: Some(t.camera_sync_routes.get(instance as usize)?.subscribe()),
             codec: t.codec.clone(),
             virtual_width: cfg.width,
             virtual_height: cfg.height,
@@ -1661,6 +1666,7 @@ async fn adb_monitor(
     };
 
     let managed_adb = adb_server::managed_default();
+    let local_adb = !adb_endpoint::explicitly_configured();
     if !managed_adb && adb_output(adb_server::command().arg("version")).await.is_err() {
         warn!("Could not query the adb version. Check that adb is installed and responding.");
     }
@@ -1677,6 +1683,7 @@ async fn adb_monitor(
     let mut adb_unavailable = false;
     let mut adb_server = adb_server::ServerGuard::default();
     let mut adb_events = adb_server::DeviceEvents::start();
+    let tracked_adb = adb_events.tracked();
     let mut adb_generation = adb_events.generation();
     const DEVICE_POLL: Duration = Duration::from_secs(2);
     let mut device_poll = tokio::time::interval_at(tokio::time::Instant::now() + DEVICE_POLL, DEVICE_POLL);
@@ -1721,6 +1728,9 @@ async fn adb_monitor(
             hardware_ids.clear();
             bluetooth_routes.clear();
             app_states.clear();
+            for route in &extra.camera_sync_routes {
+                revoke_camera_sync_route(route, None);
+            }
         }
         if lost_server {
             network_transports.clear();
@@ -1798,6 +1808,29 @@ async fn adb_monitor(
             &extra.mirror_sources, &discovery_aliases,
         ).await;
         devices = selected;
+        let camera_sync_candidate = |serial: &str| {
+            if !managed_adb || is_fake_serial(serial) {
+                return None;
+            }
+            // adbd can list a tablet's listeners across its transports.
+            // A simultaneous PAN alias makes that read insufficient for the hint.
+            if has_camera_pan_alias(serial, &hardware_ids, &bluetooth_routes) {
+                return None;
+            }
+            let mut rows = detected.iter().filter(|device| device.serial == serial);
+            let device = rows.next()?;
+            if rows.next().is_some() {
+                return None;
+            }
+            CameraSyncBinding::from_device(device, bluetooth_routes.get(serial), generation)
+        };
+        for (serial, slot) in current.iter().map(|serial| (serial, 0))
+            .chain(extras.iter().map(|(serial, session)| (serial, session.instance)))
+        {
+            let candidate = (devices.contains(serial) && !retry_forwarding.contains(serial))
+                .then(|| camera_sync_candidate(serial)).flatten();
+            revoke_camera_sync_route(&extra.camera_sync_routes[slot as usize], candidate.as_ref());
+        }
         app_states.retain(|serial, _| devices.contains(serial));
         let scan_started = Instant::now();
         let scan_due = scan_started.duration_since(last_app_scan) >= Duration::from_secs(10);
@@ -2132,6 +2165,11 @@ async fn adb_monitor(
             true
         });
 
+        for (_, pending_video, _, _) in &pending_attachments {
+            let slot = usize::from((pending_video - video_port) / 2);
+            revoke_camera_sync_route(&extra.camera_sync_routes[slot], None);
+        }
+
         // The device-side ports are per tablet. Keep the newly assigned slots
         // independent while adb prepares their forwarding and app sessions.
         for (_, _, _, capture) in pending_attachments.iter().filter(|(serial, ..)| is_fake_serial(serial)) {
@@ -2141,8 +2179,16 @@ async fn adb_monitor(
         let default_launch = if auto_launch { AppLaunch::Resume } else { AppLaunch::None };
         let results = futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
             let launch = handoff_launches.get(serial).copied().unwrap_or(default_launch);
+            let slot = usize::from((video - video_port) / 2);
+            let owner = if slot == 0 { current.as_ref() } else {
+                extras.get(serial).filter(|session| session.instance as usize == slot).map(|_| serial)
+            };
+            let camera_sync = (owner == Some(serial) && devices.contains(serial)
+                && pending_attachments.iter().filter(|(_, pending_port, ..)| pending_port == video).count() == 1)
+                .then(|| camera_sync_candidate(serial)).flatten()
+                .map(|binding| (&extra.camera_sync_routes[slot], CameraSyncRoute { binding, tracked: tracked_adb.clone() }));
             on_tablet_connected(serial, *video, *input, capture, launch, token.as_deref(),
-                extra.media_token.as_deref(), app_package)
+                extra.media_token.as_deref(), app_package, camera_sync)
         })).await;
         for ((serial, ..), forwarded) in physical_attachments.clone().zip(results) {
             if forwarded {
@@ -2154,6 +2200,23 @@ async fn adb_monitor(
         }
         retry_forwarding.retain(|serial| current.as_ref() == Some(serial) || extras.contains_key(serial));
         handoff_launches.retain(|serial, _| retry_forwarding.contains(serial));
+
+        let camera_sync_proofs: Vec<_> = extra.camera_sync_routes.iter().enumerate().filter_map(|(slot, route)| {
+            let owner = if slot == 0 {
+                current.as_ref().map(|serial| (serial, video_port, input_port))
+            } else {
+                extras.iter().find_map(|(serial, session)| (session.instance as usize == slot)
+                    .then_some((serial, session.video_port, session.input_port)))
+            };
+            let candidate = owner.filter(|(serial, video, _)| devices.contains(serial)
+                && !retry_forwarding.contains(*serial)
+                && pending_attachments.iter().filter(|(_, pending_video, ..)| pending_video == video).count() <= 1)
+                .and_then(|(serial, video, input)| Some((camera_sync_candidate(serial)?, video, input)));
+            revoke_camera_sync_route(route, candidate.as_ref().map(|(binding, ..)| binding));
+            let (binding, video, input) = candidate.filter(|_| camera_sync_needs_background_proof(&adb_transport, route))?;
+            let candidate = CameraSyncRoute { binding, tracked: tracked_adb.clone() };
+            Some(candidate.confirm(route, video, input))
+        }).collect();
 
         let mut learned_slots = Vec::new();
         for (serial, video, _, _) in physical_attachments {
@@ -2241,7 +2304,6 @@ async fn adb_monitor(
                         chosen
                     }).flatten();
                 let link = bluetooth_routes.get(serial);
-                let local_adb = !adb_endpoint::explicitly_configured();
                 let transport_id = transport_ids.get(serial.as_str()).copied();
                 let speaker_route = speaker_route_for(serial, link, local_adb, transport_id);
                 let on_pan = speaker_route.is_pan();
@@ -2417,6 +2479,11 @@ async fn adb_monitor(
             _ = adb_events.changed() => {},
             _ = extra.mirror_wake.notified() => {},
             _ = desktop_changed => {},
+            _ = async {
+                // A slow optional read never holds up a handoff, launch or repair.
+                futures_util::future::join_all(camera_sync_proofs).await;
+                std::future::pending::<()>().await;
+            } => {},
             _ = async {
                 if managed_adb {
                     device_poll.tick().await;
@@ -3283,6 +3350,7 @@ async fn on_tablet_connected(
     token: Option<&str>,
     media_token: Option<&str>,
     app_package: &str,
+    camera_sync: Option<(&watch::Sender<Option<CameraSyncRoute>>, CameraSyncRoute)>,
 ) -> bool {
     // Slot ownership and profile are already committed. Let EVDI and RandR
     // initialize while ADB sets up the forwards and launches the Activity.
@@ -3299,6 +3367,11 @@ async fn on_tablet_connected(
             ) {
                 warn!(%serial, "Could not reopen tablet sessions after Bluetooth ADB handoff");
                 return false;
+            }
+            if let Some((route, candidate)) = camera_sync {
+                // Confirm before the Activity can open its new camera socket.
+                // Early autonomous reconnects keep the normal periodic IDR.
+                candidate.confirm(route, video_port, input_port).await;
             }
             let delivered = deliver_app_session(serial, token, media_token, None, app_package, launch, None).await;
             delivered || !matches!(launch, AppLaunch::ReconnectTransport(_))
@@ -3471,6 +3544,92 @@ fn preview_link_has_headroom(serial: &str, link: Option<&bluetooth::AdbLink>, lo
     local_adb && (!is_network_serial(serial) || matches!(link, Some(bluetooth::AdbLink::NonPan)))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CameraSyncBinding {
+    serial: String,
+    transport_id: u64,
+    usb_path: Option<String>,
+    generation: u64,
+}
+
+impl CameraSyncBinding {
+    fn from_device(device: &AdbDevice, link: Option<&bluetooth::AdbLink>, generation: u64) -> Option<Self> {
+        let transport_id = device.transport_id?;
+        let usb_path = if is_network_serial(&device.serial) {
+            if device.has_usb_path || !matches!(link, Some(bluetooth::AdbLink::NonPan)) {
+                return None;
+            }
+            None
+        } else {
+            Some(device.usb_path.clone()?)
+        };
+        Some(Self { serial: device.serial.clone(), transport_id, usb_path, generation })
+    }
+
+    fn matches(&self, rows: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(rows);
+        let mut devices = text.lines().filter_map(ready_adb_device).filter(|device| device.serial == self.serial);
+        devices.next().is_some_and(|device| device.transport_id == Some(self.transport_id)
+            && device.has_usb_path == self.usb_path.is_some() && device.usb_path == self.usb_path)
+            && devices.next().is_none()
+    }
+}
+
+pub(crate) struct CameraSyncRoute {
+    binding: CameraSyncBinding,
+    tracked: adb_server::TrackedDevices,
+}
+
+impl CameraSyncRoute {
+    pub(crate) fn is_current(&self) -> bool {
+        self.tracked.matches(self.binding.generation, |rows| self.binding.matches(rows))
+    }
+
+    async fn confirm(self, route: &watch::Sender<Option<Self>>, video: u16, input: u16) {
+        let serial = self.binding.serial.clone();
+        let query = adb_server::reverse_listing(&serial, self.binding.transport_id);
+        self.confirm_after(route, query, video, input).await;
+    }
+
+    async fn confirm_after(
+        self,
+        route: &watch::Sender<Option<Self>>,
+        query: impl std::future::Future<Output = Result<Option<String>>>,
+        video: u16,
+        input: u16,
+    ) {
+        // On the local USB Pads read-only reverse listings take under 6 ms.
+        // A slow or unsupported optional proof must let the normal launch proceed.
+        if self.is_current()
+            && matches!(tokio::time::timeout(Duration::from_millis(100), query).await,
+                Ok(Ok(Some(rows))) if reverse_present(&rows, video, input) && self.is_current())
+        {
+            route.send_replace(Some(self));
+        }
+    }
+}
+
+fn has_camera_pan_alias(serial: &str, hardware_ids: &HashMap<String, String>, links: &HashMap<String, bluetooth::AdbLink>) -> bool {
+    let hardware = hardware_id(serial, hardware_ids);
+    links.iter().any(|(alias, link)| link.is_pan() && hardware_ids.get(alias).is_some_and(|id| id == hardware))
+}
+
+fn camera_sync_needs_background_proof(transport: &str, route: &watch::Sender<Option<CameraSyncRoute>>) -> bool {
+    // USB-only selection hides possible PAN aliases. A restored reverse
+    // listing is device-wide; only our own checked setup can approve it here.
+    transport != "usb" && route.borrow().is_none()
+}
+
+fn revoke_camera_sync_route(route: &watch::Sender<Option<CameraSyncRoute>>, candidate: Option<&CameraSyncBinding>) {
+    route.send_if_modified(|active| {
+        if active.as_ref().is_some_and(|route| Some(&route.binding) != candidate || !route.is_current()) {
+            *active = None;
+            true
+        } else {
+            false
+        }
+    });
+}
 
 fn speaker_route_for(
     serial: &str,
@@ -5876,6 +6035,107 @@ esac
         assert!(!preview_link_has_headroom(android, Some(&bluetooth::AdbLink::Unknown), true));
         assert!(!preview_link_has_headroom("adb-pad._adb-tls-connect._tcp", None, true));
         assert!(!preview_link_has_headroom(android, Some(&bluetooth::AdbLink::NonPan), false));
+    }
+
+    #[test]
+    fn camera_sync_excludes_pan_and_unconfirmed_adb_links() {
+        use bluetooth::AdbLink::{NonPan, Pan, Unknown};
+
+        let usb = ready_adb_device("PAD device usb:5-2.2 transport_id:7").unwrap();
+        let ambiguous_usb = ready_adb_device("PAD device usb:5-2 usb:5-3 transport_id:7").unwrap();
+        let unknown = ready_adb_device("PAD device transport_id:7").unwrap();
+        let usb_without_id = ready_adb_device("PAD device usb:5-2.2").unwrap();
+        let wlan = ready_adb_device("192.0.2.2:5555 device transport_id:14").unwrap();
+        let no_id = ready_adb_device("192.0.2.2:5555 device").unwrap();
+        assert!(CameraSyncBinding::from_device(&usb, None, 0).is_some());
+        assert!(CameraSyncBinding::from_device(&ambiguous_usb, None, 0).is_none());
+        assert!(CameraSyncBinding::from_device(&unknown, None, 0).is_none());
+        assert!(CameraSyncBinding::from_device(&usb_without_id, None, 0).is_none());
+        assert!(CameraSyncBinding::from_device(&wlan, Some(&NonPan), 0).is_some());
+        assert!(CameraSyncBinding::from_device(&no_id, Some(&NonPan), 0).is_none());
+        assert!(CameraSyncBinding::from_device(&wlan, Some(&Pan("bnep0".into())), 0).is_none());
+        assert!(CameraSyncBinding::from_device(&wlan, Some(&Unknown), 0).is_none());
+        assert!(CameraSyncBinding::from_device(&wlan, None, 0).is_none());
+
+        let endpoint = "192.0.2.3:5555".to_owned();
+        let hardware = HashMap::from([(endpoint.clone(), "PAD".into())]);
+        let links = HashMap::from([(endpoint, Pan("bnep0".into()))]);
+        assert!(has_camera_pan_alias("PAD", &hardware, &links));
+        assert!(!has_camera_pan_alias("OTHER", &hardware, &links));
+    }
+
+    const CAMERA_SYNC_REVERSE: &str = "UsbFfs tcp:8890 tcp:8900\nUsbFfs tcp:8891 tcp:8901\n";
+
+    #[tokio::test]
+    async fn camera_sync_binding_revokes_old_socket_on_same_serial_same_list_handoff() {
+        use tablet_media::camera_sync_route_current;
+
+        let old = "PAD device usb:5-2.2 transport_id:7";
+        let changed_id = "PAD device usb:5-2.2 transport_id:8";
+        let changed_path = "PAD device usb:5-2.3 transport_id:8";
+        let (tracked, update) = adb_server::TrackedDevices::fixture(old.as_bytes());
+        let candidate = |rows| CameraSyncRoute {
+            binding: CameraSyncBinding::from_device(&ready_adb_device(rows).unwrap(), None, 0).unwrap(),
+            tracked: tracked.clone(),
+        };
+        let (route, mut old_socket) = watch::channel(None);
+        assert!(!camera_sync_route_current(None));
+        assert!(!camera_sync_route_current(Some(&old_socket)));
+        candidate(old).confirm_after(&route, async { Ok(Some(CAMERA_SYNC_REVERSE.into())) }, 8900, 8901).await;
+        let _ = old_socket.borrow_and_update();
+        assert!(camera_sync_route_current(Some(&old_socket)));
+
+        update(0, changed_id.as_bytes());
+        // The socket sees the tracker change before the slot owner polls again.
+        assert!(!camera_sync_route_current(Some(&old_socket)));
+        let replacement = candidate(changed_id);
+        revoke_camera_sync_route(&route, Some(&replacement.binding));
+        assert!(route.borrow().is_none());
+        replacement.confirm_after(&route, async { Ok(Some(CAMERA_SYNC_REVERSE.into())) }, 8900, 8901).await;
+        assert!(!camera_sync_route_current(Some(&old_socket)));
+        let new_socket = route.subscribe();
+        assert!(camera_sync_route_current(Some(&new_socket)));
+
+        update(0, changed_path.as_bytes());
+        assert!(!camera_sync_route_current(Some(&new_socket)));
+    }
+
+    #[tokio::test]
+    async fn camera_sync_drops_stale_proof_across_server_epoch_even_with_reused_id() {
+        let rows = "PAD device usb:5-2.2 transport_id:7";
+        let device = ready_adb_device(rows).unwrap();
+        let (tracked, update) = adb_server::TrackedDevices::fixture(rows.as_bytes());
+        let candidate = |generation| CameraSyncRoute {
+            binding: CameraSyncBinding::from_device(&device, None, generation).unwrap(),
+            tracked: tracked.clone(),
+        };
+        let (route, _) = watch::channel(None);
+
+        assert!(camera_sync_needs_background_proof("auto", &route));
+        assert!(camera_sync_needs_background_proof("wifi", &route));
+        assert!(!camera_sync_needs_background_proof("usb", &route));
+
+        let old = candidate(0);
+        assert!(old.is_current());
+        // A restart while the checked reverse query was outstanding may reuse
+        // the same transport ID, path and serial.
+        old.confirm_after(&route, async {
+            tokio::task::yield_now().await;
+            update(1, rows.as_bytes());
+            Ok(Some(CAMERA_SYNC_REVERSE.into()))
+        }, 8900, 8901).await;
+        assert!(route.borrow().is_none());
+
+        candidate(1).confirm_after(&route, async { Ok(Some("UsbFfs tcp:8890 tcp:8900\n".into())) }, 8900, 8901).await;
+        assert!(route.borrow().is_none());
+        candidate(1).confirm_after(&route, std::future::pending(), 8900, 8901).await;
+        assert!(route.borrow().is_none());
+        candidate(1).confirm_after(&route, async { Ok(Some(CAMERA_SYNC_REVERSE.into())) }, 8900, 8901).await;
+        let socket = route.subscribe();
+        assert!(tablet_media::camera_sync_route_current(Some(&socket)));
+        assert!(!camera_sync_needs_background_proof("auto", &route));
+        drop(update);
+        assert!(!tablet_media::camera_sync_route_current(Some(&socket)));
     }
 
     #[test]

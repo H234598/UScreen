@@ -338,6 +338,7 @@ pub struct InputConfig {
     /// Session token the client must present first; `None` disables it.
     pub token: Option<String>,
     pub media_token: Option<String>,
+    pub(crate) camera_sync_route: Option<watch::Receiver<Option<crate::CameraSyncRoute>>>,
     /// Bitstream the encoder produces, so connecting clients can be told.
     pub codec: String,
     pub virtual_width: u32,
@@ -354,6 +355,7 @@ impl Default for InputConfig {
             instance: 0,
             token: None,
             media_token: None,
+            camera_sync_route: None,
             codec: "h264".into(),
             virtual_width: 2960,
             virtual_height: 1848,
@@ -1744,6 +1746,13 @@ impl InputServer {
 
             info!("Input client: {}", peer);
             let cfg = config.clone();
+            let camera_sync_route = cfg.camera_sync_route.clone().filter(|_| peer.ip().is_loopback())
+                .map(|mut route| {
+                    // This TCP connection belongs to the route at accept time.
+                    // Watch revisions revoke it even if the slot becomes eligible again.
+                    let _ = route.borrow_and_update();
+                    route
+                });
             let settings = self.settings_tx.clone();
             let mode_tx = self.mode_tx.clone();
             let latency = self.latency.clone();
@@ -1764,7 +1773,8 @@ impl InputServer {
                         return tokio::select! {
                             biased;
                             _ = admission::wait_paused(&mut paused) => Ok(()),
-                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(), SpeakerRoute::Unspecified) => result,
+                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(),
+                                SpeakerRoute::Unspecified, camera_sync_route) => result,
                         };
                     }
                     handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch, admission).await
@@ -2003,7 +2013,8 @@ pub async fn serve_mirror(
                     biased;
                     _ = admission::wait_paused(&mut paused) => Ok(()),
                     _ = speaker_route.changed() => Ok(()),
-                    result = speakers.serve(ws, MediaKind::Speaker, config.instance, Some(&config.speaker_token), route) => result,
+                    result = speakers.serve(ws, MediaKind::Speaker, config.instance,
+                        Some(&config.speaker_token), route, None) => result,
                 };
             }
             if media.is_some() {
