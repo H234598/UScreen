@@ -404,7 +404,7 @@ pub(crate) async fn restart_pre(job: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
+pub(crate) fn restore_restart_in_child(helpers: &str, claim: [u8; 32]) -> anyhow::Result<()> {
     use std::io::{Read, Write};
     let authorize = || -> anyhow::Result<()> {
         println!("ready");
@@ -414,7 +414,7 @@ pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
         anyhow::ensure!(permit == [b'Y'], "Cinnamon restore was not authorized by the daemon");
         Ok(())
     };
-    match restart_layout::restore(|| owned_capture_targets(helpers, CapturePurpose::Restore), authorize)? {
+    match restart_layout::restore(claim, || owned_capture_targets(helpers, CapturePurpose::Restore), authorize)? {
         restart_layout::Outcome::Done => println!("restored"),
         restart_layout::Outcome::Pending => println!("pending"),
         restart_layout::Outcome::Changed => println!("changed"),
@@ -447,6 +447,7 @@ pub(crate) async fn restore_restart_layout(admission: crate::admission::Admissio
         let Ok(mut child) = tokio::process::Command::new("/proc/self/exe")
             .arg("x11-restart-restore")
             .arg(serde_json::to_string(&helpers).expect("integer helper identities serialize"))
+            .arg(serde_json::to_string(&claim).expect("claim digest serializes"))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
         else { return };
         let prepare_deadline = tokio::time::Instant::now() + Duration::from_secs(3);

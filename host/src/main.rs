@@ -172,7 +172,7 @@ enum Commands {
     #[command(hide = true)]
     X11RestartPre { job: Option<String> },
     #[command(hide = true)]
-    X11RestartRestore { helpers: String },
+    X11RestartRestore { helpers: String, claim: String },
 }
 
 type IncomingHandover = reexec::Inherited<serde_json::Value>;
@@ -220,7 +220,7 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
         Some(Commands::Doctor) => doctor::run().await?,
         Some(Commands::X11Quiesce { helpers, restart }) => x11::quiesce_in_child(helpers, restart.as_deref())?,
         Some(Commands::X11RestartPre { job }) => x11::restart_pre(job.as_deref()).await?,
-        Some(Commands::X11RestartRestore { helpers }) => x11::restore_restart_in_child(helpers)?,
+        Some(Commands::X11RestartRestore { helpers, claim }) => x11::restore_restart_in_child(helpers, serde_json::from_str(claim)?)?,
         Some(Commands::ApplyRates { frame_rate, video_bitrate, video_quality }) => {
             live_rates::request(live_rates::RateEdits {
                 fps: *frame_rate, bitrate: *video_bitrate, quality: *video_quality,

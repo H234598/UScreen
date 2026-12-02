@@ -96,6 +96,10 @@ impl Snapshot {
         now >= self.expires_ms || self.expires_ms - now > SNAPSHOT_LIFETIME_MS
     }
 
+    fn fingerprint(&self) -> Result<[u8; 32]> {
+        Ok(Sha256::digest(serde_json::to_vec(self)?).into())
+    }
+
     fn claim(&mut self, job: Job) -> bool {
         if self.claimed.is_some() || self.stopped.id != job.id || self.stopped.manager != job.manager
             || self.stopped.bus != job.bus || self.stopped.invocation == job.invocation
@@ -175,7 +179,13 @@ pub(super) fn claimed_snapshot() -> Result<Option<[u8; 32]>> {
     if snapshot.claimed.as_ref() != Some(&invocation) { return Ok(None) }
     // Include the complete claim and its original boottime expiry. A retry
     // cannot adopt a replacement snapshot or inherit a later lifetime.
-    Ok(Some(Sha256::digest(serde_json::to_vec(&snapshot)?).into()))
+    Ok(Some(snapshot.fingerprint()?))
+}
+
+fn consume_claim(path: &Path, expected: [u8; 32]) -> Result<bool> {
+    if claimed_snapshot()? != Some(expected) { return Ok(false) }
+    std::fs::remove_file(path)?;
+    Ok(true)
 }
 
 fn save_snapshot(path: &Path, snapshot: &Snapshot) -> Result<()> {
@@ -352,28 +362,32 @@ fn assess_owned(snapshot: &Snapshot, scene: &Scene, targets: &[Target]) -> Outco
     }))
 }
 
-pub(super) fn restore(mut targets: impl FnMut() -> Result<Vec<Target>>, authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+pub(super) fn restore(expected: [u8; 32], mut targets: impl FnMut() -> Result<Vec<Target>>, authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
     let Some(invocation) = invocation() else { return Ok(Outcome::Changed) };
     let path = snapshot_path()?;
     let Some(snapshot) = load_snapshot(&path)? else { return Ok(Outcome::Changed) };
-    if snapshot.claimed.as_ref() != Some(&invocation) { return Ok(Outcome::Changed) }
+    if snapshot.claimed.as_ref() != Some(&invocation) || snapshot.fingerprint()? != expected {
+        return Ok(Outcome::Changed);
+    }
     if !cinnamon::saved_layout_bytes().is_some_and(|xml| snapshot.matches_saved_layout(&xml)) {
-        std::fs::remove_file(&path)?;
+        consume_claim(&path, expected)?;
         return Ok(Outcome::Changed);
     }
     let (conn, screen) = x11rb::connect(None)?;
     if current_server(&conn, screen)? != snapshot.server {
-        std::fs::remove_file(&path)?;
+        consume_claim(&path, expected)?;
         return Ok(Outcome::Changed);
     }
     conn.grab_server()?.check()?;
     let (_, prepared) = scene(&conn, screen)?;
     let outcome = assess_owned(&snapshot, &prepared, &targets()?);
-    if !snapshot.expired(monotonic_ms()?) && outcome == Outcome::Pending { return Ok(outcome) }
-    std::fs::remove_file(&path)?;
-    if snapshot.expired(monotonic_ms()?) { return Ok(Outcome::Changed) }
+    if claimed_snapshot()? != Some(expected) { return Ok(Outcome::Changed) }
+    if outcome == Outcome::Pending { return Ok(outcome) }
     if outcome == Outcome::Done {
         authorize()?;
+        // A killed or denied preparation must leave the claim available.
+        // After the permit, consume only the same unexpired snapshot.
+        if !consume_claim(&path, expected)? { return Ok(Outcome::Changed) }
         // The server grab prevents other X11 clients from changing the
         // configuration, but kernel hotplug, the saved profile and helper
         // processes can still change while the daemon sends its permit.
@@ -385,6 +399,8 @@ pub(super) fn restore(mut targets: impl FnMut() -> Result<Vec<Target>>, authoriz
             return Ok(Outcome::Changed);
         }
         resize_and_move(&conn, root, &snapshot, &current)?;
+    } else {
+        consume_claim(&path, expected)?;
     }
     conn.ungrab_server()?.check()?;
     Ok(outcome)
