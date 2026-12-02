@@ -6,6 +6,7 @@ const KEY: &str = "ababababababababababababababababababababababababababababababa
 const BINDING: &str = "01010101010101010101010101010101";
 const CHALLENGE: &str = "02020202020202020202020202020202";
 const ID: &str = "03030303030303030303030303030303";
+const EPOCH: &str = "05050505050505050505050505050505";
 const USB: &str = "TABLET device usb:5-2.3 transport_id:17\n";
 const NET: &str = "192.0.2.7:1234 device transport_id:18\n";
 const HARDWARE: &str = "TABLET";
@@ -106,7 +107,7 @@ fn an_older_base_can_only_advance_a_terminal_changed_checkpoint() {
 
 fn profile() -> config::FileConfig {
     let mut profile = config::FileConfig { require_token: true, ..Default::default() };
-    profile.tablets.entry(HARDWARE.into()).or_default().mirror_source = Some("Desk".into());
+    profile.tablets.entry(HARDWARE.into()).or_default().apk_role_managed = Some(true);
     profile
 }
 
@@ -211,6 +212,23 @@ async fn shell_reply(listener: &TcpListener, selector: &[u8], id: u64, response:
     Ok(())
 }
 
+async fn role_shell(listener: &TcpListener, checkpoint: &str, pending: &str) -> Result<()> {
+    let mut socket = poll_socket(listener, NET_SELECTOR, 18).await?;
+    let request = frame(&mut socket).await?;
+    let script = std::str::from_utf8(&request)?;
+    assert!(script.contains(&format!("--es checkpoint {checkpoint} --es proof ")));
+    assert!(script.ends_with(&format!("--es role_epoch {EPOCH}; fi")));
+    let challenge = script.split_once("--es challenge ").unwrap().1.split_whitespace().next().unwrap();
+    let revision = checkpoint.split(':').next().unwrap();
+    let fields = format!("{BINDING}:{challenge}:{EPOCH}:{revision}:{pending}");
+    let proof = authority().proof("request_epoch", &fields);
+    let response = output(&format!("USCREEN_ROLE_POLL_V2:{BINDING}:{challenge}:{revision}:{pending}:{proof}"));
+    socket.write_all(b"OKAY").await?;
+    socket.write_all(response.as_bytes()).await?;
+    socket.shutdown().await?;
+    Ok(())
+}
+
 #[test]
 fn selected_owner_requires_one_ready_alias_and_one_transport_id() {
     let owner = selected(NET);
@@ -222,6 +240,27 @@ fn selected_owner_requires_one_ready_alias_and_one_transport_id() {
     let mut non_mirror = profile();
     non_mirror.tablets.clear();
     assert!(Owner::from_profile(&non_mirror, HARDWARE, &ready_adb_device(NET).unwrap(), 0).is_none());
+}
+
+#[test]
+fn apk_role_management_does_not_depend_on_the_current_mirror_setting() -> Result<()> {
+    let mut profile: config::FileConfig = toml::from_str(
+        "require_token = true\n[tablets.TABLET]\napk_role_managed = true\nmirror_source = \"Desk\"\n",
+    )?;
+    let device = ready_adb_device(NET).unwrap();
+    assert!(Owner::from_profile(&profile, HARDWARE, &device, 0).is_some());
+    profile.tablets.get_mut(HARDWARE).unwrap().mirror_source = None;
+    assert!(Owner::from_profile(&profile, HARDWARE, &device, 0).is_some(),
+        "A committed extended role must retain its selected owner's Android management path");
+    Ok(())
+}
+
+#[test]
+fn a_legacy_mirror_profile_cannot_enable_apk_role_management() {
+    let cfg: config::FileConfig = toml::from_str(
+        "require_token = true\n[tablets.TABLET]\nmirror_source = \"Desk\"\n",
+    ).unwrap();
+    assert!(Owner::from_profile(&cfg, HARDWARE, &ready_adb_device(NET).unwrap(), 0).is_none());
 }
 
 #[tokio::test]
@@ -236,10 +275,10 @@ async fn native_poll_uses_one_selected_socket_and_the_pinned_numeric_user() -> R
         shell_reply(stub.listener.as_ref().unwrap(), NET_SELECTOR, 18, &expected),
     );
     sent?;
-    receipt?.consume(|reply, checkpoint| {
+    receipt?.inspect(|reply, checkpoint| {
         let Reply::Current(request) = reply else { bail!("Expected current role request") };
         assert_eq!(request.role(), Role::Extended);
-        assert_eq!(checkpoint.resolve(&request, Outcome::Confirmed)?.wire(), format!("1:extended:confirmed:{ID}:extended"));
+        assert_eq!(checkpoint.resolve(request, Outcome::Confirmed)?.wire(), format!("1:extended:confirmed:{ID}:extended"));
         Ok(())
     })
 }
@@ -330,7 +369,7 @@ async fn owner_and_track_aba_invalidate_even_an_authenticated_receipt_before_con
                 wait_rows(&stub.tracked, NET).await?;
             }
         }
-        assert!(receipt.consume::<()>(|_, _| panic!("Stale owner reached consumer")).is_err());
+        assert!(receipt.inspect(|_, _| panic!("Stale owner reached consumer")).is_err());
     }
     Ok(())
 }
@@ -360,7 +399,7 @@ async fn receipt_checks_physical_usb_presence_at_the_consumer_boundary() -> Resu
     sent?;
     let receipt = receipt?;
     fs::write(device.join("authorized"), "0\n")?;
-    assert!(receipt.consume::<()>(|_, _| panic!("Deauthorized USB reached consumer")).is_err());
+    assert!(receipt.inspect(|_, _| panic!("Deauthorized USB reached consumer")).is_err());
 
     let ticket = stub.ticket(selected)?;
     assert!(poll_on(stub.address, &mut record, ticket, CHALLENGE, fixture.path(), Instant::now()).await.is_err());
@@ -382,7 +421,150 @@ async fn expired_receipt_cannot_reach_the_consumer() -> Result<()> {
     let receipt = receipt?;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(4)).await;
-    assert!(matches!(receipt.consume::<()>(|_, _| panic!("Expired role receipt reached consumer")),
+    assert!(matches!(receipt.inspect(|_, _| panic!("Expired role receipt reached consumer")),
         Err(error) if error.to_string() == "Display role exchange expired"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn role_commit_remains_fenced_after_preparing_under_an_old_owner() -> Result<()> {
+    let stub = Stub::start(NET).await?;
+    let route = selected(NET);
+    let (owner, selected) = watch::channel(Some(route.clone()));
+    let mut record = record()?;
+    let mut ticket = stub.ticket(selected)?;
+    let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
+    ticket.control = slot.role_epoch();
+    let pending = format!("{ID}:extended:0");
+    let (receipt, sent) = tokio::join!(
+        poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+        role_shell(stub.listener.as_ref().unwrap(), "0:mirror:capability:none:none", &pending),
+    );
+    sent?;
+    let result = receipt?.apply(|desired| async move {
+        assert_eq!(desired, Role::Extended);
+        tokio::task::yield_now().await;
+        owner.send_replace(None);
+        owner.send_replace(Some(route));
+        Ok(Preparation::Ready(()))
+    }, |_, _| panic!("A role prepared across an owner ABA reached commit")).await;
+    assert!(result.unwrap_err().to_string().contains("owner changed"));
+    assert_eq!(record.checkpoint.wire(), "0:mirror:capability:none:none");
+    Ok(())
+}
+
+#[test]
+fn pinned_epoch_proofs_and_legacy_results_resolve_in_separate_domains() -> Result<()> {
+    let owner = authority();
+    let cap = Checkpoint::initial(Role::Mirror);
+    let command = owner.poll_command_for(CHALLENGE, &cap, Some(EPOCH));
+    assert!(command.contains("--es proof cc39a82107f258f87ae47b11d894d75e63e2491d5de685907964f2fb90d552c7"));
+    let prefix = format!("{BINDING}:{CHALLENGE}:0:{ID}:extended:0");
+    let proof = "cd55608362cb795912b854b240a734b41ed2b1518bf41e1e4ae4a223527f80eb";
+    let fresh = output(&format!("USCREEN_ROLE_POLL_V2:{prefix}:{proof}"));
+    assert!(matches!(owner.poll_reply_for(CHALLENGE, &cap, Some(EPOCH), fresh.as_bytes())?, Reply::Current(_)));
+    assert!(owner.poll_reply(CHALLENGE, &cap, fresh.as_bytes()).is_err());
+    assert!(owner.poll_reply_for(CHALLENGE, &cap, Some(ID), fresh.as_bytes()).is_err());
+    let legacy = signed_poll(&owner, &prefix);
+    assert!(owner.poll_reply_for(CHALLENGE, &cap, Some(EPOCH), legacy.as_bytes()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_direction_commits_keep_the_same_tablet_managed() -> Result<()> {
+    let stub = Stub::start(NET).await?;
+    let listener = stub.listener.as_ref().unwrap();
+    let mut record = record()?;
+    let mut cfg = profile();
+    cfg.tablets.get_mut(HARDWARE).unwrap().mirror_source = Some("Desk".into());
+    let mut active = Role::Mirror;
+    let mirror_id = "06060606060606060606060606060606";
+    for (from, desired, id, revision, expected) in [
+        (Role::Mirror, Role::Extended, ID, 0, "1:extended:confirmed:03030303030303030303030303030303:extended"),
+        (Role::Extended, Role::Mirror, mirror_id, 1, "2:mirror:confirmed:06060606060606060606060606060606:mirror"),
+    ] {
+        let device = ready_adb_device(NET).unwrap();
+        let route = Owner::from_profile(&cfg, HARDWARE, &device, 0).context("role lost management")?;
+        let (_owner, selected) = watch::channel(Some(route));
+        let mut ticket = stub.ticket(selected)?;
+        let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
+        ticket.control = slot.role_epoch();
+        let wire = record.checkpoint.wire();
+        let pending = format!("{id}:{}:{revision}", desired.wire());
+        let (receipt, sent) = tokio::join!(
+            poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        let (committed, sent) = tokio::join!(
+            receipt?.apply(|role| async move {
+                tokio::task::yield_now().await;
+                assert_eq!(role, desired);
+                Ok(Preparation::Ready(role))
+            }, |staged, checkpoint| {
+                assert_eq!(staged, Some(desired));
+                assert_eq!(checkpoint.wire(), expected);
+                assert_eq!(active, from);
+                active = desired;
+                cfg.tablets.get_mut(HARDWARE).unwrap().mirror_source = (active == Role::Mirror).then(|| "Desk".into());
+                Ok(())
+            }),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        assert!(committed?);
+        assert_eq!(record.checkpoint.wire(), expected);
+        assert!(Owner::from_profile(&cfg, HARDWARE, &device, 0).is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_routes_keep_the_old_role_and_only_commit_terminal_status() -> Result<()> {
+    let stub = Stub::start(NET).await?;
+    let listener = stub.listener.as_ref().unwrap();
+    let (_owner, selected) = watch::channel(Some(selected(NET)));
+    let (slot, _control) = input::InputDeviceSlot::role_fixture(EPOCH)?;
+    let pending = format!("{ID}:extended:0");
+    for (status, preparation) in [("no_slot", Preparation::<()>::NoSlot), ("unavailable", Preparation::Unavailable)] {
+        let mut record = record()?;
+        let wire = record.checkpoint.wire();
+        let mut ticket = stub.ticket(selected.clone())?;
+        ticket.control = slot.role_epoch();
+        let (receipt, sent) = tokio::join!(
+            poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        let (committed, sent) = tokio::join!(
+            receipt?.apply(|_| std::future::ready(Ok(preparation)), |staged, checkpoint| {
+                assert!(staged.is_none());
+                assert_eq!(checkpoint.wire(), format!("1:mirror:{status}:{ID}:extended"));
+                Ok(())
+            }),
+            role_shell(listener, &wire, &pending),
+        );
+        sent?;
+        assert!(committed?);
+        assert_eq!(record.checkpoint.effective, Role::Mirror);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_request_cannot_start_preparation_or_commit() -> Result<()> {
+    let stub = Stub::start(NET).await?;
+    let (_owner, selected) = watch::channel(Some(selected(NET)));
+    let ticket = stub.ticket(selected)?;
+    let mut record = record()?;
+    let expected = signed_poll(&record.authority, &format!("{BINDING}:{CHALLENGE}:0:{ID}:extended:0"));
+    let (receipt, sent) = tokio::join!(
+        poll_on(stub.address, &mut record, ticket, CHALLENGE, Path::new("/nonexistent-test-sysfs"), deadline()),
+        shell_reply(stub.listener.as_ref().unwrap(), NET_SELECTOR, 18, &expected),
+    );
+    sent?;
+    assert!(!receipt?.apply::<(), _>(|_| async { panic!("Legacy request reached prepare") },
+        |_, _| panic!("Legacy request reached commit")).await?);
+    assert_eq!(record.checkpoint.wire(), "0:mirror:capability:none:none");
     Ok(())
 }
