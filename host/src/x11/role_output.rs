@@ -8,7 +8,8 @@ use std::{collections::BTreeMap, fmt, sync::atomic::Ordering};
 use x11rb::{
     connection::Connection,
     protocol::{
-        randr::{self, ConnectionExt as _, Rotation},
+        Event,
+        randr::{self, ConnectionExt as _, NotifyMask, Rotation},
         xproto::{AtomEnum, ConnectionExt as _, Window},
     },
     rust_connection::RustConnection,
@@ -177,6 +178,42 @@ fn setup_frame(screen: &x11rb::protocol::xproto::Screen) -> Frame {
         height: screen.height_in_pixels,
         mm_width: screen.width_in_millimeters.into(),
         mm_height: screen.height_in_millimeters.into(),
+    }
+}
+
+struct FrameWatch(Frame);
+
+impl FrameWatch {
+    fn subscribe(conn: &RustConnection, root: Window, server: &XServer) -> Result<Self> {
+        conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE)?.check()?;
+        // RandR GetScreenInfo can describe the primary output's mode and
+        // panel size. The connection setup has the actual root dimensions.
+        // Subscribe first so changes after this witness cannot go unnoticed.
+        let (witness, screen) = x11rb::connect(None)?;
+        ensure!(current_server(&witness, screen)? == *server, "The X11 framebuffer witness changed servers");
+        Ok(Self(setup_frame(&witness.setup().roots[screen])))
+    }
+
+    fn current(&mut self, conn: &RustConnection, root: Window) -> Result<Frame> {
+        // Once the server is grabbed, this reply orders earlier notifications.
+        let geometry = conn.get_geometry(root)?.reply()?;
+        while let Some(event) = conn.poll_for_event()? {
+            let Event::RandrScreenChangeNotify(change) = event else { continue };
+            if change.root != root || change.request_window != root || change.response_type & 0x80 != 0 {
+                continue;
+            }
+            let mut frame = Frame { width: change.width, height: change.height,
+                mm_width: change.mwidth.into(), mm_height: change.mheight.into() };
+            let quarter_turn = Rotation::ROTATE90 | Rotation::ROTATE270;
+            if u16::from(change.rotation & quarter_turn) != 0 {
+                std::mem::swap(&mut frame.width, &mut frame.height);
+                std::mem::swap(&mut frame.mm_width, &mut frame.mm_height);
+            }
+            self.0 = frame;
+        }
+        ensure!((geometry.width, geometry.height) == (self.0.width, self.0.height)
+            && self.0.mm_width > 0 && self.0.mm_height > 0, "Could not verify the current RandR framebuffer density");
+        Ok(self.0)
     }
 }
 
@@ -355,14 +392,23 @@ impl Prepared {
 
     fn commit<T>(
         self, conn: &RustConnection, screen: usize,
-        mut verify_owner: impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
+        verify_owner: impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         ensure!(current_server(conn, screen)? == self.server, "The X11 server changed");
         let screen = &conn.setup().roots[screen];
         let root = screen.root;
         ensure!(setup_frame(screen) == self.original, "The X11 framebuffer changed after role preparation");
+        let density = (self.original != self.frame)
+            .then(|| FrameWatch::subscribe(conn, root, &self.server)).transpose()?;
+        self.commit_grabbed(conn, root, density, verify_owner, finalize)
+    }
+
+    fn commit_grabbed<T>(
+        self, conn: &RustConnection, root: Window, density: Option<FrameWatch>,
+        mut verify_owner: impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
         conn.grab_server()?.check()?;
-        let result = self.apply(conn, root, &mut verify_owner, finalize);
+        let result = self.apply(conn, root, density, &mut verify_owner, finalize);
         // The fresh connection's drop also releases the grab. A failure to
         // ungrab cannot undo an already published actor checkpoint.
         let release = || -> Result<()> { Ok(conn.ungrab_server()?.check()?) };
@@ -373,17 +419,22 @@ impl Prepared {
     }
 
     fn apply<T>(
-        self, conn: &RustConnection, root: Window,
+        self, conn: &RustConnection, root: Window, mut density: Option<FrameWatch>,
         verify_owner: &mut impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
         ensure!(Scene::read(conn, root, Some(self.crtc))? == self.scene,
             "The RandR layout changed after role preparation");
         verify_owner()?;
-        let resized = self.original != self.frame;
+        if let Some(watch) = &mut density {
+            ensure!(watch.current(conn, root)? == self.original,
+                "The RandR framebuffer density changed before role growth");
+        }
         let mut crtc_attempted = false;
         let result = (|| {
-            let stamp = if resized {
+            let stamp = if let Some(watch) = &mut density {
                 resize(conn, root, self.frame)?;
+                ensure!(watch.current(conn, root)? == self.frame,
+                    "Could not verify the grown RandR framebuffer density");
                 let grown = Scene::read(conn, root, Some(self.crtc))?;
                 self.scene.verify_applied(
                     &grown, self.output, self.crtc, &self.scene.crtcs[&self.crtc].config, self.frame,
@@ -398,6 +449,10 @@ impl Prepared {
             let after = Scene::read(conn, root, Some(self.crtc))?;
             self.scene.verify_applied(&after, self.output, self.crtc, &self.wanted, self.frame)?;
             verify_owner()?;
+            if let Some(watch) = &mut density {
+                ensure!(watch.current(conn, root)? == self.frame,
+                    "The RandR framebuffer density changed during role growth");
+            }
             finalize()
         })();
         if let Err(error) = result {
@@ -407,8 +462,8 @@ impl Prepared {
                     failures.push(format!("CRTC: {rollback:#}"));
                 }
             }
-            if resized {
-                if let Err(rollback) = self.restore_frame(conn, root) {
+            if let Some(watch) = &mut density {
+                if let Err(rollback) = self.restore_frame(conn, root, watch) {
                     failures.push(format!("framebuffer: {rollback:#}"));
                 }
             }
@@ -439,15 +494,14 @@ impl Prepared {
         Ok(())
     }
 
-    fn restore_frame(&self, conn: &RustConnection, root: Window) -> Result<()> {
-        let geometry = conn.get_geometry(root)?.reply()?;
-        if (geometry.width, geometry.height) != (self.original.width, self.original.height) {
-            ensure!((geometry.width, geometry.height) == (self.frame.width, self.frame.height),
+    fn restore_frame(&self, conn: &RustConnection, root: Window, watch: &mut FrameWatch) -> Result<()> {
+        let current = watch.current(conn, root)?;
+        if current != self.original {
+            ensure!(current == self.frame,
                 "The framebuffer changed outside the role transaction");
             resize(conn, root, self.original)?;
-            let restored = conn.get_geometry(root)?.reply()?;
-            ensure!((restored.width, restored.height) == (self.original.width, self.original.height),
-                "The framebuffer did not regain its previous size");
+            ensure!(watch.current(conn, root)? == self.original,
+                "The framebuffer did not regain its previous size and density");
         }
         Ok(())
     }

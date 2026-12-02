@@ -203,6 +203,27 @@ fn targeted_role_change_preserves_six_or_eight_peers() -> Result<()> {
     initial.crtcs[&peer_crtc].config.apply(&conn, peer_crtc, moved.time.1)?;
 
     let try_grow = || prime(initial.pixels.0.try_into().unwrap(), config.y);
+    let density_race = prepare(try_grow())?;
+    let (commit_conn, commit_screen) = fixture()?;
+    let original_frame = setup_frame(&commit_conn.setup().roots[commit_screen]);
+    let changed_frame = Frame { mm_width: original_frame.mm_width + 1, ..original_frame };
+    let watcher = FrameWatch::subscribe(&commit_conn, root, &density_race.server)?;
+    let before = Scene::read(&conn, root, Some(crtc))?;
+    // The setup and our refreshed witness are both stale by the time the
+    // server is grabbed. Xorg keeps the same configuration timestamp.
+    resize(&conn, root, changed_frame)?;
+    let dpi_only = Scene::read(&conn, root, Some(crtc))?;
+    assert_eq!(before.time, dpi_only.time);
+    assert_same(&before, &dpi_only);
+    let error = density_race.commit_grabbed::<()>(&commit_conn, root, Some(watcher), || Ok(()),
+        || panic!("DPI-only race reached the role finalizer")).unwrap_err();
+    assert_eq!(error.to_string(), "The RandR framebuffer density changed before role growth");
+    let (witness, witness_screen) = fixture()?;
+    assert_eq!(setup_frame(&witness.setup().roots[witness_screen]), changed_frame);
+    assert_same(&before, &Scene::read(&conn, root, Some(crtc))?);
+    resize(&conn, root, original_frame)?;
+    println!("DPI race: changed_stamp=false finalizer_reached=false unchanged user's new density");
+
     let attempted = prepare(try_grow())?;
     let (commit_conn, commit_screen) = fixture()?;
     let error = attempted.commit::<()>(&commit_conn, commit_screen, || Ok(()),
@@ -211,6 +232,24 @@ fn targeted_role_change_preserves_six_or_eight_peers() -> Result<()> {
     assert_same(&disabled, &Scene::read(&conn, root, Some(crtc))?);
     let (restored, restored_screen) = fixture()?;
     assert_eq!(setup_frame(&restored.setup().roots[restored_screen]), setup_frame(&conn.setup().roots[screen]));
+
+    let attempted = prepare(try_grow())?;
+    let differently_scaled = Frame { mm_width: attempted.frame.mm_width + 1, ..attempted.frame };
+    let (commit_conn, commit_screen) = fixture()?;
+    // Model an Xorg density change after growth. Keep it through the
+    // rejected checkpoint instead of rolling back with a stale density.
+    let error = attempted.commit::<()>(&commit_conn, commit_screen, || Ok(()), || {
+        resize(&commit_conn, root, differently_scaled)?;
+        anyhow::bail!("Fixture checkpoint refused after DPI drift")
+    }).unwrap_err();
+    assert!(error.downcast_ref::<RoleOutputRollbackError>().is_some());
+    assert_eq!(error.root_cause().to_string(), "Fixture checkpoint refused after DPI drift");
+    let (witness, witness_screen) = fixture()?;
+    assert_eq!(setup_frame(&witness.setup().roots[witness_screen]), differently_scaled);
+    assert_eq!(Scene::read(&conn, root, Some(crtc))?.outputs[&target_output].crtc, x11rb::NONE);
+    resize(&conn, root, original_frame)?;
+    assert_same(&disabled, &Scene::read(&conn, root, Some(crtc))?);
+    println!("Rejected rollback overwrite of contemporaneous framebuffer density");
 
     commit(prepare(prime(config.x, config.y))?)?;
     assert_same(&initial, &Scene::read(&conn, root, Some(crtc))?);
