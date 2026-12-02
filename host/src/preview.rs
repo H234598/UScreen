@@ -1132,6 +1132,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         if bootstrap_left == Some(0) {
             // Preserve a full decoder prefix regardless of the initial IDR's
             // size. A delayed ACK has its own budget once those AUs are sent.
+            // Warm source switches still have a nine-second end-to-end limit.
             if timing.wait_for_bootstrap_ack(START_TIMEOUT).await? {
                 frame_deadline = Instant::now() + FRAME_TIMEOUT;
             }
@@ -1793,13 +1794,14 @@ printf 'static-resume-v1\n'
     }
 
     #[tokio::test(start_paused = true)]
-    async fn acknowledged_pan_reopen_allows_decoder_prefix_and_waits_for_a_late_ack() {
+    async fn acknowledged_pan_reopen_requires_its_control_ack_until_detached() {
         use crate::tablet_media::SpeakerRoute;
 
-        for delay in [Duration::from_millis(5_600), Duration::from_secs(8)] {
+        for delay in [Some(Duration::from_millis(5_600)), Some(Duration::from_secs(8)), None] {
             let latency = crate::latency::LatencyTracker::for_mirror(0);
             let (_route, route_rx) = watch::channel(SpeakerRoute::BluetoothPan);
             let (_codec, codec_rx) = watch::channel(Some(Codec::H264));
+            let stale = latency.begin_mirror_control(route_rx.clone(), codec_rx.clone(), true);
             let control = latency.begin_mirror_control(route_rx, codec_rx, true);
             let first = latency.begin_constrained_preview();
             control.acknowledge(first.frame_sequence_for_preview(Instant::now().into_std(), 256), 0, None, None, true);
@@ -1832,11 +1834,19 @@ printf 'static-resume-v1\n'
             publish(4, 1024, false);
             assert!(tokio::time::timeout(Duration::from_millis(1), read_packet(&mut client)).await.is_err(),
                 "the fifth AU must stay out of the transport until a matching ACK");
+            stale.acknowledge(first_seq, 0, None, None, true);
+            assert!(tokio::time::timeout(Duration::from_millis(1), read_packet(&mut client)).await.is_err(),
+                "a superseded control must not release the fifth AU");
 
-            tokio::time::advance(delay.saturating_sub(started.elapsed())).await;
-            tokio::task::yield_now().await;
-            assert!(!writer.is_finished(), "a slow, ACK-capable decoder should not restart before its first ACK");
-            control.acknowledge(first_seq, 0, None, None, true);
+            if let Some(delay) = delay {
+                tokio::time::advance(delay.saturating_sub(started.elapsed())).await;
+                tokio::task::yield_now().await;
+                assert!(!writer.is_finished(), "a slow, ACK-capable decoder should not restart before its first ACK");
+                control.acknowledge(first_seq, 0, None, None, true);
+            } else {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                drop(control);
+            }
             publish(5, 1024, false);
             publish(6, 1024, true);
             assert_eq!(read_packet(&mut client).await.unwrap()[5], 6, "resume at a fresh independent frame");

@@ -2078,7 +2078,14 @@ where
     let Some(_activity) = admission.enter().await else { return Ok(()) };
     let mut paused = admission.subscribe();
     let session = InputSession::claim(devices)?;
-    let mut switches = config.video_switch.attach(supports_video_pause, supports_video_restart);
+    let latency = config.latency;
+    let (mut switches, preview_control) = {
+        let Some(_current) = session.lock_current() else { return Ok(()) };
+        let switches = config.video_switch.attach(supports_video_pause, supports_video_restart);
+        let preview_control = latency.begin_mirror_control(config.speaker_route.clone(), config.codec.clone(),
+            supports_video_restart);
+        (switches, preview_control)
+    };
     let mut pending_video: Option<MirrorVideoRequest> = None;
     let (mode, _) = watch::channel(false);
     let (input_enabled, input_rx) = watch::channel(false);
@@ -2086,9 +2093,6 @@ where
         mode: input_rx, target: MappingTarget::Mirror(config.target), require_all: true,
         owner: Some(MappingOwner { devices: session.devices.clone(), generation: session.generation }),
     };
-    let latency = config.latency;
-    let preview_control = latency.begin_mirror_control(config.speaker_route.clone(), config.codec.clone(),
-        supports_video_restart);
     let mut ident = DeviceIdentity::for_instance(config.instance);
     ident.device_count = 2;
     let mut mapped = false;
@@ -2232,6 +2236,7 @@ where
             InputEvent::MirrorVideoReady { request, ready } =>
                 acknowledge_mirror_video(&mut pending_video, request, false, ready),
             InputEvent::Rendered { seq, decode_us, surface_us, release_us, presented } => {
+                let Some(_current) = session.lock_current() else { return Ok(()) };
                 preview_control.acknowledge(seq, decode_us, surface_us, release_us, presented != Some(false));
             }
             InputEvent::TextMonitors => {

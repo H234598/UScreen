@@ -55,14 +55,10 @@ impl PreviewWindow {
         }
     }
 
-    fn acknowledge(&mut self, seq: u32) -> bool {
-        let Some(position) = self.sent.iter().position(|&(pending, _)| pending == seq) else {
-            return false;
-        };
+    fn acknowledge(&mut self, position: usize) {
         self.has_acknowledged = true;
         self.sent.drain(..=position);
         self.room_changed.notify_waiters();
-        true
     }
 
     fn has_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) -> bool {
@@ -283,12 +279,25 @@ impl LatencyTracker {
 
     fn acknowledge_frame(&self, seq: u32, presented: Option<(i64, Option<i64>, Option<i64>)>, control: Option<u64>) {
         let Ok(mut g) = self.inner.lock() else { return };
+        let active_owner = g.preview_control.as_ref().filter(|owner| !owner.failed && owner.is_current())
+            .map(|owner| owner.generation);
+        let foreign = |window: &PreviewWindow| active_owner.is_some()
+            && window.control == active_owner && control != active_owner;
+        let sent = g.sent.iter().position(|frame| frame.seq == seq);
+        // A decoded ACK may have drained the transport window while an
+        // earlier presentation is still pending in the telemetry history.
+        if sent.and_then(|pos| g.sent[pos].stream)
+            .and_then(|stream| g.preview_windows.get(&stream)).is_some_and(&foreign)
+        {
+            return;
+        }
         let mut observed = None;
         for window in g.preview_windows.values_mut() {
-            if window.acknowledge(seq) {
-                observed = window.control;
-                break;
-            }
+            let Some(position) = window.sent.iter().position(|&(pending, _)| pending == seq) else { continue };
+            if foreign(window) { return; }
+            window.acknowledge(position);
+            observed = window.control;
+            break;
         }
         if let Some(active) = g.preview_control.as_mut() {
             if control == Some(active.generation) && observed == control && active.is_current() {
@@ -297,7 +306,7 @@ impl LatencyTracker {
         }
         // Everything queued before this frame is now known to be behind it;
         // drop it so the deque tracks only genuinely in-flight frames.
-        let Some(pos) = g.sent.iter().position(|frame| frame.seq == seq) else {
+        let Some(pos) = sent else {
             return;
         };
         let Some((callback_us, codec_us, release_us)) = presented else {
@@ -753,7 +762,10 @@ mod tests {
         report_one(&legacy, &tracker.begin_constrained_preview());
         assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
         report_one(&stable, &tracker.begin_constrained_preview());
-        assert!(!tracker.begin_mirror_preview().has_bounded_bootstrap());
+        let ordinary = tracker.begin_mirror_preview();
+        assert!(!ordinary.has_bounded_bootstrap());
+        report_one(&legacy, &ordinary);
+        assert!(tracker.inner.lock().unwrap().preview_windows[&ordinary.generation].has_acknowledged);
         assert!(!tracker.begin_mirror_video().has_bounded_bootstrap());
 
         let bounded = tracker.begin_constrained_preview();
@@ -778,6 +790,26 @@ mod tests {
         route.send_replace(SpeakerRoute::ConfirmedNetwork);
         route.send_replace(SpeakerRoute::BluetoothPan);
         assert!(!tracker.begin_constrained_preview().has_bounded_bootstrap());
+    }
+
+    #[test]
+    fn foreign_ack_cannot_consume_bound_presentation_after_decoder_progress() {
+        let tracker = LatencyTracker::for_mirror(0);
+        let (_route, route) = watch::channel(SpeakerRoute::BluetoothPan);
+        let (_codec, codec) = watch::channel(Some(Codec::H264));
+        let stale = tracker.begin_mirror_control(route.clone(), codec.clone(), true);
+        let owner = tracker.begin_mirror_control(route, codec, true);
+        let first = tracker.begin_constrained_preview();
+        owner.acknowledge(first.frame_sequence_for_preview(Instant::now(), 1), 0, None, None, true);
+        let bounded = tracker.begin_constrained_preview();
+        let pending = bounded.frame_sequence_for_preview(Instant::now(), 10);
+        let decoded = bounded.frame_sequence_for_preview(Instant::now(), 10);
+        owner.acknowledge(decoded, 0, None, None, false);
+
+        stale.acknowledge(pending, 0, None, None, true);
+        assert!(tracker.inner.lock().unwrap().sent.iter().any(|frame| frame.seq == pending));
+        owner.acknowledge(pending, 0, None, None, true);
+        assert!(!tracker.inner.lock().unwrap().sent.iter().any(|frame| frame.seq == pending));
     }
 
     #[tokio::test(start_paused = true)]
