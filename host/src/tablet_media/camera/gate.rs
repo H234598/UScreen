@@ -40,9 +40,23 @@ struct Parameters {
 }
 
 impl Parameters {
-    fn for_pps(&self, id: u32) -> Option<(&Bytes, &Bytes)> {
-        let (sps, pps) = self.pps.get(&id)?;
-        Some((self.sps.get(sps)?, pps))
+    fn has_pps(&self, id: u32) -> bool {
+        self.pps.get(&id).is_some_and(|(sps, _)| self.sps.contains_key(sps))
+    }
+
+    fn snapshot(&self) -> BytesMut {
+        let mut data = BytesMut::with_capacity(self.bytes);
+        // Replay sets learned while idle as well as the current IDR's pair.
+        // Another picture can switch IDs without sending the sets again.
+        for sps in self.sps.values() {
+            data.extend_from_slice(sps);
+        }
+        for (sps, pps) in self.pps.values() {
+            if self.sps.contains_key(sps) {
+                data.extend_from_slice(pps);
+            }
+        }
+        data
     }
 
     fn remember(&mut self, kind: &Nal, nal: &[u8]) -> bool {
@@ -179,7 +193,7 @@ impl CameraGate {
                 return Ok(output);
             }
             if let Nal::Slice { first: true, idr: true, pps, .. } = kind {
-                self.matched_idr |= self.parameters.for_pps(pps).is_some();
+                self.matched_idr |= self.parameters.has_pps(pps);
             }
             if matches!(kind, Nal::Slice { b_picture: true, .. }) {
                 // Older streams can keep continuous delivery. Once a gap
@@ -204,13 +218,10 @@ impl CameraGate {
                 Phase::Resume { after, .. } => {
                     if self.idr.is_none() && position >= after {
                         if let Nal::Slice { first: true, idr: true, pps, .. } = kind {
-                            let Some((sps, parameter)) = self.parameters.for_pps(pps) else {
+                            if !self.parameters.has_pps(pps) {
                                 bail!("Camera keyframe references unavailable parameter sets after the idle pause");
-                            };
-                            let mut idr = BytesMut::new();
-                            idr.extend_from_slice(sps);
-                            idr.extend_from_slice(parameter);
-                            self.idr = Some(Keyframe { pps, bytes: idr });
+                            }
+                            self.idr = Some(Keyframe { pps, bytes: self.parameters.snapshot() });
                         }
                     }
                     if let Some(idr) = &mut self.idr {
@@ -532,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_idr_can_reference_an_earlier_pps() {
+    fn rejoin_preserves_an_idle_learned_pps_for_later_pictures() {
         let pps1 = b"\0\0\x01\x68\x58"; // PPS 1 still points to SPS 0.
         for add_before_pause in [true, false] {
             let mut gate = CameraGate::default();
@@ -550,7 +561,9 @@ mod tests {
             }
             gate.readers(true);
             assert!(send(&mut gate, IDR).is_empty());
-            assert_eq!(send(&mut gate, DELTA), [SPS, PPS, IDR, DELTA].concat());
+            assert_eq!(send(&mut gate, DELTA), [SPS, PPS, pps1.as_slice(), IDR, DELTA].concat());
+            let pps1_idr = b"\0\0\0\x01\x65\xb4\xa7";
+            assert_eq!(send(&mut gate, pps1_idr), pps1_idr);
         }
     }
 }
