@@ -534,7 +534,6 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let layout_handle = x11::active().then(|| {
         tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
     });
-    let restart_layout = (normal_start && x11::active()).then(|| tokio::spawn(x11::restore_restart_layout()));
     let card_rx = capture_mgr.card_rx();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = capture_mgr.stream_size_rx();
@@ -819,7 +818,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         evdi_cards,
         input_slots: input_slots.clone(),
         camera_sync_routes,
-        admission,
+        admission: admission.clone(),
         pointer_handoff: file_cfg.pointer_handoff,
         mirror_sources,
         mirror_controls,
@@ -868,6 +867,8 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let adb_transport = file_cfg.adb_transport.clone();
     let settings_tx_adb = settings_tx.clone();
     let restored = RestoredAdb { primary_display, displays: resumed_displays, listeners: direct_listeners };
+    let restart_layout = (normal_start && x11::active())
+        .then(|| tokio::spawn(x11::restore_restart_layout(admission)));
     let adb_handle = tokio::spawn(async move {
         adb_monitor(video_port, input_port, auto_launch, tablet_tx, adb_token, relaunch_rx, extra,
             wifi_address, adb_transport, settings_tx_adb, serial_tx, restored).await;
@@ -908,8 +909,8 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     }
     info!("Shutting down...");
 
-    if x11::active() {
-        x11::prepare_daemon_shutdown().await;
+    if restart_layout.is_some() || x11::active() {
+        x11::prepare_daemon_shutdown(restart_layout).await;
     }
 
     // Ask the capture pipeline to wind down, and give it a bounded moment to
@@ -917,10 +918,6 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let _ = shutdown_tx.send(true);
     if let Some(handle) = layout_handle {
         handle.abort();
-    }
-    if let Some(handle) = restart_layout {
-        // A confirmed RandR transaction owns its rollback through completion.
-        let _ = handle.await;
     }
     if tokio::time::timeout(std::time::Duration::from_secs(5), cap_handle)
         .await

@@ -336,7 +336,14 @@ fn assess(snapshot: &Snapshot, scene: &Scene, owned: impl Fn(&Placement) -> bool
     if linear { Outcome::Done } else { Outcome::Changed }
 }
 
-pub(super) fn restore(targets: &[Target], authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
+fn assess_owned(snapshot: &Snapshot, scene: &Scene, targets: &[Target]) -> Outcome {
+    assess(snapshot, scene, |placement| targets.iter().any(|target| {
+        target.edid == placement.signature.edid
+            && super::is_ours(&placement.as_output(scene.primary), std::slice::from_ref(target))
+    }))
+}
+
+pub(super) fn restore(mut targets: impl FnMut() -> Result<Vec<Target>>, authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
     let Some(invocation) = invocation() else { return Ok(Outcome::Changed) };
     let path = snapshot_path()?;
     let Some(snapshot) = load_snapshot(&path)? else { return Ok(Outcome::Changed) };
@@ -351,18 +358,24 @@ pub(super) fn restore(targets: &[Target], authorize: impl FnOnce() -> Result<()>
         return Ok(Outcome::Changed);
     }
     conn.grab_server()?.check()?;
-    let (root, scene) = scene(&conn, screen)?;
-    let outcome = assess(&snapshot, &scene, |placement| targets.iter().any(|target| {
-        target.edid == placement.signature.edid
-            && super::is_ours(&placement.as_output(scene.primary), std::slice::from_ref(target))
-    }));
+    let (_, prepared) = scene(&conn, screen)?;
+    let outcome = assess_owned(&snapshot, &prepared, &targets()?);
     if !snapshot.expired(monotonic_ms()?) && outcome == Outcome::Pending { return Ok(outcome) }
     std::fs::remove_file(&path)?;
     if snapshot.expired(monotonic_ms()?) { return Ok(Outcome::Changed) }
     if outcome == Outcome::Done {
         authorize()?;
-        ensure!(!snapshot.expired(monotonic_ms()?), "Cinnamon restart layout expired before its commit");
-        resize_and_move(&conn, root, &snapshot, &scene)?;
+        // The server grab prevents other X11 clients from changing the
+        // configuration, but kernel hotplug, the saved profile and helper
+        // processes can still change while the daemon sends its permit.
+        let (root, current) = scene(&conn, screen)?;
+        if !cinnamon::saved_layout_bytes().is_some_and(|xml| snapshot.matches_saved_layout(&xml))
+            || assess_owned(&snapshot, &current, &targets()?) != Outcome::Done
+            || snapshot.expired(monotonic_ms()?)
+        {
+            return Ok(Outcome::Changed);
+        }
+        resize_and_move(&conn, root, &snapshot, &current)?;
     }
     conn.ungrab_server()?.check()?;
     Ok(outcome)
