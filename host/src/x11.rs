@@ -389,7 +389,16 @@ pub(crate) async fn restart_pre(job: Option<&str>) -> anyhow::Result<()> {
 }
 
 pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
-    match restart_layout::restore(&owned_capture_targets(helpers)?)? {
+    use std::io::{Read, Write};
+    let authorize = || -> anyhow::Result<()> {
+        println!("ready");
+        std::io::stdout().flush()?;
+        let mut permit = [0];
+        std::io::stdin().read_exact(&mut permit)?;
+        anyhow::ensure!(permit == [b'Y'], "Cinnamon restore was not authorized by the daemon");
+        Ok(())
+    };
+    match restart_layout::restore(&owned_capture_targets(helpers)?, authorize)? {
         restart_layout::Outcome::Done => println!("restored"),
         restart_layout::Outcome::Pending => println!("pending"),
         restart_layout::Outcome::Changed => {}
@@ -398,34 +407,44 @@ pub(crate) fn restore_restart_in_child(helpers: &str) -> anyhow::Result<()> {
 }
 
 pub(crate) async fn restore_restart_layout() {
-    use std::time::Duration;
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     if !cinnamon::active() || std::env::var_os("INVOCATION_ID").is_none() {
         return;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
-    while tokio::time::Instant::now() < deadline {
+    loop {
         let _change = LAYOUT_CHANGE.lock().await;
         if LAYOUT_CLOSING.load(Ordering::Acquire) {
             return;
         }
         let helpers = CAPTURE_HELPERS.lock().unwrap().clone();
-        let result = tokio::time::timeout(Duration::from_secs(3), tokio::process::Command::new("/proc/self/exe")
+        let Ok(mut child) = tokio::process::Command::new("/proc/self/exe")
             .arg("x11-restart-restore")
             .arg(serde_json::to_string(&helpers).expect("integer helper identities serialize"))
-            .kill_on_drop(true).output()).await;
-        drop(_change);
-        match result {
-            Ok(Ok(output)) if output.status.success() && output.stdout == b"pending\n" => {}
-            Ok(Ok(output)) if output.status.success() && output.stdout == b"restored\n" => {
-                info!("Restored the Cinnamon layout from the same UScreen restart");
-                return;
-            }
-            Ok(Ok(output)) if !output.status.success() => {
-                warn!(error = %String::from_utf8_lossy(&output.stderr).trim(), "Could not restore the Cinnamon restart layout");
-                return;
-            }
-            _ => return,
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
+        else { return };
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped restart check output"));
+        let mut status = String::new();
+        if !matches!(tokio::time::timeout(Duration::from_secs(3), stdout.read_line(&mut status)).await, Ok(Ok(_))) {
+            let _ = child.kill().await;
+            return;
         }
+        let mut stdin = child.stdin.take().expect("piped restart permit input");
+        if status == "ready\n" && !LAYOUT_CLOSING.load(Ordering::Acquire)
+            && stdin.write_all(b"Y").await.is_ok()
+        {
+            // After the permit the child may be moving CRTCs. Wait through its
+            // rollback even during shutdown instead of killing a partial apply.
+            drop(stdin);
+            if child.wait().await.is_ok_and(|status| status.success()) {
+                info!("Restored the Cinnamon layout from the same UScreen restart");
+            }
+            return;
+        }
+        drop(stdin);
+        let _ = child.wait().await;
+        if status != "pending\n" { return; }
+        drop(_change);
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }

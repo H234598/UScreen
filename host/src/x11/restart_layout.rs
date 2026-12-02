@@ -3,14 +3,15 @@ use super::{cinnamon, Output, Target};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{io::{Read, Write}, os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}},
+    path::{Path, PathBuf}, time::Duration};
 use x11rb::{connection::Connection, protocol::{
     randr::{self, ConnectionExt as _, Rotation}, render::Transform,
-    xproto::{AtomEnum, ConnectionExt as _, PropMode, Window},
-}, wrapper::ConnectionExt as _, x11_utils::Serialize as _};
+    xproto::{AtomEnum, ConnectionExt as _, Window},
+}, rust_connection::RustConnection, x11_utils::Serialize as _};
 
-const PROPERTY: &[u8] = b"_USCREEN_CINNAMON_RESTART_LAYOUT_V1";
-const PROPERTY_WORDS: u32 = 16384;
+const MAX_SNAPSHOT_BYTES: u64 = 65536;
+const SNAPSHOT_LIFETIME_MS: u64 = 30_000;
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const UNIT: &str = "/org/freedesktop/systemd1/unit/uscreen_2eservice";
 
@@ -81,6 +82,8 @@ struct Placement {
 struct Snapshot {
     stopped: Job,
     claimed: Option<String>,
+    server: XServer,
+    expires_ms: u64,
     config_sha: [u8; 32],
     frame: Frame,
     primary: u32,
@@ -89,6 +92,10 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn expired(&self, now: u64) -> bool {
+        now >= self.expires_ms || self.expires_ms - now > SNAPSHOT_LIFETIME_MS
+    }
+
     fn claim(&mut self, job: Job) -> bool {
         if self.claimed.is_some() || self.stopped.id != job.id || self.stopped.manager != job.manager
             || self.stopped.bus != job.bus || self.stopped.invocation == job.invocation
@@ -98,21 +105,76 @@ impl Snapshot {
         self.claimed = Some(job.invocation);
         true
     }
+    fn matches_saved_layout(&self, xml: &[u8]) -> bool {
+        let checksum: [u8; 32] = Sha256::digest(xml).into();
+        if self.config_sha != checksum { return false; }
+        let Some(store) = std::str::from_utf8(xml).ok().and_then(cinnamon::parse_saved_layout) else { return false };
+        let outputs: Vec<_> = self.placements.iter().map(|placement| placement.as_output(self.primary)).collect();
+        let virtual_ids: Vec<_> = outputs.iter().zip(&self.placements).filter(|(output, _)| cinnamon::is_tablet_output(output))
+            .map(|(_, placement)| placement.signature.id).collect();
+        virtual_ids == self.virtual_ids && cinnamon::matches_complete_layout(&store, &outputs)
+    }
 }
 
-fn snapshot_property(conn: &impl Connection, root: Window, atom: u32) -> Result<Option<Snapshot>> {
-    let reply = conn.get_property(false, root, atom, AtomEnum::STRING, 0, PROPERTY_WORDS)?.reply()?;
-    if reply.type_ == x11rb::NONE {
+fn monotonic_ms() -> Result<u64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(u64::try_from(time.tv_sec)? * 1000 + u64::try_from(time.tv_nsec)? / 1_000_000)
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct XServer { pid: i32, start_tick: u64, root: Window }
+
+fn current_server(conn: &RustConnection, screen: usize) -> Result<XServer> {
+    let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
+    let status = unsafe { libc::getsockopt(conn.stream().as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED,
+        (&mut credentials as *mut libc::ucred).cast(), &mut len) };
+    ensure!(status == 0 && len as usize == std::mem::size_of_val(&credentials) && credentials.pid > 0,
+        "Expected a local X11 server socket");
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", credentials.pid))?;
+    let start_tick = stat.rsplit_once(") ").and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .and_then(|tick| tick.parse().ok()).context("Could not bind the X11 server's process lifetime")?;
+    Ok(XServer { pid: credentials.pid, start_tick, root: conn.setup().roots[screen].root })
+}
+
+fn snapshot_path() -> Result<PathBuf> {
+    ensure!(std::env::var_os("XDG_RUNTIME_DIR").is_some(), "No user runtime directory");
+    let directory = crate::runtime::runtime_dir();
+    let metadata = std::fs::symlink_metadata(&directory)?;
+    ensure!(metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o077 == 0,
+        "Cinnamon restart snapshots require a private runtime directory");
+    Ok(directory.join("cinnamon-restart-layout.json"))
+}
+
+fn load_snapshot(path: &Path) -> Result<Option<Snapshot>> {
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file() && metadata.uid() == unsafe { libc::geteuid() }
+        && metadata.mode() & 0o077 == 0, "Cinnamon restart snapshot is not private");
+    let mut data = Vec::new();
+    file.take(MAX_SNAPSHOT_BYTES + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= MAX_SNAPSHOT_BYTES, "Oversize Cinnamon restart snapshot");
+    let snapshot: Snapshot = serde_json::from_slice(&data)?;
+    if snapshot.expired(monotonic_ms()?) {
+        std::fs::remove_file(path)?;
         return Ok(None);
     }
-    ensure!(reply.format == 8 && reply.bytes_after == 0, "Invalid Cinnamon restart snapshot property");
-    Ok(Some(serde_json::from_slice(&reply.value)?))
+    Ok(Some(snapshot))
 }
 
-fn set_property(conn: &impl Connection, root: Window, atom: u32, snapshot: &Snapshot) -> Result<()> {
+fn save_snapshot(path: &Path, snapshot: &Snapshot) -> Result<()> {
     let data = serde_json::to_vec(snapshot)?;
-    ensure!(data.len() <= PROPERTY_WORDS as usize * 4, "Too many outputs for a Cinnamon restart snapshot");
-    conn.change_property8(PropMode::REPLACE, root, atom, AtomEnum::STRING, &data)?.check()?;
+    ensure!(data.len() as u64 <= MAX_SNAPSHOT_BYTES, "Too many outputs for a Cinnamon restart snapshot");
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("runtime directory"))?;
+    file.write_all(&data)?;
+    file.persist(path)?;
     Ok(())
 }
 
@@ -129,44 +191,30 @@ impl BeforeStop {
         Ok(Self { job, xml })
     }
 
-    pub(super) fn capture(self, conn: &impl Connection, screen: usize, virtual_names: &[&str]) -> Result<()> {
-        let (root, scene) = scene(conn, screen)?;
-        let xml = std::str::from_utf8(&self.xml)?;
-        let store = cinnamon::parse_saved_layout(xml).context("No valid Cinnamon v2 layout")?;
-        let outputs: Vec<_> = scene.outputs.iter().map(|(output, _)| output.as_output(scene.primary)).collect();
-        let slots = cinnamon::active_tablet_slots(&outputs);
-        let positions = cinnamon::exact_positions(&store, &outputs, |_| false, &slots)
-            .context("No exact saved Cinnamon layout for the active outputs")?;
-        ensure!(positions.len() == virtual_names.len() && positions.iter().all(|(output, geometry)| {
-            output.geometry == Some(*geometry) && virtual_names.contains(&output.name.as_str())
-        }), "Active outputs do not match one saved Cinnamon placement");
+    pub(super) fn capture(self, conn: &RustConnection, screen: usize, virtual_names: &[&str]) -> Result<()> {
+        let (_, scene) = scene(conn, screen)?;
         let placements: Vec<_> = scene.outputs.into_iter().map(|(placement, _)| placement).collect();
         let virtual_ids = placements.iter().filter(|out| virtual_names.contains(&out.signature.name.as_str()))
             .map(|out| out.signature.id).collect();
         let snapshot = Snapshot {
-            stopped: self.job, claimed: None, config_sha: Sha256::digest(&self.xml).into(),
+            stopped: self.job, claimed: None, server: current_server(conn, screen)?,
+            expires_ms: monotonic_ms()? + SNAPSHOT_LIFETIME_MS, config_sha: Sha256::digest(&self.xml).into(),
             frame: scene.frame, primary: scene.primary, placements, virtual_ids,
         };
-        let atom = conn.intern_atom(false, PROPERTY)?.reply()?.atom;
-        set_property(conn, root, atom, &snapshot)
+        ensure!(snapshot.matches_saved_layout(&self.xml), "Active outputs do not match one saved Cinnamon layout");
+        save_snapshot(&snapshot_path()?, &snapshot)
     }
 }
 
 pub(super) fn claim(job: Job) -> Result<()> {
     ensure!(invocation().as_deref() == Some(job.invocation.as_str()), "Invocation changed before the X11 claim");
     let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let atom = conn.intern_atom(true, PROPERTY)?.reply()?.atom;
-    if atom == x11rb::NONE {
-        return Ok(());
-    }
-    conn.grab_server()?.check()?;
-    if let Some(mut snapshot) = snapshot_property(&conn, root, atom)? {
-        if snapshot.claim(job) {
-            set_property(&conn, root, atom, &snapshot)?;
+    let path = snapshot_path()?;
+    if let Some(mut snapshot) = load_snapshot(&path)? {
+        if snapshot.server == current_server(&conn, screen)? && snapshot.claim(job) {
+            save_snapshot(&path, &snapshot)?;
         }
     }
-    conn.ungrab_server()?.check()?;
     Ok(())
 }
 
@@ -231,6 +279,21 @@ fn scene(conn: &impl Connection, screen: usize) -> Result<(Window, Scene)> {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Outcome { Done, Pending, Changed }
 
+// For ordinary X11 connector names this is Muffin's strverscmp order. Reject
+// other names rather than guessing how its fallback assigned their positions.
+fn connector_order(name: &str) -> Option<(&str, Vec<u32>)> {
+    let (prefix, suffix) = name.split_at(name.find(|c: char| c.is_ascii_digit())?);
+    let valid_prefix = prefix.trim_end_matches('-').split('-').all(|part| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphabetic())
+    });
+    if !valid_prefix || prefix.ends_with("--") { return None }
+    let numbers = suffix.split('-').map(|part| {
+        (!part.is_empty() && (part.len() == 1 || !part.starts_with('0'))
+            && part.bytes().all(|byte| byte.is_ascii_digit())).then(|| part.parse().ok()).flatten()
+    }).collect::<Option<_>>()?;
+    Some((prefix, numbers))
+}
+
 fn assess(snapshot: &Snapshot, scene: &Scene, owned: impl Fn(&Placement) -> bool) -> Outcome {
     if snapshot.primary != scene.primary || scene.outputs.iter().any(|(output, _)| {
         !snapshot.placements.iter().any(|before| before.signature == output.signature && before.size == output.size)
@@ -246,48 +309,59 @@ fn assess(snapshot: &Snapshot, scene: &Scene, owned: impl Fn(&Placement) -> bool
     }
     // The restart can leave one translated physical arrangement or Cinnamon's
     // linear fallback with the original primary at the origin.
-    let mut physical: Vec<_> = scene.outputs.iter().map(|(out, _)| out)
+    let physical: Vec<_> = scene.outputs.iter().map(|(out, _)| out)
         .filter(|out| !snapshot.virtual_ids.contains(&out.signature.id)).collect();
     let mut shifts = physical.iter().map(|out| {
         let before = snapshot.placements.iter().find(|before| before.signature == out.signature).unwrap();
         (i32::from(out.x) - i32::from(before.x), i32::from(out.y) - i32::from(before.y))
     });
     let translated = shifts.next().is_some_and(|first| shifts.all(|shift| shift == first));
-    physical.sort_by_key(|out| out.x);
+    if translated { return Outcome::Done }
+    let Some(mut sorted): Option<Vec<_>> = physical.into_iter().map(|out| {
+        Some(((out.signature.id != scene.primary, connector_order(&out.signature.name)?), out))
+    }).collect() else { return Outcome::Changed };
+    let Some(((_, (prefix, _)), _)) = sorted.first() else { return Outcome::Changed };
+    if sorted.iter().any(|((_, (other, _)), _)| other != prefix) { return Outcome::Changed }
+    sorted.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut virtuals: Vec<_> = scene.outputs.iter().map(|(out, _)| out)
+        .filter(|out| snapshot.virtual_ids.contains(&out.signature.id)).collect();
+    virtuals.sort_by_key(|out| out.x);
     let mut end = 0;
-    let linear = physical.first().is_some_and(|out| out.signature.id == scene.primary)
-        && physical.iter().all(|out| {
+    let linear = sorted.first().is_some_and(|(_, out)| out.signature.id == scene.primary)
+        && sorted.into_iter().map(|(_, out)| out).chain(virtuals).all(|out| {
             let matched = out.y == 0 && i32::from(out.x) == end;
             end += i32::from(out.size.0);
             matched
         });
-    if translated || linear { Outcome::Done } else { Outcome::Changed }
+    if linear { Outcome::Done } else { Outcome::Changed }
 }
 
-pub(super) fn restore(targets: &[Target]) -> Result<Outcome> {
+pub(super) fn restore(targets: &[Target], authorize: impl FnOnce() -> Result<()>) -> Result<Outcome> {
     let Some(invocation) = invocation() else { return Ok(Outcome::Changed) };
-    let Some(xml) = cinnamon::saved_layout_bytes() else { return Ok(Outcome::Changed) };
-    let (conn, screen) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen].root;
-    let atom = conn.intern_atom(true, PROPERTY)?.reply()?.atom;
-    if atom == x11rb::NONE { return Ok(Outcome::Changed) }
-    conn.grab_server()?.check()?;
-    let Some(snapshot) = snapshot_property(&conn, root, atom)? else { return Ok(Outcome::Changed) };
+    let path = snapshot_path()?;
+    let Some(snapshot) = load_snapshot(&path)? else { return Ok(Outcome::Changed) };
     if snapshot.claimed.as_ref() != Some(&invocation) { return Ok(Outcome::Changed) }
-    let config_sha: [u8; 32] = Sha256::digest(xml).into();
-    if snapshot.config_sha != config_sha {
-        conn.delete_property(root, atom)?.check()?;
+    if !cinnamon::saved_layout_bytes().is_some_and(|xml| snapshot.matches_saved_layout(&xml)) {
+        std::fs::remove_file(&path)?;
         return Ok(Outcome::Changed);
     }
-    let (_, scene) = scene(&conn, screen)?;
+    let (conn, screen) = x11rb::connect(None)?;
+    if current_server(&conn, screen)? != snapshot.server {
+        std::fs::remove_file(&path)?;
+        return Ok(Outcome::Changed);
+    }
+    conn.grab_server()?.check()?;
+    let (root, scene) = scene(&conn, screen)?;
     let outcome = assess(&snapshot, &scene, |placement| targets.iter().any(|target| {
         target.edid == placement.signature.edid
             && super::is_ours(&placement.as_output(scene.primary), std::slice::from_ref(target))
     }));
-    if outcome == Outcome::Pending { return Ok(outcome) }
-    // Claim consumption and the revalidated layout change share this grab.
-    conn.delete_property(root, atom)?.check()?;
+    if !snapshot.expired(monotonic_ms()?) && outcome == Outcome::Pending { return Ok(outcome) }
+    std::fs::remove_file(&path)?;
+    if snapshot.expired(monotonic_ms()?) { return Ok(Outcome::Changed) }
     if outcome == Outcome::Done {
+        authorize()?;
+        ensure!(!snapshot.expired(monotonic_ms()?), "Cinnamon restart layout expired before its commit");
         resize_and_move(&conn, root, &snapshot, &scene)?;
     }
     conn.ungrab_server()?.check()?;
@@ -324,25 +398,37 @@ fn resize_and_move(conn: &impl Connection, root: Window, snapshot: &Snapshot, sc
             && i32::from(out.x) + i32::from(out.size.0) <= i32::from(snapshot.frame.width)
             && i32::from(out.y) + i32::from(out.size.1) <= i32::from(snapshot.frame.height)),
         "Cinnamon restart layout is outside the RandR screen");
-    if interim != scene.frame { resize(conn, root, interim)? }
-    let mut moved = 0;
+    apply_positions(&placements, (scene.frame, interim, snapshot.frame),
+        |crtc, placement| move_output(conn, root, crtc, placement), |frame| resize(conn, root, frame))
+}
+
+fn apply_positions(
+    placements: &[(&Placement, &Placement, u32)], (original, interim, wanted): (Frame, Frame, Frame),
+    mut move_to: impl FnMut(u32, &Placement) -> Result<()>, mut resize_to: impl FnMut(Frame) -> Result<()>,
+) -> Result<()> {
+    let mut attempted = 0;
     let apply = (|| {
-        for (_, new, crtc) in &placements {
-            move_output(conn, root, *crtc, new)?;
-            moved += 1;
+        if interim != original { resize_to(interim)? }
+        for (_, new, crtc) in placements {
+            attempted += 1;
+            move_to(*crtc, new)?;
         }
-        if snapshot.frame != interim { resize(conn, root, snapshot.frame)? }
+        if wanted != interim { resize_to(wanted)? }
         Ok(())
     })();
     if let Err(error) = apply {
-        let rollback = (|| -> Result<()> {
-            for (old, _, crtc) in placements[..moved].iter().rev() {
-                move_output(conn, root, *crtc, old)?;
+        let mut rollback_errors = Vec::new();
+        for (old, _, crtc) in placements[..attempted].iter().rev() {
+            if let Err(error) = move_to(*crtc, old) {
+                rollback_errors.push(format!("{}: {error:#}", old.signature.name));
             }
-            if interim != scene.frame { resize(conn, root, scene.frame)? }
-            Ok(())
-        })();
-        rollback.with_context(|| format!("Restoring the pre-attempt position failed after: {error:#}"))?;
+        }
+        if let Err(error) = resize_to(original) {
+            rollback_errors.push(format!("framebuffer: {error:#}"));
+        }
+        if !rollback_errors.is_empty() {
+            anyhow::bail!("Cinnamon restart restore failed: {error:#}; rollback failures: {}", rollback_errors.join(", "));
+        }
         return Err(error);
     }
     Ok(())
@@ -358,13 +444,15 @@ mod tests {
 
     fn placement(id: u32, x: i16, y: i16) -> Placement {
         let height = if id <= 3 { 1080 } else { 1200 };
-        Placement { signature: Signature { id, name: format!("output-{id}"), edid: vec![id as u8; 128], mode: [7; 32] },
+        let name = match id { 1 => "DP-3-1".into(), 2 => "DP-3-2".into(), 3 => "DP-1-3".into(), _ => format!("DVI-I-{id}") };
+        Placement { signature: Signature { id, name, edid: vec![id as u8; 128], mode: [7; 32] },
             x, y, size: (1920, height) }
     }
 
     fn stopped() -> Snapshot {
         Snapshot {
             stopped: job(42, ":1.0", "old"), claimed: None, config_sha: [0; 32],
+            server: XServer { pid: 100, start_tick: 10, root: 23 }, expires_ms: SNAPSHOT_LIFETIME_MS + 10,
             frame: Frame { width: 7680, height: 2400, mm_width: 2032, mm_height: 635 }, primary: 2,
             placements: [(1, 1920, 1200), (2, 3840, 1200), (3, 5760, 1200),
                 (4, 834, 0), (5, 2754, 0), (6, 4674, 0), (7, 0, 1200)].into_iter()
@@ -384,6 +472,9 @@ mod tests {
         assert!(!snapshot.claim(job(42, ":1.0", "old")));
         assert!(snapshot.claim(job(42, ":1.0", "new")));
         assert!(!snapshot.claim(job(42, ":1.0", "later")));
+        assert!(!snapshot.expired(10));
+        assert!(snapshot.expired(9));
+        assert!(snapshot.expired(SNAPSHOT_LIFETIME_MS + 10));
     }
 
     #[test]
@@ -412,5 +503,31 @@ mod tests {
         scene.primary = 2;
         scene.outputs[0].0.y = 120; // A distinct physical arrangement.
         assert_eq!(assess(&snapshot, &scene, |_| true), Outcome::Changed);
+        scene.outputs[0].0.y = 0;
+        scene.outputs[0].0.x = 1920;
+        scene.outputs[2].0.x = 3840;
+        assert_eq!(assess(&snapshot, &scene, |_| true), Outcome::Changed);
+    }
+
+    #[test]
+    fn rollback_continues_after_an_earlier_crtc_rollback_error() {
+        let first = placement(1, 0, 0);
+        let second = placement(2, 1920, 0);
+        let new_first = placement(1, 0, 1200);
+        let new_second = placement(2, 1920, 1200);
+        let original = Frame { width: 3840, height: 1080, mm_width: 1016, mm_height: 285 };
+        let resized = Frame { height: 2400, ..original };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let error = apply_positions(&[(&first, &new_first, 1), (&second, &new_second, 2)],
+            (original, resized, resized), |crtc, out| {
+                calls.borrow_mut().push((crtc, out.y as u16));
+                ensure!(crtc != 2, "injected second CRTC failure");
+                Ok(())
+            }, |frame| {
+                calls.borrow_mut().push((0, frame.height));
+                Ok(())
+            }).unwrap_err();
+        assert!(error.to_string().contains("rollback failures: DP-3-2"));
+        assert_eq!(calls.into_inner(), [(0, 2400), (1, 1200), (2, 1200), (2, 0), (1, 0), (0, 1080)]);
     }
 }

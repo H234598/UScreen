@@ -247,6 +247,7 @@ fn setup_logging() {
 }
 
 async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()> {
+    let normal_start = incoming.is_none();
     // Handle a stop that lands while startup is still probing the devices.
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     let pid_path = get_pid_path();
@@ -533,7 +534,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let layout_handle = x11::active().then(|| {
         tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
     });
-    let restart_layout = x11::active().then(|| tokio::spawn(x11::restore_restart_layout()));
+    let restart_layout = (normal_start && x11::active()).then(|| tokio::spawn(x11::restore_restart_layout()));
     let card_rx = capture_mgr.card_rx();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = capture_mgr.stream_size_rx();
@@ -918,7 +919,8 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         handle.abort();
     }
     if let Some(handle) = restart_layout {
-        handle.abort();
+        // A confirmed RandR transaction owns its rollback through completion.
+        let _ = handle.await;
     }
     if tokio::time::timeout(std::time::Duration::from_secs(5), cap_handle)
         .await
