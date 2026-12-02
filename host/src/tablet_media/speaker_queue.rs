@@ -14,10 +14,10 @@ const BACKLOG_AGE: Duration = Duration::from_millis(BACKLOG_MS as u64);
 const PCM_PACKET_DURATION: Duration = Duration::from_millis(20);
 const LOSS_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
-struct Packet {
-    bytes: Vec<u8>,
-    frames: usize,
-    queued: Instant,
+pub(super) struct Packet {
+    pub(super) bytes: Vec<u8>,
+    pub(super) frames: usize,
+    pub(super) queued: Instant,
     pcm: bool,
 }
 
@@ -128,7 +128,7 @@ impl SpeakerQueue {
         self.available.notify_one();
     }
 
-    pub(super) async fn recv(&self) -> Vec<u8> {
+    pub(super) async fn recv(&self) -> Packet {
         loop {
             let now = Instant::now();
             let (packet, loss) = {
@@ -137,7 +137,7 @@ impl SpeakerQueue {
             };
             self.report_loss(loss);
             if let Some(packet) = packet {
-                return packet.bytes;
+                return packet;
             }
             self.available.notified().await;
         }

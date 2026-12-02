@@ -344,7 +344,7 @@ async fn play_on_tablet(
     tokio::select! {
         status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
         result = capture => result,
-        result = send_speaker_audio(ws, &audio) => result,
+        result = send_speaker_audio(ws, &audio, instance, speaker_route) => result,
     }
 }
 
@@ -446,17 +446,52 @@ fn speaker_socket_error(error: WebSocketError) -> anyhow::Error {
     if disconnected { error.context(SpeakerConnectionLost) } else { error }
 }
 
+#[derive(Default)]
+struct SpeakerWriteWindow {
+    start: Option<Instant>,
+    frames: usize,
+    max_queue: Duration,
+    max_write: Duration,
+}
+
+impl SpeakerWriteWindow {
+    fn record(&mut self, frames: usize, queued: Instant, started: Instant, finished: Instant) -> Option<(Duration, Self)> {
+        self.frames += frames;
+        self.max_queue = self.max_queue.max(started - queued);
+        self.max_write = self.max_write.max(finished - started);
+        let duration = finished - *self.start.get_or_insert(started);
+        if duration < Duration::from_secs(5) {
+            return None;
+        }
+        let report = std::mem::take(self);
+        self.start = Some(finished);
+        Some((duration, report))
+    }
+}
+
 async fn send_speaker_audio(
     ws: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
     audio: &SpeakerQueue,
+    instance: u32,
+    route: SpeakerRoute,
 ) -> Result<()> {
+    let mut window = (route != SpeakerRoute::Unspecified).then(SpeakerWriteWindow::default);
     loop {
         tokio::select! {
             packet = audio.recv() => {
-                tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Binary(packet)))
+                let started = window.as_ref().map(|_| Instant::now());
+                tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Binary(packet.bytes)))
                     .await.context(SpeakerConnectionLost)
                     .context("Tablet speaker connection stopped accepting audio")?
                     .map_err(speaker_socket_error)?;
+                if let (Some(window), Some(started)) = (&mut window, started) {
+                    // This ends at the local WebSocket write, before ADB and Android playout.
+                    if let Some((duration, report)) = window.record(packet.frames, packet.queued, started, Instant::now()) {
+                        tracing::info!(slot = instance + 1, ?route, window_ms = duration.as_millis() as u64,
+                            sent_frames = report.frames, queue_max_us = report.max_queue.as_micros() as u64,
+                            write_max_us = report.max_write.as_micros() as u64, "Tablet speaker local socket counters");
+                    }
+                }
             },
             data = ws.next() => match data {
                 Some(Ok(Message::Ping(_))) => {
@@ -667,6 +702,24 @@ fn loopback_device(label: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn speaker_write_windows_separate_queue_wait_from_local_socket_time() {
+        let mut window = SpeakerWriteWindow::default();
+        let start = Instant::now();
+        let queued = start + Duration::from_secs(5) - Duration::from_millis(80);
+        assert!(window.record(480, start, start, start + Duration::from_millis(1)).is_none());
+        let (duration, report) = window.record(960, queued, start + Duration::from_secs(5),
+            start + Duration::from_secs(5) + Duration::from_millis(20)).unwrap();
+        assert_eq!(duration, Duration::from_millis(5020));
+        assert_eq!(report.frames, 1440);
+        assert_eq!(report.max_queue, Duration::from_millis(80));
+        assert_eq!(report.max_write, Duration::from_millis(20));
+        let resumed = start + Duration::from_secs(6);
+        assert!(window.record(480, resumed, resumed, resumed).is_none());
+        assert_eq!(window.frames, 480);
+        assert_eq!(window.max_write, Duration::ZERO);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn blocked_speaker_write_is_a_retriable_connection_loss() {
         let (server, _tablet) = tokio::io::duplex(1);
@@ -677,7 +730,7 @@ mod tests {
         audio.push_pcm(vec![1; PCM_FRAME_BYTES]);
 
         let started = Instant::now();
-        let error = send_speaker_audio(&mut ws, &audio).await.unwrap_err();
+        let error = send_speaker_audio(&mut ws, &audio, 0, SpeakerRoute::BluetoothPan).await.unwrap_err();
         assert_eq!(started.elapsed(), Duration::from_secs(2));
         assert!(error.is::<SpeakerConnectionLost>(), "{error:#}");
     }
@@ -692,7 +745,7 @@ mod tests {
 
         let started = Instant::now();
         let (ping, result) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(tablet.send(Message::Ping(vec![])), send_speaker_audio(&mut ws, &audio))
+            tokio::join!(tablet.send(Message::Ping(vec![])), send_speaker_audio(&mut ws, &audio, 0, SpeakerRoute::Unspecified))
         }).await.unwrap();
         ping.unwrap();
         let error = result.unwrap_err();
@@ -842,7 +895,7 @@ mod tests {
                 tokio::select! {
                     biased;
                     packet = packets.recv() => {
-                        assert_eq!(packet.len(), speaker_opus::PACKET_BYTES);
+                        assert_eq!(packet.bytes.len(), speaker_opus::PACKET_BYTES);
                         count += 1;
                     }
                     result = &mut capture => {
@@ -865,12 +918,12 @@ mod tests {
         let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
         writer.write_all(&[1, 2, 3, 4, 5]).await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
-        assert_eq!(first.len(), speaker_opus::PACKET_BYTES);
+        assert_eq!(first.bytes.len(), speaker_opus::PACKET_BYTES);
         writer.write_all(&[6, 7, 8]).await.unwrap();
         let second = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
-        assert_eq!(second.len(), speaker_opus::PACKET_BYTES);
+        assert_eq!(second.bytes.len(), speaker_opus::PACKET_BYTES);
         let lookahead = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
-        assert_eq!(lookahead.len(), speaker_opus::PACKET_BYTES);
+        assert_eq!(lookahead.bytes.len(), speaker_opus::PACKET_BYTES);
         assert!(tokio::time::timeout(Duration::from_millis(40), packets.recv()).await.is_err());
         drop(writer);
         assert!(capture.await.unwrap().is_err());
@@ -887,7 +940,7 @@ mod tests {
 
         async fn receive(packets: &SpeakerQueue) -> Vec<u8> {
             tokio::time::timeout(Duration::from_millis(100), packets.recv()).await
-                .expect("a captured Opus frame must retain its place in the source timeline")
+                .expect("a captured Opus frame must retain its place in the source timeline").bytes
         }
 
         let tone = [27; speaker_opus::PCM_BYTES];
@@ -931,7 +984,7 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(1), async {
             let mut received = Vec::new();
             while received.len() < 8 {
-                let packet = packets.recv().await;
+                let packet = packets.recv().await.bytes;
                 assert_eq!(packet.len() % PCM_FRAME_BYTES, 0);
                 received.extend(packet);
             }
@@ -959,7 +1012,7 @@ mod tests {
 
             let mut received = Vec::new();
             while received.len() < input.len() {
-                let packet = packets.recv().await;
+                let packet = packets.recv().await.bytes;
                 assert!(packet.len() <= PCM_PACKET_BYTES);
                 assert_eq!(packet.len() % PCM_FRAME_BYTES, 0);
                 received.extend(packet);
