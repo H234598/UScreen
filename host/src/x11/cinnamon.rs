@@ -47,6 +47,7 @@ struct Screen {
     y: i32,
     scale: f64,
     transform: Option<Transform>,
+    primary: Option<String>,
     #[serde(rename = "monitor")]
     monitors: Vec<Monitor>,
 }
@@ -150,20 +151,53 @@ fn preferred_size(output: &Output) -> Option<(i64, i64)> {
     Some((width, height))
 }
 
-pub(super) async fn saved_layout() -> Option<MonitorStore> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok()?;
-    if !desktop.split(':').any(|name| {
+pub(super) fn active() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.split(':').any(|name| {
         name.eq_ignore_ascii_case("X-Cinnamon") || name.eq_ignore_ascii_case("Cinnamon")
-    }) {
+    }))
+}
+
+fn saved_path() -> Option<PathBuf> {
+    if !active() {
         return None;
     }
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?;
-    let xml = tokio::fs::read_to_string(config_dir.join("cinnamon-monitors.xml")).await.ok()?;
-    let store: MonitorStore = quick_xml::de::from_str(&xml).ok()?;
+    Some(config_dir.join("cinnamon-monitors.xml"))
+}
+
+pub(super) async fn saved_layout() -> Option<MonitorStore> {
+    let xml = tokio::fs::read_to_string(saved_path()?).await.ok()?;
+    parse_saved_layout(&xml)
+}
+
+pub(super) fn parse_saved_layout(xml: &str) -> Option<MonitorStore> {
+    let store: MonitorStore = quick_xml::de::from_str(xml).ok()?;
     (store.version == 2).then_some(store)
+}
+
+pub(super) fn saved_layout_bytes() -> Option<Vec<u8>> {
+    std::fs::read(saved_path()?).ok()
+}
+
+pub(super) fn is_tablet_output(output: &Output) -> bool {
+    MonitorSpec::from_output(output).is_some_and(|spec| spec.is_tablet())
+}
+
+pub(super) fn matches_complete_layout(store: &MonitorStore, outputs: &[Output]) -> bool {
+    store.layouts.iter().filter(|layout| layout.can_project() && layout.screens.len() == outputs.len())
+        .any(|layout| outputs.iter().all(|active| {
+            let Some(spec) = MonitorSpec::from_output(active) else { return false; };
+            let mut matching = layout.screens.iter().filter(|saved| {
+                saved.monitors[0].monitorspec == spec && active.geometry == Some((
+                    i64::from(saved.monitors[0].mode.width), i64::from(saved.monitors[0].mode.height),
+                    i64::from(saved.x), i64::from(saved.y),
+                )) && active.primary == (saved.primary.as_deref() == Some("yes"))
+            });
+            matching.next().is_some() && matching.next().is_none()
+        }))
 }
 
 pub(super) fn has_saved_tablet(store: &MonitorStore, target: &Output) -> bool {

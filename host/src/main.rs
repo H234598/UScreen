@@ -167,7 +167,12 @@ enum Commands {
     #[command(hide = true)]
     X11Quiesce {
         helpers: String,
+        restart: Option<String>,
     },
+    #[command(hide = true)]
+    X11RestartPre { job: Option<String> },
+    #[command(hide = true)]
+    X11RestartRestore { helpers: String },
 }
 
 type IncomingHandover = reexec::Inherited<serde_json::Value>;
@@ -213,7 +218,9 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
         Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,
         Some(Commands::Doctor) => doctor::run().await?,
-        Some(Commands::X11Quiesce { helpers }) => x11::quiesce_in_child(helpers)?,
+        Some(Commands::X11Quiesce { helpers, restart }) => x11::quiesce_in_child(helpers, restart.as_deref())?,
+        Some(Commands::X11RestartPre { job }) => x11::restart_pre(job.as_deref()).await?,
+        Some(Commands::X11RestartRestore { helpers }) => x11::restore_restart_in_child(helpers)?,
         Some(Commands::ApplyRates { frame_rate, video_bitrate, video_quality }) => {
             live_rates::request(live_rates::RateEdits {
                 fps: *frame_rate, bitrate: *video_bitrate, quality: *video_quality,
@@ -240,6 +247,7 @@ fn setup_logging() {
 }
 
 async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()> {
+    let normal_start = incoming.is_none();
     // Handle a stop that lands while startup is still probing the devices.
     let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
     let pid_path = get_pid_path();
@@ -810,7 +818,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         evdi_cards,
         input_slots: input_slots.clone(),
         camera_sync_routes,
-        admission,
+        admission: admission.clone(),
         pointer_handoff: file_cfg.pointer_handoff,
         mirror_sources,
         mirror_controls,
@@ -859,6 +867,8 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let adb_transport = file_cfg.adb_transport.clone();
     let settings_tx_adb = settings_tx.clone();
     let restored = RestoredAdb { primary_display, displays: resumed_displays, listeners: direct_listeners };
+    let restart_layout = (normal_start && x11::active())
+        .then(|| tokio::spawn(x11::restore_restart_layout(admission)));
     let adb_handle = tokio::spawn(async move {
         adb_monitor(video_port, input_port, auto_launch, tablet_tx, adb_token, relaunch_rx, extra,
             wifi_address, adb_transport, settings_tx_adb, serial_tx, restored).await;
@@ -899,8 +909,8 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     }
     info!("Shutting down...");
 
-    if x11::active() {
-        x11::prepare_daemon_shutdown().await;
+    if restart_layout.is_some() || x11::active() {
+        x11::prepare_daemon_shutdown(restart_layout).await;
     }
 
     // Ask the capture pipeline to wind down, and give it a bounded moment to
