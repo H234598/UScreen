@@ -120,7 +120,12 @@ impl EvdiRendition {
     fn in_flight_bytes(self) -> usize {
         match self {
             Self::Constrained => MAX_UNACKNOWLEDGED_BYTES,
-            Self::HighQuality => 32 * 1024,
+            Self::HighQuality => {
+                // Some decoders present only after a third packet arrives.
+                // Allow three encoder buffer sizes while retaining the frame cap.
+                let (_, buffer_kbits, _) = self.encoding_limits();
+                3 * buffer_kbits as usize * 1000 / 8
+            }
         }
     }
 }
@@ -1318,6 +1323,47 @@ mod tests {
             assert_eq!(frame[5..], [5; 512]);
             writer.abort();
         }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn high_quality_preview_keeps_feeding_a_decoder_that_holds_two_frames() {
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let latency = crate::latency::LatencyTracker::for_mirror(3);
+        let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+            EvdiRendition::HighQuality.in_flight_bytes()));
+        let publish = |size, is_idr: bool| {
+            let packet = VideoPacket {
+                codec: Codec::H264,
+                data: bytes::Bytes::from(vec![42; size]),
+                is_idr,
+                generation: 0,
+                encoded_at: Instant::now().into_std(),
+                codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                raw_revision: None,
+                seq: 0,
+            };
+            assert!(frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).is_ok());
+        };
+        publish(20_380, true);
+        assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+        let first = read_packet(&mut client).await.unwrap();
+        latency.on_rendered(u32::from_be_bytes(first[1..5].try_into().unwrap()), -1, None, None);
+        publish(1_759, false);
+        let second = read_packet(&mut client).await.unwrap();
+        latency.on_rendered(u32::from_be_bytes(second[1..5].try_into().unwrap()), -1, None, None);
+        let mut held = std::collections::VecDeque::new();
+        for size in [9_769, 17_704, 20_380, 17_799, 18_720, 19_163, 16_903] {
+            publish(size, false);
+            let frame = tokio::time::timeout(Duration::from_millis(30), read_packet(&mut client)).await
+                .expect("the next frame must get past two pending presentations").unwrap();
+            assert_eq!(frame.len(), size + 5);
+            held.push_back(u32::from_be_bytes(frame[1..5].try_into().unwrap()));
+            if held.len() > 2 {
+                latency.on_rendered(held.pop_front().unwrap(), -1, None, None);
+            }
+        }
+        writer.abort();
     }
 
     #[tokio::test]
