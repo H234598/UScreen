@@ -265,12 +265,25 @@ impl LatencyTracker {
         MirrorVideoTiming { tracker: self.clone(), generation, preview_room, bootstrap }
     }
 
-    /// An access unit just left the encoder.
-    pub fn on_encoded(&self, encoded_at: Instant) -> u32 {
+    /// Keep a wire sequence even without a direct tablet to acknowledge it.
+    pub(crate) fn sequence_for_encoded(&self, encoded_at: Instant, direct_viewer: bool) -> u32 {
         let mut g = self.inner.lock().unwrap();
         let seq = g.next_sequence();
-        g.track(PendingFrame { seq, encoded_at, queue_us: None, stream: None });
+        if direct_viewer {
+            g.track(PendingFrame { seq, encoded_at, queue_us: None, stream: None });
+        }
         seq
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_encoded(&self, encoded_at: Instant) -> u32 {
+        self.sequence_for_encoded(encoded_at, true)
+    }
+
+    pub(crate) fn clear_direct_pending(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.sent.retain(|frame| frame.stream.is_some());
+        g.last_direct_rendered = None;
     }
 
     /// The tablet reports that this frame is on screen.

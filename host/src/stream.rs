@@ -110,7 +110,7 @@ pub struct VideoSessions {
     restart: Notify,
     direct_latency: Option<LatencyTracker>,
     #[cfg(not(feature = "inproc-encoder"))]
-    viewer_joined: Notify,
+    viewers_changed: Notify,
 }
 
 #[derive(Default)]
@@ -118,9 +118,12 @@ struct VideoSessionState {
     /// Each connected reader and the generation it can request a restart in
     /// while it waits for a decodable keyframe.
     peers: HashMap<u64, Option<u64>>,
+    direct_viewers: usize,
     next_peer: u64,
     reader_epoch: u64,
     readers_changed_at: Option<Instant>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    last_viewer_left_at: Option<tokio::time::Instant>,
     requested: Option<u64>,
     generation: u64,
     vaapi_ready: bool,
@@ -174,6 +177,7 @@ struct VideoSession<'a> {
     sessions: &'a VideoSessions,
     id: u64,
     joined: Instant,
+    direct: bool,
     can_restart: bool,
     mirror: Option<crate::latency::MirrorVideoTiming>,
     codec: Option<Codec>,
@@ -217,6 +221,19 @@ impl Drop for VideoSession<'_> {
     fn drop(&mut self) {
         let mut state = self.sessions.state.lock().unwrap();
         state.peers.remove(&self.id);
+        if self.direct {
+            state.direct_viewers -= 1;
+            if state.direct_viewers == 0 {
+                if let Some(latency) = &self.sessions.direct_latency {
+                    latency.clear_direct_pending();
+                }
+            }
+        }
+        #[cfg(not(feature = "inproc-encoder"))]
+        if state.peers.is_empty() {
+            state.last_viewer_left_at = Some(tokio::time::Instant::now());
+            self.sessions.viewers_changed.notify_one();
+        }
         state.readers_changed();
         if state.requested == Some(self.id) {
             state.requested = None;
@@ -230,11 +247,23 @@ impl VideoSessionState {
         self.reader_epoch = self.reader_epoch.wrapping_add(1);
         self.readers_changed_at = Some(Instant::now());
     }
+
+    fn close_generation(&mut self) {
+        self.generation += 1;
+        self.vaapi_ready = false;
+        self.requested = None;
+        self.gop.clear();
+    }
 }
 
 impl VideoSessions {
     pub(crate) fn with_latency(latency: LatencyTracker) -> Self {
         Self { direct_latency: Some(latency), ..Self::default() }
+    }
+
+    pub(crate) fn encoded_sequence(&self, latency: &LatencyTracker, encoded_at: Instant) -> u32 {
+        let state = self.state.lock().unwrap();
+        latency.sequence_for_encoded(encoded_at, state.direct_viewers > 0)
     }
 
     fn join(
@@ -252,18 +281,24 @@ impl VideoSessions {
         };
         let id = state.next_peer;
         state.next_peer += 1;
+        let direct = viewer != Viewer::Mirror;
         let can_restart = viewer == Viewer::Tablet;
         let restart_generation = (can_restart && state.vaapi_ready).then_some(state.generation);
         state.peers.insert(id, restart_generation);
+        state.direct_viewers += usize::from(direct);
         state.readers_changed();
         #[cfg(not(feature = "inproc-encoder"))]
-        self.viewer_joined.notify_one();
+        {
+            state.last_viewer_left_at = None;
+            self.viewers_changed.notify_one();
+        }
         self.request_if_sole(&mut state);
         (
             VideoSession {
                 sessions: self,
                 id,
                 joined,
+                direct,
                 can_restart,
                 mirror: None,
                 codec: None,
@@ -291,8 +326,37 @@ impl VideoSessions {
     #[cfg(not(feature = "inproc-encoder"))]
     pub(crate) async fn wait_for_viewer(&self) {
         while self.state.lock().unwrap().peers.is_empty() {
-            self.viewer_joined.notified().await;
+            self.viewers_changed.notified().await;
         }
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub(crate) async fn wait_for_idle(&self, grace: Duration) {
+        loop {
+            let changed = self.viewers_changed.notified();
+            let left_at = self.state.lock().unwrap().last_viewer_left_at;
+            if let Some(left_at) = left_at {
+                tokio::select! {
+                    _ = changed => {},
+                    _ = tokio::time::sleep_until(left_at + grace) => return,
+                }
+            } else {
+                changed.await;
+            }
+        }
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub(crate) fn park_idle_encoder(&self, grace: Duration, rotate_fifo: impl FnOnce() -> Result<()>) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        // A new reader can have arrived between the deadline and this check.
+        if !state.last_viewer_left_at.is_some_and(|left_at| left_at.elapsed() >= grace) {
+            return Ok(false);
+        }
+        state.last_viewer_left_at = None;
+        rotate_fifo()?;
+        state.close_generation();
+        Ok(true)
     }
 
     /// Recheck occupancy immediately before rotating the FIFO. Once rotation
@@ -308,18 +372,12 @@ impl VideoSessions {
         }
         state.peers.insert(requester, None);
         rotate_fifo()?;
-        state.generation += 1;
-        state.vaapi_ready = false;
-        state.gop.clear();
+        state.close_generation();
         Ok(true)
     }
 
     pub fn close_generation(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.generation += 1;
-        state.vaapi_ready = false;
-        state.requested = None;
-        state.gop.clear();
+        self.state.lock().unwrap().close_generation();
     }
 
     pub fn generation(&self) -> u64 {
@@ -902,6 +960,77 @@ mod tests {
             encoded_at: Instant::now(),
             codec_config: Some(Bytes::from_static(b"config")),
         }
+    }
+
+    #[test]
+    fn encoded_sequences_only_track_direct_viewers() {
+        let latency = LatencyTracker::new(0);
+        let sessions = VideoSessions::with_latency(latency.clone());
+        let (sender, listener) = broadcast::channel::<VideoPacket>(2);
+        let _pending_authentication = listener.resubscribe();
+        assert_eq!(sender.receiver_count(), 2);
+
+        let idle = sessions.encoded_sequence(&latency, Instant::now());
+        latency.on_rendered(idle, -1, None, None);
+        assert!(!latency.presented_directly_in(idle, idle));
+
+        let (_mirror, _) = sessions.join(&listener, Viewer::Mirror);
+        let mirrored = sessions.encoded_sequence(&latency, Instant::now());
+        assert_eq!(mirrored, idle.wrapping_add(1));
+        latency.on_rendered(mirrored, -1, None, None);
+        assert!(!latency.presented_directly_in(mirrored, mirrored));
+
+        let (tablet, _) = sessions.join(&listener, Viewer::Tablet);
+        let (legacy, _) = sessions.join(&listener, Viewer::Legacy);
+        let shared = sessions.encoded_sequence(&latency, Instant::now());
+        drop(tablet);
+        latency.on_rendered(shared, -1, None, None);
+        assert!(latency.presented_directly_in(shared, shared));
+
+        let abandoned = sessions.encoded_sequence(&latency, Instant::now());
+        drop(legacy);
+        latency.on_rendered(abandoned, -1, None, None);
+        assert!(!latency.presented_directly_in(abandoned, abandoned));
+        let (returning, _) = sessions.join(&listener, Viewer::Tablet);
+        let fresh = sessions.encoded_sequence(&latency, Instant::now());
+        assert_eq!(fresh, abandoned.wrapping_add(1));
+        latency.on_rendered(fresh, -1, None, None);
+        assert!(latency.presented_directly_in(fresh, fresh));
+        drop(returning);
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[tokio::test(start_paused = true)]
+    async fn idle_encoder_parks_only_after_the_last_reader_and_a_fresh_grace_period() {
+        let sessions = VideoSessions::default();
+        let (sender, listener) = broadcast::channel(2);
+        let grace = Duration::from_secs(8);
+        let (tablet, _) = sessions.join(&listener, Viewer::Tablet);
+        let (mirror, _) = sessions.join(&listener, Viewer::Mirror);
+        sessions.publish_first_vaapi_idr(&sender, first_packet(0));
+
+        drop(tablet);
+        assert!(tokio::time::timeout(grace, sessions.wait_for_idle(grace)).await.is_err());
+        drop(mirror);
+        sessions.wait_for_idle(grace).await;
+
+        let (returning, replay) = sessions.join(&listener, Viewer::Mirror);
+        assert_eq!(replay.replay.len(), 1);
+        assert!(!sessions.park_idle_encoder(grace, || panic!("a viewer rejoined")).unwrap());
+        drop(returning);
+        assert!(!sessions.park_idle_encoder(grace, || panic!("grace restarted")).unwrap());
+        sessions.wait_for_idle(grace).await;
+
+        assert!(sessions.park_idle_encoder(grace, || Ok(())).unwrap());
+        assert_eq!(sessions.generation(), 1);
+        assert!(!sessions.park_idle_encoder(grace, || panic!("already parked")).unwrap());
+        let (next, mut reader) = sessions.join(&listener, Viewer::Tablet);
+        sessions.wait_for_viewer().await;
+        assert!(reader.replay.is_empty());
+        sessions.publish_first_vaapi_idr(&sender, first_packet(sessions.generation()));
+        let first = reader.live.recv().await.unwrap();
+        assert!(first.is_idr && first.codec_config.is_some());
+        assert_eq!(sessions.allowed_generation(next.id), Some(first.generation));
     }
 
     #[tokio::test]

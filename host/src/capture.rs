@@ -21,6 +21,8 @@ use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
+#[cfg(not(feature = "inproc-encoder"))]
+const ENCODER_IDLE_GRACE: Duration = Duration::from_secs(8);
 // libevdi can scan /proc while waiting for the DRM master, then retry open.
 // Allow for both waits and the helper's device discovery.
 const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -2020,10 +2022,12 @@ impl CaptureManager {
             mode_rx.borrow_and_update();
             stream_rx.borrow_and_update();
 
+            #[cfg(not(feature = "inproc-encoder"))]
+            let viewer_gated_encoder = cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some();
             // Start encoder if not running
             if self.encoder_child.is_none() {
                 #[cfg(not(feature = "inproc-encoder"))]
-                if cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some() {
+                if viewer_gated_encoder {
                     // FFmpeg cannot be asked for an IDR on demand. Start it
                     // once an admitted reader can receive its initial IDR.
                     let mut pending_settings = settings_rx.clone();
@@ -2139,17 +2143,18 @@ impl CaptureManager {
                              encoding 8-bit. Build without --features inproc-encoder for 10-bit."
                         );
                     }
-                    let (tx2, idr, stopc, lat) = (
+                    let (tx2, idr, stopc, lat, sessions) = (
                         tx.clone(),
                         self.idr_wanted.clone(),
                         stop_encode.clone(),
                         self.latency.clone(),
+                        self.video_sessions.clone(),
                     );
                     let fifo = fifo_path_for(self.config.instance);
                     tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
                             &fifo, &name, w, h, fps, bitrate, quality, tx2, generation, idr, stopc,
-                            lat,
+                            lat, sessions,
                         )
                     })
                 }
@@ -2207,6 +2212,26 @@ impl CaptureManager {
                         Ok(false) => resume_same_encoder = true,
                         Err(error) => {
                             warn!("Could not prepare {encoder} encoder restart: {error}");
+                            resume_same_encoder = true;
+                        }
+                    }
+                }
+                _ = async {
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    if viewer_gated_encoder {
+                        return sessions.wait_for_idle(ENCODER_IDLE_GRACE).await;
+                    }
+                    std::future::pending::<()>().await
+                } => {
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    match sessions.park_idle_encoder(ENCODER_IDLE_GRACE, || Self::rotate_fifo(&fifo_path_for(self.config.instance))) {
+                        Ok(true) => {
+                            info!(slot = self.config.instance + 1, "No video viewers — parking encoder");
+                            replace_encoder = true;
+                        }
+                        Ok(false) => resume_same_encoder = true,
+                        Err(error) => {
+                            warn!("Could not prepare idle encoder stop: {error}");
                             resume_same_encoder = true;
                         }
                     }
@@ -2582,14 +2607,14 @@ impl CaptureManager {
                         "{encoder} generation {generation} ready at IDR, SPS/PPS {} bytes",
                         config_len
                     );
-                    data.seq = latency.on_encoded(data.encoded_at);
+                    data.seq = sessions.encoded_sequence(&latency, data.encoded_at);
                     sessions.publish_first_vaapi_idr(&tx, data);
                     frames += 1;
                     continue;
                 }
                 frames += 1;
                 if tx.receiver_count() > 0 {
-                    data.seq = latency.on_encoded(data.encoded_at);
+                    data.seq = sessions.encoded_sequence(&latency, data.encoded_at);
                     if cached_keyframe.is_some() {
                         sessions.publish_vaapi_packet(&tx, data);
                     } else {
