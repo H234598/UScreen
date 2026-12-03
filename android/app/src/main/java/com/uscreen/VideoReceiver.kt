@@ -242,6 +242,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     }
 
     private fun setupCodec(surface: Surface, timings: FrameTimings, oled: OledVideoRenderer?): Boolean {
+        val setupStartedNanos = System.nanoTime()
         var created: MediaCodec? = null
         try {
             val width = formatWidth
@@ -270,6 +271,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             val legacyDecoder = if (mimeType == MIME_TYPE) {
                 legacyAvcDecoder(Build.MODEL, Build.VERSION.SDK_INT, decoderTier, hostDisplayRole.value)
             } else null
+            val createStartedNanos = System.nanoTime()
             val codec = try {
                 when {
                     legacyDecoder != null -> MediaCodec.createByCodecName(legacyDecoder)
@@ -280,6 +282,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 Log.w(TAG, "Software decoder unavailable, using the device default", e)
                 MediaCodec.createDecoderByType(mimeType)
             }
+            val createdNanos = System.nanoTime()
             created = codec
 
             if (decoderTier == 0) {
@@ -316,7 +319,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 ", operating rate ${format.getInteger(MediaFormat.KEY_OPERATING_RATE)}"
             } else ""
             Log.i(TAG, "Decoder ${codec.name} for $mimeType, tier $decoderTier$rateHint")
+            val configureStartedNanos = System.nanoTime()
             codec.configure(format, surface, null, 0)
+            val configuredNanos = System.nanoTime()
             codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT)
 
             // Android can deliver this notification after the surface render.
@@ -358,11 +363,17 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 oled.onPresented = { timestamp -> present(timestamp / 1000L, 0L) }
             }
 
+            val startCallNanos = System.nanoTime()
             codec.start()
+            val startedNanos = System.nanoTime()
             mediaCodec = codec
             codecAlive = true
             startOutputThread(codec, timings, oled != null)
-            Log.i(TAG, "Codec configured and started with surface")
+            Log.i(TAG, "Codec configured and started with surface" +
+                " create_us=${(createdNanos - createStartedNanos) / 1000}" +
+                " configure_us=${(configuredNanos - configureStartedNanos) / 1000}" +
+                " start_us=${(startedNanos - startCallNanos) / 1000}" +
+                " setup_us=${(startedNanos - setupStartedNanos) / 1000}")
             return true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to setup codec", e)
@@ -652,7 +663,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     when (packetType) {
                         PACKET_TYPE_CONFIG -> {
                             val payloadSize = frameSize - 1
-                            Log.i(TAG, "Received codec config: ${payloadSize}B")
+                            val startupTiming = if (firstFrame) {
+                                " open_to_config_us=${(arrivalNanos - connectedNanos) / 1000}"
+                            } else ""
+                            Log.i(TAG, "Received codec config: ${payloadSize}B$startupTiming")
                             if (firstFrame && mimeType == MIME_TYPE) {
                                 parameters = parameters or (avcStartNals(packetBuf, 1, frameSize) and AVC_PARAMETERS)
                             }
@@ -725,7 +739,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     private fun openVideoConnection(connection: Socket, credential: String?): Long {
         connection.tcpNoDelay = true
         connection.receiveBufferSize = 128 * 1024
+        val connectStartedNanos = System.nanoTime()
         connection.connect(InetSocketAddress(HOST, PORT))
+        val socketConnectedNanos = System.nanoTime()
         credential?.let {
             connection.getOutputStream().apply {
                 write(it.toByteArray(Charsets.US_ASCII))
@@ -733,7 +749,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             }
         }
         val connectedNanos = System.nanoTime()
-        Log.i(TAG, "Connected to video stream")
+        Log.i(TAG, "Connected to video stream" +
+            " tcp_connect_us=${(socketConnectedNanos - connectStartedNanos) / 1000}" +
+            " token_submit_us=${(connectedNanos - socketConnectedNanos) / 1000}")
         return connectedNanos
     }
 
