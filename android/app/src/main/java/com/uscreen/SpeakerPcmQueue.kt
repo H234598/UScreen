@@ -71,6 +71,13 @@ internal class SpeakerPcmQueue {
         val queuedPcmBytes: Int,
     )
 
+    data class PendingObservation(
+        val sampledNs: Long,
+        val lastReceiveNs: Long,
+        val queuedPcmBytes: Int,
+        val windowMaxReceiveGapNs: Long,
+    )
+
     private data class Configuration(val profile: SpeakerBufferProfile, val decodedPacketBytes: Int?) {
         fun decodedSize(packet: ByteString) = decodedPacketBytes ?: packet.size
     }
@@ -185,6 +192,10 @@ internal class SpeakerPcmQueue {
         ready.onReceive { dequeue() }
         onTimeout(waitMillis) { null }
     }
+
+    @Synchronized
+    fun observePending(): PendingObservation =
+        PendingObservation(System.nanoTime(), lastArrivalNs, bufferedBytes, maxArrivalGapNs)
 
     @Synchronized
     fun takeArrivalStats(): ArrivalStats {

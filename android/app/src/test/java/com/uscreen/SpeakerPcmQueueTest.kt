@@ -14,6 +14,18 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class SpeakerPcmQueueTest {
+    @Test fun packetObservationSharesTheReceiveClockAndDoesNotConsumeAudioOrStats() = runBlocking {
+        val frames = standardQueue()
+        val packet = ByteArray(SPEAKER_PACKET_BYTES).toByteString()
+        val beforeOffer = System.nanoTime()
+        frames.offer(packet)
+        val sample = frames.observePending()
+        assertTrue(sample.lastReceiveNs in beforeOffer..sample.sampledNs)
+        assertEquals(packet.size, sample.queuedPcmBytes)
+        assertEquals(1, frames.takeArrivalStats().packets)
+        assertEquals(packet, frames.receive())
+    }
+
     @Test fun underrunReportsCountOnlyNewEventsEvenAfterNativeCounterResets() {
         val underruns = SpeakerUnderruns(4)
 

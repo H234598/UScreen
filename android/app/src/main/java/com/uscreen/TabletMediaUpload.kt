@@ -119,6 +119,7 @@ internal class TabletMediaUpload(
 ) {
     private var upload: Job? = null
     @Volatile private var connection: WebSocket? = null
+    private var speakerUnderrunDetails = 0
 
     fun start(onActive: (String) -> Unit, onFailure: (String, Boolean) -> Unit) {
         upload = CoroutineScope(Dispatchers.IO).launch {
@@ -462,13 +463,18 @@ internal class TabletMediaUpload(
             val decode: (ByteString) -> ByteArray = { packet -> opus?.decode(packet) ?: packet.toByteArray() }
             var paddingFrames = 0L
             var pendingPadding: SpeakerPaddingEvent? = null
+            var lastTrackWriteCompletedNs = 0L
+            suspend fun writeTrack(pcm: ByteArray, offset: Int = 0, count: Int = pcm.size) {
+                writeSpeakerPcm(playback, pcm, offset, count)
+                lastTrackWriteCompletedNs = System.nanoTime()
+            }
             suspend fun writePadding(bytes: Int, writtenBefore: Int, phase: String) {
                 val event = SpeakerPaddingEvent(System.nanoTime(), writtenBefore, bytes / SPEAKER_FRAME_BYTES)
                 val headBefore = playback.playbackHeadPosition
                 val thresholdBefore = speakerStartFrames(playback)
                 frames.reserveTrackPadding(bytes)
-                writeSpeakerPcm(playback, ByteArray(bytes))
-                val completedNs = System.nanoTime()
+                writeTrack(ByteArray(bytes))
+                val completedNs = lastTrackWriteCompletedNs
                 frames.completeTrackWrite()
                 paddingFrames += event.frames
                 pendingPadding = event
@@ -487,7 +493,7 @@ internal class TabletMediaUpload(
                 frames,
                 startFrames * SPEAKER_FRAME_BYTES,
                 decode,
-                { pcm, offset, size -> writeSpeakerPcm(playback, pcm, offset, size) },
+                ::writeTrack,
                 playback::play,
                 startShortClip = { queued -> shortClip?.lower(queued, playback.playbackHeadPosition) == true },
                 writePadding = { bytes -> writePadding(bytes, startFrames - bytes / SPEAKER_FRAME_BYTES, "startup-direct") },
@@ -547,15 +553,16 @@ internal class TabletMediaUpload(
                 }
                 val packet = next ?: shortClip?.receive(frames, receiveSpeakerPacket, padAfterThresholdTimeout)
                     ?: receiveSpeakerPacket()
+                val previousTrackWriteCompletedNs = lastTrackWriteCompletedNs
                 val pcm = decode(packet)
                 val padding = pendingPadding
                 if (padding == null) {
-                    writeSpeakerPcm(playback, pcm)
+                    writeTrack(pcm)
                 } else {
                     pendingPadding = null
                     val nextWriteNs = System.nanoTime()
                     val headBefore = playback.playbackHeadPosition
-                    writeSpeakerPcm(playback, pcm)
+                    writeTrack(pcm)
                     val routedType = runCatching { playback.routedDevice?.type }.getOrNull()
                     Log.i("UScreenMedia", "Tablet speaker following PCM: eventNs=${padding.startedNs}, " +
                         "sincePaddingUs=${(nextWriteNs - padding.startedNs) / 1000}, headBefore=$headBefore, " +
@@ -563,10 +570,32 @@ internal class TabletMediaUpload(
                 }
                 writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
                 frames.completeTrackWrite()
+                val previousUnderruns = underruns.count
                 val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
-                if (underruns.observe(currentUnderruns)) primingHead = playback.playbackHeadPosition
-                val now = System.nanoTime()
-                if (now - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
+                if (underruns.observe(currentUnderruns)) {
+                    val detail = currentUnderruns > 0 && speakerUnderrunDetails < SPEAKER_UNDERRUN_DETAILS
+                    val observedNs = if (detail) System.nanoTime() else 0L
+                    val head = playback.playbackHeadPosition
+                    primingHead = head
+                    if (detail) {
+                        speakerUnderrunDetails++
+                        // AudioTrack exposes a cumulative count. These values describe this post-write check.
+                        val track = SpeakerTrackSnapshot(writtenFrames, head, playback.bufferSizeInFrames)
+                        val receive = frames.observePending()
+                        Log.i("UScreenMedia", "Tablet speaker post-write underrun observation " +
+                            "detail=$speakerUnderrunDetails/$SPEAKER_UNDERRUN_DETAILS trackStartedNs=$trackStartedNs, " +
+                            "observedNs=$observedNs receiveSampledNs=${receive.sampledNs}, " +
+                            "lastReceiveNs=${receive.lastReceiveNs} windowMaxReceiveGapUs=${receive.windowMaxReceiveGapNs / 1_000}, " +
+                            "receiveQueuedFrames=${receive.queuedPcmBytes / SPEAKER_FRAME_BYTES}, " +
+                            "trackQueuedFrames=${track.queuedFrames ?: -1} trackCapacityFrames=${track.capacityFrames}, " +
+                            "trackHeadFrames=$head trackWrittenFrames=$writtenFrames, " +
+                            "previousWriteCompletedNs=$previousTrackWriteCompletedNs " +
+                            "lastWriteCompletedNs=$lastTrackWriteCompletedNs underrunsBefore=$previousUnderruns " +
+                            "underruns=$currentUnderruns")
+                    }
+                }
+                if (lastTrackWriteCompletedNs - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
+                    val now = System.nanoTime()
                     val stats = frames.takeArrivalStats()
                     val track = snapshotTrack()
                     Log.i("UScreenMedia", "Tablet speaker buffer counters: " +
@@ -799,6 +828,7 @@ internal class TabletMediaUpload(
 
     companion object {
         private const val SPEAKER_BUFFER_REPORT_NS = 5_000_000_000L
+        private const val SPEAKER_UNDERRUN_DETAILS = 16
         private const val SPEAKER_INITIAL_RETRY_MS = 500L
         private const val SPEAKER_MAX_RETRY_MS = 15_000L
         private const val SPEAKER_STABLE_NANOS = 15_000_000_000L
