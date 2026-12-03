@@ -2692,7 +2692,7 @@ impl CaptureManager {
 
             for mut data in avi.push(&buf[..n])?.flat_map(|frame| {
                 let revision = revisions.as_mut().and_then(|revisions| revisions.resolve_chunk(frame.is_empty()));
-                let mut packets = packetizer.push_frame(frame);
+                let mut packets = packetizer.push_direct_frame(frame);
                 if let [packet] = packets.as_mut_slice() {
                     packet.raw_revision = revision;
                 }
@@ -2935,11 +2935,21 @@ impl H264AnnexBPacketizer {
     /// Parse a complete Annex B payload from the demuxer or codec.
     /// The caller has already assembled the payload, so emit its final picture here.
     pub(crate) fn push_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
+        self.push_frame_with_capacity(frame, None)
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    fn push_direct_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
+        // Direct AVC encoders can put several slices of one picture in the AVI chunk.
+        self.push_frame_with_capacity(frame, (self.codec == Codec::H264).then_some(frame.len()))
+    }
+
+    fn push_frame_with_capacity(&mut self, frame: &[u8], mut capacity: Option<usize>) -> Vec<VideoPacket> {
         let mut out = Vec::new();
         let mut starts = CaptureManager::find_start_codes(frame).peekable();
         while let Some(start) = starts.next() {
             let end = starts.peek().copied().unwrap_or(frame.len());
-            self.process_nal(&frame[start..end], &mut out);
+            self.process_nal(&frame[start..end], &mut out, &mut capacity);
         }
         out.extend(self.take_pending_access_unit());
         out
@@ -2957,7 +2967,7 @@ impl H264AnnexBPacketizer {
         }
     }
 
-    fn process_nal(&mut self, nal: &[u8], out: &mut Vec<VideoPacket>) {
+    fn process_nal(&mut self, nal: &[u8], out: &mut Vec<VideoPacket>, capacity: &mut Option<usize>) {
         let Some(header_offset) = CaptureManager::nal_header_offset(nal, 0) else {
             return;
         };
@@ -3024,6 +3034,15 @@ impl H264AnnexBPacketizer {
                 if self.pending_has_vcl && self.starts_new_picture(nal, header_offset) {
                     if let Some(access_unit) = self.take_pending_access_unit() {
                         out.push(access_unit);
+                    }
+                }
+                if let Some(capacity) = capacity.take() {
+                    let prefix = self.pending_access_unit.len();
+                    let first_slice_end = prefix + nal.len();
+                    // A chunk can also contain multiple pictures. Keep a small first
+                    // picture from retaining the allocation for the following one.
+                    if capacity <= 2 * first_slice_end {
+                        self.pending_access_unit.reserve_exact(capacity.saturating_sub(prefix));
                     }
                 }
                 if is_key {
@@ -3601,6 +3620,42 @@ mod tests {
         let second = packetizer.push_frame(&nal(NAL_TYPE_NON_IDR, &[0x80]));
         assert_eq!(second.len(), 1);
         assert!(!second[0].is_idr);
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[test]
+    fn direct_avc_packetizer_keeps_config_and_slice_boundaries() {
+        let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+        let config = [nal(NAL_TYPE_SPS, &[1]), nal(NAL_TYPE_PPS, &[2])].concat();
+        assert!(packetizer.push_direct_frame(&config).is_empty());
+
+        let mut idr = nal(NAL_TYPE_IDR, &[0x80]);
+        idr.extend(nal(NAL_TYPE_IDR, &[0x40; 128])); // first_mb_in_slice = 1
+        let next = nal(NAL_TYPE_NON_IDR, &[0x80]);
+        let packets = packetizer.push_direct_frame(&[idr.clone(), next.clone()].concat());
+        assert_eq!(packets.len(), 2);
+        assert!(packets[0].is_idr);
+        assert_eq!(packets[0].codec_config.as_deref(), Some(config.as_slice()));
+        assert_eq!(packets[0].data.as_ref(), [config, idr].concat());
+        assert!(!packets[1].is_idr);
+        assert_eq!(packets[1].data.as_ref(), next);
+    }
+
+    #[test]
+    fn avc_capacity_hint_does_not_reserve_for_a_larger_following_picture() {
+        let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+        let first = nal(NAL_TYPE_NON_IDR, &[0x80; 16]);
+        let next = nal(NAL_TYPE_NON_IDR, &vec![0x80; 1 << 20]);
+        let mut hint = Some(first.len() + next.len());
+        let mut packets = Vec::new();
+        packetizer.process_nal(&first, &mut packets, &mut hint);
+        assert!(hint.is_none());
+        assert!(packetizer.pending_access_unit.capacity() <= 2 * first.len());
+
+        packetizer.process_nal(&next, &mut packets, &mut hint);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].data.as_ref(), first);
+        assert_eq!(packetizer.take_pending_access_unit().unwrap().data.as_ref(), next);
     }
 
     #[test]
