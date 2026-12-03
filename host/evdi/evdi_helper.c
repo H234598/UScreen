@@ -979,32 +979,42 @@ static void conv_pool_init(void) {
     fprintf(stderr, "[evdi-helper] NV12 conversion using %d thread(s)\n", g_nthreads);
 }
 
-static int conversion_threads(const unsigned char *dirty) {
-    if (g_nthreads == 1 || g_scale > 1)
-        return g_nthreads;
-
-    /* Each dirty chroma row converts two full luma rows. For small changes,
-       waking the whole pool can take longer than converting on the grabber. */
-    int rows_left = (256 * 1024) / (2 * g_out_w);
-    for (int i = 0; i < g_dirty_bytes; i++) {
-        rows_left -= __builtin_popcount((unsigned int)dirty[i]);
-        if (rows_left < 0)
-            return g_nthreads;
-    }
-    return 1;
+static int count_dirty_rows(const unsigned char *dirty, int rows) {
+    if (!dirty) return rows;
+    int total = 0, byte = 0;
+    for (; byte < rows / 8; byte++)
+        total += __builtin_popcount((unsigned int)dirty[byte]);
+    if (rows % 8)
+        total += __builtin_popcount(dirty[byte] & ((1u << (rows % 8)) - 1));
+    return total;
 }
 
 static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
                          const unsigned char *dirty) {
     int ch = g_out_h / 2;
-    const int threads = conversion_threads(dirty);
+    int rows = g_nthreads > 1 ? count_dirty_rows(dirty, ch) : ch;
+    /* Each dirty chroma row converts two luma rows. Small unscaled changes
+       still cost less on the grabber than waking the conversion pool. */
+    int threads = g_scale > 1 || rows > (256 * 1024) / (2 * g_out_w)
+        ? g_nthreads : 1;
     unsigned char *ydst = dst;
     unsigned char *uvdst = dst + (size_t)g_out_w * g_out_h;
+    int cy0 = 0;
     for (int i = 0; i < threads; i++) {
+        int cy1 = ch * (i + 1) / threads;
+        if (i + 1 < threads && rows < ch) {
+            /* Dirty rows can cluster in one equal-height strip. Give each
+               job a share of the actual work while keeping its rows contiguous. */
+            int quota = rows / threads + (i < rows % threads);
+            cy1 = cy0;
+            while (quota > 0) {
+                quota -= row_is_dirty(dirty, cy1);
+                cy1++;
+            }
+        }
         g_jobs[i] = (conv_job_t){ src, ydst, uvdst, g_mode_w, g_mode_h, g_mode_stride,
-                                  g_out_w, g_out_h, g_scale,
-                                  ch * i / threads, ch * (i + 1) / threads,
-                                  dirty };
+                                  g_out_w, g_out_h, g_scale, cy0, cy1, dirty };
+        cy0 = cy1;
     }
     if (threads > 1) {
         pthread_mutex_lock(&g_pool_mtx);
