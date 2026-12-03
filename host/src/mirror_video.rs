@@ -10,6 +10,8 @@ use tokio::task::JoinSet;
 
 const CONNECTION_LIMIT: usize = 4;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const CLIENT_TO_SOURCE_BUFFER_BYTES: usize = 8 * 1024;
+const SOURCE_TO_CLIENT_BUFFER_BYTES: usize = 16 * 1024;
 
 pub struct MirrorVideoRelay {
     pub port: u16,
@@ -132,7 +134,15 @@ async fn forward(mut client: TcpStream, destination: Destination, token: &str) -
     }).await??;
     destination.connected.fetch_add(1, Ordering::Release);
     let _connection = LiveConnection(destination.connected);
-    tokio::io::copy_bidirectional(&mut client, &mut source).await?;
+    // Let a ready preview frame fit in a single copy to legacy ADB. Splitting
+    // it at 8 KiB can cost another ADB acknowledgement on a congested PAN.
+    tokio::io::copy_bidirectional_with_sizes(
+        &mut client,
+        &mut source,
+        CLIENT_TO_SOURCE_BUFFER_BYTES,
+        SOURCE_TO_CLIENT_BUFFER_BYTES,
+    )
+    .await?;
     Ok(())
 }
 
@@ -166,8 +176,11 @@ mod tests {
 
             let new_route = relay.select(second.local_addr().unwrap().port());
             assert!(!new_route.connected());
-            original.write_all(b"a").await.unwrap();
-            assert_eq!(old.read_u8().await.unwrap(), b'a');
+            let frame = [0xa5; 11_488];
+            original.write_all(&frame).await.unwrap();
+            let mut received = [0; 11_488];
+            old.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, frame);
             let mut new = TcpStream::connect((Ipv4Addr::LOCALHOST, relay.port)).await.unwrap();
             new.write_all(token.as_bytes()).await.unwrap();
             let (mut current, _) = second.accept().await.unwrap();
