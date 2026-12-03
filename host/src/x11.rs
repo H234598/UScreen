@@ -1047,7 +1047,7 @@ fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize>
     let property = conn.intern_atom(true, b"Coordinate Transformation Matrix")?.reply()?.atom;
     anyhow::ensure!(float != 0 && property != 0, "XInput matrix property is unavailable");
     let devices = conn.xinput_xi_query_device(xinput::Device::ALL)?.reply()?.infos;
-    let values = xinput::XIChangePropertyAux::Data32(matrix.map(f32::to_bits).to_vec());
+    let matrix_bits = matrix.map(f32::to_bits);
     let mut mapped = 0;
     for name in wanted {
         let mut found = false;
@@ -1057,13 +1057,16 @@ fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize>
                 continue;
             }
             let existing = conn.xinput_xi_get_property(device.deviceid, false, property, float, 0, 9)?.reply()?;
-            anyhow::ensure!(
-                existing.type_ == float && existing.bytes_after == 0
-                    && matches!(existing.items, xinput::XIGetPropertyItems::Data32(ref values) if values.len() == 9),
-                "Unexpected XInput matrix property for {listed}"
-            );
-            conn.xinput_xi_change_property(device.deviceid, PropMode::REPLACE, property, float, 9, &values)?.check()?;
-            info!("Mapped '{}' to output {}", listed, output);
+            let xinput::XIGetPropertyItems::Data32(ref current) = existing.items else {
+                anyhow::bail!("Unexpected XInput matrix property for {listed}");
+            };
+            anyhow::ensure!(existing.type_ == float && existing.bytes_after == 0 && current.len() == matrix_bits.len(),
+                "Unexpected XInput matrix property for {listed}");
+            if current.as_slice() != matrix_bits {
+                let values = xinput::XIChangePropertyAux::Data32(matrix_bits.to_vec());
+                conn.xinput_xi_change_property(device.deviceid, PropMode::REPLACE, property, float, 9, &values)?.check()?;
+                info!("Mapped '{}' to output {}", listed, output);
+            }
             found = true;
         }
         mapped += usize::from(found);
