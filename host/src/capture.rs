@@ -85,11 +85,16 @@ fn cached_keyframe_encoder(encoder: &str, fps: u32, bitrate: u32) -> Option<&'st
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
-async fn vaapi_async_depth_supported(codec: Codec) -> bool {
-    let (encoder, supported) = match codec {
+fn vaapi_async_depth_probe(codec: Codec) -> (&'static str, &'static tokio::sync::OnceCell<bool>) {
+    match codec {
         Codec::H264 => ("h264_vaapi", &ASYNC_DEPTH_SUPPORTED),
         Codec::Hevc => ("hevc_vaapi", &HEVC_ASYNC_DEPTH_SUPPORTED),
-    };
+    }
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+async fn vaapi_async_depth_supported(codec: Codec) -> bool {
+    let (encoder, supported) = vaapi_async_depth_probe(codec);
     *supported
         .get_or_init(|| crate::encoders::has_option(encoder, "async_depth"))
         .await
@@ -98,7 +103,11 @@ async fn vaapi_async_depth_supported(codec: Codec) -> bool {
 #[cfg(not(feature = "inproc-encoder"))]
 pub(crate) fn warm_vaapi_async_depth(encoder: &str) {
     if is_vaapi(encoder) {
-        tokio::spawn(vaapi_async_depth_supported(Codec::from_encoder(encoder)));
+        let codec = Codec::from_encoder(encoder);
+        let (_, supported) = vaapi_async_depth_probe(codec);
+        if !supported.initialized() {
+            tokio::spawn(vaapi_async_depth_supported(codec));
+        }
     }
 }
 
@@ -1753,7 +1762,11 @@ impl CaptureManager {
                 let mode = VaapiMode::for_capture((w, h), config);
                 let low_power = vaapi_output_args(codec, fps, bitrate, quality, vaapi_async_depth, false, true);
                 if hevc_low_power.is_none_or(|(tested, _)| tested != mode) {
+                    let probe_started = Instant::now();
                     let result = crate::encoders::probe_hevc_mode(mode.size, fps, &low_power).await;
+                    info!(width = w, height = h, fps, bitrate_kbps = bitrate,
+                        elapsed_ms = probe_started.elapsed().as_millis() as u64,
+                        supported = result.is_ok(), "HEVC VAAPI low-power probe finished");
                     if let Err(error) = &result {
                         info!(%error, "HEVC low-power mode unavailable, using the regular VAAPI encoder");
                     }
@@ -1958,14 +1971,21 @@ impl CaptureManager {
                 continue;
             }
 
+            // An adopted helper skips creation. Warm HEVC for the effective
+            // slot profile here, while it can still be waiting for a reader.
+            #[cfg(not(feature = "inproc-encoder"))]
+            if self.helper_child.is_none()
+                || (self.encoder_child.is_none() && self.config.encoder == "hevc_vaapi")
+            {
+                warm_vaapi_async_depth(&self.config.encoder);
+            }
+
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
                 #[cfg(not(feature = "inproc-encoder"))]
                 if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
                     crate::frame_revision::warm_mux_stats_probe();
                 }
-                #[cfg(not(feature = "inproc-encoder"))]
-                warm_vaapi_async_depth(&self.config.encoder);
 
                 // A simultaneous settings change can replace the helper even
                 // during recovery. The new display still needs to be enabled.
