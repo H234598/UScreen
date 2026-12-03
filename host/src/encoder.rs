@@ -386,11 +386,10 @@ pub fn run(
 /// arrived — a partial frame must never reach the encoder, it would be encoded
 /// as garbage.
 fn read_frame(
-    fifo: &mut std::fs::File,
+    fifo: &mut impl std::io::Read,
     buf: &mut [u8],
-    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<bool> {
-    use std::io::Read;
     use std::sync::atomic::Ordering;
     let mut filled = 0;
     while filled < buf.len() {
@@ -399,8 +398,9 @@ fn read_frame(
         }
         match fifo.read(&mut buf[filled..]) {
             Ok(0) => {
-                // No writer attached yet, or it closed between frames. Neither
-                // is fatal: the helper reopens the FIFO when it has something.
+                // A reopened writer starts at a frame boundary. Discard any
+                // partial frame left by the previous writer.
+                filled = 0;
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             Ok(n) => filled += n,
@@ -417,6 +417,41 @@ fn read_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fifo_reopen_keeps_the_next_raw_frame_intact() -> std::io::Result<()> {
+        use std::{io::Cursor, sync::atomic::AtomicBool};
+
+        struct ReopenedWriter {
+            previous: Option<Cursor<&'static [u8]>>,
+            current: Cursor<&'static [u8]>,
+        }
+
+        impl std::io::Read for ReopenedWriter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(previous) = &mut self.previous {
+                    let written = previous.read(buf)?;
+                    if written == 0 {
+                        self.previous = None;
+                    }
+                    return Ok(written);
+                }
+                self.current.read(buf)
+            }
+        }
+
+        let mut fifo = ReopenedWriter {
+            previous: Some(Cursor::new(&[1, 2])),
+            current: Cursor::new(&[3, 4, 5, 6, 7, 8, 9, 10]),
+        };
+        let stop = AtomicBool::new(false);
+        let mut frame = [0; 4];
+        assert!(read_frame(&mut fifo, &mut frame, &stop)?);
+        assert_eq!(frame, [3, 4, 5, 6]);
+        assert!(read_frame(&mut fifo, &mut frame, &stop)?);
+        assert_eq!(frame, [7, 8, 9, 10]);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires a VAAPI AVC render device"]
