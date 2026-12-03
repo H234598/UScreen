@@ -368,7 +368,9 @@ impl LatencyTracker {
                 keep
             });
         } else {
-            g.last_direct_rendered = Some(seq);
+            if g.last_direct_rendered.is_none_or(|last| seq.wrapping_sub(last) < (1 << 31)) {
+                g.last_direct_rendered = Some(seq);
+            }
             // Direct sockets can start writes in a different order from the
             // encoder. Retire direct entries by wire order, not write order.
             g.sent.retain(|frame| {
@@ -685,7 +687,8 @@ mod tests {
     #[test]
     fn overlapping_direct_writes_preserve_wire_order_and_do_not_repeat_samples() {
         let tracker = LatencyTracker::new(0);
-        tracker.inner.lock().unwrap().next_seq = u32::MAX;
+        tracker.inner.lock().unwrap().next_seq = u32::MAX - 1;
+        let straggler = tracker.video_sequence();
         let older = tracker.video_sequence();
         let newer = tracker.video_sequence();
         let encoded_at = Instant::now();
@@ -698,9 +701,12 @@ mod tests {
 
         tracker.on_direct_frame_write(newer, encoded_at);
         tracker.on_rendered(newer, -1, None, None);
+        tracker.on_direct_frame_write(straggler, encoded_at);
+        tracker.on_rendered(straggler, -1, None, None);
+        assert!(tracker.presented_directly_in(newer, newer));
         let state = tracker.inner.lock().unwrap();
         assert!(state.sent.is_empty());
-        assert_eq!(state.output.samples.len(), 2);
+        assert_eq!(state.output.samples.len(), 3);
     }
 
     #[test]
