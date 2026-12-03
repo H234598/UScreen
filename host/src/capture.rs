@@ -2043,6 +2043,21 @@ impl CaptureManager {
                             recovering_encoder = true;
                             continue 'pipeline;
                         }
+                        _ = async { let _ = self.fifo_stall_rx.wait_for(|_| false).await; } => {
+                            // While FFmpeg is parked, only helper EOF matters.
+                            warn!("Capture helper closed its event stream — restarting capture");
+                            x11_layout.shutdown().await;
+                            if let Some(mut helper) = self.helper_child.take() {
+                                Self::terminate_helper(&mut helper.process).await;
+                            }
+                            if pipeline_started_at.elapsed().as_secs() >= 30 {
+                                backoff_ms = RECONNECT_DELAY_MS;
+                            } else {
+                                backoff_ms = (backoff_ms * 2).min(30_000);
+                            }
+                            Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
+                            continue 'pipeline;
+                        }
                         _ = self.video_sessions.wait_for_viewer() => {}
                     }
                 }
