@@ -640,6 +640,68 @@ static unsigned char read_test_frame(int fd) {
     return nv12[0];
 }
 
+static void offer_settled_picture(const struct stat *identity, unsigned long long revision,
+                                  unsigned long long expires_ms) {
+    char octal[89];
+    assert(snprintf(octal, sizeof(octal), "%022llo%022llo%022llo%022llo",
+                    (unsigned long long)identity->st_dev,
+                    (unsigned long long)identity->st_ino, revision, expires_ms) == 88);
+    unsigned char controls[89] = {247};
+    for (size_t i = 0; i < 88; i++)
+        controls[i + 1] = 248 + (octal[i] - '0');
+    apply_capture_controls(controls, 32, 0);
+    apply_capture_controls(controls + 32, 32, 0);
+    apply_capture_controls(controls + 64, 25, 0);
+}
+
+static void settled_fifo_waits_longer_only_for_the_current_picture(void) {
+    const unsigned int fps = atomic_load(&g_fps);
+    apply_capture_controls((const unsigned char[]){30, 244}, 2, 0);
+    mode(2, 8, FOURCC('X','R','2','4'));
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    struct stat identity;
+    assert(fstat(pipes[1], &identity) == 0);
+    struct pollfd ready = { .fd = pipes[0], .events = POLLIN };
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    assert(read_test_frame(pipes[0]) == 37);
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    struct stat different_fifo = identity;
+    different_fifo.st_ino++;
+    offer_settled_picture(&different_fifo, 1, now_ms() + 2500);
+    assert(poll(&ready, 1, 350) == 1 && read_test_frame(pipes[0]) == 235);
+    offer_settled_picture(&identity, 1, now_ms() - 1);
+    assert(poll(&ready, 1, 350) == 1 && read_test_frame(pipes[0]) == 235
+            && "a delayed grant must not acquire a new lifetime in the helper");
+
+    offer_settled_picture(&identity, 1, now_ms() + 2500);
+    assert(poll(&ready, 1, 550) == 0 && "accepted still should skip regular 200-ms replays");
+    assert(read_test_frame(pipes[0]) == 235);
+    apply_capture_controls((const unsigned char[]){0}, 1, 0);
+    assert(poll(&ready, 1, 350) == 1 && read_test_frame(pipes[0]) == 235);
+
+    offer_settled_picture(&identity, 1, now_ms() + 2500);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(poll(&ready, 1, 150) == 1 && read_test_frame(pipes[0]) == 16);
+    assert(poll(&ready, 1, 175) == 1 && read_test_frame(pipes[0]) == 16);
+    assert(poll(&ready, 1, 350) == 1 && read_test_frame(pipes[0]) == 16);
+
+    g_running = 0;
+    notify_writer();
+    pthread_join(writer, NULL);
+    close(pipes[0]);
+    close(pipes[1]);
+    g_capture_fifo_fd = -1;
+    apply_capture_controls((const unsigned char[]){0, fps, 245}, 3, 0);
+}
+
 static void fifo_advances_only_first_still_repeat_after_idle(void) {
     /* Exercise the capture helper's control pipe and the real frame FIFO. */
     const unsigned int fps = atomic_load(&g_fps);
@@ -1551,6 +1613,7 @@ int main(int argc, char **argv) {
         vectorized_colour_blocks();
     }
     fifo_keepalive();
+    settled_fifo_waits_longer_only_for_the_current_picture();
     fifo_advances_only_first_still_repeat_after_idle();
     fifo_advances_two_still_repeats_after_idle();
     full_fifo_keeps_new_damage_ahead_of_early_repeat(244, 96, 24);

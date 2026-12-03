@@ -530,6 +530,40 @@ const CAPTURE_EARLY_REPEAT_DISABLE: u8 = 245;
 #[cfg(not(feature = "inproc-encoder"))]
 const CAPTURE_EARLY_REPEAT_TWO: u8 = 246;
 
+#[cfg(not(feature = "inproc-encoder"))]
+fn settled_capture_control((device, inode): (u64, u64), picture: crate::stream::SettledPicture) -> [u8; 89] {
+    // Older helpers ignore all these bytes. Neither a grant nor its explicit
+    // zero-byte revoke can be mistaken for a frame rate or another control.
+    let mut control = [247; 89];
+    for (word, digits) in [device, inode, picture.revision, picture.expires_ms].into_iter().zip(control[1..].chunks_exact_mut(22)) {
+        for (index, digit) in digits.iter_mut().enumerate() {
+            *digit = 248 + ((word >> (63 - 3 * index)) & 7) as u8;
+        }
+    }
+    control
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+fn try_write_settled_control(
+    control: &HelperControl,
+    settled: &mut watch::Receiver<Option<crate::stream::SettledPicture>>,
+    fifo: (u64, u64),
+    generation: u64,
+) -> std::io::Result<()> {
+    // Sample the latest state at the actual nonblocking write. The guard
+    // orders revokes against this atomic PIPE_BUF-sized enqueue.
+    let latest = settled.borrow_and_update();
+    let grant = (*latest).filter(|picture| generation == picture.generation)
+        .map(|picture| settled_capture_control(fifo, picture));
+    let command = grant.as_ref().map_or(&[0][..], |grant| &grant[..]);
+    let written = control.try_write(command);
+    drop(latest);
+    if written? != command.len() {
+        return Err(std::io::Error::other("short settled-picture control write"));
+    }
+    Ok(())
+}
+
 struct RunningHelper {
     process: HelperProcess,
     control: HelperControl,
@@ -2117,13 +2151,15 @@ impl CaptureManager {
             // A stuck libavcodec call cannot be cancelled like an FFmpeg child.
             let output_ready = Arc::new(AtomicBool::new(cfg!(feature = "inproc-encoder")));
             let mut raw_progress = None;
+            #[cfg(not(feature = "inproc-encoder"))]
+            let encoder_fifo = Self::fifo_identity(&fifo_path_for(self.config.instance));
             let mut encode_task: tokio::task::JoinHandle<Result<()>> = {
                 #[cfg(not(feature = "inproc-encoder"))]
                 {
                     let child = self.encoder_child.as_mut().unwrap();
                     let stdout = child.stdout.take().context("Encoder has no stdout")?;
                     let tracked = child.stderr.take().map(|stderr| {
-                        let revisions = Self::fifo_identity(&fifo_path_for(self.config.instance)).map(|fifo|
+                        let revisions = encoder_fifo.map(|fifo|
                             OutputFrameRevisions::new(self.raw_revisions.clone(), fifo, self.config.fps));
                         (stderr, revisions)
                     });
@@ -2179,6 +2215,12 @@ impl CaptureManager {
             let mut display_dropped = false;
             let card = self.helper_card;
             let sessions = self.video_sessions.clone();
+            #[cfg(not(feature = "inproc-encoder"))]
+            let quiet_x264 = encoder_fifo.filter(|_| low_rate_x264(&self.config.encoder, self.config.fps, self.config.bitrate));
+            #[cfg(not(feature = "inproc-encoder"))]
+            let mut settled = quiet_x264.map(|_| sessions.settled_pictures());
+            #[cfg(not(feature = "inproc-encoder"))]
+            let mut settled_pending = false;
             let encoder_started_at = Instant::now();
 
             // Events that need no restart at all send us back here without
@@ -2229,6 +2271,44 @@ impl CaptureManager {
                             resume_same_encoder = true;
                         }
                     }
+                }
+                _ = async {
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    if let Some(settled) = &mut settled {
+                        let _ = settled.changed().await;
+                        return;
+                    }
+                    std::future::pending::<()>().await
+                } => {
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    { settled_pending = true; }
+                    resume_same_encoder = true;
+                }
+                ready = async {
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    if settled_pending {
+                        if let Some(helper) = &self.helper_child {
+                            return helper.control.writable().await;
+                        }
+                    }
+                    std::future::pending::<std::io::Result<()>>().await
+                } => {
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    if let (Some(fifo), Some(settled_rx), Some(helper)) = (quiet_x264, &mut settled, &self.helper_child) {
+                        let written = ready.and_then(|()| try_write_settled_control(&helper.control, settled_rx, fifo, generation));
+                        settled_pending = match written {
+                            Ok(()) => false,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+                            Err(error) => {
+                                tracing::debug!(slot = self.config.instance + 1, %error, "Could not update settled-picture cadence");
+                                settled = None;
+                                false
+                            }
+                        };
+                    }
+                    #[cfg(feature = "inproc-encoder")]
+                    let _ = ready;
+                    resume_same_encoder = true;
                 }
                 _ = async {
                     #[cfg(not(feature = "inproc-encoder"))]
@@ -3050,6 +3130,29 @@ impl<'a> ExpGolombReader<'a> {
 
 #[cfg(all(test, not(feature = "inproc-encoder")))]
 mod tests {
+    #[tokio::test]
+    async fn pending_settled_control_reads_the_revoked_state_after_backpressure() {
+        use tokio::io::AsyncReadExt;
+        let (control, mut helper) = tokio::net::unix::pipe::pipe().unwrap();
+        let (state, mut settled) = tokio::sync::watch::channel(Some(crate::stream::SettledPicture {
+            generation: 1, revision: 3, expires_ms: 10,
+        }));
+
+        control.writable().await.unwrap();
+        let mut queued = 0;
+        while let Ok(count) = control.try_write(&[1; 4096]) { queued += count; }
+        assert_ne!(queued, 0);
+        assert_eq!(super::try_write_settled_control(&control, &mut settled, (2, 4), 1)
+            .unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        state.send_replace(None);
+
+        helper.read_exact(&mut vec![0; queued]).await.unwrap();
+        control.writable().await.unwrap();
+        super::try_write_settled_control(&control, &mut settled, (2, 4), 1).unwrap();
+        assert_eq!(helper.read_u8().await.unwrap(), 0);
+        assert_eq!(helper.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
     #[cfg(not(feature = "inproc-encoder"))]
     #[test]
     fn vaapi_buffer_gives_text_room_and_preserves_fast_profiles() {

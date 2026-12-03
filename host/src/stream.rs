@@ -129,10 +129,36 @@ struct VideoSessionState {
     readers_changed_at: Option<Instant>,
     #[cfg(not(feature = "inproc-encoder"))]
     last_viewer_left_at: Option<tokio::time::Instant>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    settled: watch::Sender<Option<SettledPicture>>,
     requested: Option<u64>,
     generation: u64,
     vaapi_ready: bool,
     gop: JoinReplay,
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+#[derive(Clone, Copy)]
+pub(crate) struct SettledPicture {
+    pub(crate) generation: u64,
+    pub(crate) revision: u64,
+    pub(crate) expires_ms: u64,
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
+impl SettledPicture {
+    fn new(generation: u64, revision: u64) -> Option<Self> {
+        // Share Linux's clock with the helper. Measure when the picture is
+        // granted, so a delayed control byte cannot renew it on arrival.
+        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+            return None;
+        }
+        let expires_ms = u64::try_from(now.tv_sec).ok()?.checked_mul(1000)?
+            .checked_add(u64::try_from(now.tv_nsec).ok()? / 1_000_000)?
+            .checked_add(2500)?;
+        Some(Self { generation, revision, expires_ms })
+    }
 }
 
 #[derive(Default)]
@@ -198,15 +224,23 @@ impl VideoSession<'_> {
         if !self.can_restart || packet.raw_revision.is_none() {
             return None;
         }
+        self.sessions.state.lock().unwrap().sole_reader_epoch(self.id, packet)
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    fn renew_settled(&self, packet: &VideoPacket, reader_epoch: u64) {
+        let Some(revision) = packet.raw_revision else { return };
         let state = self.sessions.state.lock().unwrap();
-        // Packets encoded before the membership change may also have been
-        // written to an earlier direct connection with the same sequence.
-        (state.peers.len() == 1
-            && state.peers.contains_key(&self.id)
-            && state.requested != Some(self.id)
-            && state.generation == packet.generation
-            && state.readers_changed_at.is_some_and(|at| packet.encoded_at > at))
-            .then_some(state.reader_epoch)
+        if state.settled.receiver_count() > 0 && state.sole_reader_epoch(self.id, packet) == Some(reader_epoch) {
+            if let Some(picture) = SettledPicture::new(packet.generation, revision).filter(|picture| state.has_settled_replay(*picture)) {
+                state.settled.send_replace(Some(picture));
+            }
+        }
+    }
+
+    fn revoke_settled(&self) {
+        #[cfg(not(feature = "inproc-encoder"))]
+        self.sessions.state.lock().unwrap().revoke_settled();
     }
 
     fn request_resync(&self, generation: u64) -> bool {
@@ -241,9 +275,45 @@ impl Drop for VideoSession<'_> {
 }
 
 impl VideoSessionState {
+    fn sole_reader_epoch(&self, id: u64, packet: &VideoPacket) -> Option<u64> {
+        // Packets encoded before the membership change may also have been
+        // written to an earlier direct connection with the same sequence.
+        (self.peers.len() == 1
+            && self.peers.contains_key(&id)
+            && self.requested != Some(id)
+            && self.generation == packet.generation
+            && self.readers_changed_at.is_some_and(|at| packet.encoded_at > at))
+            .then_some(self.reader_epoch)
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    fn has_settled_replay(&self, picture: SettledPicture) -> bool {
+        self.gop.packets.front().is_some_and(|keyframe| {
+            keyframe.generation == picture.generation && keyframe.raw_revision == Some(picture.revision)
+        }) && self.gop.packets.back().is_some_and(|last| last.raw_revision == Some(picture.revision))
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    fn revoke_settled(&self) {
+        self.settled.send_if_modified(|picture| picture.take().is_some());
+    }
+
+    fn remember_packet(&mut self, packet: &VideoPacket) {
+        self.gop.push(packet);
+        #[cfg(not(feature = "inproc-encoder"))]
+        {
+            let settled = *self.settled.borrow();
+            if settled.is_some_and(|picture| !self.has_settled_replay(picture)) {
+                self.revoke_settled();
+            }
+        }
+    }
+
     fn readers_changed(&mut self) {
         self.reader_epoch = self.reader_epoch.wrapping_add(1);
         self.readers_changed_at = Some(Instant::now());
+        #[cfg(not(feature = "inproc-encoder"))]
+        self.revoke_settled();
     }
 
     fn close_generation(&mut self) {
@@ -251,12 +321,19 @@ impl VideoSessionState {
         self.vaapi_ready = false;
         self.requested = None;
         self.gop.clear();
+        #[cfg(not(feature = "inproc-encoder"))]
+        self.revoke_settled();
     }
 }
 
 impl VideoSessions {
     pub(crate) fn with_latency(latency: LatencyTracker) -> Self {
         Self { direct_latency: Some(latency), ..Self::default() }
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub(crate) fn settled_pictures(&self) -> watch::Receiver<Option<SettledPicture>> {
+        self.state.lock().unwrap().settled.subscribe()
     }
 
     fn join(
@@ -385,7 +462,7 @@ impl VideoSessions {
         let mut state = self.state.lock().unwrap();
         if packet.generation == state.generation {
             state.vaapi_ready = true;
-            state.gop.push(&packet);
+            state.remember_packet(&packet);
             let _ = tx.send(packet);
         }
     }
@@ -395,7 +472,7 @@ impl VideoSessions {
         // exactly where the new reader's live subscription begins.
         let mut state = self.state.lock().unwrap();
         if packet.generation == state.generation {
-            state.gop.push(&packet);
+            state.remember_packet(&packet);
             let _ = tx.send(packet);
         }
     }
@@ -734,6 +811,7 @@ impl StreamServer {
                         Ok(packet) => pending.push_back(packet),
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("Client lagged {} frames, resuming at next IDR", n);
+                            session.revoke_settled();
                             wait_for_idr = true;
                             dropped += n;
                             continue;
@@ -749,6 +827,7 @@ impl StreamServer {
                         Ok(packet) => pending.push_back(packet),
                         Err(broadcast::error::TryRecvError::Lagged(n)) => {
                             warn!("Client lagged {} frames, resuming at next IDR", n);
+                            session.revoke_settled();
                             wait_for_idr = true;
                             dropped += n + pending.len() as u64;
                             pending.clear();
@@ -767,6 +846,7 @@ impl StreamServer {
                     {
                         dropped += pos as u64;
                         pending.drain(..pos);
+                        session.revoke_settled();
                         healthy_delivery = None;
                         still = DirectStillPresentation::default();
                     }
@@ -776,6 +856,7 @@ impl StreamServer {
                 if pending.len() > VIDEO_QUEUE_CAPACITY {
                     let excess = pending.len() - VIDEO_QUEUE_CAPACITY;
                     pending.drain(..excess);
+                    session.revoke_settled();
                     dropped += excess as u64;
                     wait_for_idr = true;
                 }
@@ -830,10 +911,14 @@ impl StreamServer {
                 mirror.frame_sequence((!replayed).then_some(packet.encoded_at))
             });
             let was_retaining = still.retaining;
+            let reader_epoch = session.sessions.direct_latency.as_ref()
+                .and_then(|_| (!replayed).then(|| session.sole_reader_epoch(&packet)).flatten());
             let marker_offset = session.sessions.direct_latency.as_ref().and_then(|latency| {
-                let reader_epoch = (!replayed).then(|| session.sole_reader_epoch(&packet)).flatten();
                 still.marker_offset(&packet, reader_epoch, resuming || config.is_some(), latency)
             });
+            if was_retaining && marker_offset.is_none() {
+                session.revoke_settled();
+            }
             if session.direct && !replayed {
                 if let Some(latency) = &session.sessions.direct_latency {
                     // The ACK may arrive on the control socket before this
@@ -850,6 +935,10 @@ impl StreamServer {
                 Some(&session.bytes_written),
             )
             .await?;
+            #[cfg(not(feature = "inproc-encoder"))]
+            if let (Some(_), Some(epoch)) = (marker_offset, reader_epoch) {
+                session.renew_settled(&packet, epoch);
+            }
             if marker_offset.is_some() && !was_retaining {
                 info!(generation = packet.generation, seq, "Retaining settled direct AVC picture");
             }
@@ -1130,6 +1219,8 @@ mod tests {
         let sessions = VideoSessions::with_latency(latency.clone());
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
         let (session, reader) = sessions.join(&rx, Viewer::Tablet);
+        #[cfg(not(feature = "inproc-encoder"))]
+        let mut settled = sessions.settled_pictures();
         let (mut wire, mut writer) = tokio::io::duplex(16);
         let send = StreamServer::send_video(&mut writer, reader, &session);
         let check = async {
@@ -1144,14 +1235,21 @@ mod tests {
                 }
             }
             let unconfirmed = packet(&latency, Some(1), true);
-            assert!(tx.send(unconfirmed.clone()).is_ok());
+            sessions.publish_vaapi_packet(&tx, unconfirmed.clone());
             read_frame(&mut wire, &unconfirmed, false).await;
+            #[cfg(not(feature = "inproc-encoder"))]
+            assert!(settled.borrow().is_none(), "decode alone does not grant quiet capture");
             latency.on_rendered(unconfirmed.seq, -1, None, None);
 
             for is_idr in [true, false] {
                 let held = packet(&latency, Some(1), is_idr);
-                assert!(tx.send(held.clone()).is_ok());
+                sessions.publish_vaapi_packet(&tx, held.clone());
                 read_frame(&mut wire, &held, true).await;
+                #[cfg(not(feature = "inproc-encoder"))]
+                {
+                    settled.changed().await.unwrap();
+                    assert_eq!(settled.borrow_and_update().as_ref().map(|still| still.revision), Some(1));
+                }
             }
 
             // Catch up at a newer IDR without keeping a pre-skip picture.
@@ -1161,6 +1259,8 @@ mod tests {
             let catchup = packet(&latency, Some(1), true);
             assert!(tx.send(catchup.clone()).is_ok());
             read_frame(&mut wire, &catchup, false).await;
+            #[cfg(not(feature = "inproc-encoder"))]
+            assert!(settled.borrow().is_none(), "skipping the reference chain must end quiet capture");
             for revision in [None, Some(2)] {
                 let fresh = packet(&latency, revision, false);
                 assert!(tx.send(fresh.clone()).is_ok());
@@ -1172,6 +1272,36 @@ mod tests {
             tokio::join!(send, check)
         }).await.unwrap();
         result.unwrap();
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[test]
+    fn late_reader_restores_normal_cadence_with_or_without_replay() {
+        for overflow in [false, true] {
+            let sessions = VideoSessions::default();
+            let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+            let (tablet, _reader) = sessions.join(&rx, Viewer::Tablet);
+            let settled = sessions.settled_pictures();
+            let mut picture = first_packet(0);
+            picture.raw_revision = Some(3);
+            sessions.publish_first_vaapi_idr(&tx, picture.clone());
+            tablet.renew_settled(&picture, tablet.sole_reader_epoch(&picture).unwrap());
+            assert!(settled.borrow().is_some());
+
+            if overflow {
+                let delta = VideoPacket {
+                    is_idr: false, codec_config: None, data: Bytes::from(vec![0; JOIN_REPLAY_BYTES + 1]),
+                    ..picture
+                };
+                sessions.publish_vaapi_packet(&tx, delta);
+                assert!(settled.borrow().is_none(), "cache eviction must wake capture before a reader joins");
+            }
+            let (_late, reader) = sessions.join(&rx, Viewer::Mirror);
+            assert!(settled.borrow().is_none());
+            assert_eq!(reader.replay.front().is_some_and(|frame| frame.is_idr && frame.raw_revision == Some(3)), !overflow);
+            assert!(!sessions.restart_if_alone(|| panic!("a new mirror must not restart the encoder")).unwrap());
+            assert_eq!(sessions.generation(), 0);
+        }
     }
 
     #[test]

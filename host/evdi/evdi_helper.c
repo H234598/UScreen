@@ -43,7 +43,16 @@ enum {
     CAPTURE_EARLY_REPEAT_ENABLE = 244,
     CAPTURE_EARLY_REPEAT_DISABLE = 245,
     CAPTURE_EARLY_REPEAT_TWO = 246,
+    CAPTURE_SETTLED_START = 247,
+    CAPTURE_SETTLED_DIGIT = 248,
 };
+
+/* A host may slow regular repeats for one presented picture on one FIFO.
+   A missed revoke cannot leave a replacement controller in the quiet cadence. */
+static struct {
+    uint64_t device, inode, revision;
+    long long expires_ns;
+} g_settled_picture;
 
 /* EVDI-registered framebuffer (stride-padded, written by the kernel) */
 static unsigned char *g_framebuffer = NULL;
@@ -142,6 +151,10 @@ static volatile int g_buffers_ready = 0;
    The real fix is requesting an IDR on demand, which needs the in-process
    encoder rather than a pipe into the ffmpeg CLI. */
 #define IDLE_KEEPALIVE_MS 200
+#define SETTLED_KEEPALIVE_MS 1000
+#define SETTLED_LEASE_MS 2500
+#define SETTLED_OCTAL_DIGITS 22
+#define SETTLED_WORDS 4
 #define EARLY_STILL_REPEAT_MS 100
 #define FIFO_WRITE_STALL_MS 250
 
@@ -1631,6 +1644,13 @@ static void *writer_thread(void *arg) {
             if (!g_latest_valid && !opened_fifo) {
                 const long long idle_interval_ns = period_ns > keepalive_ns ? period_ns : keepalive_ns;
                 long long idle_deadline_ns = last_write_ns + idle_interval_ns;
+                if (frame_revision && g_settled_picture.revision == frame_revision && have_fifo_identity
+                        && g_settled_picture.device == (uint64_t)fifo_identity.st_dev
+                        && g_settled_picture.inode == (uint64_t)fifo_identity.st_ino) {
+                    long long quiet = last_write_ns + SETTLED_KEEPALIVE_MS * 1000000LL;
+                    if (quiet > g_settled_picture.expires_ns) quiet = g_settled_picture.expires_ns;
+                    if (idle_deadline_ns < quiet) idle_deadline_ns = quiet;
+                }
                 if (early_repeat_at_ns && configured_repeats) {
                     const long long pace_ns = last_write_ns + period_ns;
                     const long long early_deadline_ns = early_repeat_at_ns > pace_ns ? early_repeat_at_ns : pace_ns;
@@ -1774,6 +1794,10 @@ static void *writer_thread(void *arg) {
 }
 
 static void apply_capture_controls(const unsigned char *controls, size_t count, int card) {
+    /* Only the control-reader thread touches the partial message. All bytes
+       in a grant are ignored by older helpers, including the start marker. */
+    static unsigned int received = SETTLED_WORDS * SETTLED_OCTAL_DIGITS;
+    static uint64_t words[SETTLED_WORDS];
     /* A settings update can apply rate and repeat policy together. The
        writer sees one snapshot and any intervening policy cancellation. */
     pthread_mutex_lock(&g_swap_mutex);
@@ -1781,9 +1805,44 @@ static void apply_capture_controls(const unsigned char *controls, size_t count, 
     unsigned int fps = previous_fps;
     unsigned int early_repeats = g_early_still_repeats;
     bool repeats_changed = false;
+    bool settled_changed = false;
     bool report_state = false;
     for (size_t i = 0; i < count; i++) {
         const unsigned char command = controls[i];
+        if (command == CAPTURE_SETTLED_START) {
+            memset(words, 0, sizeof(words));
+            received = 0;
+            continue;
+        }
+        if (command >= CAPTURE_SETTLED_DIGIT) {
+            if (received == SETTLED_WORDS * SETTLED_OCTAL_DIGITS) continue;
+            unsigned int digit = command - CAPTURE_SETTLED_DIGIT;
+            if (received % SETTLED_OCTAL_DIGITS == 0 && digit > 1) {
+                received = SETTLED_WORDS * SETTLED_OCTAL_DIGITS;
+                continue;
+            }
+            unsigned int word = received / SETTLED_OCTAL_DIGITS;
+            words[word] = (words[word] << 3) | digit;
+            if (++received == SETTLED_WORDS * SETTLED_OCTAL_DIGITS) {
+                uint64_t now = (uint64_t)now_ms();
+                if (words[3] <= now || words[3] - now > SETTLED_LEASE_MS
+                        || words[3] > LLONG_MAX / 1000000ULL)
+                    continue;
+                g_settled_picture.device = words[0];
+                g_settled_picture.inode = words[1];
+                g_settled_picture.revision = words[2];
+                g_settled_picture.expires_ns = (long long)words[3] * 1000000LL;
+                settled_changed = true;
+            }
+            continue;
+        }
+        /* Zero is an explicit revoke. The existing controls, including the
+           adoption query, also discard any partial message and active grant. */
+        received = SETTLED_WORDS * SETTLED_OCTAL_DIGITS;
+        if (g_settled_picture.expires_ns) {
+            g_settled_picture.expires_ns = 0;
+            settled_changed = true;
+        }
         if (command >= 1 && command <= 240)
             fps = command;
         else if (command == CAPTURE_METADATA_ENABLE || command == CAPTURE_METADATA_DISABLE)
@@ -1808,7 +1867,7 @@ static void apply_capture_controls(const unsigned char *controls, size_t count, 
         g_early_still_generation++;
     }
     pthread_mutex_unlock(&g_swap_mutex);
-    if (fps_changed || repeats_changed)
+    if (fps_changed || repeats_changed || settled_changed)
         notify_writer();
     if (fps_changed)
         fprintf(stderr, "[evdi-helper] Capture rate: %u fps card=%d\n", fps, card);
