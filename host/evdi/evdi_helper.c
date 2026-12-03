@@ -1141,16 +1141,20 @@ static void preview_commit_frame(const unsigned char *converted_rows) {
     notify_event(g_preview_event);
 }
 
-/* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer and
-   publish it as the latest frame. A zero timestamp marks the main FIFO's
-   mode seed. Only a successful pixel grab makes a preview available. */
+/* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer.
+   A zero timestamp marks the initialized pixels before the first grab. */
 static void publish_frame(long long grab_us) {
     if (!g_buffers_ready || !g_framebuffer)
         return;
+    bool first_capture = grab_us > 0 && !g_preview_source_ready;
     if (!framebuffer_changed()) {
         /* A real desktop can have the same pixels as the mode seed. */
-        if (grab_us && !g_preview_source_ready) {
+        if (first_capture) {
             pthread_mutex_lock(&g_swap_mutex);
+            if (g_latest_valid && !g_latest_grab_us) {
+                g_latest_grab_us = grab_us;
+                notify_writer();
+            }
             preview_commit_frame(NULL);
             pthread_mutex_unlock(&g_swap_mutex);
         }
@@ -1172,7 +1176,7 @@ static void publish_frame(long long grab_us) {
     g_latest_grab_us = grab_us;
     if (grab_us) preview_commit_frame(g_dirty_latest);
     memset(g_dirty_latest, 0, (size_t)g_dirty_bytes);
-    if (!g_latest_valid) {
+    if (!g_latest_valid || first_capture) {
         g_latest_valid = 1;
         notify_writer();
     }
@@ -1300,7 +1304,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
         return;
     }
 
-    /* Prime the main encoder while the compositor prepares its scanout. */
+    /* Initialize the registered buffer before the compositor copies pixels. */
     memset(g_framebuffer, 0x18, g_fb_size);
 
     struct evdi_buffer buf = {
@@ -1614,7 +1618,7 @@ static void *writer_thread(void *arg) {
                 early_repeats_left = 0;
                 previous_settled_epoch = 0;
             }
-            if (!g_buffers_ready || (!g_latest_valid && !have_frame)) {
+            if (!g_buffers_ready) {
                 wait_for_writer_event(-1, 0);
                 continue;
             }
@@ -1649,6 +1653,12 @@ static void *writer_thread(void *arg) {
                     next_progress_ms = 0;
                 }
                 pthread_mutex_lock(&g_swap_mutex);
+                continue;
+            }
+            /* Open the sized FIFO as soon as the encoder is ready. Its first
+               picture belongs to the first successful grab in this mode. */
+            if (!have_frame && (!g_latest_valid || !g_latest_grab_us)) {
+                wait_for_writer_event(-1, 0);
                 continue;
             }
             configured_repeats = g_early_still_repeats;
@@ -1750,9 +1760,7 @@ static void *writer_thread(void *arg) {
             g_dirty_latest = dtmp;
             g_latest_valid = 0;
             have_frame = 1;
-            /* A mode seed is unclassified. Keep the sequence for real
-               frames across later seeds, reader changes and FIFO rotation. */
-            frame_revision = grab_us > 0 ? ++revision : 0;
+            frame_revision = ++revision;
         }
         size_t remaining = (size_t)g_packed_size;
         unsigned char *frame = g_write;

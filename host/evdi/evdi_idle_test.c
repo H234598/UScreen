@@ -534,6 +534,7 @@ static void fifo_keepalive(void) {
     long long mode_ms = now_ms() - mode_started;
     fprintf(stderr, "FIFO: mode change after idle took %lld ms\n", mode_ms);
     assert(mode_ms < 500 && "idle writer must not stall mode changes");
+    grab_now();
     /* Reads may combine old white frames and several new gray frames. */
     int gray_bytes = 0;
     long long gray_started = now_ms();
@@ -757,7 +758,6 @@ static void settled_fifo_waits_longer_only_for_the_current_picture(void) {
     pthread_t writer;
     assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
 
-    assert(read_test_frame(pipes[0]) == 37);
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
     assert(read_test_frame(pipes[0]) == 235);
@@ -860,7 +860,8 @@ static void fifo_advances_only_first_still_repeat_after_idle(void) {
     pthread_t writer;
     assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
 
-    /* The initial mode seed still uses the normal keepalive period. */
+    /* A first captured picture still uses the normal keepalive period. */
+    grab_now();
     assert(read_test_frame(pipes[0]) == 37);
     assert(poll(&ready, 1, 150) == 0);
     assert(read_test_frame(pipes[0]) == 37);
@@ -904,9 +905,10 @@ static void fifo_advances_only_first_still_repeat_after_idle(void) {
     assert(poll(&ready, 1, 150) == 0);
     assert(read_test_frame(pipes[0]) == 235);
 
-    /* A new geometry publishes its own seed without a repeat from the old mode. */
+    /* A new geometry publishes its first grab without a repeat from the old mode. */
     apply_capture_controls((const unsigned char[]){244}, 1, 0);
     mode(2, 8, FOURCC('X','R','2','4'));
+    grab_now();
     assert(read_test_frame(pipes[0]) == 37);
     assert(poll(&ready, 1, 150) == 0);
     assert(read_test_frame(pipes[0]) == 37);
@@ -924,6 +926,7 @@ static void fifo_advances_two_still_repeats_after_idle(void) {
     const unsigned int fps = atomic_load(&g_fps);
     apply_capture_controls((const unsigned char[]){60, 246}, 2, 0);
     mode(8, 2, FOURCC('X','R','2','4'));
+    grab_now();
     int pipes[2];
     assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
     struct pollfd ready = { .fd = pipes[0], .events = POLLIN };
@@ -984,6 +987,7 @@ static void fifo_advances_two_still_repeats_after_idle(void) {
     assert(read_test_frame(pipes[0]) == 235);
     assert(read_test_frame(pipes[0]) == 235);
     mode(2, 8, FOURCC('X','R','2','4'));
+    grab_now();
     assert(read_test_frame(pipes[0]) == 37);
     assert(poll(&ready, 1, 150) == 0);
     assert(read_test_frame(pipes[0]) == 37);
@@ -1011,6 +1015,7 @@ static void fifo_advances_two_still_repeats_after_idle(void) {
 static void full_fifo_keeps_new_damage_ahead_of_early_repeat(unsigned char policy, int width, int height) {
     apply_capture_controls(&policy, 1, 0);
     mode(width, height, FOURCC('X','R','2','4'));
+    grab_now();
     unsigned char frame[96 * 24 * 3 / 2];
     assert((size_t)g_packed_size == sizeof(frame));
     int pipes[2];
@@ -1140,24 +1145,25 @@ static void fifo_reports_raw_frame_identity(void) {
     assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
 
     uintmax_t fields[4];
+    grab_now();
     assert(read_test_frame(pipes[0]) == 37);
     assert(!read_frame_metadata(lines, fields));
     set_frame_metadata(true);
     assert(read_test_frame(pipes[0]) == 37);
-    expect_frame_metadata(lines, pipes[0], 1, 0);
+    expect_frame_metadata(lines, pipes[0], 1, 1);
 
-    /* A real grab with the seed's own pixels remains an unclassified replay. */
+    /* Unchanged scanout keeps the revision of the first matching grab. */
     grab_now();
     assert(read_test_frame(pipes[0]) == 37);
-    expect_frame_metadata(lines, pipes[0], 2, 0);
+    expect_frame_metadata(lines, pipes[0], 2, 1);
 
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     g_framebuffer[g_off_r] = 255;
     grab_now();
     assert(read_test_frame(pipes[0]) == 63);
-    expect_frame_metadata(lines, pipes[0], 3, 1);
+    expect_frame_metadata(lines, pipes[0], 3, 2);
     assert(read_test_frame(pipes[0]) == 63);
-    expect_frame_metadata(lines, pipes[0], 4, 1);
+    expect_frame_metadata(lines, pipes[0], 4, 2);
 
     set_frame_metadata(false);
     memset(g_framebuffer, 255, (size_t)g_fb_size);
@@ -1166,12 +1172,12 @@ static void fifo_reports_raw_frame_identity(void) {
     assert(!read_frame_metadata(lines, fields));
     set_frame_metadata(true);
     assert(read_test_frame(pipes[0]) == 235);
-    expect_frame_metadata(lines, pipes[0], 6, 2);
+    expect_frame_metadata(lines, pipes[0], 6, 3);
     assert(atomic_load(&g_fps) == fps);
 
     close(pipes[0]);
     assert(read_test_frame(replacement) == 235);
-    expect_frame_metadata(lines, replacement, 0, 2);
+    expect_frame_metadata(lines, replacement, 0, 3);
 
     set_frame_metadata(false);
     g_running = 0;
@@ -1189,6 +1195,7 @@ static void full_metadata_pipe_does_not_stall_frames(void) {
     int pipes[2];
     assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
     mode(4, 4, FOURCC('X','R','2','4'));
+    grab_now();
     int saved_stdout;
     FILE *lines = capture_metadata_stdout(&saved_stdout);
     int stdout_flags = fcntl(STDOUT_FILENO, F_GETFL);
@@ -1212,7 +1219,7 @@ static void full_metadata_pipe_does_not_stall_frames(void) {
 
     drain_stdout_filler(lines, filler_bytes);
     assert(read_test_frame(pipes[0]) == 63);
-    expect_frame_metadata(lines, pipes[0], 8, 1);
+    expect_frame_metadata(lines, pipes[0], 8, 2);
 
     set_frame_metadata(false);
     g_running = 0;
@@ -1224,7 +1231,7 @@ static void full_metadata_pipe_does_not_stall_frames(void) {
     restore_metadata_stdout(lines, saved_stdout);
 }
 
-static void preview_waits_for_real_desktop_pixels(void) {
+static void capture_waits_for_real_desktop_pixels(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/uscreen-preview-first.XXXXXX", tmp ? tmp : "/tmp");
@@ -1232,7 +1239,7 @@ static void preview_waits_for_real_desktop_pixels(void) {
     snprintf(base, sizeof(base), "%s/preview.fifo", dir);
     g_preview_fifo_path = base;
 
-    for (int black = 0; black < 2; black++) {
+    for (int black = 1; black >= 0; black--) {
         /* Both modes contain 24 bytes of NV12, but have different geometry. */
         int width = black ? 8 : 4;
         int height = black ? 2 : 4;
@@ -1240,31 +1247,49 @@ static void preview_waits_for_real_desktop_pixels(void) {
         assert(mkfifo(path, 0600) == 0);
         int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         assert(reader >= 0);
+        int primary[2];
+        assert(pipe2(primary, O_NONBLOCK | O_CLOEXEC) == 0);
         mode(width, height, FOURCC('X','R','2','4'));
-        assert(g_latest_valid && g_latest_grab_us == 0); /* main encoder seed */
+        assert(g_latest_valid && g_latest_grab_us == 0); /* initialized buffer */
+        /* The capture loop can request its first update before a writer exists. */
+        g_update_state = UPDATE_IDLE;
+        update_ready_immediately = 1;
+        empty_grab = 1;
+        int requests = update_requests, attempted = grabs;
+        long long due = g_last_request_ms + capture_request_period_ms();
+        assert(capture_frame_if_ready(due));
+        assert(update_requests == requests + 1 && grabs == attempted + 1);
+        assert(!g_latest_grab_us);
 
+        g_capture_fifo_fd = primary[1];
         g_running = 1;
-        pthread_t preview;
+        pthread_t writer, preview;
+        assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
         assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
         long long deadline = now_ms() + 1000;
         while (!atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
         assert(atomic_load(&g_preview_reader));
-        struct pollfd ready = { .fd = reader, .events = POLLIN };
-        assert(poll(&ready, 1, 60) == 0 && "preview must not send the mode seed");
-        empty_grab = 1;
-        grab_now();
+        struct pollfd ready[] = {{.fd = reader, .events = POLLIN}, {.fd = primary[0], .events = POLLIN}};
+        assert(poll(ready, 2, 60) == 0 && "neither stream may send the mode seed after an empty grab");
         empty_grab = 0;
-        assert(poll(&ready, 1, 60) == 0 && "an empty grab must not release the seed");
 
         if (black) memset(g_framebuffer, 0, (size_t)g_fb_size);
-        grab_now();
+        assert(capture_frame_if_ready(due + capture_request_period_ms()));
         assert(read_test_frame(reader) == (black ? 16 : 37));
-        assert((g_latest_grab_us > 0) == black);
+        assert(read_test_frame(primary[0]) == (black ? 16 : 37));
+        assert(g_latest_grab_us > 0);
+        update_ready_immediately = 0;
+        g_update_state = UPDATE_IDLE;
 
         g_running = 0;
+        notify_writer();
         notify_event(g_preview_event);
+        pthread_join(writer, NULL);
         pthread_join(preview, NULL);
         assert(g_preview_fifo_fd == -1);
+        close(primary[0]);
+        close(primary[1]);
+        g_capture_fifo_fd = -1;
         close(reader);
         assert(unlink(path) == 0);
     }
@@ -1303,8 +1328,8 @@ static void mode_change_does_not_wait_for_an_inflight_frame(void) {
     fprintf(stderr, "FIFO: two mode changes with an in-flight write took %lld us\n", switch_us);
     assert(switch_us < 120000 && "changing modes must not wait for a blocked writer");
 
-    /* The writer must finish the old white frame from its original buffer,
-       then return to the latest mode and send a new gray frame. */
+    /* The writer finishes the old white frame and waits for the first grab
+       in the latest mode before it can send another complete frame. */
     unsigned char bytes[65536];
     for (size_t offset = 0; offset < old_size;) {
         assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
@@ -1314,8 +1339,10 @@ static void mode_change_does_not_wait_for_an_inflight_frame(void) {
         for (ssize_t i = 0; i < n; i++, offset++)
             assert(bytes[i] == (offset < (size_t)width * height ? 235 : 128));
     }
+    assert(poll(&ready, 1, 60) == 0);
+    grab_now();
     assert(read_test_frame(pipes[0]) == 37);
-    expect_frame_metadata(lines, pipes[0], 1, 0);
+    expect_frame_metadata(lines, pipes[0], 1, 2);
     set_frame_metadata(false);
 
     g_running = 0;
@@ -1374,11 +1401,13 @@ static void fifo_never_sends_a_new_geometry_to_the_old_reader(void) {
     /* A rapid round trip can coalesce at the host. The original encoder
        can still receive correctly sized frames without seeing an EOF. */
     mode(4, 4, FOURCC('X','R','2','4'));
+    grab_now();
     assert(read_test_frame(old_reader) == 37);
     mode(8, 2, FOURCC('X','R','2','4'));
     assert(mkfifo(next, 0600) == 0 && rename(next, path) == 0);
     assert(link(path, new_size) == 0);
     int new_reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    grab_now();
     assert(new_reader >= 0 && read_test_frame(new_reader) == 37);
     assert(read(old_reader, unexpected, sizeof(unexpected)) == 0);
 
@@ -1818,7 +1847,7 @@ int main(int argc, char **argv) {
         conv_pool_init();
         assert(g_nthreads <= g_conv_thread_limit);
     }
-    preview_waits_for_real_desktop_pixels();
+    capture_waits_for_real_desktop_pixels();
     if (strcmp(test_mode, "writer") != 0) {
         static_damage();
         odd_mode_crops_to_even_nv12();
