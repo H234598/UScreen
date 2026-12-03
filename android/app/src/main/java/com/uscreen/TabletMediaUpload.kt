@@ -217,7 +217,7 @@ internal class TabletMediaUpload(
                             if (hostVerified) {
                                 if (ready.isCompleted) return
                                 val profile = speakerFrames?.let {
-                                    SpeakerBufferProfile.fromReady(reply.opt("speaker_buffer_ms"))
+                                    SpeakerBufferProfile.fromReady(reply.opt("speaker_buffer_ms"), speakerOpus)
                                 } ?: SpeakerBufferProfile.STANDARD
                                 // Publish the authenticated limits before the playback coroutine can resume.
                                 speakerFrames?.configure(
@@ -412,26 +412,23 @@ internal class TabletMediaUpload(
             }
             var timeoutPhase = "startup-threshold-timeout"
             val padAfterThresholdTimeout: suspend (Int) -> Unit = { head -> padToThreshold(head, timeoutPhase) }
-            var underruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
+            val underruns = SpeakerUnderruns(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0)
             var primingHead: Int? = null
             frames.takeArrivalStats()
-            var lastBufferReportNs = System.nanoTime()
+            val trackStartedNs = System.nanoTime()
+            var lastBufferReportNs = trackStartedNs
             val snapshotTrack = {
                 if (playback.state == AudioTrack.STATE_INITIALIZED && playback.playState == AudioTrack.PLAYSTATE_PLAYING) {
                     SpeakerTrackSnapshot(writtenFrames, playback.playbackHeadPosition, playback.bufferSizeInFrames)
                 } else null
             }
             val receiveSpeakerPacket: suspend () -> ByteString = {
-                if (profile == SpeakerBufferProfile.HIGH_JITTER) {
+                if (profile.sharesTrackSpace) {
                     frames.receiveWithIdleTrackSpace(profile.trackMs.toLong(), snapshotTrack)
                 } else frames.receive()
             }
             while (true) {
-                val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
-                val underrun = currentUnderruns != underruns
-                underruns = currentUnderruns
                 var next: ByteString? = null
-                if (underrun) primingHead = playback.playbackHeadPosition
                 if (primingHead != null && shortClip?.isPending != true) {
                     val head = playback.playbackHeadPosition
                     // Both frame counters wrap at 32 bits; the pending buffer is small.
@@ -448,10 +445,11 @@ internal class TabletMediaUpload(
                                 if (shortClip?.lower(queued, head) == true) {
                                     timeoutPhase = "rebuffer-threshold-timeout"
                                 } else {
-                                    padToThreshold(head, "rebuffer-direct")
+                                    next = frames.receiveWithin(0L)
+                                    if (next == null) padToThreshold(head, "rebuffer-direct")
                                 }
                             }
-                            primingHead = null
+                            if (next == null) primingHead = null
                         }
                     }
                 }
@@ -473,14 +471,21 @@ internal class TabletMediaUpload(
                 }
                 writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
                 frames.completeTrackWrite()
+                val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
+                if (underruns.observe(currentUnderruns)) primingHead = playback.playbackHeadPosition
                 val now = System.nanoTime()
                 if (now - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
                     val stats = frames.takeArrivalStats()
+                    val track = snapshotTrack()
                     Log.i("UScreenMedia", "Tablet speaker buffer counters: " +
                         "windowMs=${(now - lastBufferReportNs) / 1_000_000}, " +
                         "receivedPackets=${stats.packets}, receivedFrames=${stats.pcmBytes / SPEAKER_FRAME_BYTES}, " +
-                        "maxReceiveGapUs=${stats.maxGapNs / 1_000}, underruns=$underruns, " +
-                        "discardedFrames=${stats.discardedPcmBytes / SPEAKER_FRAME_BYTES}, paddingFrames=$paddingFrames")
+                        "maxReceiveGapUs=${stats.maxGapNs / 1_000}, underruns=${underruns.count}, " +
+                        "discardedFrames=${stats.discardedPcmBytes / SPEAKER_FRAME_BYTES}, paddingFrames=$paddingFrames, " +
+                        "underrunsDelta=${underruns.takeWindowCount()}, trackStartedNs=$trackStartedNs, " +
+                        "sampleMonotonicNs=$now, " +
+                        "receiveQueuedFrames=${stats.queuedPcmBytes / SPEAKER_FRAME_BYTES}, " +
+                        "trackQueuedFrames=${track?.queuedFrames ?: -1}, trackCapacityFrames=${track?.capacityFrames ?: -1}")
                     lastBufferReportNs = now
                 }
             }

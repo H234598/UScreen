@@ -19,20 +19,47 @@ internal enum class SpeakerBufferProfile(
     val packetLimit: Int,
 ) {
     STANDARD(160, 320, 256),
-    HIGH_JITTER(680, 900, 512);
+    HIGH_JITTER(680, 900, 512),
+    // Keep delayed PAN bursts without increasing the native start threshold.
+    BLUETOOTH_PAN(680, 1580, 512);
 
     val trackFrames = trackMs * SPEAKER_RATE / 1000
     val receiveBytes = receiveMs * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES
+    val sharesTrackSpace: Boolean get() = this != STANDARD
 
     companion object {
-        fun fromReady(requestedTrackMs: Any?): SpeakerBufferProfile = when (requestedTrackMs) {
-            HIGH_JITTER.trackMs, HIGH_JITTER.trackMs.toLong() -> HIGH_JITTER
+        fun fromReady(requestedTrackMs: Any?, opusMode: SpeakerOpusMode? = null): SpeakerBufferProfile = when (requestedTrackMs) {
+            HIGH_JITTER.trackMs, HIGH_JITTER.trackMs.toLong() ->
+                if (opusMode == SpeakerOpusMode.PAN_72) BLUETOOTH_PAN else HIGH_JITTER
             else -> STANDARD
         }
     }
 }
 
-internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int)
+internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int) {
+    // Both positions wrap at 32 bits. The queued span must fit the current track.
+    val queuedFrames: Int? get() = (writtenFrames - playbackHead).takeIf { it in 0..capacityFrames }
+}
+
+/** Count newly observed underruns even when Android resets its native counter. */
+internal class SpeakerUnderruns(initial: Int) {
+    var count = initial
+        private set
+    private var windowCount = 0L
+
+    fun observe(current: Int): Boolean {
+        if (current == count) return false
+        windowCount += if (current < count) current else current - count
+        count = current
+        return true
+    }
+
+    fun takeWindowCount(): Long {
+        val result = windowCount
+        windowCount = 0
+        return result
+    }
+}
 
 /** Buffers one WebSocket's speaker packets by their decoded PCM size. */
 internal class SpeakerPcmQueue {
@@ -41,6 +68,7 @@ internal class SpeakerPcmQueue {
         val pcmBytes: Long,
         val maxGapNs: Long,
         val discardedPcmBytes: Long,
+        val queuedPcmBytes: Int,
     )
 
     private data class Configuration(val profile: SpeakerBufferProfile, val decodedPacketBytes: Int?) {
@@ -116,10 +144,9 @@ internal class SpeakerPcmQueue {
         borrowedBytes = null
         if (track == null) return
         val profile = checkNotNull(configuration).profile
-        if (profile != SpeakerBufferProfile.HIGH_JITTER || track.capacityFrames !in 1..profile.trackFrames) return
-        // The outstanding span is small even when the 32-bit playback head wraps.
-        val pending = track.writtenFrames - track.playbackHead
-        if (pending in 0 until track.capacityFrames) {
+        if (!profile.sharesTrackSpace || track.capacityFrames !in 1..profile.trackFrames) return
+        val pending = track.queuedFrames ?: return
+        if (pending < track.capacityFrames) {
             borrowedBytes = (track.capacityFrames - pending) * SPEAKER_FRAME_BYTES
         }
     }
@@ -161,7 +188,7 @@ internal class SpeakerPcmQueue {
 
     @Synchronized
     fun takeArrivalStats(): ArrivalStats {
-        val stats = ArrivalStats(receivedPackets, receivedBytes, maxArrivalGapNs, discardedBytes)
+        val stats = ArrivalStats(receivedPackets, receivedBytes, maxArrivalGapNs, discardedBytes, bufferedBytes)
         receivedPackets = 0
         receivedBytes = 0
         maxArrivalGapNs = 0
@@ -252,10 +279,14 @@ internal class SpeakerShortClipThreshold(
         val headAfterWait = playbackHead()
         // A packet may arrive while the writer resumes after the timeout.
         // Check for it before restoring the larger threshold for padding.
-        val next = if (packet == null && headAfterWait == pending.head) frames.receiveWithin(0L) else packet
+        var next = if (packet == null && headAfterWait == pending.head) frames.receiveWithin(0L) else packet
         if (headAfterWait - pending.head > 0 || next == null) {
             restore(pending)
-            if (next == null && playbackHead() == pending.head) padIfUnplayed(pending.head)
+            if (next == null && playbackHead() == pending.head) {
+                // Real PCM can arrive while restoring the native threshold.
+                next = frames.receiveWithin(0L)
+                if (next == null) padIfUnplayed(pending.head)
+            }
         }
         return next ?: receiveNormal()
     }
@@ -289,16 +320,21 @@ internal suspend fun primeSpeakerBuffer(
             if (remaining > 0) write(pending, beforePlay, remaining)
             return written + remaining
         }
-        val next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
+        var next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
         if (next == null) {
             // A short sound may be the only input. Older tracks need the tail
             // padded; tracks with a lower threshold can play the real PCM now.
-            if (!startShortClip(written / SPEAKER_FRAME_BYTES)) {
-                writePadding(startBytes - written)
-                written = startBytes
+            if (startShortClip(written / SPEAKER_FRAME_BYTES)) {
+                play()
+                return written
             }
-            play()
-            return written
+            // More PCM may have arrived while changing the start threshold.
+            next = frames.receiveWithin(0L)
+            if (next == null) {
+                writePadding(startBytes - written)
+                play()
+                return startBytes
+            }
         }
         pending = decode(next)
     }

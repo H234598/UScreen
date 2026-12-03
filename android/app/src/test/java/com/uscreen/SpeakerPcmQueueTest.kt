@@ -14,6 +14,23 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class SpeakerPcmQueueTest {
+    @Test fun underrunReportsCountOnlyNewEventsEvenAfterNativeCounterResets() {
+        val underruns = SpeakerUnderruns(4)
+
+        assertTrue(underruns.observe(6))
+        assertTrue(underruns.observe(7))
+        assertEquals(7, underruns.count)
+        assertEquals(3L, underruns.takeWindowCount())
+        assertEquals(0L, underruns.takeWindowCount())
+
+        assertTrue(underruns.observe(8))
+        assertTrue(underruns.observe(1))
+        assertTrue(underruns.observe(3))
+        assertEquals(false, underruns.observe(3))
+        assertEquals(3, underruns.count)
+        assertEquals(4L, underruns.takeWindowCount())
+    }
+
     @Test fun onlyTheExplicitNumericHighJitterProfileIsAccepted() {
         val standard = SpeakerBufferProfile.STANDARD
         val highJitter = SpeakerBufferProfile.HIGH_JITTER
@@ -26,6 +43,27 @@ class SpeakerPcmQueueTest {
         assertEquals(61_440, standard.receiveBytes)
         assertEquals(32_640, highJitter.trackFrames)
         assertEquals(172_800, highJitter.receiveBytes)
+    }
+
+    @Test fun panOpusKeepsDelayedPcmWithoutRaisingTheStartThreshold() = runBlocking {
+        val profile = SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.PAN_72)
+        assertEquals(SpeakerBufferProfile.HIGH_JITTER.trackFrames, profile.trackFrames)
+        assertEquals(SpeakerBufferProfile.HIGH_JITTER, SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.LEGACY))
+        assertEquals(SpeakerBufferProfile.STANDARD, SpeakerBufferProfile.fromReady(null, SpeakerOpusMode.PAN_72))
+        for ((track, limit) in listOf(null to 158, SpeakerTrackSnapshot(0, 0, 32_640) to 226)) {
+            val queue = SpeakerPcmQueue().apply { configure(profile, SpeakerOpusDecoder.PCM_BYTES) }
+            val first = async(start = CoroutineStart.UNDISPATCHED) { queue.receiveWithIdleTrackSpace(0) { track } }
+            val packets = List(limit + 1) { id -> ByteArray(SpeakerOpusMode.PAN_72.packetBytes) { id.toByte() }.toByteString() }
+
+            packets.forEach(queue::offer)
+
+            assertEquals(limit * SpeakerOpusDecoder.PCM_BYTES, queue.takeArrivalStats().queuedPcmBytes)
+            assertEquals(packets[1], first.await())
+            for (packet in packets.drop(2)) assertEquals(packet, queue.receiveWithin(50))
+            assertNull(queue.receiveWithin(0))
+            assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), queue.takeArrivalStats().discardedPcmBytes)
+            assertEquals(0, queue.takeArrivalStats().queuedPcmBytes)
+        }
     }
 
     @Test fun queueRequiresItsProfileBeforeTheFirstPacket() = runBlocking {
@@ -90,7 +128,7 @@ class SpeakerPcmQueueTest {
             assertEquals(packets.size.toLong() * SpeakerOpusDecoder.PCM_BYTES, firstWindow.pcmBytes)
             assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), firstWindow.discardedPcmBytes)
             assertEquals(
-                SpeakerPcmQueue.ArrivalStats(0, 0, 0, firstWindow.discardedPcmBytes),
+                SpeakerPcmQueue.ArrivalStats(0, 0, 0, firstWindow.discardedPcmBytes, 0),
                 queue.takeArrivalStats(),
             )
         }
@@ -373,6 +411,36 @@ class SpeakerPcmQueueTest {
         assertEquals(short.copyOf(1200).toList(), pcm.toByteArray().toList())
     }
 
+    @Test fun pcmReadyAfterARejectedStartThresholdIsWrittenBeforeAnyPadding() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val pcm = ByteArrayOutputStream()
+        val packetBytes = 1920
+        val trackBytes = SpeakerBufferProfile.HIGH_JITTER.trackFrames * SPEAKER_FRAME_BYTES
+        var paddingBytes = 0
+        var playedAt = -1
+        queue.offer(ByteArray(90) { 1 }.toByteString())
+
+        val written = primeSpeakerBuffer(
+            queue, trackBytes, { packet -> ByteArray(packetBytes) { packet[0] } },
+            { bytes, offset, size -> pcm.write(bytes, offset, size) },
+            { playedAt = pcm.size() },
+            startShortClip = { writtenFrames ->
+                assertEquals(480, writtenFrames)
+                // The receive timeout already fired. The burst arrives while
+                // the playback owner tries to set the smaller threshold.
+                for (marker in 2..68) queue.offer(ByteArray(90) { marker.toByte() }.toByteString())
+                false
+            },
+            writePadding = { paddingBytes += it; pcm.write(ByteArray(it)) },
+        )
+
+        assertEquals(0, paddingBytes)
+        assertEquals(trackBytes, written)
+        assertEquals(trackBytes, playedAt)
+        val output = pcm.toByteArray()
+        assertEquals((1..68).toList(), List(68) { output[it * packetBytes].toInt() })
+    }
+
     @Test fun shortSoundWithAnAcceptedThresholdStartsWithOnlyItsOwnPcm() = runBlocking {
         val queue = standardQueue()
         val short = ByteArray(320) { 7 }
@@ -424,6 +492,32 @@ class SpeakerPcmQueueTest {
 
         assertEquals(pcm, clip.receive(queue) { error("Do not pad ahead of queued PCM") })
         assertEquals(80, threshold)
+    }
+
+    @Test fun pcmArrivingDuringThresholdRestorationWinsOverRebufferPadding() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val packet = ByteArray(SpeakerOpusMode.PAN_72.packetBytes) { 7 }.toByteString()
+        val fullThreshold = SpeakerBufferProfile.HIGH_JITTER.trackFrames
+        var threshold = fullThreshold
+        var now = 0L
+        var padded = false
+        val clip = SpeakerShortClipThreshold(
+            playbackHead = { 64 },
+            startThreshold = { threshold },
+            setStartThreshold = { updated ->
+                threshold = updated
+                if (updated == fullThreshold) queue.offer(packet)
+                updated
+            },
+            nowNanos = { now },
+        )
+
+        assertTrue(clip.lower(480, 64))
+        now = SPEAKER_SHORT_CLIP_WAIT_MS * 1_000_000L
+
+        assertEquals(packet, clip.receive(queue) { padded = true })
+        assertTrue(!padded)
+        assertEquals(fullThreshold, threshold)
     }
 
     @Test fun realPcmThatArrivesAfterTheTimeoutPollStillWinsOverPadding() = runBlocking {
