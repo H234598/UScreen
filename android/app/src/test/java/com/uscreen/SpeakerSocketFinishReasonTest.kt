@@ -1,5 +1,8 @@
 package com.uscreen
 
+import com.uscreen.SpeakerPongRetry.DEFAULT
+import com.uscreen.SpeakerPongRetry.PAN_GRACE
+import com.uscreen.SpeakerPongRetry.PAN_SETUP_CARRYOVER
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.io.IOException
@@ -7,6 +10,19 @@ import java.net.ProtocolException
 import java.net.SocketTimeoutException
 
 class SpeakerSocketFinishReasonTest {
+    @Test
+    fun qualifiedPongGraceSurvivesOnlyOneSetupTimeout() {
+        val grace = DEFAULT.afterFailure(panPongTimeout = true)
+        assertEquals(PAN_GRACE, grace)
+        val carried = grace.afterFailure(setupTimedOut = true)
+        assertEquals(PAN_SETUP_CARRYOVER, carried)
+        assertEquals(DEFAULT, carried.afterFailure(setupTimedOut = true))
+        assertEquals(DEFAULT, DEFAULT.afterFailure(setupTimedOut = true))
+        assertEquals(DEFAULT, grace.afterFailure())
+        assertEquals(DEFAULT, grace.afterFailure(setupTimedOut = true, active = false))
+        assertEquals(DEFAULT, DEFAULT.afterFailure(panPongTimeout = true, active = false))
+    }
+
     @Test
     fun extendsOnlyTheRetryAfterAnActiveAuthenticatedPanPongTimeout() {
         val pan = SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.PAN_72)

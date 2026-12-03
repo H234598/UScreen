@@ -92,6 +92,23 @@ internal fun needsSpeakerPongRetryGrace(
     sessionActive: Boolean,
 ): Boolean = sessionActive && verifiedProfile == SpeakerBufferProfile.BLUETOOTH_PAN && reason == CLIENT_PONG_TIMEOUT
 
+internal enum class SpeakerPongRetry {
+    DEFAULT,
+    PAN_GRACE,
+    PAN_SETUP_CARRYOVER;
+
+    fun afterFailure(
+        panPongTimeout: Boolean = false,
+        setupTimedOut: Boolean = false,
+        active: Boolean = true,
+    ): SpeakerPongRetry = when {
+        !active -> DEFAULT
+        panPongTimeout -> PAN_GRACE
+        this == PAN_GRACE && setupTimedOut -> PAN_SETUP_CARRYOVER
+        else -> DEFAULT
+    }
+}
+
 /** Owns one explicitly enabled media device and its separate, authenticated socket. */
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class TabletMediaUpload(
@@ -107,12 +124,14 @@ internal class TabletMediaUpload(
         upload = CoroutineScope(Dispatchers.IO).launch {
             var nextRetryMs = SPEAKER_INITIAL_RETRY_MS
             var publisherFailures = 0
-            var nextClient = client
+            var nextPongRetry = SpeakerPongRetry.DEFAULT
             var offerOpus = if (kind == TabletMediaKind.SPEAKER && SpeakerOpusDecoder.supported) SpeakerOpusMode.PAN_72 else null
             while (true) {
-                val attemptClient = nextClient
-                nextClient = client
+                val pongRetry = nextPongRetry
+                nextPongRetry = SpeakerPongRetry.DEFAULT
+                val attemptClient = if (pongRetry == SpeakerPongRetry.DEFAULT) client else panPongRetryClient
                 var activeSince: Long? = null
+                var setupTimedOut = false
                 val failure = try {
                     shareOnce(offerOpus, attemptClient) {
                         activeSince = System.nanoTime()
@@ -120,6 +139,7 @@ internal class TabletMediaUpload(
                     }
                     return@launch
                 } catch (_: TimeoutCancellationException) {
+                    setupTimedOut = true
                     MediaConnectionLost("Timed out starting ${kind.title.lowercase()} sharing")
                 } catch (error: SpeakerOpusDecoder.Unavailable) {
                     currentCoroutineContext().ensureActive()
@@ -146,7 +166,11 @@ internal class TabletMediaUpload(
 
                 delay(nextRetryMs)
                 nextRetryMs = (nextRetryMs * 2).coerceAtMost(SPEAKER_MAX_RETRY_MS)
-                if (failure is MediaConnectionLost && failure.panPongTimeout) nextClient = panPongRetryClient
+                nextPongRetry = pongRetry.afterFailure(
+                    panPongTimeout = (failure as? MediaConnectionLost)?.panPongTimeout == true,
+                    setupTimedOut = setupTimedOut,
+                    active = currentCoroutineContext().isActive,
+                )
             }
         }
     }
@@ -179,6 +203,7 @@ internal class TabletMediaUpload(
             null
         }
         val speakerFinish = speakerFrames?.let { AtomicReference<String?>() }
+        val speakerProofQueued = speakerFrames?.let { AtomicBoolean() }
         val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
         val socket = attemptClient.newWebSocket(
             Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
@@ -246,6 +271,8 @@ internal class TabletMediaUpload(
                                 .put("proof", mac(secret, "$challenge:tablet:$rotation"))
                             if (!webSocket.send(auth.toString())) {
                                 fail(MediaConnectionLost("Could not authenticate with the host"))
+                            } else {
+                                speakerProofQueued?.set(true)
                             }
                         }
                         "ready" -> {
@@ -369,7 +396,10 @@ internal class TabletMediaUpload(
             }
         } catch (error: Exception) {
             speakerFinish?.compareAndSet(null, when (error) {
-                is TimeoutCancellationException -> "setup_timeout"
+                is TimeoutCancellationException -> {
+                    val phase = if (speakerProofQueued?.get() == true) "proof_queued" else "before_proof_queued"
+                    "setup_timeout phase=$phase"
+                }
                 is CancellationException -> "local_stop"
                 is SpeakerOpusDecoder.Unavailable -> "decoder_unavailable"
                 else -> "playback_error"
