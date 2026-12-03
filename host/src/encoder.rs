@@ -1,4 +1,4 @@
-//! In-process H.264 encoding through libavcodec.
+//! In-process AVC and VAAPI HEVC Main encoding through libavcodec.
 //!
 //! The default path pipes raw NV12 into an `ffmpeg` child process. That works,
 //! but ffmpeg reads its input in ~32KB chunks (its `-blocksize` option applies
@@ -41,7 +41,8 @@ impl Encoder {
             "vaapih264enc" => "h264_vaapi",
             _ => name,
         };
-        let vaapi_avc = name == "h264_vaapi";
+        let hevc = name == "hevc_vaapi";
+        let vaapi = hevc || name == "h264_vaapi";
         let codec = ffmpeg_next::encoder::find_by_name(name)
             .with_context(|| format!("encoder {} not available in this libavcodec", name))?;
 
@@ -52,7 +53,7 @@ impl Encoder {
 
         ctx.set_width(width);
         ctx.set_height(height);
-        ctx.set_format(if vaapi_avc {
+        ctx.set_format(if vaapi {
             ffmpeg_next::format::Pixel::VAAPI
         } else {
             ffmpeg_next::format::Pixel::NV12
@@ -69,8 +70,8 @@ impl Encoder {
         ctx.set_color_range(ffmpeg_next::color::Range::MPEG);
 
         let mut opts = ffmpeg_next::Dictionary::new();
-        if vaapi_avc {
-            if bitrate_kbps <= crate::capture::LOW_BITRATE_AVC_KBPS {
+        if vaapi {
+            if !hevc && bitrate_kbps <= crate::capture::LOW_BITRATE_AVC_KBPS {
                 ctx.set_gop(fps.max(1).saturating_mul(2));
             }
             ctx.set_bit_rate((bitrate_kbps as usize) * 1000);
@@ -84,12 +85,23 @@ impl Encoder {
                 let context = ctx.as_mut_ptr();
                 (*context).rc_buffer_size = buffer;
                 let private = (*context).priv_data;
-                anyhow::ensure!(!private.is_null(), "VAAPI AVC options unavailable");
+                anyhow::ensure!(!private.is_null(), "VAAPI options unavailable");
                 av_result(ffi::av_opt_set_int(private, c"async_depth".as_ptr(), 1, 0))
                     .context("set VAAPI async depth")?;
-                // A requested I picture must be an IDR for an independent decoder.
-                av_result(ffi::av_opt_set_int(private, c"idr_interval".as_ptr(), 0, 0))
+                // Use the established IDR interval for each codec.
+                av_result(ffi::av_opt_set_int(private, c"idr_interval".as_ptr(), i64::from(hevc), 0))
                     .context("set VAAPI IDR interval")?;
+                if hevc {
+                    av_result(ffi::av_opt_set(private, c"profile".as_ptr(), c"main".as_ptr(), 0))
+                        .context("set VAAPI HEVC Main profile")?;
+                    if bitrate_kbps > 40_000 {
+                        av_result(ffi::av_opt_set(private, c"tier".as_ptr(), c"high".as_ptr(), 0))
+                            .context("set VAAPI HEVC High tier")?;
+                    }
+                    // The native path has no exact-mode low-power probe.
+                    av_result(ffi::av_opt_set_int(private, c"low_power".as_ptr(), 0, 0))
+                        .context("select the regular VAAPI HEVC entrypoint")?;
+                }
             }
             bind_vaapi_frames(&mut ctx, name, width, height)?;
         } else {
@@ -100,7 +112,7 @@ impl Encoder {
             .open_with(opts)
             .with_context(|| format!("configure {}", name))?;
 
-        let mut frame = if vaapi_avc {
+        let mut frame = if vaapi {
             let mut frame = ffmpeg_next::frame::Video::empty();
             unsafe {
                 anyhow::ensure!(!frame.as_ptr().is_null(), "allocate NV12 frame");
@@ -119,7 +131,7 @@ impl Encoder {
         Ok(Self {
             inner,
             frame,
-            packetizer: H264AnnexBPacketizer::new(Codec::H264),
+            packetizer: H264AnnexBPacketizer::new(if hevc { Codec::Hevc } else { Codec::H264 }),
             pts: 0,
         })
     }
@@ -228,7 +240,7 @@ impl Encoder {
                 Ok(()) => {
                     if let Some(data) = packet.data() {
                         for mut frame in self.packetizer.push_frame(data) {
-                            // A new receiver needs the AVC IDR and its parameter sets.
+                            // A new receiver needs a random-access picture and its parameter sets.
                             frame.is_idr &= frame.codec_config.is_some();
                             out.push(frame);
                         }
@@ -236,7 +248,7 @@ impl Encoder {
                 }
                 Err(ffmpeg_next::Error::Other { errno }) if errno == libc::EAGAIN => break,
                 Err(ffmpeg_next::Error::Eof) => break,
-                Err(error) => return Err(error).context("receive encoded AVC packet"),
+                Err(error) => return Err(error).context("receive encoded video packet"),
             }
         }
         Ok(out)
@@ -424,6 +436,52 @@ mod tests {
                 independent,
                 "parameter sets at picture {index}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a VAAPI HEVC Main render device"]
+    fn vaapi_hevc_decodes_immediately_from_initial_and_requested_iraps() -> Result<()> {
+        let (width, height) = (1920, 1200);
+        let luma_bytes = (width * height) as usize;
+        for bitrate in [44_000, 60_000] {
+            let mut encoder = Encoder::new("hevc_vaapi", width, height, 120, bitrate, 16)?;
+            let mut nv12 = vec![128; luma_bytes * 3 / 2];
+            let decoder_codec = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::HEVC)
+                .context("find independent software HEVC decoder")?;
+            let mut decoder = None;
+            for index in 0..5 {
+                let expected_luma = 32 + index * 24;
+                nv12[..luma_bytes].fill(expected_luma);
+                let force_idr = index == 3;
+                // Require the packet before submitting another frame or EOS.
+                let packets = encoder.encode(&nv12, force_idr)?;
+                assert_eq!(packets.len(), 1, "access units at picture {index}, {bitrate} kbps");
+                let packet = &packets[0];
+                let entry = index == 0 || force_idr;
+                assert_eq!(packet.codec, Codec::Hevc);
+                assert_eq!(packet.is_idr, entry, "IRAP status at picture {index}");
+                assert_eq!(packet.codec_config.is_some(), entry, "parameter sets at picture {index}");
+
+                if entry {
+                    let mut context = ffmpeg_next::codec::context::Context::new_with_codec(decoder_codec);
+                    context.set_threading(ffmpeg_next::codec::threading::Config::count(1));
+                    decoder = Some(context.decoder().video()?);
+                }
+                let decoder = decoder.as_mut().expect("IRAP opens the decoder");
+                let mut input = ffmpeg_next::Packet::copy(&packet.data);
+                input.set_pts(Some(i64::from(index)));
+                input.set_dts(input.pts());
+                decoder.send_packet(&input)?;
+                let mut picture = ffmpeg_next::frame::Video::empty();
+                decoder.receive_frame(&mut picture)
+                    .with_context(|| format!("decode picture {index} immediately at {bitrate} kbps"))?;
+                assert_eq!((picture.width(), picture.height()), (width, height));
+                assert_eq!(picture.pts(), input.pts());
+                let center = picture.stride(0) * (height as usize / 2) + width as usize / 2;
+                assert!(picture.data(0)[center].abs_diff(expected_luma) <= 6);
+            }
         }
         Ok(())
     }

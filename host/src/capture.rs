@@ -268,9 +268,6 @@ impl Codec {
     }
 }
 
-// NAL unit types. Only the CLI path parses the bitstream itself; with the
-// in-process encoder libavcodec hands back one complete access unit per frame.
-//
 // HEVC types are from H.265 Table 7-1. IRAP covers every type a decoder may
 // start from, not only IDR: a stream may open on a CRA.
 const HEVC_NAL_VCL_MAX: u8 = 31;
@@ -2948,6 +2945,10 @@ impl H264AnnexBPacketizer {
     }
 
     fn codec_config(&self) -> Option<Bytes> {
+        #[cfg(feature = "inproc-encoder")]
+        if self.codec == Codec::Hevc && self.vps.is_empty() {
+            return None;
+        }
         if !self.sps.is_empty() && !self.pps.is_empty() {
             Some(Bytes::from([&self.vps[..], &self.sps[..], &self.pps[..]].concat()))
         } else {
@@ -3153,6 +3154,25 @@ fn annex_b_packetizer_distinguishes_a_non_idr_i_slice_from_an_idr() {
     assert_eq!(idr.len(), 1);
     assert!(idr[0].is_idr);
     assert_eq!(idr[0].codec_config.as_deref(), Some(config.as_slice()));
+}
+
+#[cfg(all(test, feature = "inproc-encoder"))]
+#[test]
+fn native_hevc_irap_needs_all_parameter_sets_for_a_new_reader() {
+    let mut packetizer = H264AnnexBPacketizer::new(Codec::Hevc);
+    let vps = b"\0\0\0\x01\x40\x01\x80";
+    let sps_pps = b"\0\0\0\x01\x42\x01\x80\0\0\0\x01\x44\x01\x80";
+    let irap = b"\0\0\0\x01\x26\x01\x80";
+    assert!(packetizer.push_frame(sps_pps).is_empty());
+    let partial = packetizer.push_frame(irap);
+    assert_eq!(partial.len(), 1);
+    assert!(partial[0].codec_config.is_none());
+
+    assert!(packetizer.push_frame(vps).is_empty());
+    let complete = packetizer.push_frame(irap);
+    assert_eq!(complete.len(), 1);
+    assert!(complete[0].is_idr);
+    assert_eq!(complete[0].codec_config.as_deref(), Some([vps.as_slice(), sps_pps].concat().as_slice()));
 }
 
 #[cfg(all(test, not(feature = "inproc-encoder")))]
