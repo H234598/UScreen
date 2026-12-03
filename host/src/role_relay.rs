@@ -142,6 +142,12 @@ pub(super) struct PreparedPair {
     targets: RoleTargets,
 }
 
+impl PreparedPair {
+    pub(super) fn destination_video_port(&self) -> u16 {
+        self.targets.0.ports.video
+    }
+}
+
 pub(super) struct RoleRelay {
     identity: Arc<()>,
     ingress: Arc<DirectListeners>,

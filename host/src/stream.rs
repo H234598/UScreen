@@ -123,7 +123,7 @@ pub(crate) struct RoleVideoProbe {
 
 pub(crate) struct ReadyRoleVideo {
     // Keep an admitted receiver until the new route can accept the tablet.
-    _socket: TcpStream,
+    socket: TcpStream,
     sessions: Arc<VideoSessions>,
     generation: u64,
 }
@@ -173,13 +173,19 @@ impl RoleVideoProbe {
             && packet.codec_config.as_ref().is_some_and(|config| config.len() == config_bytes as usize)
             && packet.generation == self.sessions.generation(),
             "The staged role output changed before its first complete frame");
-        Ok(ReadyRoleVideo { _socket: self.socket, sessions: self.sessions, generation: packet.generation })
+        Ok(ReadyRoleVideo { socket: self.socket, sessions: self.sessions, generation: packet.generation })
     }
 }
 
 impl ReadyRoleVideo {
     pub(crate) fn current(&self) -> bool {
         self.sessions.generation() == self.generation
+    }
+
+    pub(crate) fn proves(&self, port: u16) -> bool {
+        self.current() && self.socket.peer_addr().is_ok_and(|address| {
+            address == (std::net::Ipv4Addr::LOCALHOST, port).into()
+        })
     }
 }
 
@@ -1015,7 +1021,8 @@ mod tests {
             keyframe.seq = 13;
             sessions.publish_first_vaapi_idr(&packets, keyframe);
             let ready = proof.await?;
-            assert!(ready.current());
+            assert!(ready.proves(port));
+            assert!(!ready.proves(port.wrapping_add(1)));
             sessions.close_generation();
             assert!(!ready.current());
             stop.send_replace(true);

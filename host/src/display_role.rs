@@ -379,9 +379,17 @@ pub(super) enum Preparation<T> {
 
 struct RoleTransition {
     pair: super::role_relay::PreparedPair,
-    output: super::x11::role_output::PreparedRoleOutput,
-    active_slot: Option<u32>,
+    output: RoleDestination,
     _admission: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+enum RoleDestination {
+    Mirror(super::x11::role_output::PreparedRoleOutput),
+    Extended {
+        output: super::x11::role_output::PrimedRoleOutput,
+        slot: u32,
+        video: super::stream::ReadyRoleVideo,
+    },
 }
 
 impl RoleCommit<'_> {
@@ -392,16 +400,33 @@ impl RoleCommit<'_> {
         relay: &mut super::role_relay::RoleRelay,
         prepared: RoleTransition,
         verify_backends: impl Fn() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<super::stream::ReadyRoleVideo>> {
         verify_backends()?;
-        let durable = self.stage(prepared.active_slot)?;
-        relay.publish_if_current(prepared.pair, || {
-            prepared.output.commit(|| {
-                verify_backends()?;
-                durable.commit()
-            })
-        })?;
-        Ok(())
+        Ok(match prepared.output {
+            RoleDestination::Mirror(output) => {
+                ensure!(output.disables_output(), "The mirror role requires a prepared CRTC disable");
+                let durable = self.stage(None)?;
+                relay.publish_if_current(prepared.pair, || output.commit(|| {
+                    verify_backends()?;
+                    durable.commit()
+                }))?;
+                None
+            }
+            RoleDestination::Extended { output, slot, video } => {
+                let port = prepared.pair.destination_video_port();
+                ensure!(video.proves(port), "The staged role encoder no longer owns the selected video route");
+                let durable = self.stage(Some(slot))?;
+                relay.publish_if_current(prepared.pair, || output.commit(|| {
+                    verify_backends()?;
+                    ensure!(video.proves(port), "The staged role encoder no longer owns the selected video route");
+                    durable.commit()
+                }))?;
+                // Keep the witness while the actor hands the active stream
+                // to the tablet. Dropping the sole viewer at publication
+                // would make VAAPI request a new encoder on the next join.
+                Some(video)
+            }
+        })
     }
 }
 

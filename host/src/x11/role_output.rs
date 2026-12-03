@@ -105,6 +105,10 @@ pub(crate) async fn prepare_role_output(
 }
 
 impl PreparedRoleOutput {
+    pub(crate) fn disables_output(&self) -> bool {
+        self.change.wanted.mode == x11rb::NONE
+    }
+
     /// The actor retains admission, the exact capture lease and its pending
     /// route. Finalize synchronously after RandR checks and before releasing
     /// the grab. The closure must not make requests on another X connection.
@@ -122,7 +126,7 @@ impl PreparedRoleOutput {
     /// The actor retains admission. X itself must remain available while the
     /// actor waits for the selected renderer and rechecks its ADB owner.
     pub(crate) fn prime(self) -> Result<PrimedRoleOutput> {
-        ensure!(self.change.wanted.mode != x11rb::NONE, "Only the extended role needs a tentative CRTC");
+        ensure!(!self.disables_output(), "Only the extended role needs a tentative CRTC");
         let layout = LAYOUT_CHANGE.try_lock().context("An X11 layout change is in progress")?;
         let (conn, screen) = x11rb::connect(None)?;
         let (root, mut density) = self.change.frame_watch(&conn, screen)?;

@@ -767,12 +767,15 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
     Ok(())
 }
 
+#[cfg(not(feature = "inproc-encoder"))]
 #[tokio::test]
 #[ignore = "requires an explicitly bound private Dummy Xorg server"]
 async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() -> Result<()> {
-    use crate::{admission::Admission, role_relay::{RolePorts, RoleRelay, RoleTargets},
+    use crate::{admission::Admission, capture::{Codec, VideoPacket}, role_relay::{RolePorts, RoleRelay, RoleTargets},
+        stream::{RoleVideoProbe, StreamConfig, StreamServer, VideoSessions},
         x11::role_output::tests::NativeRoleFixture, DirectListeners};
-    use std::{cell::Cell, net::Ipv4Addr};
+    use std::{cell::Cell, net::Ipv4Addr, sync::{Arc, atomic::AtomicBool}};
+    use tokio::sync::broadcast;
 
     async fn serve(listener: &TcpListener, marker: u8) -> Result<()> {
         loop {
@@ -783,13 +786,14 @@ async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() ->
         }
     }
 
+    async fn verify(port: u16, marker: u8) -> Result<()> {
+        let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        socket.write_u8(1).await?;
+        assert_eq!(socket.read_u8().await?, marker);
+        Ok(())
+    }
+
     async fn verify_pair(ports: RolePorts, marker: u8) -> Result<()> {
-        async fn verify(port: u16, marker: u8) -> Result<()> {
-            let mut socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
-            socket.write_u8(1).await?;
-            assert_eq!(socket.read_u8().await?, marker);
-            Ok(())
-        }
         timeout_at(deadline(), async {
             tokio::try_join!(verify(ports.video, marker), verify(ports.control, marker + 1))
         }).await??;
@@ -811,8 +815,22 @@ async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() ->
     let extended_backend_ports = ports(&extended)?;
     let mut backends = tokio::task::JoinSet::new();
     let mirror_task = backends.spawn(async move { tokio::try_join!(serve(&mirror.video, 10), serve(&mirror.input, 11)) });
-    let extended_task = backends.spawn(async move { tokio::try_join!(serve(&extended.video, 20), serve(&extended.input, 21)) });
     let (_shutdown, shutdown) = watch::channel(false);
+    let video_token = "a".repeat(64);
+    let video_sessions = Arc::new(VideoSessions::default());
+    let (rendered, video_rx) = broadcast::channel(8);
+    let video_server = StreamServer::new(StreamConfig {
+        video_port: extended_backend_ports.video, token: Some(video_token.clone()), ..Default::default()
+    }, video_sessions.clone(), Arc::new(AtomicBool::new(false)));
+    let stop_video = shutdown.clone();
+    let extended_task = backends.spawn(async move {
+        tokio::try_join!(video_server.run(video_rx, stop_video, Some(extended.video)), serve(&extended.input, 21))
+    });
+    let frame = || VideoPacket {
+        codec: Codec::H264, raw_revision: None, data: bytes::Bytes::from_static(b"synthetic idr"),
+        generation: video_sessions.generation(), is_idr: true, seq: 33, encoded_at: std::time::Instant::now(),
+        codec_config: Some(bytes::Bytes::from_static(b"synthetic config")),
+    };
     let mut relay = RoleRelay::start(DirectListeners::bind(0, 0).await?, mirror_targets.clone(), shutdown).await?;
     let ingress = relay.ports();
     verify_pair(ingress, 10).await?;
@@ -820,7 +838,7 @@ async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() ->
     let admission = Admission::default();
     let mut record = record()?;
     let profile = record.path.clone();
-    let mut active_marker = 10;
+    let mut retained_video = None;
 
     for (role, id, revision, owner_changes) in [
         (Role::Extended, ID, 0, true),
@@ -843,35 +861,50 @@ async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() ->
         );
         sent?;
         let extended = role == Role::Extended;
-        let (destination, backend, task, marker) = if extended {
-            (&extended_targets, extended_backend_ports, &extended_task, 20)
+        let (destination, backend, task) = if extended {
+            (&extended_targets, extended_backend_ports, &extended_task)
         } else {
-            (&mirror_targets, mirror_backend_ports, &mirror_task, 10)
+            (&mirror_targets, mirror_backend_ports, &mirror_task)
         };
         let (committed, sent) = tokio::join!(
             receipt?.apply(&mut relay, async |relay, desired| {
                 assert_eq!(desired, role);
                 let admission = admission.enter().await.context("Role actor admission paused")?;
                 let pair = relay.prepare(relay.revision(), destination.clone()).await?;
-                verify_pair(backend, marker).await?;
                 let checks = Cell::new(0);
                 let output = layout.prepare(extended, move || {
                     checks.set(checks.get() + 1);
-                    // This priming transaction grows the native frame. The
-                    // third check follows actual resize and SetCrtcConfig.
-                    if owner_changes && checks.get() == 3 {
+                    // This growth makes three owner checks while priming.
+                    // Lose the owner at the subsequent commit after ready.
+                    if owner_changes && checks.get() == 4 {
                         invalidate_owner.send_replace(None);
                     }
                     Ok(())
                 })?;
+                let output = if extended {
+                    verify(backend.control, 21).await?;
+                    let probe = RoleVideoProbe::connect(backend.video, &video_token, rendered.subscribe(), video_sessions.clone()).await?;
+                    let activated = std::time::Instant::now();
+                    let output = output.prime()?;
+                    // Separate native read verifies that the server grab is
+                    // gone and the renderer can use the staged target mode.
+                    layout.assert_transition(&before, &layout.snapshot()?, true);
+                    video_sessions.wait_for_viewer().await;
+                    video_sessions.publish_first_vaapi_idr(&rendered, frame());
+                    RoleDestination::Extended { output, slot: 1, video: probe.ready_after(activated).await? }
+                } else {
+                    verify_pair(backend, 10).await?;
+                    RoleDestination::Mirror(output)
+                };
                 Ok(Preparation::Ready(RoleTransition {
-                    pair, output, active_slot: extended.then_some(1), _admission: admission,
+                    pair, output, _admission: admission,
                 }))
             }, |relay, prepared, checkpoint| {
-                checkpoint.commit_route(relay, prepared.context("Physical role output was not staged")?, || {
+                retained_video = checkpoint.commit_route(relay, prepared.context("Physical role output was not staged")?, || {
                     ensure!(!task.is_finished(), "Fixture backend ended");
                     Ok(())
-                })
+                })?;
+                Ok(())
             }),
             role_shell(listener, &wire, &pending),
         );
@@ -888,15 +921,35 @@ async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() ->
             assert_eq!(reopened.checkpoint.wire(), wire);
             assert_eq!(relay.revision(), before_route);
             after.assert_same(&before);
+            video_sessions.close_generation();
         } else {
             assert!(committed?);
             assert_eq!(reopened.checkpoint.wire(), format!("{}:{}:confirmed:{id}:{}", revision + 1, role.wire(), role.wire()));
             assert_eq!(reopened.active_slot(), extended.then_some(1));
             assert_ne!(relay.revision(), before_route);
             layout.assert_transition(&before, &after, extended);
-            active_marker = marker;
         }
-        verify_pair(ingress, active_marker).await?;
+        if extended && !owner_changes {
+            assert!(retained_video.as_ref().is_some_and(|video| video.current()));
+            verify(ingress.control, 21).await?;
+            let probe = RoleVideoProbe::connect(ingress.video, &video_token, rendered.subscribe(), video_sessions.clone()).await?;
+            let current = timeout_at(deadline(), async {
+                tokio::select! {
+                    proof = probe.ready_after(std::time::Instant::now()) => proof,
+                    _ = video_sessions.restart_requested() => anyhow::bail!("The new role viewer required a cold encoder restart"),
+                    _ = async {
+                        loop {
+                            video_sessions.publish_first_vaapi_idr(&rendered, frame());
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => unreachable!(),
+                }
+            }).await??;
+            assert!(current.current());
+            drop(retained_video.take());
+        } else {
+            verify_pair(ingress, 10).await?;
+        }
     }
     relay.stop().await;
     backends.shutdown().await;
