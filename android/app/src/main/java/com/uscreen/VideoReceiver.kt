@@ -11,6 +11,7 @@ import android.view.Surface
 import android.view.SurfaceView
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -53,6 +54,18 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             // Start the native desktop on Google's decoder and retain hardware at tier 1.
             val tb3Extended = stockTb3(model, sdk) && tier == 0 && role == HostDisplayRole.EXTENDED
             return "OMX.google.h264.decoder".takeIf { galaxyS3 || tb3Extended }
+        }
+
+        internal suspend fun awaitLegacyDisplayRole(
+            model: String, sdk: Int, mimeType: String, tier: Int, role: StateFlow<HostDisplayRole>,
+        ) {
+            if (mimeType == MIME_TYPE && tier == 0 && role.value == HostDisplayRole.UNKNOWN && stockTb3(model, sdk)) {
+                // Allow one control reconnect plus the usual handshake grace.
+                // The old role can be invalid even when the host token is unchanged.
+                withTimeoutOrNull(TouchCapture.RECONNECT_DELAY_MS + RETRY_DELAY_MS) {
+                    role.first { it != HostDisplayRole.UNKNOWN }
+                }
+            }
         }
 
         /** Leading SPS/PPS and first VCL in an Annex B access unit. */
@@ -550,12 +563,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         val owner = currentCoroutineContext()
         var openMirrorAhead = true
         while (owner.isActive && isRunning && !mirrorPause.isPaused) {
-            // A transport handoff can start video before the new control greeting.
-            if (mimeType == MIME_TYPE && decoderTier == 0 && hostDisplayRole.value == HostDisplayRole.UNKNOWN &&
-                stockTb3(Build.MODEL, Build.VERSION.SDK_INT)
-            ) {
-                withTimeoutOrNull(RETRY_DELAY_MS) { hostDisplayRole.first { it != HostDisplayRole.UNKNOWN } }
-            }
+            awaitLegacyDisplayRole(Build.MODEL, Build.VERSION.SDK_INT, mimeType, decoderTier, hostDisplayRole)
             val window = pendingSurface.filterNotNull().first()
             val connection = Socket()
             val tierBeforeSetup = decoderTier
