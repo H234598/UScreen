@@ -50,7 +50,7 @@ enum {
 /* A host may slow regular repeats for one presented picture on one FIFO.
    A missed revoke cannot leave a replacement controller in the quiet cadence. */
 static struct {
-    uint64_t device, inode, revision;
+    uint64_t device, inode, revision, epoch;
     long long expires_ns;
 } g_settled_picture;
 
@@ -1557,6 +1557,7 @@ static void *writer_thread(void *arg) {
     unsigned int early_repeats_left = 0;
     unsigned int early_still_generation = 0;
     bool previous_regular_repeat = false;
+    uint64_t previous_settled_epoch = 0;
     long long next_progress_ms = 0;
     uint64_t ordinal = 0;
     uint64_t revision = 0;
@@ -1576,6 +1577,7 @@ static void *writer_thread(void *arg) {
         int opened_fifo = 0;
         bool early_repeat = false;
         unsigned int configured_repeats = 0;
+        uint64_t settled_repeat_epoch = 0;
         const int resuming_after_keepalive = last_write_ns != last_paced_write_ns;
         pthread_mutex_lock(&g_swap_mutex);
         while (g_running) {
@@ -1591,11 +1593,13 @@ static void *writer_thread(void *arg) {
                 early_repeat_at_ns = 0;
                 early_repeats_left = 0;
                 previous_regular_repeat = false;
+                previous_settled_epoch = 0;
             }
             if (early_still_generation != g_early_still_generation) {
                 early_still_generation = g_early_still_generation;
                 early_repeat_at_ns = 0;
                 early_repeats_left = 0;
+                previous_settled_epoch = 0;
             }
             if (!g_buffers_ready || (!g_latest_valid && !have_frame)) {
                 wait_for_writer_event(-1);
@@ -1626,6 +1630,7 @@ static void *writer_thread(void *arg) {
                     early_repeat_at_ns = 0;
                     early_repeats_left = 0;
                     previous_regular_repeat = false;
+                    previous_settled_epoch = 0;
                     opened_fifo = 1;
                     next_progress_ms = 0;
                 }
@@ -1638,18 +1643,27 @@ static void *writer_thread(void *arg) {
                 configured_repeats = 0;
             long long deadline = next_allowed_ns;
             early_repeat = false;
+            settled_repeat_epoch = 0;
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            long long now_ns = now.tv_sec * ns_per_second + now.tv_nsec;
+            bool settled = have_frame && frame_revision && g_settled_picture.revision == frame_revision
+                && have_fifo_identity && g_settled_picture.expires_ns > now_ns
+                && g_settled_picture.device == (uint64_t)fifo_identity.st_dev
+                && g_settled_picture.inode == (uint64_t)fifo_identity.st_ino;
             /* Seed a replacement encoder immediately at the next slot.
                Cap keepalives at the configured rate even below 5 fps.
                A keepalive does not reserve a slot for pending damage. */
             if (!g_latest_valid && !opened_fifo) {
                 const long long idle_interval_ns = period_ns > keepalive_ns ? period_ns : keepalive_ns;
                 long long idle_deadline_ns = last_write_ns + idle_interval_ns;
-                if (frame_revision && g_settled_picture.revision == frame_revision && have_fifo_identity
-                        && g_settled_picture.device == (uint64_t)fifo_identity.st_dev
-                        && g_settled_picture.inode == (uint64_t)fifo_identity.st_ino) {
+                if (settled) {
                     long long quiet = last_write_ns + SETTLED_KEEPALIVE_MS * 1000000LL;
                     if (quiet > g_settled_picture.expires_ns) quiet = g_settled_picture.expires_ns;
-                    if (idle_deadline_ns < quiet) idle_deadline_ns = quiet;
+                    if (idle_deadline_ns < quiet) {
+                        idle_deadline_ns = quiet;
+                        settled_repeat_epoch = g_settled_picture.epoch;
+                    }
                 }
                 if (early_repeat_at_ns && configured_repeats) {
                     const long long pace_ns = last_write_ns + period_ns;
@@ -1662,9 +1676,6 @@ static void *writer_thread(void *arg) {
                 if (deadline < idle_deadline_ns)
                     deadline = idle_deadline_ns;
             }
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            long long now_ns = now.tv_sec * ns_per_second + now.tv_nsec;
             if (now_ns >= deadline) {
                 if (early_repeat) {
                     // Skip the earlier slot if this frame cannot start now.
@@ -1676,6 +1687,11 @@ static void *writer_thread(void *arg) {
                         continue;
                     }
                 }
+                /* An already paced quiet picture can leave the decoder
+                   waiting for two successors to a real content change. */
+                if (g_latest_valid && g_latest_grab_us > 0 && !opened_fifo && configured_repeats == 1
+                        && settled && previous_settled_epoch && previous_settled_epoch == g_settled_picture.epoch)
+                    configured_repeats = 2;
                 last_write_ns = now_ns;
                 break;
             }
@@ -1781,6 +1797,7 @@ static void *writer_thread(void *arg) {
                 early_repeats_left = 0;
             early_repeat_at_ns = early_repeats_left ? (now_us() + EARLY_STILL_REPEAT_MS * 1000LL) * 1000LL : 0;
             previous_regular_repeat = !fresh && !opened_fifo && !early_repeat;
+            previous_settled_epoch = previous_regular_repeat ? settled_repeat_epoch : 0;
             ordinal++;
             long long now = now_ms();
             if (now >= next_progress_ms && have_fifo_identity) {
@@ -1828,6 +1845,12 @@ static void apply_capture_controls(const unsigned char *controls, size_t count, 
                 if (words[3] <= now || words[3] - now > SETTLED_LEASE_MS
                         || words[3] > LLONG_MAX / 1000000ULL)
                     continue;
+                /* A renewal keeps the evidence of a quiet write. A revoke,
+                   expiration, new FIFO or new picture starts a new lease. */
+                if (g_settled_picture.expires_ns / 1000000LL <= (long long)now
+                        || g_settled_picture.device != words[0] || g_settled_picture.inode != words[1]
+                        || g_settled_picture.revision != words[2])
+                    g_settled_picture.epoch++;
                 g_settled_picture.device = words[0];
                 g_settled_picture.inode = words[1];
                 g_settled_picture.revision = words[2];

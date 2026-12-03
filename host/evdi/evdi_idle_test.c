@@ -691,7 +691,63 @@ static void settled_fifo_waits_longer_only_for_the_current_picture(void) {
     grab_now();
     assert(poll(&ready, 1, 150) == 1 && read_test_frame(pipes[0]) == 16);
     assert(poll(&ready, 1, 175) == 1 && read_test_frame(pipes[0]) == 16);
+    assert(poll(&ready, 1, 150) == 0 && "a grant alone has not established quiet output");
     assert(poll(&ready, 1, 350) == 1 && read_test_frame(pipes[0]) == 16);
+
+    offer_settled_picture(&identity, 2, now_ms() + 2500);
+    assert(poll(&ready, 1, 550) == 0);
+    assert(read_test_frame(pipes[0]) == 16);
+    offer_settled_picture(&identity, 2, now_ms() + 2500); /* a routine renewal preserves the observed quiet phase */
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    for (int i = 1; i <= 2; i++) {
+        long long start = now_ms();
+        assert(poll(&ready, 1, 175) == 1 && "a change after settled output needs two early successors");
+        assert(read_test_frame(pipes[0]) == 235);
+        long long elapsed = now_ms() - start;
+        fprintf(stderr, "Settled FIFO: successor %d arrived after %lld ms\n", i, elapsed);
+        assert(elapsed >= 70 && elapsed < 175);
+    }
+    assert(poll(&ready, 1, 150) == 0 && "two successors must not start a fast train");
+    assert(read_test_frame(pipes[0]) == 235);
+
+    offer_settled_picture(&identity, 3, now_ms() + 2500);
+    assert(poll(&ready, 1, 550) == 0);
+    assert(read_test_frame(pipes[0]) == 235);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 16);
+    assert(poll(&ready, 1, 175) == 1 && read_test_frame(pipes[0]) == 16);
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235 && "new damage has priority over the second successor");
+    assert(poll(&ready, 1, 150) == 0 && "new damage retires the old successor without rearming");
+    assert(read_test_frame(pipes[0]) == 235);
+
+    long long expires = now_ms() + 1200;
+    offer_settled_picture(&identity, 5, expires);
+    assert(poll(&ready, 1, 550) == 0);
+    assert(read_test_frame(pipes[0]) == 235);
+    while (now_ms() <= expires) usleep(1000);
+    while (poll(&ready, 1, 0) == 1) assert(read_test_frame(pipes[0]) == 235);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 16);
+    assert(poll(&ready, 1, 175) == 1 && read_test_frame(pipes[0]) == 16);
+    assert(poll(&ready, 1, 150) == 0 && "an expired lease cannot add a second early successor");
+    assert(read_test_frame(pipes[0]) == 16);
+
+    offer_settled_picture(&identity, 6, now_ms() + 2500);
+    assert(poll(&ready, 1, 550) == 0);
+    assert(read_test_frame(pipes[0]) == 16);
+    apply_capture_controls((const unsigned char[]){0}, 1, 0);
+    offer_settled_picture(&identity, 6, now_ms() + 2500);
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    assert(poll(&ready, 1, 175) == 1 && read_test_frame(pipes[0]) == 235);
+    assert(poll(&ready, 1, 150) == 0 && "a regrant cannot inherit a revoked quiet phase");
 
     g_running = 0;
     notify_writer();
