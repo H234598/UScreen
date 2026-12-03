@@ -1,6 +1,5 @@
 /* Optional AVC encoder for 960x600 EVDI mirror captures. */
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
+#include "preview_encoder.h"
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/log.h>
@@ -30,7 +29,7 @@ enum {
     MAX_LUMA_DAMAGE = LUMA_BYTES / 200,
 };
 
-static bool av_ok(int result, const char *operation)
+bool av_ok(int result, const char *operation)
 {
     if (result >= 0)
         return true;
@@ -79,7 +78,7 @@ static bool open_codec(AVCodecContext **out, bool high_quality)
         && av_ok(avcodec_open2(codec, encoder, NULL), "open libx264");
 }
 
-static bool open_avi(AVFormatContext **out, const AVCodecContext *codec)
+bool open_avi(AVFormatContext **out, const AVCodecContext *codec)
 {
     if (!av_ok(avformat_alloc_output_context2(out, NULL, "avi", "pipe:1"), "allocate AVI muxer"))
         return false;
@@ -181,9 +180,9 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
     return true;
 }
 
-static bool write_picture(AVCodecContext *codec, AVFormatContext *muxer, AVFrame *frame, AVPacket *packet)
+bool write_picture(AVCodecContext *codec, AVFormatContext *muxer, AVFrame *frame, AVPacket *packet)
 {
-    if (!av_ok(avcodec_send_frame(codec, frame), "encode NV12 frame")
+    if (!av_ok(avcodec_send_frame(codec, frame), "encode video frame")
             || !av_ok(avcodec_receive_packet(codec, packet), "get immediate AVC frame"))
         return false;
     if (packet->pts != frame->pts) {
@@ -278,6 +277,10 @@ done:
 
 int main(int argc, char **argv)
 {
+#ifdef USCREEN_DESKTOP_CAPTURE
+    if (argc > 1 && (!strcmp(argv[1], "--desktop-full") || !strcmp(argv[1], "--check-desktop-full")))
+        return desktop_full(argc, argv);
+#endif
     bool high_quality = argc > 1 && strcmp(argv[1], "--high-quality") == 0;
     int next = high_quality ? 2 : 1;
     bool check = argc > next && strcmp(argv[next], "--check") == 0;

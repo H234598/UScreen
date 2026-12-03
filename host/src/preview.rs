@@ -22,6 +22,10 @@ use tracing::{debug, info, warn};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(8);
+const NATIVE_DESKTOP_START_TIMEOUT: Duration = Duration::from_secs(2);
+// Full capture emits at least every five 30 Hz samples. Retire a stalled
+// child before the viewer timeout can end the lease and hide the failure.
+const NATIVE_DESKTOP_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const STATIC_PREVIEW_PULSE: Duration = Duration::from_secs(3);
 const HQ_STILL_SUCCESSOR_INTERVAL: Duration = Duration::from_millis(111);
@@ -104,6 +108,7 @@ enum Source {
         region: crate::x11::DesktopRegion,
         preview: bool,
         deduplicate: watch::Receiver<DesktopDeduplication>,
+        native_failed: AtomicBool,
     },
 }
 
@@ -351,7 +356,9 @@ impl PreviewServer {
     pub fn start_desktop(region: crate::x11::DesktopRegion, preview: bool, deduplicate: watch::Receiver<DesktopDeduplication>,
         mirrors: &MirrorViewers, readers: usize,
         shutdown: watch::Receiver<bool>, admission: crate::admission::Admission) -> Result<(u16, tokio::task::JoinHandle<()>)> {
-        let (ports, task) = Self::spawn(Source::Desktop { region, preview, deduplicate }, mirrors, readers, shutdown, admission, false)?;
+        let (ports, task) = Self::spawn(Source::Desktop {
+            region, preview, deduplicate, native_failed: AtomicBool::new(false),
+        }, mirrors, readers, shutdown, admission, false)?;
         Ok((ports.constrained, task))
     }
 
@@ -751,13 +758,17 @@ async fn native_preview_encoder(dimensions: FrameSize, rendition: EvdiRendition)
     cache.get_or_init(|| probe_native_preview_encoder(rendition)).await.as_ref()
 }
 
-async fn probe_native_preview_encoder(rendition: EvdiRendition) -> Option<NativePreviewEncoder> {
+fn native_preview_paths() -> Option<[PathBuf; 3]> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let prefix = dir.parent()?;
-    for path in [dir.join("uscreen-preview-encoder"),
-                 prefix.join("lib/uscreen/uscreen-preview-encoder"),
-                 prefix.join("lib64/uscreen/uscreen-preview-encoder")] {
+    Some([dir.join("uscreen-preview-encoder"),
+          prefix.join("lib/uscreen/uscreen-preview-encoder"),
+          prefix.join("lib64/uscreen/uscreen-preview-encoder")])
+}
+
+async fn probe_native_preview_encoder(rendition: EvdiRendition) -> Option<NativePreviewEncoder> {
+    for path in native_preview_paths()? {
         if !path.is_file() {
             continue;
         }
@@ -781,6 +792,96 @@ fn native_command(path: &std::path::Path, rendition: EvdiRendition) -> Command {
         command.arg("--high-quality");
     }
     command
+}
+
+async fn native_desktop_encoder() -> Option<&'static PathBuf> {
+    static CACHE: OnceCell<Option<PathBuf>> = OnceCell::const_new();
+    CACHE.get_or_init(|| async {
+        tokio::time::timeout(NATIVE_DESKTOP_START_TIMEOUT, async {
+            for path in native_preview_paths()? {
+                if !path.is_file() { continue; }
+                let output = Command::new(&path).arg("--check-desktop-full")
+                    .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output().await;
+                if matches!(output, Ok(output) if output.status.success() && output.stdout == b"desktop-packed-v1\n") {
+                    return Some(path);
+                }
+            }
+            None
+        }).await.ok().flatten()
+    }).await.as_ref()
+}
+
+async fn native_desktop_start(stdout: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    const MAX_START_BYTES: usize = 2 * 1024 * 1024;
+    let mut avi = crate::avi::AviDemuxer::default();
+    let mut packets = H264AnnexBPacketizer::new(Codec::H264);
+    let mut prefix = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let count = stdout.read(&mut chunk).await?;
+        anyhow::ensure!(count > 0, "native desktop encoder closed before its first AVC picture");
+        anyhow::ensure!(prefix.len() + count <= MAX_START_BYTES, "native desktop encoder exceeded startup buffer");
+        prefix.extend_from_slice(&chunk[..count]);
+        // Forward the same compressed bytes to the ordinary reader after validation.
+        anyhow::ensure!(b"RIFF".starts_with(&prefix[..prefix.len().min(4)]), "invalid native desktop AVI header");
+        for frame in avi.push(&chunk[..count])? {
+            if let Some(packet) = packets.push_frame(frame).into_iter().next() {
+                anyhow::ensure!(packet.is_idr && packet.codec_config.is_some(), "native desktop AVI did not start with a configured IDR");
+                return Ok(prefix);
+            }
+        }
+    }
+}
+
+// False means the native child was reaped before it could publish a picture.
+async fn run_native_desktop(mut command: Command, idle: &mut watch::Receiver<()>, frames: &PreviewOutput,
+    ready: &watch::Sender<bool>, pause: &mut watch::Receiver<bool>, failed: &AtomicBool) -> Result<bool> {
+    let mut child = match spawn_encoder(&mut command, false) {
+        Ok(child) => child,
+        Err(error) => {
+            warn!(%error, "Could not spawn native desktop encoder; using FFmpeg");
+            return Ok(false);
+        }
+    };
+    let mut stdout = child.stdout.take().context("native desktop encoder stdout")?;
+    let started = tokio::select! {
+        biased;
+        _ = crate::admission::wait_paused(pause) => None,
+        _ = idle.changed() => None,
+        read = tokio::time::timeout(NATIVE_DESKTOP_START_TIMEOUT, native_desktop_start(&mut stdout)) => Some(read),
+    };
+    let prefix = match started {
+        None => {
+            child.kill().await.context("reap native desktop encoder during startup")?;
+            return Ok(true);
+        }
+        Some(Ok(Ok(prefix))) => prefix,
+        _ => {
+            child.kill().await.context("reap failed native desktop encoder")?;
+            warn!("Native desktop encoder could not start capture; using FFmpeg");
+            return Ok(false);
+        }
+    };
+
+    info!(pid = child.id(), "Started native X11 desktop encoder");
+    ready.send_replace(true);
+    let stdout = std::io::Cursor::new(prefix).chain(stdout);
+    let result = tokio::select! {
+        biased;
+        _ = crate::admission::wait_paused(pause) => None,
+        _ = idle.changed() => None,
+        output = read_encoded_frames(stdout, frames, None, false, Some(NATIVE_DESKTOP_FRAME_TIMEOUT)) => Some(output),
+    };
+    if !matches!(&result, Some(Ok(()))) {
+        ready.send_replace(false);
+    }
+    if result.is_some() && frames.frames.receiver_count() > 0 {
+        // A new lease starts a fresh AVI/sequence after an unexpected exit.
+        failed.store(true, Ordering::Relaxed);
+    }
+    child.kill().await.context("reap native desktop encoder")?;
+    if let Some(output) = result { output?; }
+    Ok(true)
 }
 
 async fn encode(source: &Source, frames: PreviewOutput, mut idle: watch::Receiver<()>,
@@ -815,10 +916,29 @@ async fn encode(source: &Source, frames: PreviewOutput, mut idle: watch::Receive
             raw.reap_idle().await;
             result
         }
-        Source::Desktop { region, preview, deduplicate } => {
+        Source::Desktop { region, preview, deduplicate, native_failed } => {
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
             let support = *deduplicate.borrow();
             let deduplicate = if *preview { support.preview } else { support.full };
+            if !*preview && deduplicate && !native_failed.load(Ordering::Relaxed) {
+                let native = tokio::select! {
+                    biased;
+                    _ = crate::admission::wait_paused(&mut pause) => return Ok(()),
+                    _ = idle.changed() => return Ok(()),
+                    native = native_desktop_encoder() => native,
+                };
+                if let Some(path) = native {
+                    let (width, height) = fit_dimensions((region.width, region.height), (1920, 1200));
+                    let mut command = Command::new(path);
+                    command.args(["--desktop-full", &display, &region.x.to_string(), &region.y.to_string(),
+                        &region.width.to_string(), &region.height.to_string(), &width.to_string(), &height.to_string()]);
+                    if run_native_desktop(command, &mut idle, &frames, ready, &mut pause, native_failed).await? {
+                        return Ok(());
+                    }
+                    native_failed.store(true, Ordering::Relaxed);
+                }
+            }
+            if *pause.borrow() || idle.has_changed().unwrap_or(true) { return Ok(()); }
             debug!(deduplicate, preview, "Starting physical mirror encoder");
             let args = desktop_encoder_args(*region, *preview, deduplicate, &display);
             run_encoder(args, None, None, None, idle, frames, ready, pause).await
@@ -879,7 +999,7 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
                 let (content_tx, content_rx) = mpsc::channel(2);
                 let source = Arc::downgrade(&raw);
                 let input = forward_raw_preview(raw, stdin, content_tx, advance_still);
-                let output = read_encoded_frames(stdout, frames, Some((content_rx, source)), resumes_with_idr);
+                let output = read_encoded_frames(stdout, &frames, Some((content_rx, source)), resumes_with_idr, None);
                 tokio::pin!(input, output);
                 tokio::select! {
                     result = &mut input => {
@@ -891,7 +1011,7 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
                     result = &mut output => result,
                 }
             } else {
-                read_encoded_frames(stdout, frames, None, false).await
+                read_encoded_frames(stdout, &frames, None, false, None).await
             }
         } => {
             if result.is_err() {
@@ -1025,8 +1145,9 @@ async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWri
     }
 }
 
-async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, output: PreviewOutput,
-    mut raw_revisions: Option<(mpsc::Receiver<u64>, Weak<RawPreviewLease>)>, resumes_with_idr: bool) -> Result<()> {
+async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, output: &PreviewOutput,
+    mut raw_revisions: Option<(mpsc::Receiver<u64>, Weak<RawPreviewLease>)>, resumes_with_idr: bool,
+    progress_timeout: Option<Duration>) -> Result<()> {
     let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
     let mut avi = if raw_revisions.is_some() {
         crate::avi::AviDemuxer::with_empty_frames()
@@ -1035,8 +1156,15 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, output: Preview
     };
     let mut buf = [0; 64 * 1024];
     let mut seq = 0u32;
+    let mut deadline = progress_timeout.map(|gap| Instant::now() + gap);
     loop {
-        let count = stdout.read(&mut buf).await?;
+        let count = if let Some(deadline) = deadline {
+            anyhow::ensure!(Instant::now() < deadline, "native desktop encoder stopped producing AVC pictures");
+            tokio::time::timeout_at(deadline, stdout.read(&mut buf)).await
+                .context("native desktop encoder stopped producing AVC pictures")??
+        } else {
+            stdout.read(&mut buf).await?
+        };
         if count == 0 {
             return Ok(());
         }
@@ -1051,6 +1179,7 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, output: Preview
             let packets = packetizer.push_frame(frame);
             anyhow::ensure!(content.is_none() || packets.len() == 1, "unexpected access-unit count in raw preview");
             for mut packet in packets {
+                deadline = progress_timeout.map(|gap| Instant::now() + gap);
                 packet.seq = seq;
                 seq = seq.wrapping_add(1);
                 let frame = PreviewFrame { packet, content, resumes_with_idr };
@@ -1265,6 +1394,187 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn desktop_avi(frame: &[u8]) -> Vec<u8> {
+        let mut avi = b"RIFF\0\0\0\0AVI LIST\0\0\0\0movi00dc".to_vec();
+        avi.extend((frame.len() as u32).to_le_bytes());
+        avi.extend(frame);
+        if frame.len() % 2 != 0 { avi.push(0); }
+        avi
+    }
+
+    const DESKTOP_IDR: &[u8] = &[0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 0x80];
+
+    #[tokio::test]
+    async fn native_desktop_requires_a_complete_configured_idr_before_starting() {
+        let valid = desktop_avi(DESKTOP_IDR);
+        assert_eq!(native_desktop_start(&mut valid.as_slice()).await.unwrap(), valid);
+        let predicted = desktop_avi(&[0, 0, 1, 0x41, 0x80]);
+        let no_config = desktop_avi(&[0, 0, 1, 0x65, 0x80]);
+        for malformed in [b"RIFF".as_slice(), b"invalid AVI", &valid[..valid.len()-2], &predicted, &no_config] {
+            assert!(native_desktop_start(&mut &malformed[..]).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_desktop_falls_back_after_early_exit_and_pins_cli_after_a_started_exit() {
+        let (alive, mut idle) = watch::channel(());
+        let (_pause, mut pause) = watch::channel(false);
+        let (ready, mut ready_state) = watch::channel(false);
+        let (frames, mut viewer) = broadcast::channel(2);
+        let frames = PreviewOutput::new(frames);
+        let failed = AtomicBool::new(false);
+        let mut child = Command::new("sh");
+        child.args(["-c", "printf RIFF"]);
+        assert!(!run_native_desktop(child, &mut idle, &frames, &ready, &mut pause, &failed).await.unwrap());
+        assert!(!*ready_state.borrow_and_update());
+        assert!(!ready_state.has_changed().unwrap());
+        assert!(!failed.load(Ordering::Relaxed));
+        assert!(viewer.try_recv().is_err());
+
+        let avi = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(avi.path(), desktop_avi(DESKTOP_IDR)).unwrap();
+        let mut child = Command::new("cat");
+        child.arg(avi.path());
+        assert!(run_native_desktop(child, &mut idle, &frames, &ready, &mut pause, &failed).await.unwrap());
+        assert!(viewer.try_recv().unwrap().packet.is_idr);
+        assert!(failed.load(Ordering::Relaxed));
+        // A clean EOF leaves a queued first IDR available to the viewer.
+        assert!(*ready_state.borrow());
+        drop(alive);
+    }
+
+    #[tokio::test]
+    async fn native_desktop_stall_after_a_configured_idr_pins_cli_and_reaps() {
+        let fixture = tempfile::tempdir().unwrap();
+        let avi = fixture.path().join("startup.avi");
+        let pid = fixture.path().join("child-pid");
+        std::fs::write(&avi, desktop_avi(DESKTOP_IDR)).unwrap();
+        let (_alive, mut idle) = watch::channel(());
+        let (_pause, mut pause) = watch::channel(false);
+        let (ready, ready_state) = watch::channel(false);
+        let (frames, mut viewer) = broadcast::channel(2);
+        let frames = PreviewOutput::new(frames);
+        let failed = AtomicBool::new(false);
+        let mut child = Command::new("sh");
+        child.args(["-c", r#"printf '%s' $$ > "$2"; cat "$1"; exec sleep 60"#, "sh"]).arg(avi).arg(&pid);
+        let result = tokio::time::timeout(Duration::from_secs(5),
+            run_native_desktop(child, &mut idle, &frames, &ready, &mut pause, &failed)).await.unwrap();
+        assert!(result.unwrap_err().to_string().contains("stopped producing AVC pictures"));
+        assert!(viewer.try_recv().unwrap().packet.is_idr);
+        assert!(failed.load(Ordering::Relaxed));
+        assert!(!*ready_state.borrow());
+        let pid = std::fs::read_to_string(pid).unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[tokio::test]
+    async fn native_desktop_pause_before_first_idr_reaps_the_child_without_fallback() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("child-pid");
+        let (_alive, mut idle) = watch::channel(());
+        let (pause_tx, mut pause) = watch::channel(false);
+        let (ready, ready_state) = watch::channel(false);
+        let (frames, _viewer) = broadcast::channel(2);
+        let frames = PreviewOutput::new(frames);
+        let failed = AtomicBool::new(false);
+        let mut child = Command::new("sh");
+        child.args(["-c", r#"printf '%s' $$ > "$1"; printf RIFF; exec sleep 60"#, "sh"]).arg(&path);
+        let pause_active = async {
+            let pid = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&path) {
+                        if let Ok(pid) = pid.parse::<u32>() { break pid; }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            pause_tx.send_replace(true);
+            // Keep the watch sender alive until the cancelled operation returns.
+            (pid, pause_tx)
+        };
+        let (result, (pid, _pause)) = tokio::join!(
+            run_native_desktop(child, &mut idle, &frames, &ready, &mut pause, &failed), pause_active);
+        assert!(result.unwrap());
+        assert!(!*ready_state.borrow());
+        assert!(!failed.load(Ordering::Relaxed));
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[tokio::test]
+    async fn native_desktop_missing_or_old_helper_keeps_authenticated_ffmpeg_fallback() {
+        const FIXTURE: &str = "USCREEN_TEST_DESKTOP_FALLBACK";
+        const TEST: &str = "preview::tests::native_desktop_missing_or_old_helper_keeps_authenticated_ffmpeg_fallback";
+        let Some(fixture) = std::env::var_os(FIXTURE) else {
+            use std::os::unix::fs::PermissionsExt;
+            let fixture = tempfile::tempdir().unwrap();
+            let bin = fixture.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let executable = bin.join("uscreen-test");
+            let original = std::env::current_exe().unwrap();
+            std::fs::hard_link(&original, &executable).or_else(|_| std::fs::copy(&original, &executable).map(|_| ())).unwrap();
+            let ffmpeg = bin.join("ffmpeg");
+            std::fs::write(&ffmpeg, r#"#!/bin/sh
+printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/ffmpeg"
+/bin/cat "$USCREEN_TEST_DESKTOP_FALLBACK/startup.avi"
+exec /bin/sleep 60
+"#).unwrap();
+            std::fs::set_permissions(ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(fixture.path().join("startup.avi"), desktop_avi(DESKTOP_IDR)).unwrap();
+            for old_helper in [false, true] {
+                if old_helper {
+                    let helper = bin.join("uscreen-preview-encoder");
+                    std::fs::write(&helper, r#"#!/bin/sh
+printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/probe"
+printf 'static-resume-v1\n'
+"#).unwrap();
+                    std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+                    std::fs::remove_file(fixture.path().join("ffmpeg")).unwrap();
+                }
+                let result = std::process::Command::new(&executable).args(["--exact", TEST, "--nocapture"])
+                    .env(FIXTURE, fixture.path()).env("PATH", &bin).env("DISPLAY", ":test-only")
+                    .env("USCREEN_TEST_OLD_DESKTOP_HELPER", i32::from(old_helper).to_string()).output().unwrap();
+                assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+            }
+            return;
+        };
+        let fixture = PathBuf::from(fixture);
+        let old_helper = std::env::var("USCREEN_TEST_OLD_DESKTOP_HELPER").unwrap() == "1";
+        let (_support, deduplicate) = watch::channel(DesktopDeduplication { full: true, preview: true });
+        let source = Source::Desktop {
+            region: crate::x11::DesktopRegion { x: 7, y: 9, width: 96, height: 64 },
+            preview: false, deduplicate, native_failed: AtomicBool::new(false),
+        };
+        let encoder = SharedEncoder::new(source, crate::admission::Admission::default());
+        let mirrors = MirrorViewers::new(["mirror".into()].into_iter(), 1).unwrap();
+        let (_stop, shutdown) = watch::channel(false);
+        let (mut client, socket) = tokio::io::duplex(8192);
+        client.write_all(&[b'x'; 64]).await.unwrap();
+        assert_eq!(serve(socket, &mirrors, &encoder, shutdown.clone()).await.unwrap_err().to_string(),
+                   "invalid mirror video credential");
+        assert!(!fixture.join("ffmpeg").exists() && !fixture.join("probe").exists());
+
+        let token = mirrors.iter().next().unwrap().1.token.clone();
+        let (mut client, socket) = tokio::io::duplex(8192);
+        let receive = async move {
+            client.write_all(token.as_bytes()).await.unwrap();
+            assert_eq!(read_packet(&mut client).await.unwrap()[0], 0);
+            assert_eq!(read_packet(&mut client).await.unwrap()[0], 1);
+        };
+        tokio::time::timeout(START_TIMEOUT, async {
+            let (served, ()) = tokio::join!(serve(socket, &mirrors, &encoder, shutdown), receive);
+            served.unwrap();
+            encoder.reap().await;
+        }).await.unwrap();
+        let args = std::fs::read_to_string(fixture.join("ffmpeg")).unwrap();
+        assert!(args.contains("-grab_x\n7\n-grab_y\n9\n-i\n:test-only\n"));
+        assert!(args.contains("mpdecimate=hi=0:lo=0:frac=0:max=4"));
+        if old_helper {
+            assert_eq!(std::fs::read_to_string(fixture.join("probe")).unwrap(), "--check-desktop-full\n");
+        } else {
+            assert!(!fixture.join("probe").exists());
+        }
+    }
 
     #[tokio::test]
     async fn high_quality_listener_checks_native_encoder_before_its_first_viewer() {
