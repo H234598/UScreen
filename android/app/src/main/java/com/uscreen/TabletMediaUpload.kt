@@ -74,15 +74,23 @@ data class MediaShareStatus(
     val active: Boolean = false,
 )
 
+private const val CLIENT_PONG_TIMEOUT = "client_pong_timeout"
+
 internal fun speakerSocketFinishReason(error: Throwable, receivedResponse: Boolean): String = when {
     receivedResponse -> "upgrade_rejected"
     // OkHttp 4.12 uses this prefix for its client-side WebSocket pong deadline.
     error is SocketTimeoutException &&
-        error.message?.startsWith("sent ping but didn't receive pong within ") == true -> "client_pong_timeout"
+        error.message?.startsWith("sent ping but didn't receive pong within ") == true -> CLIENT_PONG_TIMEOUT
     error is ProtocolException -> "websocket_protocol_error"
     error is IOException -> "socket_io"
     else -> "websocket_error"
 }
+
+internal fun needsSpeakerPongRetryGrace(
+    verifiedProfile: SpeakerBufferProfile?,
+    reason: String,
+    sessionActive: Boolean,
+): Boolean = sessionActive && verifiedProfile == SpeakerBufferProfile.BLUETOOTH_PAN && reason == CLIENT_PONG_TIMEOUT
 
 /** Owns one explicitly enabled media device and its separate, authenticated socket. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -99,11 +107,14 @@ internal class TabletMediaUpload(
         upload = CoroutineScope(Dispatchers.IO).launch {
             var nextRetryMs = SPEAKER_INITIAL_RETRY_MS
             var publisherFailures = 0
+            var nextClient = client
             var offerOpus = if (kind == TabletMediaKind.SPEAKER && SpeakerOpusDecoder.supported) SpeakerOpusMode.PAN_72 else null
             while (true) {
+                val attemptClient = nextClient
+                nextClient = client
                 var activeSince: Long? = null
                 val failure = try {
-                    shareOnce(offerOpus) {
+                    shareOnce(offerOpus, attemptClient) {
                         activeSince = System.nanoTime()
                         onActive(it)
                     }
@@ -135,18 +146,27 @@ internal class TabletMediaUpload(
 
                 delay(nextRetryMs)
                 nextRetryMs = (nextRetryMs * 2).coerceAtMost(SPEAKER_MAX_RETRY_MS)
+                if (failure is MediaConnectionLost && failure.panPongTimeout) nextClient = panPongRetryClient
             }
         }
     }
 
-    private class MediaConnectionLost(message: String, val publisherFailed: Boolean = false) : IOException(message)
+    private class MediaConnectionLost(
+        message: String,
+        val publisherFailed: Boolean = false,
+        val panPongTimeout: Boolean = false,
+    ) : IOException(message)
     private data class Ready(
         val device: String,
         val speakerOpus: SpeakerOpusMode?,
         val speakerBuffer: SpeakerBufferProfile,
     )
 
-    private suspend fun shareOnce(offerOpus: SpeakerOpusMode?, onActive: (String) -> Unit) {
+    private suspend fun shareOnce(
+        offerOpus: SpeakerOpusMode?,
+        attemptClient: OkHttpClient,
+        onActive: (String) -> Unit,
+    ) {
         val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
         val requestSyncFrame = camera?.let { AtomicBoolean() }
         val sessionContext = currentCoroutineContext()
@@ -160,7 +180,7 @@ internal class TabletMediaUpload(
         }
         val speakerFinish = speakerFrames?.let { AtomicReference<String?>() }
         val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
-        val socket = client.newWebSocket(
+        val socket = attemptClient.newWebSocket(
             Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
             object : WebSocketListener() {
                 private var hostVerified = false
@@ -304,9 +324,18 @@ internal class TabletMediaUpload(
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     val message = "Lost the UScreen media connection"
                     val retryable = response == null && t is IOException && t !is ProtocolException
+                    val reason = speakerFinish?.let { speakerSocketFinishReason(t, response != null) } ?: "websocket_error"
+                    val verifiedProfile = if (reason == CLIENT_PONG_TIMEOUT && ready.isCompleted && !ready.isCancelled) {
+                        ready.getCompleted().speakerBuffer
+                    } else {
+                        null
+                    }
                     fail(
-                        if (retryable) MediaConnectionLost(message) else IllegalStateException(message),
-                        speakerFinish?.let { speakerSocketFinishReason(t, response != null) } ?: "websocket_error",
+                        if (retryable) MediaConnectionLost(
+                            message,
+                            panPongTimeout = needsSpeakerPongRetryGrace(verifiedProfile, reason, sessionContext.isActive),
+                        ) else IllegalStateException(message),
+                        reason,
                     )
                 }
             },
@@ -314,6 +343,7 @@ internal class TabletMediaUpload(
         connection = socket
         try {
             currentCoroutineContext().ensureActive()
+            if (attemptClient === panPongRetryClient) Log.i("UScreenMedia", "Tablet speaker retry pong deadline=10s")
             val (device, speakerOpus, speakerBuffer) = withTimeout(6000) { ready.await() }
             if (speakerFrames != null) {
                 val decoder = speakerOpus?.let { SpeakerOpusDecoder.open(it) }
@@ -757,6 +787,10 @@ internal class TabletMediaUpload(
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS)
             .pingInterval(5, TimeUnit.SECONDS)
+            .build()
+
+        private val panPongRetryClient = client.newBuilder()
+            .pingInterval(10, TimeUnit.SECONDS)
             .build()
     }
 }

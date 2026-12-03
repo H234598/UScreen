@@ -8,6 +8,26 @@ import java.net.SocketTimeoutException
 
 class SpeakerSocketFinishReasonTest {
     @Test
+    fun extendsOnlyTheRetryAfterAnActiveAuthenticatedPanPongTimeout() {
+        val pan = SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.PAN_72)
+        val reason = speakerSocketFinishReason(
+            SocketTimeoutException("sent ping but didn't receive pong within 5000ms (after 2 successful ping/pongs)"),
+            receivedResponse = false,
+        )
+        assertEquals(true, needsSpeakerPongRetryGrace(pan, reason, sessionActive = true))
+        assertEquals(false, needsSpeakerPongRetryGrace(null, reason, sessionActive = true))
+        val standard = SpeakerBufferProfile.fromReady(null, SpeakerOpusMode.PAN_72)
+        val wirelessPcm = SpeakerBufferProfile.fromReady(680)
+        val legacyOpus = SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.LEGACY)
+        assertEquals(false, needsSpeakerPongRetryGrace(standard, reason, sessionActive = true))
+        assertEquals(false, needsSpeakerPongRetryGrace(wirelessPcm, reason, sessionActive = true))
+        assertEquals(false, needsSpeakerPongRetryGrace(legacyOpus, reason, sessionActive = true))
+        assertEquals(false, needsSpeakerPongRetryGrace(pan, "socket_io", sessionActive = true))
+        assertEquals(false, needsSpeakerPongRetryGrace(pan, "local_stop", sessionActive = false))
+        assertEquals(false, needsSpeakerPongRetryGrace(pan, reason, sessionActive = false))
+    }
+
+    @Test
     fun distinguishesOkHttpPongTimeoutFromOtherSocketFailures() {
         assertEquals(
             "client_pong_timeout",
