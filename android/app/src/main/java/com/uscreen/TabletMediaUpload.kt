@@ -475,12 +475,16 @@ internal class TabletMediaUpload(
                 val now = System.nanoTime()
                 if (now - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {
                     val stats = frames.takeArrivalStats()
+                    val track = snapshotTrack()
                     Log.i("UScreenMedia", "Tablet speaker buffer counters: " +
                         "windowMs=${(now - lastBufferReportNs) / 1_000_000}, " +
                         "receivedPackets=${stats.packets}, receivedFrames=${stats.pcmBytes / SPEAKER_FRAME_BYTES}, " +
                         "maxReceiveGapUs=${stats.maxGapNs / 1_000}, underruns=${underruns.count}, " +
                         "discardedFrames=${stats.discardedPcmBytes / SPEAKER_FRAME_BYTES}, paddingFrames=$paddingFrames, " +
-                        "underrunsDelta=${underruns.takeWindowCount()}, trackStartedNs=$trackStartedNs")
+                        "underrunsDelta=${underruns.takeWindowCount()}, trackStartedNs=$trackStartedNs, " +
+                        "sampleMonotonicNs=$now, " +
+                        "receiveQueuedFrames=${stats.queuedPcmBytes / SPEAKER_FRAME_BYTES}, " +
+                        "trackQueuedFrames=${track?.queuedFrames ?: -1}, trackCapacityFrames=${track?.capacityFrames ?: -1}")
                     lastBufferReportNs = now
                 }
             }

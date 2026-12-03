@@ -36,7 +36,10 @@ internal enum class SpeakerBufferProfile(
     }
 }
 
-internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int)
+internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int) {
+    // Both positions wrap at 32 bits. The queued span must fit the current track.
+    val queuedFrames: Int? get() = (writtenFrames - playbackHead).takeIf { it in 0..capacityFrames }
+}
 
 /** Count newly observed underruns even when Android resets its native counter. */
 internal class SpeakerUnderruns(initial: Int) {
@@ -65,6 +68,7 @@ internal class SpeakerPcmQueue {
         val pcmBytes: Long,
         val maxGapNs: Long,
         val discardedPcmBytes: Long,
+        val queuedPcmBytes: Int,
     )
 
     private data class Configuration(val profile: SpeakerBufferProfile, val decodedPacketBytes: Int?) {
@@ -141,9 +145,8 @@ internal class SpeakerPcmQueue {
         if (track == null) return
         val profile = checkNotNull(configuration).profile
         if (!profile.sharesTrackSpace || track.capacityFrames !in 1..profile.trackFrames) return
-        // The outstanding span is small even when the 32-bit playback head wraps.
-        val pending = track.writtenFrames - track.playbackHead
-        if (pending in 0 until track.capacityFrames) {
+        val pending = track.queuedFrames ?: return
+        if (pending < track.capacityFrames) {
             borrowedBytes = (track.capacityFrames - pending) * SPEAKER_FRAME_BYTES
         }
     }
@@ -185,7 +188,7 @@ internal class SpeakerPcmQueue {
 
     @Synchronized
     fun takeArrivalStats(): ArrivalStats {
-        val stats = ArrivalStats(receivedPackets, receivedBytes, maxArrivalGapNs, discardedBytes)
+        val stats = ArrivalStats(receivedPackets, receivedBytes, maxArrivalGapNs, discardedBytes, bufferedBytes)
         receivedPackets = 0
         receivedBytes = 0
         maxArrivalGapNs = 0

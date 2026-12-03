@@ -57,10 +57,12 @@ class SpeakerPcmQueueTest {
 
             packets.forEach(queue::offer)
 
+            assertEquals(limit * SpeakerOpusDecoder.PCM_BYTES, queue.takeArrivalStats().queuedPcmBytes)
             assertEquals(packets[1], first.await())
             for (packet in packets.drop(2)) assertEquals(packet, queue.receiveWithin(50))
             assertNull(queue.receiveWithin(0))
             assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), queue.takeArrivalStats().discardedPcmBytes)
+            assertEquals(0, queue.takeArrivalStats().queuedPcmBytes)
         }
     }
 
@@ -126,7 +128,7 @@ class SpeakerPcmQueueTest {
             assertEquals(packets.size.toLong() * SpeakerOpusDecoder.PCM_BYTES, firstWindow.pcmBytes)
             assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), firstWindow.discardedPcmBytes)
             assertEquals(
-                SpeakerPcmQueue.ArrivalStats(0, 0, 0, firstWindow.discardedPcmBytes),
+                SpeakerPcmQueue.ArrivalStats(0, 0, 0, firstWindow.discardedPcmBytes, 0),
                 queue.takeArrivalStats(),
             )
         }
