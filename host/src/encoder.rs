@@ -15,6 +15,8 @@
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use ffmpeg_next::ffi;
+use std::{ffi::CString, ptr};
 
 pub struct Encoder {
     inner: ffmpeg_next::encoder::Video,
@@ -34,6 +36,11 @@ impl Encoder {
     ) -> Result<Self> {
         ffmpeg_next::init().context("initialise libavcodec")?;
 
+        let name = match name {
+            "vaapih264enc" => "h264_vaapi",
+            _ => name,
+        };
+        let vaapi_avc = name == "h264_vaapi";
         let codec = ffmpeg_next::encoder::find_by_name(name)
             .with_context(|| format!("encoder {} not available in this libavcodec", name))?;
 
@@ -44,7 +51,11 @@ impl Encoder {
 
         ctx.set_width(width);
         ctx.set_height(height);
-        ctx.set_format(ffmpeg_next::format::Pixel::NV12);
+        ctx.set_format(if vaapi_avc {
+            ffmpeg_next::format::Pixel::VAAPI
+        } else {
+            ffmpeg_next::format::Pixel::NV12
+        });
         ctx.set_time_base(ffmpeg_next::Rational(1, fps.max(1) as i32));
         ctx.set_frame_rate(Some(ffmpeg_next::Rational(fps.max(1) as i32, 1)));
         // One second between keyframes. Long, because with an on-demand IDR
@@ -57,24 +68,57 @@ impl Encoder {
         ctx.set_color_range(ffmpeg_next::color::Range::MPEG);
 
         let mut opts = ffmpeg_next::Dictionary::new();
-        Self::low_latency_options(name, quality, bitrate_kbps, fps, &mut opts);
+        if vaapi_avc {
+            if bitrate_kbps <= crate::capture::LOW_BITRATE_AVC_KBPS {
+                ctx.set_gop(fps.max(1).saturating_mul(2));
+            }
+            ctx.set_bit_rate((bitrate_kbps as usize) * 1000);
+            ctx.set_quality(quality as usize);
+            ctx.set_color_primaries(ffmpeg_next::color::Primaries::BT709);
+            ctx.set_color_transfer_characteristic(ffmpeg_next::color::TransferCharacteristic::BT709);
+            let buffer = i32::try_from(crate::capture::vaapi_buffer_kbits(bitrate_kbps, fps))?
+                .checked_mul(1000)
+                .context("VAAPI rate buffer is too large")?;
+            unsafe {
+                let context = ctx.as_mut_ptr();
+                (*context).rc_buffer_size = buffer;
+                let private = (*context).priv_data;
+                anyhow::ensure!(!private.is_null(), "VAAPI AVC options unavailable");
+                av_result(ffi::av_opt_set_int(private, c"async_depth".as_ptr(), 1, 0))
+                    .context("set VAAPI async depth")?;
+                // A requested I picture must be an IDR for an independent decoder.
+                av_result(ffi::av_opt_set_int(private, c"idr_interval".as_ptr(), 0, 0))
+                    .context("set VAAPI IDR interval")?;
+            }
+            bind_vaapi_frames(&mut ctx, name, width, height)?;
+        } else {
+            Self::low_latency_options(name, quality, bitrate_kbps, fps, &mut opts);
+        }
 
         let inner = ctx
             .open_with(opts)
             .with_context(|| format!("configure {}", name))?;
 
-        let mut frame = ffmpeg_next::frame::Video::new(
-            ffmpeg_next::format::Pixel::NV12,
-            width,
-            height,
-        );
+        let mut frame = if vaapi_avc {
+            let mut frame = ffmpeg_next::frame::Video::empty();
+            unsafe {
+                anyhow::ensure!(!frame.as_ptr().is_null(), "allocate NV12 frame");
+            }
+            frame.set_format(ffmpeg_next::format::Pixel::NV12);
+            frame.set_width(width);
+            frame.set_height(height);
+            unsafe { av_result(ffi::av_frame_get_buffer(frame.as_mut_ptr(), 32)) }
+                .context("allocate NV12 planes")?;
+            frame
+        } else {
+            ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::NV12, width, height)
+        };
         frame.set_color_range(ffmpeg_next::color::Range::MPEG);
 
         Ok(Self { inner, frame, pts: 0 })
     }
 
-    /// Encoder-specific knobs. Kept in one place so the CLI path and this one
-    /// cannot drift apart in what they actually ask the hardware for.
+    /// Keep the established options for the other encoders.
     fn low_latency_options(
         name: &str,
         quality: u32,
@@ -111,9 +155,7 @@ impl Encoder {
 
     /// Feed one packed NV12 frame and collect whatever access units come out.
     ///
-    /// `force_idr` makes the next frame a keyframe, which is what lets a client
-    /// that just connected start decoding immediately instead of waiting for
-    /// the next scheduled one.
+    /// `force_idr` requests an intra picture for a reader that needs to resume.
     pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<(Bytes, bool)>> {
         let (w, h) = (self.frame.width() as usize, self.frame.height() as usize);
         if nv12.len() < w * h * 3 / 2 {
@@ -142,8 +184,34 @@ impl Encoder {
             self.frame.set_kind(ffmpeg_next::picture::Type::None);
         }
 
-        self.inner.send_frame(&self.frame).context("send frame")?;
+        let surface = if self.inner.format() == ffmpeg_next::format::Pixel::VAAPI {
+            Some(self.upload_vaapi()?)
+        } else {
+            None
+        };
+        self.inner
+            .send_frame(surface.as_ref().unwrap_or(&self.frame))
+            .context("send frame")?;
         self.drain()
+    }
+
+    fn upload_vaapi(&self) -> Result<ffmpeg_next::frame::Video> {
+        let mut surface = ffmpeg_next::frame::Video::empty();
+        unsafe {
+            let output = surface.as_mut_ptr();
+            anyhow::ensure!(!output.is_null(), "allocate VAAPI frame");
+            let frames = (*self.inner.as_ptr()).hw_frames_ctx;
+            anyhow::ensure!(!frames.is_null(), "VAAPI frames context is unavailable");
+            // The pool only reuses a surface after all codec references are gone.
+            av_result(ffi::av_hwframe_get_buffer(frames, output, 0))
+                .context("acquire VAAPI surface")?;
+            av_result(ffi::av_hwframe_transfer_data(output, self.frame.as_ptr(), 0))
+                .context("upload NV12 to VAAPI surface")?;
+            av_result(ffi::av_frame_copy_props(output, self.frame.as_ptr()))
+                .context("copy NV12 frame properties to VAAPI surface")?;
+        }
+        surface.set_kind(self.frame.kind());
+        Ok(surface)
     }
 
     fn drain(&mut self) -> Result<Vec<(Bytes, bool)>> {
@@ -156,6 +224,58 @@ impl Encoder {
             }
         }
         Ok(out)
+    }
+}
+
+fn bind_vaapi_frames(
+    context: &mut ffmpeg_next::encoder::video::Video,
+    name: &str,
+    width: u32,
+    height: u32,
+) -> Result<()> {
+    let node =
+        CString::new(crate::encoders::vaapi_device(name)).context("invalid VAAPI render node")?;
+    let width = i32::try_from(width).context("VAAPI frame width is too large")?;
+    let height = i32::try_from(height).context("VAAPI frame height is too large")?;
+    unsafe {
+        let mut device = ptr::null_mut();
+        let result = ffi::av_hwdevice_ctx_create(
+            &mut device,
+            ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+            node.as_ptr(),
+            ptr::null_mut(),
+            0,
+        );
+        let mut frames = if result >= 0 && !device.is_null() {
+            ffi::av_hwframe_ctx_alloc(device)
+        } else {
+            ptr::null_mut()
+        };
+        // The frames context owns its own reference to the device.
+        ffi::av_buffer_unref(&mut device);
+        av_result(result).with_context(|| format!("create VAAPI device {}", node.to_string_lossy()))?;
+        anyhow::ensure!(!frames.is_null(), "allocate VAAPI frames context");
+        let pool = &mut *(*frames).data.cast::<ffi::AVHWFramesContext>();
+        pool.format = ffi::AVPixelFormat::AV_PIX_FMT_VAAPI;
+        pool.sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
+        pool.width = width;
+        pool.height = height;
+        pool.initial_pool_size = 8;
+        if let Err(error) = av_result(ffi::av_hwframe_ctx_init(frames)) {
+            ffi::av_buffer_unref(&mut frames);
+            return Err(error).context("initialize VAAPI surface pool");
+        }
+        // The codec context now releases this reference, including if opening fails.
+        (*context.as_mut_ptr()).hw_frames_ctx = frames;
+    }
+    Ok(())
+}
+
+fn av_result(code: i32) -> std::result::Result<(), ffmpeg_next::Error> {
+    if code < 0 {
+        Err(ffmpeg_next::Error::from(code))
+    } else {
+        Ok(())
     }
 }
 
