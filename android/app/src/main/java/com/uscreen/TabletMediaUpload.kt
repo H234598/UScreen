@@ -37,6 +37,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
@@ -50,11 +51,13 @@ import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.io.IOException
 import java.net.ProtocolException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.coroutines.resumeWithException
@@ -70,6 +73,16 @@ data class MediaShareStatus(
     val message: String? = null,
     val active: Boolean = false,
 )
+
+internal fun speakerSocketFinishReason(error: Throwable, receivedResponse: Boolean): String = when {
+    receivedResponse -> "upgrade_rejected"
+    // OkHttp 4.12 uses this prefix for its client-side WebSocket pong deadline.
+    error is SocketTimeoutException &&
+        error.message?.startsWith("sent ping but didn't receive pong within ") == true -> "client_pong_timeout"
+    error is ProtocolException -> "websocket_protocol_error"
+    error is IOException -> "socket_io"
+    else -> "websocket_error"
+}
 
 /** Owns one explicitly enabled media device and its separate, authenticated socket. */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -101,7 +114,7 @@ internal class TabletMediaUpload(
                     currentCoroutineContext().ensureActive()
                     if (offerOpus == null) throw error
                     offerOpus = error.mode.fallback()
-                    Log.w("UScreenMedia", "Retrying tablet speaker after ${error.mode.bitrateKbps} kbit/s Opus decoder failure", error)
+                    Log.w("UScreenMedia", "Retrying tablet speaker after ${error.mode.bitrateKbps} kbit/s Opus decoder failure")
                     onFailure(error.message.orEmpty(), true)
                     continue
                 } catch (cancelled: CancellationException) {
@@ -136,7 +149,8 @@ internal class TabletMediaUpload(
     private suspend fun shareOnce(offerOpus: SpeakerOpusMode?, onActive: (String) -> Unit) {
         val camera = if (kind == TabletMediaKind.CAMERA) cameraSpec() else null
         val requestSyncFrame = camera?.let { AtomicBoolean() }
-        currentCoroutineContext().ensureActive()
+        val sessionContext = currentCoroutineContext()
+        sessionContext.ensureActive()
         val ready = CompletableDeferred<Ready>()
         val disconnected = CompletableDeferred<Throwable>()
         val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
@@ -144,6 +158,7 @@ internal class TabletMediaUpload(
         } else {
             null
         }
+        val speakerFinish = speakerFrames?.let { AtomicReference<String?>() }
         val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
         val socket = client.newWebSocket(
             Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
@@ -250,7 +265,7 @@ internal class TabletMediaUpload(
                                     MediaConnectionLost(message, publisherFailed = true)
                                 else -> IllegalStateException(message)
                             }
-                            fail(error)
+                            fail(error, "host_error")
                         }
                         else -> fail(IllegalStateException("Update the UScreen host to enable media sharing"))
                     }
@@ -270,7 +285,8 @@ internal class TabletMediaUpload(
                     speakerFrames?.offer(bytes)
                 }
 
-                private fun fail(error: Throwable) {
+                private fun fail(error: Throwable, reason: String = "media_protocol_error") {
+                    speakerFinish?.compareAndSet(null, if (sessionContext.isActive) reason else "local_stop")
                     ready.completeExceptionally(error)
                     disconnected.complete(error)
                     speakerFrames?.close(error)
@@ -278,15 +294,20 @@ internal class TabletMediaUpload(
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                     val message = "UScreen media connection closed"
-                    fail(if (code == 1000 || code == 1001) MediaConnectionLost(message)
-                        else IllegalStateException(message))
+                    fail(
+                        if (code == 1000 || code == 1001) MediaConnectionLost(message) else IllegalStateException(message),
+                        "remote_close code=$code",
+                    )
                     webSocket.close(code, null)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     val message = "Lost the UScreen media connection"
                     val retryable = response == null && t is IOException && t !is ProtocolException
-                    fail(if (retryable) MediaConnectionLost(message) else IllegalStateException(message))
+                    fail(
+                        if (retryable) MediaConnectionLost(message) else IllegalStateException(message),
+                        speakerFinish?.let { speakerSocketFinishReason(t, response != null) } ?: "websocket_error",
+                    )
                 }
             },
         )
@@ -316,7 +337,18 @@ internal class TabletMediaUpload(
             } else {
                 streamCamera(camera, checkNotNull(requestSyncFrame), send) { onActive(device) }
             }
+        } catch (error: Exception) {
+            speakerFinish?.compareAndSet(null, when (error) {
+                is TimeoutCancellationException -> "setup_timeout"
+                is CancellationException -> "local_stop"
+                is SpeakerOpusDecoder.Unavailable -> "decoder_unavailable"
+                else -> "playback_error"
+            })
+            throw error
         } finally {
+            if (speakerFinish != null) {
+                Log.i("UScreenMedia", "Tablet speaker session finished reason=${speakerFinish.get() ?: "completed"}")
+            }
             speakerFrames?.cancel()
             socket.cancel()
             connection = null
