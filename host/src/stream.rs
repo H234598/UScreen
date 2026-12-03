@@ -113,6 +113,85 @@ pub struct VideoSessions {
     viewer_joined: Notify,
 }
 
+/// Confirms a renderer through the same authenticated video listener that
+/// the tablet will reach after the paired role route is published.
+pub(crate) struct RoleVideoProbe {
+    socket: TcpStream,
+    packets: broadcast::Receiver<VideoPacket>,
+    sessions: Arc<VideoSessions>,
+}
+
+pub(crate) struct ReadyRoleVideo {
+    // Keep an admitted receiver until the new route can accept the tablet.
+    _socket: TcpStream,
+    sessions: Arc<VideoSessions>,
+    generation: u64,
+}
+
+impl RoleVideoProbe {
+    pub(crate) async fn connect(
+        port: u16, token: &str, packets: broadcast::Receiver<VideoPacket>, sessions: Arc<VideoSessions>,
+    ) -> Result<Self> {
+        anyhow::ensure!(token.len() == 64 && token.as_bytes().iter().all(u8::is_ascii_hexdigit),
+            "The staged role renderer requires its authenticated video credential");
+        let mut socket = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        socket.write_all(token.as_bytes()).await?;
+        Ok(Self { socket, packets, sessions })
+    }
+
+    /// The caller sets its absolute role deadline and holds the exact capture
+    /// helper and target listeners. Read one fresh decodable access unit from
+    /// this socket before the actor attempts to commit the physical output.
+    pub(crate) async fn ready_after(mut self, activated: Instant) -> Result<ReadyRoleVideo> {
+        let packet = async {
+            loop {
+                let packet = self.packets.recv().await.context("The staged role encoder stopped")?;
+                if packet.encoded_at >= activated && packet.is_idr
+                    && packet.codec_config.as_ref().is_some_and(|config| !config.is_empty())
+                {
+                    break Ok::<_, anyhow::Error>(packet);
+                }
+            }
+        };
+        let wire = async {
+            let mut config = [0; CONFIG_HEADER_BYTES];
+            self.socket.read_exact(&mut config).await?;
+            anyhow::ensure!(config[4] == PACKET_TYPE_CONFIG, "The staged role stream is missing its codec config");
+            let config_bytes = u32::from_be_bytes(config[..4].try_into()?).checked_sub(1)
+                .context("Invalid staged role codec config size")?;
+            discard_probe_payload(&mut self.socket, config_bytes).await?;
+            let mut frame = [0; FRAME_HEADER_BYTES];
+            self.socket.read_exact(&mut frame).await?;
+            anyhow::ensure!(frame[4] == PACKET_TYPE_FRAME, "The staged role codec config has no matching frame");
+            let frame_bytes = u32::from_be_bytes(frame[..4].try_into()?).checked_sub(5)
+                .context("Invalid staged role frame size")?;
+            discard_probe_payload(&mut self.socket, frame_bytes).await?;
+            Ok::<_, anyhow::Error>((u32::from_be_bytes(frame[5..].try_into()?), config_bytes, frame_bytes))
+        };
+        let (packet, (seq, config_bytes, frame_bytes)) = tokio::try_join!(packet, wire)?;
+        anyhow::ensure!(packet.seq == seq && packet.data.len() == frame_bytes as usize
+            && packet.codec_config.as_ref().is_some_and(|config| config.len() == config_bytes as usize)
+            && packet.generation == self.sessions.generation(),
+            "The staged role output changed before its first complete frame");
+        Ok(ReadyRoleVideo { _socket: self.socket, sessions: self.sessions, generation: packet.generation })
+    }
+}
+
+impl ReadyRoleVideo {
+    pub(crate) fn current(&self) -> bool {
+        self.sessions.generation() == self.generation
+    }
+}
+
+async fn discard_probe_payload(socket: &mut TcpStream, bytes: u32) -> Result<()> {
+    // Match the Android client's bound and avoid retaining any frame bytes.
+    anyhow::ensure!((1..=8 * 1024 * 1024).contains(&bytes), "Invalid staged role video payload");
+    let bytes = u64::from(bytes);
+    let drained = tokio::io::copy(&mut socket.take(bytes), &mut tokio::io::sink()).await?;
+    anyhow::ensure!(drained == bytes, "Incomplete staged role video payload");
+    Ok(())
+}
+
 #[derive(Default)]
 struct VideoSessionState {
     /// Each connected reader and the generation it can request a restart in
@@ -902,6 +981,47 @@ mod tests {
             encoded_at: Instant::now(),
             codec_config: Some(Bytes::from_static(b"config")),
         }
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[tokio::test]
+    async fn staged_role_requires_a_fresh_complete_frame_from_its_authenticated_listener() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let token = "a".repeat(64);
+            let (packets, initial) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+            let (stop, shutdown) = watch::channel(false);
+            let sessions = Arc::new(VideoSessions::default());
+            let video = StreamServer::new(StreamConfig {
+                video_port: port, token: Some(token.clone()), ..Default::default()
+            }, sessions.clone(), Arc::new(AtomicBool::new(false)));
+            let server = tokio::spawn(async move { video.run(initial, shutdown, Some(listener)).await });
+
+            let denied = RoleVideoProbe::connect(port, &"b".repeat(64), packets.subscribe(), sessions.clone()).await?;
+            assert!(denied.ready_after(Instant::now()).await.is_err());
+
+            let probe = RoleVideoProbe::connect(port, &token, packets.subscribe(), sessions.clone()).await?;
+            sessions.wait_for_viewer().await;
+            let activated = Instant::now();
+            let mut proof = std::pin::pin!(probe.ready_after(activated));
+            let mut no_config = first_packet(sessions.generation());
+            no_config.is_idr = false;
+            no_config.codec_config = None;
+            sessions.publish_vaapi_packet(&packets, no_config);
+            assert!(futures_util::poll!(&mut proof).is_pending());
+
+            let mut keyframe = first_packet(sessions.generation());
+            keyframe.seq = 13;
+            sessions.publish_first_vaapi_idr(&packets, keyframe);
+            let ready = proof.await?;
+            assert!(ready.current());
+            sessions.close_generation();
+            assert!(!ready.current());
+            stop.send_replace(true);
+            server.await??;
+            Ok::<_, anyhow::Error>(())
+        }).await?
     }
 
     #[tokio::test]
