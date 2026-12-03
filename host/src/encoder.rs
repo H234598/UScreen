@@ -188,7 +188,6 @@ pub fn run(
     idr_wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     latency: crate::latency::LatencyTracker,
-    sessions: std::sync::Arc<crate::stream::VideoSessions>,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
 
@@ -236,7 +235,7 @@ pub fn run(
                     data,
                     codec: crate::capture::Codec::H264,
                     is_idr,
-                    seq: sessions.encoded_sequence(&latency, encoded_at),
+                    seq: latency.video_sequence(),
                     generation,
                     encoded_at,
                     codec_config: if is_idr { codec_config.clone() } else { None },

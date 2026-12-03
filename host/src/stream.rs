@@ -118,7 +118,6 @@ struct VideoSessionState {
     /// Each connected reader and the generation it can request a restart in
     /// while it waits for a decodable keyframe.
     peers: HashMap<u64, Option<u64>>,
-    direct_viewers: usize,
     next_peer: u64,
     reader_epoch: u64,
     readers_changed_at: Option<Instant>,
@@ -221,14 +220,6 @@ impl Drop for VideoSession<'_> {
     fn drop(&mut self) {
         let mut state = self.sessions.state.lock().unwrap();
         state.peers.remove(&self.id);
-        if self.direct {
-            state.direct_viewers -= 1;
-            if state.direct_viewers == 0 {
-                if let Some(latency) = &self.sessions.direct_latency {
-                    latency.clear_direct_pending();
-                }
-            }
-        }
         #[cfg(not(feature = "inproc-encoder"))]
         if state.peers.is_empty() {
             state.last_viewer_left_at = Some(tokio::time::Instant::now());
@@ -261,11 +252,6 @@ impl VideoSessions {
         Self { direct_latency: Some(latency), ..Self::default() }
     }
 
-    pub(crate) fn encoded_sequence(&self, latency: &LatencyTracker, encoded_at: Instant) -> u32 {
-        let state = self.state.lock().unwrap();
-        latency.sequence_for_encoded(encoded_at, state.direct_viewers > 0)
-    }
-
     fn join(
         &self,
         video_rx: &broadcast::Receiver<VideoPacket>,
@@ -285,7 +271,6 @@ impl VideoSessions {
         let can_restart = viewer == Viewer::Tablet;
         let restart_generation = (can_restart && state.vaapi_ready).then_some(state.generation);
         state.peers.insert(id, restart_generation);
-        state.direct_viewers += usize::from(direct);
         state.readers_changed();
         #[cfg(not(feature = "inproc-encoder"))]
         {
@@ -809,6 +794,13 @@ impl StreamServer {
                 let reader_epoch = (!replayed).then(|| session.sole_reader_epoch(&packet)).flatten();
                 still.marker_offset(&packet, reader_epoch, resuming || config.is_some(), latency)
             });
+            if session.direct && !replayed {
+                if let Some(latency) = &session.sessions.direct_latency {
+                    // The ACK may arrive on the control socket before this
+                    // video task resumes, so register before writing.
+                    latency.on_direct_frame_write(seq, packet.encoded_at);
+                }
+            }
             if let Some(offset) = marker_offset {
                 Self::write_frame_parts(socket, seq, &packet.data, config.map(Bytes::as_ref), Some(offset))
                     .await?;
@@ -962,41 +954,52 @@ mod tests {
         }
     }
 
-    #[test]
-    fn encoded_sequences_only_track_direct_viewers() {
+    #[tokio::test]
+    async fn idle_and_mirror_output_do_not_enter_the_direct_ack_history() {
         let latency = LatencyTracker::new(0);
         let sessions = VideoSessions::with_latency(latency.clone());
         let (sender, listener) = broadcast::channel::<VideoPacket>(2);
         let _pending_authentication = listener.resubscribe();
-        assert_eq!(sender.receiver_count(), 2);
-
-        let idle = sessions.encoded_sequence(&latency, Instant::now());
+        let idle = latency.video_sequence();
         latency.on_rendered(idle, -1, None, None);
         assert!(!latency.presented_directly_in(idle, idle));
 
-        let (_mirror, _) = sessions.join(&listener, Viewer::Mirror);
-        let mirrored = sessions.encoded_sequence(&latency, Instant::now());
+        let (mirror, reader) = sessions.join(&listener, Viewer::Mirror);
+        let mirrored = latency.video_sequence();
         assert_eq!(mirrored, idle.wrapping_add(1));
+        let mut packet = first_packet(0);
+        packet.seq = mirrored;
+        assert!(sender.send(packet).is_ok());
+        drop(sender);
+
+        let mut wire = Vec::new();
+        StreamServer::send_video(&mut wire, reader, &mirror).await.unwrap();
+        assert_eq!(&wire[wire.len() - 3..], b"idr");
         latency.on_rendered(mirrored, -1, None, None);
         assert!(!latency.presented_directly_in(mirrored, mirrored));
+    }
 
-        let (tablet, _) = sessions.join(&listener, Viewer::Tablet);
-        let (legacy, _) = sessions.join(&listener, Viewer::Legacy);
-        let shared = sessions.encoded_sequence(&latency, Instant::now());
-        drop(tablet);
-        latency.on_rendered(shared, -1, None, None);
-        assert!(latency.presented_directly_in(shared, shared));
+    #[tokio::test]
+    async fn a_written_direct_frame_can_be_acknowledged_after_video_disconnect() {
+        let latency = LatencyTracker::new(0);
+        let sessions = VideoSessions::with_latency(latency.clone());
+        let (sender, listener) = broadcast::channel(2);
+        let mut packet = first_packet(0);
+        // The first IDR can leave the encoder just before authentication
+        // registers the reader. The video write makes it eligible for an ACK.
+        let seq = latency.video_sequence();
+        packet.seq = seq;
+        let (session, reader) = sessions.join(&listener, Viewer::Tablet);
+        assert!(sender.send(packet).is_ok());
+        drop(sender);
 
-        let abandoned = sessions.encoded_sequence(&latency, Instant::now());
-        drop(legacy);
-        latency.on_rendered(abandoned, -1, None, None);
-        assert!(!latency.presented_directly_in(abandoned, abandoned));
-        let (returning, _) = sessions.join(&listener, Viewer::Tablet);
-        let fresh = sessions.encoded_sequence(&latency, Instant::now());
-        assert_eq!(fresh, abandoned.wrapping_add(1));
-        latency.on_rendered(fresh, -1, None, None);
-        assert!(latency.presented_directly_in(fresh, fresh));
-        drop(returning);
+        let mut wire = Vec::new();
+        StreamServer::send_video(&mut wire, reader, &session).await.unwrap();
+        assert_eq!(&wire[wire.len() - 3..], b"idr");
+        drop(session);
+
+        latency.on_rendered(seq, -1, None, None);
+        assert!(latency.presented_directly_in(seq, seq));
     }
 
     #[cfg(not(feature = "inproc-encoder"))]

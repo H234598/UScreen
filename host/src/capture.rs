@@ -2158,18 +2158,17 @@ impl CaptureManager {
                              encoding 8-bit. Build without --features inproc-encoder for 10-bit."
                         );
                     }
-                    let (tx2, idr, stopc, lat, sessions) = (
+                    let (tx2, idr, stopc, lat) = (
                         tx.clone(),
                         self.idr_wanted.clone(),
                         stop_encode.clone(),
                         self.latency.clone(),
-                        self.video_sessions.clone(),
                     );
                     let fifo = fifo_path_for(self.config.instance);
                     tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
                             &fifo, &name, w, h, fps, bitrate, quality, tx2, generation, idr, stopc,
-                            lat, sessions,
+                            lat,
                         )
                     })
                 }
@@ -2622,14 +2621,14 @@ impl CaptureManager {
                         "{encoder} generation {generation} ready at IDR, SPS/PPS {} bytes",
                         config_len
                     );
-                    data.seq = sessions.encoded_sequence(&latency, data.encoded_at);
+                    data.seq = latency.video_sequence();
                     sessions.publish_first_vaapi_idr(&tx, data);
                     frames += 1;
                     continue;
                 }
                 frames += 1;
                 if tx.receiver_count() > 0 {
-                    data.seq = sessions.encoded_sequence(&latency, data.encoded_at);
+                    data.seq = latency.video_sequence();
                     if cached_keyframe.is_some() {
                         sessions.publish_vaapi_packet(&tx, data);
                     } else {

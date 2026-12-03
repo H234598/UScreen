@@ -85,8 +85,11 @@ impl PreviewWindow {
 struct Inner {
     /// The wire sequence belongs to the display, including encoder restarts.
     next_seq: u32,
-    /// Access units awaiting acknowledgement, oldest first.
+    /// Access units awaiting acknowledgement, in registration order.
     sent: VecDeque<PendingFrame>,
+    /// Remember direct writes after acknowledgement so overlapping sockets
+    /// cannot register the same access unit again.
+    direct_writes: Option<Box<[Option<(u32, Instant)>; MAX_TRACKED]>>,
     video_generation: u64,
     /// Flow control must survive eviction from the separate telemetry history.
     preview_windows: HashMap<u64, PreviewWindow>,
@@ -265,25 +268,33 @@ impl LatencyTracker {
         MirrorVideoTiming { tracker: self.clone(), generation, preview_room, bootstrap }
     }
 
-    /// Keep a wire sequence even without a direct tablet to acknowledge it.
-    pub(crate) fn sequence_for_encoded(&self, encoded_at: Instant, direct_viewer: bool) -> u32 {
+    /// Allocate the wire sequence independently of any delivery attempt.
+    pub(crate) fn video_sequence(&self) -> u32 {
+        self.inner.lock().unwrap().next_sequence()
+    }
+
+    pub(crate) fn on_direct_frame_write(&self, seq: u32, encoded_at: Instant) {
         let mut g = self.inner.lock().unwrap();
-        let seq = g.next_sequence();
-        if direct_viewer {
-            g.track(PendingFrame { seq, encoded_at, queue_us: None, stream: None });
+        // A live reader can be slower than another reader of the same stream.
+        // Restrict registration to the newest bounded set of wire sequences
+        // so older writes cannot reuse a slot in the deduplication history.
+        if !(1..=MAX_TRACKED as u32).contains(&g.next_seq.wrapping_sub(seq)) {
+            return;
         }
-        seq
+        let writes = g.direct_writes.get_or_insert_with(|| Box::new([None; MAX_TRACKED]));
+        let entry = &mut writes[seq as usize % MAX_TRACKED];
+        if *entry == Some((seq, encoded_at)) {
+            return;
+        }
+        *entry = Some((seq, encoded_at));
+        g.track(PendingFrame { seq, encoded_at, queue_us: None, stream: None });
     }
 
     #[cfg(test)]
     pub(crate) fn on_encoded(&self, encoded_at: Instant) -> u32 {
-        self.sequence_for_encoded(encoded_at, true)
-    }
-
-    pub(crate) fn clear_direct_pending(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.sent.retain(|frame| frame.stream.is_some());
-        g.last_direct_rendered = None;
+        let seq = self.video_sequence();
+        self.on_direct_frame_write(seq, encoded_at);
+        seq
     }
 
     /// The tablet reports that this frame is on screen.
@@ -358,7 +369,11 @@ impl LatencyTracker {
             });
         } else {
             g.last_direct_rendered = Some(seq);
-            g.sent.drain(..=pos);
+            // Direct sockets can start writes in a different order from the
+            // encoder. Retire direct entries by wire order, not write order.
+            g.sent.retain(|frame| {
+                frame.stream.is_some() || seq.wrapping_sub(frame.seq) >= (1 << 31)
+            });
         }
         g.report_mut(stream).record_sample(micros, callback_us, codec_us, release_us, queue_us);
     }
@@ -665,6 +680,27 @@ mod tests {
         tracker.on_rendered(shown, -1, None, None);
         assert!(tracker.presented_directly_in(first, shown));
         assert!(!tracker.presented_directly_in(first, skipped));
+    }
+
+    #[test]
+    fn overlapping_direct_writes_preserve_wire_order_and_do_not_repeat_samples() {
+        let tracker = LatencyTracker::new(0);
+        tracker.inner.lock().unwrap().next_seq = u32::MAX;
+        let older = tracker.video_sequence();
+        let newer = tracker.video_sequence();
+        let encoded_at = Instant::now();
+        tracker.on_direct_frame_write(newer, encoded_at);
+        tracker.on_direct_frame_write(older, encoded_at);
+
+        tracker.on_rendered(older, -1, None, None);
+        tracker.on_rendered(newer, -1, None, None);
+        assert!(tracker.presented_directly_in(newer, newer));
+
+        tracker.on_direct_frame_write(newer, encoded_at);
+        tracker.on_rendered(newer, -1, None, None);
+        let state = tracker.inner.lock().unwrap();
+        assert!(state.sent.is_empty());
+        assert_eq!(state.output.samples.len(), 2);
     }
 
     #[test]
