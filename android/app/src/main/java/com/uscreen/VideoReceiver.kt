@@ -44,6 +44,17 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         private val receiverOwner = Mutex()
         private val mirrorPause = MirrorVideoPauseGate()
 
+        private fun stockTb3(model: String, sdk: Int): Boolean =
+            model == "Lenovo TB3-730X" && sdk == 23
+
+        internal fun legacyAvcDecoder(model: String, sdk: Int, tier: Int, role: HostDisplayRole): String? {
+            val galaxyS3 = model == "GT-I9300" && sdk <= 28
+            // On the stock TB3 the MediaTek decoder holds eight or more VAAPI pictures.
+            // Start the native desktop on Google's decoder and retain hardware at tier 1.
+            val tb3Extended = stockTb3(model, sdk) && tier == 0 && role == HostDisplayRole.EXTENDED
+            return "OMX.google.h264.decoder".takeIf { galaxyS3 || tb3Extended }
+        }
+
         /** Leading SPS/PPS and first VCL in an Annex B access unit. */
         private fun avcStartNals(data: ByteArray, start: Int, end: Int): Int {
             var found = 0
@@ -131,7 +142,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     private var retryImmediately = false
     /**
      * How far down the ladder this decoder has been pushed by stalls:
-     * 0 = the device's hardware decoder with low-latency hints, 1 = the same
+     * 0 = the preferred decoder with low-latency hints, 1 = the device default
      * without the hints (they are exactly the kind of thing a decoder can
      * accept and then misbehave on), 2 = Android's software decoder, which is
      * slow at tablet resolutions but decodes anything. Two stalls at a tier
@@ -139,6 +150,11 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
      * tier finally works says where the fault is.
      */
     @Volatile private var decoderTier = 0
+    private val hostDisplayRole = MutableStateFlow(HostDisplayRole.UNKNOWN)
+
+    internal fun updateHostDisplayRole(role: HostDisplayRole) {
+        hostDisplayRole.value = role
+    }
 
     /**
      * Sequence number ↔ presentation timestamp. The host's sequence number
@@ -251,11 +267,15 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             firstQueuedNanos = 0L
             outputsSinceStall = 0
 
+            val legacyDecoder = if (mimeType == MIME_TYPE) {
+                legacyAvcDecoder(Build.MODEL, Build.VERSION.SDK_INT, decoderTier, hostDisplayRole.value)
+            } else null
             val codec = try {
-                if (mimeType == MIME_TYPE && Build.MODEL == "GT-I9300" && Build.VERSION.SDK_INT <= 28) {
-                    MediaCodec.createByCodecName("OMX.google.h264.decoder")
-                } else if (decoderTier >= 2) MediaCodec.createByCodecName(softwareDecoderName())
-                else MediaCodec.createDecoderByType(mimeType)
+                when {
+                    legacyDecoder != null -> MediaCodec.createByCodecName(legacyDecoder)
+                    decoderTier >= 2 -> MediaCodec.createByCodecName(softwareDecoderName())
+                    else -> MediaCodec.createDecoderByType(mimeType)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Software decoder unavailable, using the device default", e)
                 MediaCodec.createDecoderByType(mimeType)
@@ -519,6 +539,12 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         val owner = currentCoroutineContext()
         var openMirrorAhead = true
         while (owner.isActive && isRunning && !mirrorPause.isPaused) {
+            // A transport handoff can start video before the new control greeting.
+            if (mimeType == MIME_TYPE && decoderTier == 0 && hostDisplayRole.value == HostDisplayRole.UNKNOWN &&
+                stockTb3(Build.MODEL, Build.VERSION.SDK_INT)
+            ) {
+                withTimeoutOrNull(RETRY_DELAY_MS) { hostDisplayRole.first { it != HostDisplayRole.UNKNOWN } }
+            }
             val window = pendingSurface.filterNotNull().first()
             val connection = Socket()
             val tierBeforeSetup = decoderTier
