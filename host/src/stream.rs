@@ -107,6 +107,8 @@ const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
 // This also covers a tablet reconnect while ADB still holds its old socket.
 const JOIN_REPLAY_BYTES: usize = 1024 * 1024;
 const JOIN_REPLAY_FRAMES: usize = 256;
+// Match the maximum age of pending preview frames for midstream recovery.
+const RECOVERY_REPLAY_MAX_AGE: Duration = Duration::from_millis(500);
 
 /// Authentication, restart decisions and first-IDR publication are serialized
 /// per display. A session registered during startup can use the initial IDR.
@@ -256,6 +258,32 @@ impl VideoSession<'_> {
         state.peers.insert(self.id, Some(generation));
         self.sessions.request_if_sole(&mut state);
         true
+    }
+
+    fn replay_after_overrun(
+        &self,
+        rx: &mut broadcast::Receiver<VideoPacket>,
+        generation: u64,
+        last_written: u32,
+    ) -> Option<VecDeque<VideoPacket>> {
+        if !self.can_restart {
+            return None;
+        }
+        let state = self.sessions.state.lock().unwrap();
+        if !state.vaapi_ready || state.generation != generation || state.peers.len() < 2 {
+            return None;
+        }
+        let start = state.gop.packets.front()?;
+        if !start.is_idr || start.generation != generation || !self.accepts_codec(start)
+            || !start.codec_config.as_ref().is_some_and(|config| !config.is_empty())
+            || !(1..(1 << 31)).contains(&start.seq.wrapping_sub(last_written))
+            || tokio::time::Instant::from_std(start.encoded_at).elapsed() >= RECOVERY_REPLAY_MAX_AGE
+        {
+            return None;
+        }
+        // The live receiver starts exactly where this complete cached GOP ends.
+        *rx = rx.resubscribe();
+        Some(state.gop.packets.clone())
     }
 }
 
@@ -772,6 +800,8 @@ impl StreamServer {
         let mut last_sent_config: Option<Bytes> = None;
         let mut first_idr_sent = false;
         let mut replay_origin = replay.front().map(|packet| (packet.generation, packet.seq));
+        let mut recovery_replay = false;
+        let mut last_written = None;
 
         // New clients can only start decoding at an IDR
         let mut wait_for_idr = true;
@@ -834,6 +864,7 @@ impl StreamServer {
                     replay_origin = None;
                 }
             }
+            recovery_replay &= !replay.is_empty();
             let (packet, replayed) = if let Some(packet) = replay.pop_front() {
                 (packet, true)
             } else {
@@ -918,14 +949,23 @@ impl StreamServer {
                 healthy_delivery = None;
                 if !packet.is_idr {
                     dropped += 1;
-                    // Give a sole VAAPI reader a fresh start after losing
-                    // its reference chain. Rearm only after healthy delivery.
-                    if first_idr_sent
-                        && !resync_requested
-                        && !pending.iter().any(|packet| packet.is_idr)
-                        && rx.is_empty()
-                    {
-                        resync_requested = session.request_resync(packet.generation);
+                    // Prefer a live IDR. A shared VAAPI encoder cannot restart
+                    // for just this reader, but its complete GOP may help.
+                    if first_idr_sent && rx.is_empty() && !pending.iter().any(|packet| packet.is_idr) {
+                        if let Some((generation, seq)) = last_written.filter(|&(generation, _)| {
+                            generation == packet.generation
+                        }) {
+                            if let Some(cached) = session.replay_after_overrun(&mut rx, generation, seq) {
+                                replay = cached;
+                                pending.clear();
+                                recovery_replay = true;
+                                continue;
+                            }
+                        }
+                        if !resync_requested {
+                            // Rearm a sole reader's restart only after healthy delivery.
+                            resync_requested = session.request_resync(packet.generation);
+                        }
                     }
                     continue;
                 }
@@ -967,15 +1007,26 @@ impl StreamServer {
                     latency.on_direct_frame_write(seq, packet.encoded_at);
                 }
             }
-            Self::write_frame_parts(
+            let first_write_deadline = recovery_replay.then(|| {
+                tokio::time::Instant::from_std(packet.encoded_at) + RECOVERY_REPLAY_MAX_AGE
+            });
+            if !Self::write_frame_parts(
                 socket,
                 seq,
                 &packet.data,
                 config.map(Bytes::as_ref),
                 marker_offset,
                 Some(&session.bytes_written),
+                first_write_deadline,
             )
-            .await?;
+            .await? {
+                // No config or frame bytes were committed. Later cached and
+                // live P-frames would depend on the skipped picture.
+                replay.clear();
+                wait_for_idr = true;
+                continue;
+            }
+            last_written = Some((packet.generation, packet.seq));
             #[cfg(not(feature = "inproc-encoder"))]
             if let (Some(_), Some(epoch)) = (marker_offset, reader_epoch) {
                 session.renew_settled(&packet, epoch);
@@ -1053,7 +1104,9 @@ impl StreamServer {
         payload: &[u8],
         config: Option<&[u8]>,
     ) -> Result<()> {
-        Self::write_frame_parts(socket, seq, payload, config, None, None).await
+        Self::write_frame_parts(socket, seq, payload, config, None, None, None)
+            .await
+            .map(|_| ())
     }
 
     async fn write_frame_parts(
@@ -1063,7 +1116,8 @@ impl StreamServer {
         config: Option<&[u8]>,
         marker_offset: Option<usize>,
         bytes_written: Option<&AtomicU64>,
-    ) -> Result<()> {
+        mut first_write_deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool> {
         let (prefix, marker, suffix) = match marker_offset {
             Some(offset) => (&payload[..offset], KEEP_PICTURE_SEI, &payload[offset..]),
             None => (&[][..], &[][..], payload),
@@ -1090,11 +1144,24 @@ impl StreamServer {
             .chain(marker)
             .chain(suffix);
         while wire.has_remaining() {
-            let written = tokio::time::timeout(VIDEO_WRITE_STALL_TIMEOUT, socket.write_buf(&mut wire))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "video socket made no write progress")
-                })??;
+            let written = if let Some(deadline) = first_write_deadline.take() {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                // write_buf is cancel-safe before its first positive write.
+                // A config prefix also commits its associated frame.
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => return Ok(false),
+                    result = socket.write_buf(&mut wire) => result?,
+                }
+            } else {
+                tokio::time::timeout(VIDEO_WRITE_STALL_TIMEOUT, socket.write_buf(&mut wire))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(io::ErrorKind::TimedOut, "video socket made no write progress")
+                    })??
+            };
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
@@ -1102,7 +1169,7 @@ impl StreamServer {
                 bytes_written.fetch_add(written as u64, Ordering::Relaxed);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
 }
@@ -2154,6 +2221,153 @@ mod tests {
         .await
         .unwrap();
         result.unwrap();
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum CachedRecovery {
+        Fresh,
+        ExpiredIdr,
+        AlreadyWrittenIdr,
+        ExpiresDuringWrite,
+    }
+
+    async fn check_cached_recovery(case: CachedRecovery) {
+        async fn read_frame(wire: &mut tokio::io::DuplexStream, seq: u32) {
+            let mut frame = [0; 12];
+            wire.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame[..5], *b"\0\0\0\x08\x01");
+            assert_eq!(frame[5..9], seq.to_be_bytes());
+        }
+
+        let sessions = VideoSessions::default();
+        let (tx, subscription) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (slow, slow_rx) = sessions.join(&subscription, Viewer::Tablet);
+        let (healthy, healthy_rx) = sessions.join(&subscription, Viewer::Tablet);
+        let (mut slow_wire, mut slow_writer) = tokio::io::duplex(1);
+        let (mut healthy_wire, mut healthy_writer) = tokio::io::duplex(128);
+        let publish = |seq, idr| {
+            let mut packet = first_packet(0);
+            packet.seq = seq;
+            packet.is_idr = idr;
+            packet.encoded_at = tokio::time::Instant::now().into_std();
+            if seq == 2 && case == CachedRecovery::ExpiredIdr {
+                packet.encoded_at -= RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1);
+            }
+            if !idr {
+                packet.codec_config = None;
+            }
+            sessions.publish_vaapi_packet(&tx, packet);
+        };
+        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+
+        let receive = async {
+            for wire in [&mut slow_wire, &mut healthy_wire] {
+                let mut config = [0; 11];
+                wire.read_exact(&mut config).await.unwrap();
+                assert_eq!(&config, b"\0\0\0\x07\0config");
+                read_frame(wire, 0).await;
+            }
+            publish(1, false);
+            assert_eq!(slow_wire.read_u8().await.unwrap(), 0);
+            read_frame(&mut healthy_wire, 1).await;
+
+            let last = 2 + VIDEO_QUEUE_CAPACITY as u32 + 1;
+            for seq in 2..=last {
+                publish(seq, seq == 2 && case != CachedRecovery::AlreadyWrittenIdr);
+                read_frame(&mut healthy_wire, seq).await;
+            }
+            let mut remainder = [0; 11];
+            slow_wire.read_exact(&mut remainder).await.unwrap();
+            assert_eq!(&remainder, b"\0\0\x08\x01\0\0\0\x01idr");
+            match case {
+                CachedRecovery::Fresh | CachedRecovery::ExpiresDuringWrite => {
+                    tokio::time::timeout(Duration::from_millis(100), read_frame(&mut slow_wire, 2))
+                        .await
+                        .expect("the lagged reader did not recover the complete cached GOP");
+                    if case == CachedRecovery::Fresh {
+                        for seq in 3..=last {
+                            read_frame(&mut slow_wire, seq).await;
+                        }
+                    } else {
+                        assert_eq!(slow_wire.read_u8().await.unwrap(), 0);
+                        tokio::time::advance(RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1)).await;
+                        slow_wire.read_exact(&mut remainder).await.unwrap();
+                        assert_eq!(&remainder, b"\0\0\x08\x01\0\0\0\x03idr");
+                    }
+                }
+                CachedRecovery::ExpiredIdr | CachedRecovery::AlreadyWrittenIdr => {}
+            }
+
+            if case != CachedRecovery::Fresh {
+                let unexpected = tokio::time::timeout(Duration::from_millis(100), slow_wire.read_u8()).await;
+                assert!(unexpected.is_err(), "{case:?} unexpected slow wire result: {unexpected:?}");
+            }
+            publish(last + 1, case != CachedRecovery::Fresh);
+            read_frame(&mut slow_wire, last + 1).await;
+            read_frame(&mut healthy_wire, last + 1).await;
+            let state = sessions.state.lock().unwrap();
+            assert!(state.requested.is_none());
+            assert_eq!(state.generation, 0);
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                _ = StreamServer::send_video(&mut slow_writer, slow_rx, &slow) => panic!("slow reader left"),
+                _ = StreamServer::send_video(&mut healthy_writer, healthy_rx, &healthy) => panic!("healthy reader left"),
+                _ = receive => {},
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_reader_recovers_a_fresh_cached_idr_after_its_ring_overruns() {
+        check_cached_recovery(CachedRecovery::Fresh).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_reader_rejects_an_expired_or_already_written_cached_idr() {
+        check_cached_recovery(CachedRecovery::ExpiredIdr).await;
+        check_cached_recovery(CachedRecovery::AlreadyWrittenIdr).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_reader_finishes_one_partial_frame_before_dropping_an_expired_replay() {
+        check_cached_recovery(CachedRecovery::ExpiresDuringWrite).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_frame_deadline_drops_zero_bytes_and_preserves_a_started_config() {
+        for socket_full in [true, false] {
+            let (mut reader, mut writer) = tokio::io::duplex(1);
+            let bytes_written = AtomicU64::new(0);
+            let deadline = tokio::time::Instant::now() + RECOVERY_REPLAY_MAX_AGE;
+            if socket_full {
+                writer.write_all(b"X").await.unwrap();
+            }
+            let send = StreamServer::write_frame_parts(
+                &mut writer, 2, b"idr", Some(b"config"), None, Some(&bytes_written), Some(deadline),
+            );
+            let receive = async {
+                if socket_full {
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1)).await;
+                    assert_eq!(reader.read_u8().await.unwrap(), b'X');
+                    let unexpected = tokio::time::timeout(Duration::from_millis(100), reader.read_u8()).await;
+                    assert!(unexpected.is_err(), "unexpected write after deadline: {unexpected:?}");
+                } else {
+                    assert_eq!(reader.read_u8().await.unwrap(), 0);
+                    tokio::time::advance(RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1)).await;
+                    let mut remainder = [0; 22];
+                    reader.read_exact(&mut remainder).await.unwrap();
+                    assert_eq!(&remainder, b"\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x02idr");
+                }
+            };
+            let (committed, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(send, receive)
+            }).await.unwrap();
+            assert_eq!(committed.unwrap(), !socket_full);
+            assert_eq!(bytes_written.load(Ordering::Relaxed), if socket_full { 0 } else { 23 });
+        }
     }
 
     #[tokio::test]
