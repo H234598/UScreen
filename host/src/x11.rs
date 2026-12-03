@@ -177,11 +177,17 @@ async fn run(program: &str, args: &[&str]) -> Option<(bool, String)> {
 pub struct Output {
     pub name: String,
     pub connected: bool,
-    /// Width, height, x, y — present only while the output shows something.
+    /// Width, height, x, y reported by RandR, including stale CRTC geometry.
     pub geometry: Option<(i64, i64, i64, i64)>,
     pub primary: bool,
     /// The output's EDID as `xrandr --prop` prints it; empty if it has none.
     pub edid: Vec<u8>,
+}
+
+impl Output {
+    fn visible_geometry(&self) -> Option<(i64, i64, i64, i64)> {
+        self.geometry.filter(|_| self.connected)
+    }
 }
 
 /// One of our virtual outputs, as the kernel knows it.
@@ -796,12 +802,12 @@ pub async fn restore_after_tablet_removals(mut assigned: tokio::sync::watch::Rec
 }
 
 async fn enable_at_edge(all: &[Output], mine: &Output, targets: &[Target], position: crate::config::Position) {
-    if mine.geometry.is_some() {
+    if mine.visible_geometry().is_some() {
         return;
     }
     let active = all.iter()
         .filter(|o| !is_ours(o, targets))
-        .filter_map(|o| Some((o.name.as_str(), o.geometry?)));
+        .filter_map(|o| Some((o.name.as_str(), o.visible_geometry()?)));
     // Relative to the screen at the edge it is going next to.
     use crate::config::Position::*;
     let (flag, reference) = match position {
@@ -863,12 +869,12 @@ pub(crate) async fn wait_active(
     updates: &crate::input::MappingUpdates,
 ) -> Option<String> {
     let targets = targets_for(names);
-    let matches = |o: &Output| o.geometry.is_some() && is_ours(o, &targets);
-    // A connected output with a matching EDID is already registered with
-    // RandR. Its CRTC can appear later; polling the hardware cannot assign it.
+    let matches = |o: &Output| o.visible_geometry().is_some() && is_ours(o, &targets);
+    // A reported CRTC or matching connected EDID is enough for the current
+    // snapshot. Polling the hardware cannot assign a waiting output's CRTC.
     let current_is_enough = |all: &[Output]| {
         all.iter().any(|o| {
-            matches(o)
+            (o.geometry.is_some() && is_ours(o, &targets))
                 || (o.connected && !o.edid.is_empty() && targets.iter().any(|t| {
                     t.edid == o.edid && is_ours(o, std::slice::from_ref(t))
                 }))
@@ -903,9 +909,9 @@ pub(crate) async fn wait_active(
 /// one unless it is ours, else the first real one that is on.
 pub async fn primary_output(ours: &[String]) -> Option<String> {
     let targets = targets_for(ours);
-    let is_real = |o: &Output| o.geometry.is_some() && !is_ours(o, &targets);
-    let all = outputs(&targets, |all| all.iter().any(is_real)).await?;
-    let real: Vec<&Output> = all.iter().filter(|o| is_real(o)).collect();
+    let is_real = |o: &Output| !is_ours(o, &targets);
+    let all = outputs(&targets, |all| all.iter().any(|o| o.geometry.is_some() && is_real(o))).await?;
+    let real: Vec<&Output> = all.iter().filter(|o| o.visible_geometry().is_some() && is_real(o)).collect();
     real.iter().find(|o| o.primary).or_else(|| real.first()).map(|o| o.name.clone())
 }
 
@@ -1275,6 +1281,17 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         assert_eq!(o[3].name, "DVI-I-1-1");
         assert!(o[3].connected && o[3].geometry.is_none());
         assert_eq!(o[3].edid, ours);
+    }
+
+    #[test]
+    fn disconnected_crtc_geometry_is_not_visible() {
+        let outputs = parse_outputs(
+            "DP-1-1 disconnected 1600x1200+0+0 (normal)\n\
+             DP-3-1 connected primary 1920x1080+1600+0 (normal)",
+        );
+        assert_eq!(outputs[0].geometry, Some((1600, 1200, 0, 0)));
+        assert_eq!(outputs[0].visible_geometry(), None);
+        assert_eq!(outputs[1].visible_geometry(), Some((1920, 1080, 1600, 0)));
     }
 
     #[test]
