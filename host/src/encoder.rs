@@ -213,7 +213,7 @@ pub fn run(
     );
 
     let mut buf = vec![0u8; frame_size];
-    let mut codec_config = None;
+    let mut packetizer = crate::capture::H264AnnexBPacketizer::new(crate::capture::Codec::H264);
 
     while !stop.load(Ordering::Relaxed) {
         match read_frame(&mut fifo, &mut buf, &stop) {
@@ -223,24 +223,15 @@ pub fn run(
         }
 
         let force = idr_wanted.swap(false, Ordering::Relaxed);
-        for (data, is_idr) in enc.encode(&buf, force)? {
-            if is_idr {
-                if let Some(cfg) = extract_parameter_sets(&data) {
-                    codec_config = Some(cfg);
+        for (data, _) in enc.encode(&buf, force)? {
+            for mut packet in packetizer.push_frame(&data) {
+                // A new receiver needs the actual AVC IDR and its parameter sets.
+                packet.is_idr &= packet.codec_config.is_some();
+                if tx.receiver_count() > 0 {
+                    packet.seq = latency.video_sequence();
+                    packet.generation = generation;
+                    let _ = tx.send(packet);
                 }
-            }
-            if tx.receiver_count() > 0 {
-                let encoded_at = std::time::Instant::now();
-                let _ = tx.send(crate::capture::VideoPacket {
-                    data,
-                    codec: crate::capture::Codec::H264,
-                    is_idr,
-                    seq: latency.video_sequence(),
-                    generation,
-                    encoded_at,
-                    codec_config: if is_idr { codec_config.clone() } else { None },
-                    raw_revision: None,
-                });
             }
         }
         latency.maybe_report();
@@ -279,36 +270,4 @@ fn read_frame(
         }
     }
     Ok(true)
-}
-
-/// Pull the SPS and PPS out of an Annex B keyframe, so a client that connects
-/// later can be handed them before any frame data.
-fn extract_parameter_sets(au: &[u8]) -> Option<Bytes> {
-    let mut end = None;
-    let mut i = 0;
-    while i + 4 < au.len() {
-        let (hdr, start) = if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 0 && au[i + 3] == 1 {
-            (4, i)
-        } else if au[i] == 0 && au[i + 1] == 0 && au[i + 2] == 1 {
-            (3, i)
-        } else {
-            i += 1;
-            continue;
-        };
-        match au.get(start + hdr).map(|b| b & 0x1f) {
-            // SPS or PPS: keep going, the parameter sets run together.
-            Some(7) | Some(8) => {
-                i = start + hdr;
-                end = None;
-            }
-            // First non-parameter NAL ends the run.
-            Some(_) => {
-                end = Some(start);
-                break;
-            }
-            None => break,
-        }
-    }
-    let cut = end?;
-    (cut > 0).then(|| Bytes::copy_from_slice(&au[..cut]))
 }

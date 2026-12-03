@@ -30,8 +30,7 @@ const ENCODER_START_STALL: Duration = Duration::from_secs(3);
 const RAW_PROGRESS_MAX_GAP: Duration = Duration::from_secs(2);
 const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
 
-#[cfg(not(feature = "inproc-encoder"))]
-const LOW_BITRATE_AVC_KBPS: u32 = 4_000;
+pub(crate) const LOW_BITRATE_AVC_KBPS: u32 = 4_000;
 #[cfg(not(feature = "inproc-encoder"))]
 const LOW_RATE_X264_KBPS: u32 = 5_000;
 
@@ -103,8 +102,7 @@ pub(crate) fn warm_vaapi_async_depth(encoder: &str) {
     }
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
-fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
+pub(crate) fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     let two_frames = bitrate_kbps.saturating_mul(2) / fps.max(1);
     let standard_window = if bitrate_kbps <= LOW_BITRATE_AVC_KBPS {
         bitrate_kbps * 13 / 80
@@ -261,22 +259,14 @@ impl Codec {
 //
 // HEVC types are from H.265 Table 7-1. IRAP covers every type a decoder may
 // start from, not only IDR: a stream may open on a CRA.
-#[cfg(not(feature = "inproc-encoder"))]
 const HEVC_NAL_VCL_MAX: u8 = 31;
-#[cfg(not(feature = "inproc-encoder"))]
 const HEVC_NAL_IRAP_MIN: u8 = 16;
-#[cfg(not(feature = "inproc-encoder"))]
 const HEVC_NAL_IRAP_MAX: u8 = 23;
-#[cfg(not(feature = "inproc-encoder"))]
 const HEVC_NAL_VPS: u8 = 32;
-#[cfg(not(feature = "inproc-encoder"))]
 const HEVC_NAL_SPS: u8 = 33;
-#[cfg(not(feature = "inproc-encoder"))]
 const HEVC_NAL_PPS: u8 = 34;
-#[cfg(not(feature = "inproc-encoder"))]
 const HEVC_NAL_AUD: u8 = 35;
 
-#[cfg(not(feature = "inproc-encoder"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NalKind {
     Vps,
@@ -287,15 +277,10 @@ enum NalKind {
     Other,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 const NAL_TYPE_NON_IDR: u8 = 1;
-#[cfg(not(feature = "inproc-encoder"))]
 const NAL_TYPE_IDR: u8 = 5;
-#[cfg(not(feature = "inproc-encoder"))]
 const NAL_TYPE_AUD: u8 = 9;
-#[cfg(not(feature = "inproc-encoder"))]
 const NAL_TYPE_SPS: u8 = 7;
-#[cfg(not(feature = "inproc-encoder"))]
 const NAL_TYPE_PPS: u8 = 8;
 
 /// One H.264 access unit, tagged so the stream server can drop frames
@@ -2574,7 +2559,6 @@ impl CaptureManager {
     }
 
     /// Find complete start codes without allocating a list of positions.
-    #[cfg(not(feature = "inproc-encoder"))]
     fn find_start_codes(data: &[u8]) -> impl Iterator<Item = usize> + '_ {
         use memchr::memmem::Finder;
         use std::sync::LazyLock;
@@ -2593,7 +2577,6 @@ impl CaptureManager {
         })
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     fn nal_header_offset(data: &[u8], start: usize) -> Option<usize> {
         if start + 4 < data.len()
             && data[start] == 0
@@ -2903,7 +2886,6 @@ mod helper_snapshot_tests {
     }
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 pub(crate) struct H264AnnexBPacketizer {
     pending_access_unit: Vec<u8>,
     pending_has_vcl: bool,
@@ -2914,7 +2896,6 @@ pub(crate) struct H264AnnexBPacketizer {
     codec: Codec,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 impl H264AnnexBPacketizer {
     pub(crate) fn new(codec: Codec) -> Self {
         Self {
@@ -2928,8 +2909,8 @@ impl H264AnnexBPacketizer {
         }
     }
 
-    /// Parse a complete AVI payload. The demuxer already handles partial reads,
-    /// so NALs can be borrowed directly and the final picture emitted here.
+    /// Parse a complete Annex B payload from the demuxer or codec.
+    /// The caller has already assembled the payload, so emit its final picture here.
     pub(crate) fn push_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
         let mut out = Vec::new();
         let mut starts = CaptureManager::find_start_codes(frame).peekable();
@@ -3087,14 +3068,12 @@ impl H264AnnexBPacketizer {
     }
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 struct ExpGolombReader<'a> {
     data: &'a [u8],
     byte: usize,
     bit: u8,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 impl<'a> ExpGolombReader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self {
@@ -3130,6 +3109,25 @@ impl<'a> ExpGolombReader<'a> {
         }
         Some(value)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn annex_b_packetizer_distinguishes_a_non_idr_i_slice_from_an_idr() {
+    let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+    let config = b"\0\0\0\x01\x67\x42\0\0\0\x01\x68\xce";
+    assert!(packetizer.push_frame(config).is_empty());
+
+    // first_mb_in_slice=0, slice_type=2 (I), pic_parameter_set_id=0.
+    let non_idr = packetizer.push_frame(b"\0\0\0\x01\x61\xb8");
+    assert_eq!(non_idr.len(), 1);
+    assert!(!non_idr[0].is_idr);
+    assert!(non_idr[0].codec_config.is_none());
+
+    let idr = packetizer.push_frame(b"\0\0\0\x01\x65\xb8");
+    assert_eq!(idr.len(), 1);
+    assert!(idr[0].is_idr);
+    assert_eq!(idr[0].codec_config.as_deref(), Some(config.as_slice()));
 }
 
 #[cfg(all(test, not(feature = "inproc-encoder")))]
