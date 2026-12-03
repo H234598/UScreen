@@ -143,7 +143,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
             it.onMediaConnectionChanged = { runOnUiThread { refreshMedia() } }
-            it.onHostControlsChanged = { _ ->
+            it.onHostControlsChanged = { controls ->
+                videoReceiver?.updateHostDisplayRole(controls.displayRole)
                 runOnUiThread {
                     hostControls = it.hostControls
                     updateMirrorInput()
