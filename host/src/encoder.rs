@@ -13,14 +13,15 @@
 //!
 //! Built only with the `inproc-encoder` feature; see host/Cargo.toml for why.
 
+use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
 use anyhow::{Context, Result};
-use bytes::Bytes;
 use ffmpeg_next::ffi;
 use std::{ffi::CString, ptr};
 
 pub struct Encoder {
     inner: ffmpeg_next::encoder::Video,
     frame: ffmpeg_next::frame::Video,
+    packetizer: H264AnnexBPacketizer,
     pts: i64,
 }
 
@@ -115,7 +116,12 @@ impl Encoder {
         };
         frame.set_color_range(ffmpeg_next::color::Range::MPEG);
 
-        Ok(Self { inner, frame, pts: 0 })
+        Ok(Self {
+            inner,
+            frame,
+            packetizer: H264AnnexBPacketizer::new(Codec::H264),
+            pts: 0,
+        })
     }
 
     /// Keep the established options for the other encoders.
@@ -156,7 +162,7 @@ impl Encoder {
     /// Feed one packed NV12 frame and collect whatever access units come out.
     ///
     /// `force_idr` requests an intra picture for a reader that needs to resume.
-    pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<(Bytes, bool)>> {
+    pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<VideoPacket>> {
         let (w, h) = (self.frame.width() as usize, self.frame.height() as usize);
         if nv12.len() < w * h * 3 / 2 {
             anyhow::bail!("short NV12 frame: {} bytes for {}x{}", nv12.len(), w, h);
@@ -214,13 +220,23 @@ impl Encoder {
         Ok(surface)
     }
 
-    fn drain(&mut self) -> Result<Vec<(Bytes, bool)>> {
+    fn drain(&mut self) -> Result<Vec<VideoPacket>> {
         let mut out = Vec::new();
         let mut packet = ffmpeg_next::Packet::empty();
-        while self.inner.receive_packet(&mut packet).is_ok() {
-            if let Some(data) = packet.data() {
-                let is_idr = packet.is_key();
-                out.push((Bytes::copy_from_slice(data), is_idr));
+        loop {
+            match self.inner.receive_packet(&mut packet) {
+                Ok(()) => {
+                    if let Some(data) = packet.data() {
+                        for mut frame in self.packetizer.push_frame(data) {
+                            // A new receiver needs the AVC IDR and its parameter sets.
+                            frame.is_idr &= frame.codec_config.is_some();
+                            out.push(frame);
+                        }
+                    }
+                }
+                Err(ffmpeg_next::Error::Other { errno }) if errno == libc::EAGAIN => break,
+                Err(ffmpeg_next::Error::Eof) => break,
+                Err(error) => return Err(error).context("receive encoded AVC packet"),
             }
         }
         Ok(out)
@@ -333,8 +349,6 @@ pub fn run(
     );
 
     let mut buf = vec![0u8; frame_size];
-    let mut packetizer = crate::capture::H264AnnexBPacketizer::new(crate::capture::Codec::H264);
-
     while !stop.load(Ordering::Relaxed) {
         match read_frame(&mut fifo, &mut buf, &stop) {
             Ok(true) => {}
@@ -343,15 +357,11 @@ pub fn run(
         }
 
         let force = idr_wanted.swap(false, Ordering::Relaxed);
-        for (data, _) in enc.encode(&buf, force)? {
-            for mut packet in packetizer.push_frame(&data) {
-                // A new receiver needs the actual AVC IDR and its parameter sets.
-                packet.is_idr &= packet.codec_config.is_some();
-                if tx.receiver_count() > 0 {
-                    packet.seq = latency.video_sequence();
-                    packet.generation = generation;
-                    let _ = tx.send(packet);
-                }
+        for mut packet in enc.encode(&buf, force)? {
+            if tx.receiver_count() > 0 {
+                packet.seq = latency.video_sequence();
+                packet.generation = generation;
+                let _ = tx.send(packet);
             }
         }
         latency.maybe_report();
@@ -390,4 +400,31 @@ fn read_frame(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a VAAPI AVC render device"]
+    fn vaapi_encoder_emits_configured_idrs() -> Result<()> {
+        let (width, height) = (1024, 600);
+        let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16)?;
+        let mut nv12 = vec![128; (width * height * 3 / 2) as usize];
+        for index in 0..5 {
+            nv12[..(width * height) as usize].fill(32 + index * 32);
+            let force_idr = index == 3;
+            let packets = encoder.encode(&nv12, force_idr)?;
+            assert_eq!(packets.len(), 1, "access units at picture {index}");
+            let independent = index == 0 || force_idr;
+            assert_eq!(packets[0].is_idr, independent, "IDR status at picture {index}");
+            assert_eq!(
+                packets[0].codec_config.is_some(),
+                independent,
+                "parameter sets at picture {index}"
+            );
+        }
+        Ok(())
+    }
 }
