@@ -289,16 +289,21 @@ internal suspend fun primeSpeakerBuffer(
             if (remaining > 0) write(pending, beforePlay, remaining)
             return written + remaining
         }
-        val next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
+        var next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
         if (next == null) {
             // A short sound may be the only input. Older tracks need the tail
             // padded; tracks with a lower threshold can play the real PCM now.
-            if (!startShortClip(written / SPEAKER_FRAME_BYTES)) {
-                writePadding(startBytes - written)
-                written = startBytes
+            if (startShortClip(written / SPEAKER_FRAME_BYTES)) {
+                play()
+                return written
             }
-            play()
-            return written
+            // More PCM may have arrived while changing the start threshold.
+            next = frames.receiveWithin(0L)
+            if (next == null) {
+                writePadding(startBytes - written)
+                play()
+                return startBytes
+            }
         }
         pending = decode(next)
     }

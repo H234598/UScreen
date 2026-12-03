@@ -373,6 +373,36 @@ class SpeakerPcmQueueTest {
         assertEquals(short.copyOf(1200).toList(), pcm.toByteArray().toList())
     }
 
+    @Test fun pcmReadyAfterARejectedStartThresholdIsWrittenBeforeAnyPadding() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val pcm = ByteArrayOutputStream()
+        val packetBytes = 1920
+        val trackBytes = SpeakerBufferProfile.HIGH_JITTER.trackFrames * SPEAKER_FRAME_BYTES
+        var paddingBytes = 0
+        var playedAt = -1
+        queue.offer(ByteArray(90) { 1 }.toByteString())
+
+        val written = primeSpeakerBuffer(
+            queue, trackBytes, { packet -> ByteArray(packetBytes) { packet[0] } },
+            { bytes, offset, size -> pcm.write(bytes, offset, size) },
+            { playedAt = pcm.size() },
+            startShortClip = { writtenFrames ->
+                assertEquals(480, writtenFrames)
+                // The receive timeout already fired. The burst arrives while
+                // the playback owner tries to set the smaller threshold.
+                for (marker in 2..68) queue.offer(ByteArray(90) { marker.toByte() }.toByteString())
+                false
+            },
+            writePadding = { paddingBytes += it; pcm.write(ByteArray(it)) },
+        )
+
+        assertEquals(0, paddingBytes)
+        assertEquals(trackBytes, written)
+        assertEquals(trackBytes, playedAt)
+        val output = pcm.toByteArray()
+        assertEquals((1..68).toList(), List(68) { output[it * packetBytes].toInt() })
+    }
+
     @Test fun shortSoundWithAnAcceptedThresholdStartsWithOnlyItsOwnPcm() = runBlocking {
         val queue = standardQueue()
         val short = ByteArray(320) { 7 }
