@@ -40,6 +40,7 @@ struct PendingFrame {
 #[derive(Default)]
 struct PreviewWindow {
     has_acknowledged: bool,
+    refinement: Option<(u32, bool)>,
     sent: VecDeque<(u32, usize)>,
     room_changed: Arc<Notify>,
     control: Option<u64>,
@@ -361,6 +362,13 @@ impl LatencyTracker {
         let queue_us = frame.queue_us;
         let stream = frame.stream;
         if let Some(stream) = stream {
+            if let Some((wanted, confirmed)) = g.preview_windows.get_mut(&stream)
+                .and_then(|window| window.refinement.as_mut())
+            {
+                if *wanted == seq {
+                    *confirmed = true;
+                }
+            }
             let mut index = 0;
             g.sent.retain(|frame| {
                 let keep = index > pos || frame.stream != Some(stream);
@@ -600,6 +608,18 @@ impl MirrorVideoTiming {
             window.track(seq, wire_bytes);
         }
         seq
+    }
+
+    pub(crate) fn watch_preview_refinement(&self, seq: u32) {
+        let mut g = self.tracker.inner.lock().unwrap();
+        if let Some(window) = g.preview_windows.get_mut(&self.generation) {
+            window.refinement = Some((seq, false));
+        }
+    }
+
+    pub(crate) fn preview_refinement_presented(&self) -> bool {
+        self.tracker.inner.lock().unwrap().preview_windows.get(&self.generation)
+            .and_then(|window| window.refinement).is_some_and(|(_, confirmed)| confirmed)
     }
 
     /// The connection's single writer waits before recording and sending a frame.

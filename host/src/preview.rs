@@ -1074,6 +1074,7 @@ struct PreviewPresentation {
     frames: u32,
     retain: bool,
     refinement_successors: u8,
+    refinement_retry_used: bool,
 }
 
 impl PreviewPresentation {
@@ -1083,7 +1084,8 @@ impl PreviewPresentation {
 
     fn advance(&mut self, content: Option<u64>, keyframe: bool, resync: bool) -> bool {
         if content.is_none() || self.content != content || resync {
-            *self = Self { content, ..Self::default() };
+            let refinement_retry_used = self.content == content && self.refinement_retry_used;
+            *self = Self { content, refinement_retry_used, ..Self::default() };
         }
         // An IDR can discard detail that earlier P-frames restored. Count
         // refinement from the last visible IDR for this revision, then keep
@@ -1120,6 +1122,7 @@ fn retain_picture_payload(packet: &VideoPacket) -> Option<Vec<u8>> {
 async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<PreviewFrame>,
     timing: MirrorVideoTiming, rendition: Option<EvdiRendition>, mut join: Option<PreviewJoin>) -> Result<()> {
     let max_unacknowledged_bytes = rendition.map_or(MAX_UNACKNOWLEDGED_BYTES, EvdiRendition::in_flight_bytes);
+    let high_quality = rendition == Some(EvdiRendition::HighQuality);
     let mut need_idr = true;
     let mut joined_at: Option<u32> = None;
     let mut dropped = 0u64;
@@ -1163,9 +1166,14 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         let hold_static = resumes_with_idr && !config_changed && presentation.refined(content);
         // Some HQ decoders only release a picture after two successors.
         // Finish the visible refinement before slowing down to IDR pulses.
-        let drain_refinement = hold_static && !need_idr && rendition == Some(EvdiRendition::HighQuality)
+        let pending_refinement = hold_static && high_quality
             && presentation.refinement_successors < HQ_REFINEMENT_SUCCESSORS;
-        if hold_static && !drain_refinement && (!packet.is_idr || now < static_pulse_at) {
+        let drain_refinement = pending_refinement && !need_idr;
+        // A dropped successor may have stranded the final visible AU in the
+        // decoder. Reopen its reference chain once if presentation is unconfirmed.
+        let retry_refinement = pending_refinement && need_idr && packet.is_idr
+            && !presentation.refinement_retry_used && !timing.preview_refinement_presented();
+        if hold_static && !drain_refinement && !retry_refinement && (!packet.is_idr || now < static_pulse_at) {
             // The original decoder stream continues for every viewer. After
             // skipping packets, resume this connection at an independent AU.
             need_idr = true;
@@ -1182,8 +1190,10 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // Every IDR already carries SPS/PPS. A separate copy is only needed
         // when initializing or changing the decoder.
         let mut next = presentation;
-        let retain = next.advance(content, packet.is_idr, config_changed || (need_idr && !hold_static));
-        if hold_static && need_idr {
+        let retain = next.advance(content, packet.is_idr, config_changed || (need_idr && !hold_static) || retry_refinement);
+        if retry_refinement {
+            next.refinement_retry_used = true;
+        } else if hold_static && need_idr {
             // A recovery pulse ends the interrupted refinement for this still.
             next.refinement_successors = HQ_REFINEMENT_SUCCESSORS;
         } else if drain_refinement {
@@ -1218,6 +1228,9 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             dropped = 0;
         }
         let seq = timing.frame_sequence_for_preview(packet.encoded_at, wire_bytes);
+        if high_quality && !hold_static && next.refined(content) {
+            timing.watch_preview_refinement(seq);
+        }
         tokio::time::timeout(Duration::from_secs(3),
             crate::stream::StreamServer::write_frame(&mut socket, seq, payload, config.as_deref())).await
             .context("preview client held a frame for over 3 seconds")??;
@@ -2003,6 +2016,82 @@ printf 'static-resume-v1\n'
         assert!(tokio::time::timeout(expect_quiet, read_packet(&mut client)).await.is_err());
         publish(EVDI_PREVIEW_GOP + 4, 2, true, Instant::now());
         assert_eq!(&read_packet(&mut client).await.unwrap()[5..], b"sps-ppsimage");
+        writer.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn high_quality_preview_retries_a_lost_unpresented_refinement_once() {
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, server) = tokio::io::duplex(128 * 1024);
+        let latency = crate::latency::LatencyTracker::for_mirror(9);
+        let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+            Some(EvdiRendition::HighQuality), None));
+        let config = bytes::Bytes::from_static(b"sps-pps");
+        let publish = |seq, revision, key: bool, encoded_at: Instant| {
+            let packet = VideoPacket {
+                codec: Codec::H264,
+                data: bytes::Bytes::from_static(if key { b"sps-ppsimage" } else { b"image" }),
+                is_idr: key,
+                generation: 0,
+                encoded_at: encoded_at.into_std(),
+                codec_config: key.then(|| config.clone()),
+                raw_revision: None,
+                seq,
+            };
+            assert!(frames.send(PreviewFrame { packet, content: Some(revision), resumes_with_idr: true }).is_ok());
+        };
+        let wire_seq = |frame: &[u8]| u32::from_be_bytes(frame[1..5].try_into().unwrap());
+        let read_budget = Duration::from_millis(50);
+        let gop = EVDI_PREVIEW_GOP;
+        // The last two refined AUs are still pending in the decoder. A
+        // following retained AU can report decoder progress in the meantime.
+        for seq in 0..=gop {
+            publish(seq, 1, seq == 0 || seq == gop, Instant::now());
+            if seq == 0 {
+                assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            }
+            let frame = read_packet(&mut client).await.unwrap();
+            if seq < gop - 2 {
+                latency.on_rendered(wire_seq(&frame), -1, None, None);
+            } else if seq == gop {
+                assert_eq!(frame[5..], [b"sps-pps".as_slice(), KEEP_PICTURE_SEI, b"image"].concat());
+                latency.on_decoded(wire_seq(&frame));
+            }
+        }
+
+        publish(gop + 1, 1, false, Instant::now() - MAX_PENDING_AGE);
+        assert!(tokio::time::timeout(read_budget, read_packet(&mut client)).await.is_err());
+        tokio::time::advance(Duration::from_millis(1400)).await;
+        let retry = 2 * gop;
+        publish(retry, 1, true, Instant::now());
+        let frame = tokio::time::timeout(read_budget, read_packet(&mut client)).await
+            .expect("the next fresh IDR must reopen the unpresented refinement").unwrap();
+        assert_eq!(&frame[5..], b"sps-ppsimage");
+        latency.on_decoded(wire_seq(&frame));
+
+        // Losing a reference in the new GOP still permits ordinary resync.
+        // It must not replenish the one-shot recovery for the same picture.
+        publish(retry + 1, 1, false, Instant::now() - MAX_PENDING_AGE);
+        assert!(tokio::time::timeout(read_budget, read_packet(&mut client)).await.is_err());
+        tokio::time::advance(Duration::from_millis(1400)).await;
+        let fresh = retry + gop;
+        for seq in fresh..=fresh + gop {
+            publish(seq, 1, seq == fresh || seq == fresh + gop, Instant::now());
+            let frame = read_packet(&mut client).await.unwrap();
+            if seq == fresh {
+                assert_eq!(&frame[5..], b"sps-ppsimage");
+            }
+            latency.on_decoded(wire_seq(&frame));
+        }
+        publish(fresh + gop + 1, 1, false, Instant::now() - MAX_PENDING_AGE);
+        assert!(tokio::time::timeout(read_budget, read_packet(&mut client)).await.is_err());
+        tokio::time::advance(Duration::from_millis(1400)).await;
+        publish(fresh + 2 * gop, 1, true, Instant::now());
+        assert!(tokio::time::timeout(read_budget, read_packet(&mut client)).await.is_err());
+        tokio::time::advance(STATIC_PREVIEW_PULSE).await;
+        publish(fresh + 3 * gop, 1, true, Instant::now());
+        let pulse = read_packet(&mut client).await.unwrap();
+        assert_eq!(pulse[5..], [b"sps-pps".as_slice(), KEEP_PICTURE_SEI, b"image"].concat());
         writer.abort();
     }
 
