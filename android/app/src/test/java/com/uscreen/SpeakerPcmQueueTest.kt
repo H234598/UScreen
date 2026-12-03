@@ -14,6 +14,23 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class SpeakerPcmQueueTest {
+    @Test fun underrunReportsCountOnlyNewEventsEvenAfterNativeCounterResets() {
+        val underruns = SpeakerUnderruns(4)
+
+        assertTrue(underruns.observe(6))
+        assertTrue(underruns.observe(7))
+        assertEquals(7, underruns.count)
+        assertEquals(3L, underruns.takeWindowCount())
+        assertEquals(0L, underruns.takeWindowCount())
+
+        assertTrue(underruns.observe(8))
+        assertTrue(underruns.observe(1))
+        assertTrue(underruns.observe(3))
+        assertEquals(false, underruns.observe(3))
+        assertEquals(3, underruns.count)
+        assertEquals(4L, underruns.takeWindowCount())
+    }
+
     @Test fun onlyTheExplicitNumericHighJitterProfileIsAccepted() {
         val standard = SpeakerBufferProfile.STANDARD
         val highJitter = SpeakerBufferProfile.HIGH_JITTER
@@ -26,6 +43,25 @@ class SpeakerPcmQueueTest {
         assertEquals(61_440, standard.receiveBytes)
         assertEquals(32_640, highJitter.trackFrames)
         assertEquals(172_800, highJitter.receiveBytes)
+    }
+
+    @Test fun panOpusKeepsDelayedPcmWithoutRaisingTheStartThreshold() = runBlocking {
+        val profile = SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.PAN_72)
+        assertEquals(SpeakerBufferProfile.HIGH_JITTER.trackFrames, profile.trackFrames)
+        assertEquals(SpeakerBufferProfile.HIGH_JITTER, SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.LEGACY))
+        assertEquals(SpeakerBufferProfile.STANDARD, SpeakerBufferProfile.fromReady(null, SpeakerOpusMode.PAN_72))
+        for ((track, limit) in listOf(null to 158, SpeakerTrackSnapshot(0, 0, 32_640) to 226)) {
+            val queue = SpeakerPcmQueue().apply { configure(profile, SpeakerOpusDecoder.PCM_BYTES) }
+            val first = async(start = CoroutineStart.UNDISPATCHED) { queue.receiveWithIdleTrackSpace(0) { track } }
+            val packets = List(limit + 1) { id -> ByteArray(SpeakerOpusMode.PAN_72.packetBytes) { id.toByte() }.toByteString() }
+
+            packets.forEach(queue::offer)
+
+            assertEquals(packets[1], first.await())
+            for (packet in packets.drop(2)) assertEquals(packet, queue.receiveWithin(50))
+            assertNull(queue.receiveWithin(0))
+            assertEquals(SpeakerOpusDecoder.PCM_BYTES.toLong(), queue.takeArrivalStats().discardedPcmBytes)
+        }
     }
 
     @Test fun queueRequiresItsProfileBeforeTheFirstPacket() = runBlocking {

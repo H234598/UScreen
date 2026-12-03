@@ -19,20 +19,44 @@ internal enum class SpeakerBufferProfile(
     val packetLimit: Int,
 ) {
     STANDARD(160, 320, 256),
-    HIGH_JITTER(680, 900, 512);
+    HIGH_JITTER(680, 900, 512),
+    // Keep delayed PAN bursts without increasing the native start threshold.
+    BLUETOOTH_PAN(680, 1580, 512);
 
     val trackFrames = trackMs * SPEAKER_RATE / 1000
     val receiveBytes = receiveMs * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES
+    val sharesTrackSpace: Boolean get() = this != STANDARD
 
     companion object {
-        fun fromReady(requestedTrackMs: Any?): SpeakerBufferProfile = when (requestedTrackMs) {
-            HIGH_JITTER.trackMs, HIGH_JITTER.trackMs.toLong() -> HIGH_JITTER
+        fun fromReady(requestedTrackMs: Any?, opusMode: SpeakerOpusMode? = null): SpeakerBufferProfile = when (requestedTrackMs) {
+            HIGH_JITTER.trackMs, HIGH_JITTER.trackMs.toLong() ->
+                if (opusMode == SpeakerOpusMode.PAN_72) BLUETOOTH_PAN else HIGH_JITTER
             else -> STANDARD
         }
     }
 }
 
 internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int)
+
+/** Count newly observed underruns even when Android resets its native counter. */
+internal class SpeakerUnderruns(initial: Int) {
+    var count = initial
+        private set
+    private var windowCount = 0L
+
+    fun observe(current: Int): Boolean {
+        if (current == count) return false
+        windowCount += if (current < count) current else current - count
+        count = current
+        return true
+    }
+
+    fun takeWindowCount(): Long {
+        val result = windowCount
+        windowCount = 0
+        return result
+    }
+}
 
 /** Buffers one WebSocket's speaker packets by their decoded PCM size. */
 internal class SpeakerPcmQueue {
@@ -116,7 +140,7 @@ internal class SpeakerPcmQueue {
         borrowedBytes = null
         if (track == null) return
         val profile = checkNotNull(configuration).profile
-        if (profile != SpeakerBufferProfile.HIGH_JITTER || track.capacityFrames !in 1..profile.trackFrames) return
+        if (!profile.sharesTrackSpace || track.capacityFrames !in 1..profile.trackFrames) return
         // The outstanding span is small even when the 32-bit playback head wraps.
         val pending = track.writtenFrames - track.playbackHead
         if (pending in 0 until track.capacityFrames) {
