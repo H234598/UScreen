@@ -5,7 +5,7 @@ use bytes::{Buf, Bytes};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
@@ -91,6 +91,12 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Allow slow readers to finish a frame while the socket can still accept bytes.
 const VIDEO_WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+// A half-closed caller can still receive. Give it time to receive a delayed
+// first IDR (the Android AVC deadline can reach 58s), and keep it through
+// a slow write for as long as bytes continue to leave the video socket.
+const HALF_CLOSED_STARTUP_GRACE: Duration = Duration::from_secs(60);
+const HALF_CLOSED_IDLE_GRACE: Duration = Duration::from_secs(12);
 
 /// Require sustained delivery before granting another midstream restart.
 const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
@@ -180,6 +186,7 @@ struct VideoSession<'a> {
     can_restart: bool,
     mirror: Option<crate::latency::MirrorVideoTiming>,
     codec: Option<Codec>,
+    bytes_written: AtomicU64,
 }
 
 impl VideoSession<'_> {
@@ -287,6 +294,7 @@ impl VideoSessions {
                 can_restart,
                 mirror: None,
                 codec: None,
+                bytes_written: AtomicU64::new(0),
             },
             VideoReader { live, replay },
         )
@@ -601,8 +609,8 @@ impl StreamServer {
         // A small buffer makes a slow link show up immediately as a blocked
         // write, which is exactly what the backlog handling needs to react to.
         Self::set_send_buffer(&socket, SEND_BUFFER_BYTES);
-        // A FIN only closes the peer's write half. A pending socket error
-        // does retire it, including resets between two idle keepalive frames.
+        // A FIN only closes the peer's write half. Give such a reader a grace
+        // period while continuing to send, and retire a reset immediately.
         let result = {
             let (reader, mut writer) = socket.split();
             let socket = reader.as_ref();
@@ -618,6 +626,7 @@ impl StreamServer {
                 error = socket.async_io(Interest::ERROR, || {
                     socket.take_error()?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
                 }) => Err(error?.into()),
+                result = Self::retire_idle_half_closed(socket, &session.bytes_written) => result.map_err(Into::into),
                 result = Self::send_video(&mut writer, rx, &session) => result,
             }
         };
@@ -633,6 +642,37 @@ impl StreamServer {
             }
         }
         result
+    }
+
+    async fn retire_idle_half_closed(socket: &TcpStream, bytes_written: &AtomicU64) -> io::Result<()> {
+        let mut discarded = [0; 128];
+        loop {
+            socket.readable().await?;
+            match socket.try_read(&mut discarded) {
+                Ok(0) => break,
+                Ok(_) => tokio::task::consume_budget().await,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {},
+                Err(error) => return Err(error),
+            }
+        }
+
+        let mut previous = bytes_written.load(Ordering::Relaxed);
+        loop {
+            let grace = if previous == 0 {
+                HALF_CLOSED_STARTUP_GRACE
+            } else {
+                HALF_CLOSED_IDLE_GRACE
+            };
+            tokio::time::sleep(grace).await;
+            let current = bytes_written.load(Ordering::Relaxed);
+            if current == previous {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "half-closed video socket made no write progress",
+                ));
+            }
+            previous = current;
+        }
     }
 
     async fn send_video(
@@ -801,14 +841,17 @@ impl StreamServer {
                     latency.on_direct_frame_write(seq, packet.encoded_at);
                 }
             }
-            if let Some(offset) = marker_offset {
-                Self::write_frame_parts(socket, seq, &packet.data, config.map(Bytes::as_ref), Some(offset))
-                    .await?;
-                if !was_retaining {
-                    info!(generation = packet.generation, seq, "Retaining settled direct AVC picture");
-                }
-            } else {
-                Self::write_frame(socket, seq, &packet.data, config.map(Bytes::as_ref)).await?;
+            Self::write_frame_parts(
+                socket,
+                seq,
+                &packet.data,
+                config.map(Bytes::as_ref),
+                marker_offset,
+                Some(&session.bytes_written),
+            )
+            .await?;
+            if marker_offset.is_some() && !was_retaining {
+                info!(generation = packet.generation, seq, "Retaining settled direct AVC picture");
             }
             if config.is_some() {
                 last_sent_config = packet.codec_config;
@@ -872,13 +915,14 @@ impl StreamServer {
     /// byte. The tablet hands it to the decoder as the presentation timestamp
     /// and echoes it back once the frame is on screen, which is what makes
     /// end-to-end latency measurable on a single clock.
+    #[cfg(any(not(feature = "inproc-encoder"), test))]
     pub(crate) async fn write_frame(
         socket: &mut (impl AsyncWrite + Unpin),
         seq: u32,
         payload: &[u8],
         config: Option<&[u8]>,
     ) -> Result<()> {
-        Self::write_frame_parts(socket, seq, payload, config, None).await
+        Self::write_frame_parts(socket, seq, payload, config, None, None).await
     }
 
     async fn write_frame_parts(
@@ -887,6 +931,7 @@ impl StreamServer {
         payload: &[u8],
         config: Option<&[u8]>,
         marker_offset: Option<usize>,
+        bytes_written: Option<&AtomicU64>,
     ) -> Result<()> {
         let (prefix, marker, suffix) = match marker_offset {
             Some(offset) => (&payload[..offset], KEEP_PICTURE_SEI, &payload[offset..]),
@@ -921,6 +966,9 @@ impl StreamServer {
                 })??;
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+            }
+            if let Some(bytes_written) = bytes_written {
+                bytes_written.fetch_add(written as u64, Ordering::Relaxed);
             }
         }
         Ok(())
@@ -1352,6 +1400,119 @@ mod tests {
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::ConnectionReset
         );
+        assert!(sessions.state.lock().unwrap().peers.is_empty());
+    }
+
+    fn with_read_probe(socket: TcpStream) -> (TcpStream, TcpStream) {
+        let socket = socket.into_std().unwrap();
+        let probe = TcpStream::from_std(socket.try_clone().unwrap()).unwrap();
+        (TcpStream::from_std(socket).unwrap(), probe)
+    }
+
+    async fn wait_for_fin(probe: TcpStream) {
+        // Verify the real TCP event before advancing simulated time.
+        let received = tokio::time::timeout(Duration::from_secs(3), probe.peek(&mut [0]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, 0);
+    }
+
+    #[tokio::test]
+    async fn idle_fin_retires_an_admitted_reader_without_an_encoded_frame() {
+        let sessions = Arc::new(VideoSessions::default());
+        let (_tx, rx) = broadcast::channel(8);
+        let (mut client, server) = socket_pair().await;
+        let (server, probe) = with_read_probe(server);
+        let idr = Arc::new(AtomicBool::new(false));
+        let token = "a".repeat(64);
+        client.write_all(token.as_bytes()).await.unwrap();
+
+        let task = tokio::spawn(StreamServer::handle_client(
+            server,
+            rx,
+            sessions.clone(),
+            StreamConfig { token: Some(token), ..Default::default() },
+            idr.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !idr.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        wait_for_fin(probe).await;
+
+        // The helper and the probe have separate I/O registrations. Give the
+        // helper time on the real I/O driver between virtual-clock advances.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::pause();
+            tokio::time::advance(HALF_CLOSED_STARTUP_GRACE + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            if task.is_finished() {
+                break;
+            }
+        }
+        let error = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("an idle peer FIN should not leave a permanent admitted reader")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut,
+        );
+        assert!(sessions.state.lock().unwrap().peers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_half_closed_reader_keeps_receiving_across_the_idle_deadline() {
+        let sessions = Arc::new(VideoSessions::default());
+        let (tx, rx) = broadcast::channel(8);
+        let (mut client, server) = socket_pair().await;
+        let (server, probe) = with_read_probe(server);
+        let idr = Arc::new(AtomicBool::new(false));
+        let token = "a".repeat(64);
+        client.write_all(token.as_bytes()).await.unwrap();
+        let task = tokio::spawn(StreamServer::handle_client(
+            server,
+            rx,
+            sessions.clone(),
+            StreamConfig { token: Some(token), ..Default::default() },
+            idr.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !idr.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.unwrap();
+        sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+        let mut first = [0; 23];
+        client.read_exact(&mut first).await.unwrap();
+        client.shutdown().await.unwrap();
+        wait_for_fin(probe).await;
+        tokio::time::pause();
+
+        tokio::time::sleep(HALF_CLOSED_IDLE_GRACE / 2).await;
+        let mut next = first_packet(0);
+        next.is_idr = false;
+        next.codec_config = None;
+        assert!(tx.send(next).is_ok());
+        let mut frame = [0; 12];
+        client.read_exact(&mut frame).await.unwrap();
+        assert_eq!(&frame[9..], b"idr");
+
+        tokio::time::sleep(HALF_CLOSED_IDLE_GRACE).await;
+        assert!(!task.is_finished(), "write progress extended the first grace period");
+        let error = tokio::time::timeout(HALF_CLOSED_IDLE_GRACE * 2, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.downcast_ref::<io::Error>().unwrap().kind(), io::ErrorKind::TimedOut);
         assert!(sessions.state.lock().unwrap().peers.is_empty());
     }
 
