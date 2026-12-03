@@ -39,7 +39,7 @@ struct PendingFrame {
 
 #[derive(Default)]
 struct PreviewWindow {
-    has_acknowledged: bool,
+    last_acknowledged: Option<tokio::time::Instant>,
     refinement: Option<(u32, bool)>,
     sent: VecDeque<(u32, usize)>,
     room_changed: Arc<Notify>,
@@ -51,13 +51,13 @@ impl PreviewWindow {
         self.sent.push_back((seq, wire_bytes));
         // Old clients may never acknowledge video. Keep enough history to
         // recognize their first ACK without growing the queue indefinitely.
-        if !self.has_acknowledged && self.sent.len() > MAX_TRACKED {
+        if self.last_acknowledged.is_none() && self.sent.len() > MAX_TRACKED {
             self.sent.pop_front();
         }
     }
 
     fn acknowledge(&mut self, position: usize) {
-        self.has_acknowledged = true;
+        self.last_acknowledged = Some(tokio::time::Instant::now());
         self.sent.drain(..=position);
         self.room_changed.notify_waiters();
     }
@@ -65,7 +65,7 @@ impl PreviewWindow {
     fn has_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) -> bool {
         // Once the tablet acknowledges frames, bound all later writes. An
         // empty window still admits one frame so even a large IDR can progress.
-        if !self.has_acknowledged || self.sent.is_empty() {
+        if self.last_acknowledged.is_none() || self.sent.is_empty() {
             return true;
         }
         let Some(remaining_bytes) = max_bytes.checked_sub(wire_bytes) else {
@@ -563,7 +563,7 @@ impl MirrorVideoTiming {
         let mut waited = false;
         let still_waiting = |g: &Inner| {
             g.preview_control.as_ref().is_some_and(|c| c.generation == *generation && !c.failed && c.is_current())
-                && g.preview_windows.get(&self.generation).is_some_and(|w| !w.has_acknowledged)
+                && g.preview_windows.get(&self.generation).is_some_and(|w| w.last_acknowledged.is_none())
         };
         let wait = async {
             loop {
@@ -620,6 +620,17 @@ impl MirrorVideoTiming {
     pub(crate) fn preview_refinement_presented(&self) -> bool {
         self.tracker.inner.lock().unwrap().preview_windows.get(&self.generation)
             .and_then(|window| window.refinement).is_some_and(|(_, confirmed)| confirmed)
+    }
+
+    pub(crate) fn extend_preview_deadline(&self, deadline: &mut tokio::time::Instant,
+        idle: std::time::Duration, limit: tokio::time::Instant) -> bool
+    {
+        let g = self.tracker.inner.lock().unwrap();
+        let Some(next) = g.preview_windows.get(&self.generation)
+            .and_then(|window| window.last_acknowledged).map(|ack| (ack + idle).min(limit)) else { return false };
+        if next <= *deadline { return false; }
+        *deadline = next;
+        true
     }
 
     /// The connection's single writer waits before recording and sending a frame.
@@ -857,7 +868,7 @@ mod tests {
         let ordinary = tracker.begin_mirror_preview();
         assert!(!ordinary.has_bounded_bootstrap());
         report_one(&legacy, &ordinary);
-        assert!(tracker.inner.lock().unwrap().preview_windows[&ordinary.generation].has_acknowledged);
+        assert!(tracker.inner.lock().unwrap().preview_windows[&ordinary.generation].last_acknowledged.is_some());
         assert!(!tracker.begin_mirror_video().has_bounded_bootstrap());
 
         let bounded = tracker.begin_constrained_preview();

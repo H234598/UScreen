@@ -1130,6 +1130,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
     let mut presentation = PreviewPresentation::default();
     let mut static_pulse_at = Instant::now();
     let mut frame_deadline = static_pulse_at + START_TIMEOUT;
+    let mut ack_deadline_limit = frame_deadline;
     let mut bootstrap_left = timing.has_bounded_bootstrap().then_some(PAN_REOPEN_DECODER_PREFIX);
     loop {
         if bootstrap_left == Some(0) {
@@ -1138,6 +1139,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             // Warm source switches still have a nine-second end-to-end limit.
             if timing.wait_for_bootstrap_ack(START_TIMEOUT).await? {
                 frame_deadline = Instant::now() + FRAME_TIMEOUT;
+                ack_deadline_limit = frame_deadline + FRAME_TIMEOUT;
             }
             bootstrap_left = None;
         }
@@ -1152,6 +1154,10 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
                 }
                 Ok(Err(broadcast::error::RecvError::Closed)) => anyhow::bail!("preview encoder exited"),
                 Err(_) if last_sent_config.is_none() => anyhow::bail!("preview encoder produced no IDR"),
+                // A late ACK can free the window just before the watchdog.
+                // Give a responsive decoder time for the next fresh IDR, up
+                // to one extra watchdog interval without a new frame.
+                Err(_) if timing.extend_preview_deadline(&mut frame_deadline, FRAME_TIMEOUT, ack_deadline_limit) => continue,
                 Err(_) => anyhow::bail!("preview encoder produced no fresh decodable frame"),
             },
         };
@@ -1207,13 +1213,17 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // ADB can immediately accept local writes while its Bluetooth transport
         // queues them. A packet which expires while waiting must give way to
         // a fresh IDR that can fit in the remaining window.
-        let room = timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, max_unacknowledged_bytes);
-        let admitted = match tokio::time::timeout_at(frame_deadline.min(expires_at), room).await {
-            Ok(()) => Instant::now() < expires_at,
-            Err(error) if frame_deadline <= expires_at => {
-                return Err(error).context("mirror tablet stopped acknowledging preview video");
+        let admitted = loop {
+            let room = timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, max_unacknowledged_bytes);
+            match tokio::time::timeout_at(frame_deadline.min(expires_at), room).await {
+                Ok(()) => break Instant::now() < expires_at,
+                Err(error) if frame_deadline <= expires_at => {
+                    if !timing.extend_preview_deadline(&mut frame_deadline, FRAME_TIMEOUT, ack_deadline_limit) {
+                        return Err(error).context("mirror tablet stopped acknowledging preview video");
+                    }
+                }
+                Err(_) => break false,
             }
-            Err(_) => false,
         };
         if !admitted || seed_source.as_ref().is_some_and(|source| {
             !PreviewJoin::is_current(source, content) || Instant::now() >= expires_at
@@ -1248,6 +1258,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         let written_at = Instant::now();
         static_pulse_at = written_at + STATIC_PREVIEW_PULSE;
         frame_deadline = written_at + FRAME_TIMEOUT;
+        ack_deadline_limit = frame_deadline + FRAME_TIMEOUT;
     }
 }
 
@@ -1804,6 +1815,55 @@ printf 'static-resume-v1\n'
             assert_eq!(frame[5..], [5; 512]);
             writer.abort();
         }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_preview_ack_preserves_the_connection_for_the_next_keyframe() {
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, server) = tokio::io::duplex(1024);
+        let latency = crate::latency::LatencyTracker::for_mirror(0);
+        let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), None, None));
+        let publish = |seq| {
+            let frame = PreviewFrame {
+                packet: VideoPacket {
+                    codec: Codec::H264,
+                    data: bytes::Bytes::from(vec![seq as u8; 128]),
+                    is_idr: true,
+                    generation: 0,
+                    encoded_at: Instant::now().into_std(),
+                    codec_config: Some(bytes::Bytes::from_static(b"sps-pps")),
+                    raw_revision: None,
+                    seq,
+                },
+                content: None,
+                resumes_with_idr: false,
+            };
+            assert!(frames.send(frame).is_ok());
+        };
+        publish(0);
+        assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+        assert_eq!(read_packet(&mut client).await.unwrap()[5], 0);
+
+        tokio::time::advance(Duration::from_millis(4200)).await;
+        latency.on_rendered(0, 0, None, None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(!writer.is_finished(), "recent tablet ACK should keep the decoder connection open");
+        publish(1);
+        assert_eq!(read_packet(&mut client).await.unwrap()[5], 1);
+        publish(2);
+        assert_eq!(read_packet(&mut client).await.unwrap()[5], 2);
+
+        tokio::time::advance(Duration::from_millis(4200)).await;
+        latency.on_rendered(1, 0, None, None);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        latency.on_rendered(2, 0, None, None);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(writer.is_finished(), "ACKs of queued frames cannot indefinitely extend the watchdog");
+
+        let error = writer.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("no fresh decodable frame"));
     }
 
     #[tokio::test(start_paused = true)]
