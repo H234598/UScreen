@@ -156,6 +156,7 @@ static volatile int g_buffers_ready = 0;
 #define SETTLED_OCTAL_DIGITS 22
 #define SETTLED_WORDS 4
 #define EARLY_STILL_REPEAT_MS 100
+#define VAAPI_STILL_REPEAT_MS 33
 #define FIFO_WRITE_STALL_MS 250
 
 static long long now_us(void);
@@ -1563,7 +1564,7 @@ static void *writer_thread(void *arg) {
     long long next_allowed_ns = 0;
     long long last_write_ns = 0;
     long long last_paced_write_ns = 0;
-    long long early_repeat_at_ns = 0;
+    long long early_repeat_from_ns = 0;
     unsigned int early_repeats_left = 0;
     unsigned int early_still_generation = 0;
     bool previous_regular_repeat = false;
@@ -1600,14 +1601,14 @@ static void *writer_thread(void *arg) {
             if (frame_generation != g_mode_generation) {
                 frame_generation = g_mode_generation;
                 have_frame = 0;
-                early_repeat_at_ns = 0;
+                early_repeat_from_ns = 0;
                 early_repeats_left = 0;
                 previous_regular_repeat = false;
                 previous_settled_epoch = 0;
             }
             if (early_still_generation != g_early_still_generation) {
                 early_still_generation = g_early_still_generation;
-                early_repeat_at_ns = 0;
+                early_repeat_from_ns = 0;
                 early_repeats_left = 0;
                 previous_settled_epoch = 0;
             }
@@ -1637,7 +1638,7 @@ static void *writer_thread(void *arg) {
                     fifo_h = height;
                     awaiting_replacement = 0;
                     stall_report_pending = false;
-                    early_repeat_at_ns = 0;
+                    early_repeat_from_ns = 0;
                     early_repeats_left = 0;
                     previous_regular_repeat = false;
                     previous_settled_epoch = 0;
@@ -1675,9 +1676,17 @@ static void *writer_thread(void *arg) {
                         settled_repeat_epoch = g_settled_picture.epoch;
                     }
                 }
-                if (early_repeat_at_ns && configured_repeats) {
+                if (early_repeat_from_ns && configured_repeats) {
+                    long long delay_ns = EARLY_STILL_REPEAT_MS * 1000000LL;
+                    /* The explicit VAAPI policy was measured with two successors
+                       33 ms apart. Start that interval after each completed write. */
+                    if (configured_repeats == 2) {
+                        delay_ns = VAAPI_STILL_REPEAT_MS * 1000000LL;
+                        if (delay_ns < period_ns) delay_ns = period_ns;
+                    }
+                    const long long eligible_ns = early_repeat_from_ns + delay_ns;
                     const long long pace_ns = last_write_ns + period_ns;
-                    const long long early_deadline_ns = early_repeat_at_ns > pace_ns ? early_repeat_at_ns : pace_ns;
+                    const long long early_deadline_ns = eligible_ns > pace_ns ? eligible_ns : pace_ns;
                     if (early_deadline_ns < idle_deadline_ns) {
                         idle_deadline_ns = early_deadline_ns;
                         early_repeat = true;
@@ -1692,7 +1701,7 @@ static void *writer_thread(void *arg) {
                     // Once started, finish it through the normal write path.
                     struct pollfd fifo = { .fd = g_capture_fifo_fd, .events = POLLOUT };
                     if (poll(&fifo, 1, 0) != 1 || fifo.revents != POLLOUT) {
-                        early_repeat_at_ns = 0;
+                        early_repeat_from_ns = 0;
                         early_repeats_left = 0;
                         continue;
                     }
@@ -1805,7 +1814,7 @@ static void *writer_thread(void *arg) {
                 early_repeats_left--;
             else
                 early_repeats_left = 0;
-            early_repeat_at_ns = early_repeats_left ? (now_us() + EARLY_STILL_REPEAT_MS * 1000LL) * 1000LL : 0;
+            early_repeat_from_ns = early_repeats_left ? now_us() * 1000LL : 0;
             previous_regular_repeat = !fresh && !opened_fifo && !early_repeat;
             previous_settled_epoch = previous_regular_repeat ? settled_repeat_epoch : 0;
             ordinal++;

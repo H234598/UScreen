@@ -906,14 +906,16 @@ static void fifo_advances_two_still_repeats_after_idle(void) {
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
     assert(read_test_frame(pipes[0]) == 235);
+    const long long burst_start = now_ms();
     for (int i = 1; i <= 2; i++) {
         long long start = now_ms();
         assert(read_test_frame(pipes[0]) == 235);
         const long long elapsed = now_ms() - start;
         fprintf(stderr, "FIFO: still successor %d arrived after %lld ms\n", i, elapsed);
-        assert(elapsed >= 70 && elapsed < 175);
+        assert(elapsed >= 20 && elapsed < 175);
     }
     const long long second_at = now_ms();
+    assert(second_at - burst_start < 165 && "both VAAPI successors should arrive sooner than two 100ms waits");
     assert(poll(&ready, 1, 150) == 0 && "the third repeat uses the normal cadence");
     assert(read_test_frame(pipes[0]) == 235);
     const long long normal_gap = now_ms() - second_at;
