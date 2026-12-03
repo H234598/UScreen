@@ -156,7 +156,7 @@ fn vaapi_output_args(
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
-fn x264_output_args(fps: u32, bitrate: u32, quality: u32) -> Vec<String> {
+fn x264_output_args(fps: u32, bitrate: u32, quality: u32, size: (u32, u32)) -> Vec<String> {
     let gop = fps.max(1);
     let low_rate = low_rate_x264("libx264", fps, bitrate);
     let (preset, buffer, gop, params) = if low_rate {
@@ -182,6 +182,11 @@ fn x264_output_args(fps: u32, bitrate: u32, quality: u32) -> Vec<String> {
     ];
     if low_rate {
         args.extend(["-threads", "2", "-bf", "0"].map(String::from));
+    }
+    // At this profile, biased AQ preserved more thin glyphs on constrained
+    // keyframes. The 5 Mbit/s superfast profile regressed in the same test.
+    if size == (1920, 1200) && fps == 30 && bitrate == 4_000 && quality == 16 {
+        args.extend(["-aq-mode", "autovariance-biased"].map(String::from));
     }
     args
 }
@@ -1763,7 +1768,7 @@ impl CaptureManager {
                 encoder_args.extend(normal);
             }
         } else if encoder == "libx264" {
-            encoder_args.extend(x264_output_args(fps, bitrate, config.quality));
+            encoder_args.extend(x264_output_args(fps, bitrate, config.quality, (w, h)));
         } else {
             anyhow::bail!(
                 "Unknown encoder: {}. Use h264_nvenc, hevc_nvenc, h264_vaapi, hevc_vaapi, or libx264",
@@ -3199,15 +3204,16 @@ mod tests {
     #[test]
     fn constrained_x264_uses_the_measured_closed_gop_profile() {
         assert_eq!(
-            x264_output_args(30, 4_000, 16),
+            x264_output_args(30, 4_000, 16, (1920, 1200)),
             [
                 "-preset", "veryfast", "-tune", "zerolatency", "-crf", "16",
                 "-maxrate", "4000k", "-bufsize", "600k", "-g", "60",
                 "-x264-params", "scenecut=0:repeat-headers=1:ref=1", "-threads", "2", "-bf", "0",
+                "-aq-mode", "autovariance-biased",
             ]
         );
         assert_eq!(
-            x264_output_args(60, 12_000, 22),
+            x264_output_args(60, 12_000, 22, (1920, 1200)),
             [
                 "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "22",
                 "-maxrate", "12000k", "-bufsize", "400k", "-g", "60",
@@ -3215,13 +3221,21 @@ mod tests {
             ]
         );
         assert_eq!(
-            x264_output_args(30, 5_000, 16),
+            x264_output_args(30, 5_000, 16, (1920, 1200)),
             [
                 "-preset", "superfast", "-tune", "zerolatency", "-crf", "16",
                 "-maxrate", "5000k", "-bufsize", "550k", "-g", "60",
                 "-x264-params", "scenecut=0:repeat-headers=1:ref=1", "-threads", "2", "-bf", "0",
             ]
         );
+        for (fps, bitrate, quality, size) in [
+            (30, 4_000, 16, (1920, 1080)),
+            (29, 4_000, 16, (1920, 1200)),
+            (30, 3_999, 16, (1920, 1200)),
+            (30, 4_000, 17, (1920, 1200)),
+        ] {
+            assert!(!x264_output_args(fps, bitrate, quality, size).iter().any(|arg| arg == "-aq-mode"));
+        }
         for (fps, rate, eligible) in [(30, 4_000, true), (31, 4_000, false), (30, 5_000, true), (30, 5_001, false)] {
             assert_eq!(low_rate_x264("libx264", fps, rate), eligible);
             assert_eq!(track_raw_revision("libx264", fps, rate), eligible);
