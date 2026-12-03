@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::{watch, Notify};
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::{capture::Codec, tablet_media::SpeakerRoute};
 
@@ -40,10 +40,16 @@ struct PendingFrame {
 #[derive(Default)]
 struct PreviewWindow {
     last_acknowledged: Option<tokio::time::Instant>,
-    refinement: Option<(u32, bool)>,
+    refinement: Option<PreviewRefinement>,
     sent: VecDeque<(u32, usize)>,
     room_changed: Arc<Notify>,
     control: Option<u64>,
+}
+
+struct PreviewRefinement {
+    seq: u32,
+    presented: bool,
+    traced_content: Option<u64>,
 }
 
 impl PreviewWindow {
@@ -361,12 +367,14 @@ impl LatencyTracker {
         let micros = elapsed_us(frame.encoded_at);
         let queue_us = frame.queue_us;
         let stream = frame.stream;
+        let mut traced_refinement = None;
         if let Some(stream) = stream {
-            if let Some((wanted, confirmed)) = g.preview_windows.get_mut(&stream)
-                .and_then(|window| window.refinement.as_mut())
-            {
-                if *wanted == seq {
-                    *confirmed = true;
+            if let Some(window) = g.preview_windows.get_mut(&stream) {
+                if let Some(refinement) = window.refinement.as_mut().filter(|target| target.seq == seq) {
+                    if !refinement.presented && control.is_some() && control == active_owner && window.control == control {
+                        traced_refinement = refinement.traced_content;
+                    }
+                    refinement.presented = true;
                 }
             }
             let mut index = 0;
@@ -386,6 +394,11 @@ impl LatencyTracker {
             });
         }
         g.report_mut(stream).record_sample(micros, callback_us, codec_us, release_us, queue_us);
+        drop(g);
+        if let (Some(video_generation), Some(content_revision)) = (stream, traced_refinement) {
+            debug!(mirror = self.mirror, video_generation, wire_seq = seq,
+                content_revision, ack_elapsed_us = micros, "Mirror preview refinement presented");
+        }
     }
 
     /// Log percentiles if the report window has elapsed. Cheap to call often.
@@ -610,16 +623,21 @@ impl MirrorVideoTiming {
         seq
     }
 
-    pub(crate) fn watch_preview_refinement(&self, seq: u32) {
+    pub(crate) fn watch_preview_refinement(&self, seq: u32, trace_content: Option<u64>) {
         let mut g = self.tracker.inner.lock().unwrap();
-        if let Some(window) = g.preview_windows.get_mut(&self.generation) {
-            window.refinement = Some((seq, false));
+        let Some(window) = g.preview_windows.get_mut(&self.generation) else { return };
+        let traced_content = trace_content.filter(|_| window.control.is_some());
+        window.refinement = Some(PreviewRefinement { seq, presented: false, traced_content });
+        drop(g);
+        if let Some(content_revision) = traced_content {
+            debug!(mirror = self.tracker.mirror, video_generation = self.generation, wire_seq = seq,
+                content_revision, "Mirror preview refinement queued");
         }
     }
 
     pub(crate) fn preview_refinement_presented(&self) -> bool {
         self.tracker.inner.lock().unwrap().preview_windows.get(&self.generation)
-            .and_then(|window| window.refinement).is_some_and(|(_, confirmed)| confirmed)
+            .and_then(|window| window.refinement.as_ref()).is_some_and(|target| target.presented)
     }
 
     pub(crate) fn extend_preview_deadline(&self, deadline: &mut tokio::time::Instant,

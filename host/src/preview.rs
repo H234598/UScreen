@@ -1367,8 +1367,12 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             dropped = 0;
         }
         let seq = timing.frame_sequence_for_preview(packet.encoded_at, wire_bytes);
-        if high_quality && !hold_static && next.refined(content) {
-            timing.watch_preview_refinement(seq);
+        if !hold_static && next.refined(content) {
+            if high_quality {
+                timing.watch_preview_refinement(seq, None);
+            } else if resumes_with_idr && rendition == Some(EvdiRendition::Constrained) {
+                timing.watch_preview_refinement(seq, content);
+            }
         }
         tokio::time::timeout(Duration::from_secs(3),
             crate::stream::StreamServer::write_frame(&mut socket, seq, payload, config.as_deref())).await
