@@ -160,6 +160,9 @@ async fn probe_sample(
         "-loglevel",
         "error",
         "-nostdin",
+        // A successful process exit does not otherwise prove that a frame was encoded.
+        "-abort_on",
+        "empty_output",
         "-f",
         "lavfi",
         "-i",
@@ -312,6 +315,20 @@ mod tests {
         assert!(help_lists_option(help, "low_power"));
         assert!(!help_lists_option(help, "async"));
         assert!(!help_lists_option("h264_vaapi AVOptions:\n", "async_depth"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn encoder_probe_requires_an_encoded_frame() {
+        probe_sample("libx264", None, "color=size=256x144:rate=1:duration=1", &[])
+            .await
+            .expect("one frame must pass the encoder probe");
+        assert!(
+            probe_sample("libx264", None, "color=size=256x144:rate=1:duration=0", &[])
+                .await
+                .is_err(),
+            "an empty output must fail the encoder probe"
+        );
     }
 
     #[test]
