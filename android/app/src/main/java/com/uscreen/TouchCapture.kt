@@ -43,6 +43,22 @@ internal data class HostControls(
 internal data class MirrorMonitors(val available: List<Int>, val selected: Int?)
 internal data class TextMonitors(val available: List<String>, val selected: String?)
 
+internal fun renderedAcknowledgement(seq: Int, timing: FrameTimings.Sample?, presented: Boolean): String =
+    buildString(128) {
+        append("{\"type\":\"rendered\",\"seq\":")
+        // The host sequence is a wrapping u32 even though the tablet uses Int.
+        append(seq.toLong() and 0xFFFFFFFFL)
+        if (!presented) {
+            append(",\"presented\":false,\"decode_us\":-1")
+        } else if (timing != null) {
+            // Older hosts understand decode_us without the optional timing fields.
+            append(",\"decode_us\":").append(timing.acknowledgementUs)
+            timing.decodeUs?.let { append(",\"release_us\":").append(it) }
+            timing.arrivalToCodecTimestampUs?.let { append(",\"surface_us\":").append(it) }
+        }
+        append('}')
+    }
+
 class TouchCapture {
     companion object {
         const val TAG = "UScreenTouch"
@@ -972,25 +988,8 @@ class TouchCapture {
      */
     internal fun sendRendered(seq: Int, timing: FrameTimings.Sample?, presented: Boolean = true) {
         if (!isConnected) return
-        val msg = JSONObject().apply {
-            put("type", "rendered")
-            // Sent unsigned: the host's counter is a u32 and Kotlin's Int is
-            // signed, so it wraps negative after ~2^31 frames (~1 year at
-            // 60 fps, but free to get right).
-            put("seq", seq.toLong() and 0xFFFFFFFFL)
-            if (presented) {
-                // Older hosts understand the callback and codec timestamp fields.
-                timing?.let { sample ->
-                    put("decode_us", sample.acknowledgementUs)
-                    sample.decodeUs?.let { put("release_us", it) }
-                    sample.arrivalToCodecTimestampUs?.let { put("surface_us", it) }
-                }
-            } else {
-                put("presented", false)
-                put("decode_us", -1)
-            }
-        }
-        webSocket?.send(msg.toString())
+        val msg = renderedAcknowledgement(seq, timing, presented)
+        webSocket?.send(msg)
     }
 
     /**
