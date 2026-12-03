@@ -97,6 +97,13 @@ async fn vaapi_async_depth_supported(codec: Codec) -> bool {
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
+pub(crate) fn warm_vaapi_async_depth(encoder: &str) {
+    if is_vaapi(encoder) {
+        tokio::spawn(vaapi_async_depth_supported(Codec::from_encoder(encoder)));
+    }
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
 fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     let two_frames = bitrate_kbps.saturating_mul(2) / fps.max(1);
     let standard_window = if bitrate_kbps <= LOW_BITRATE_AVC_KBPS {
@@ -1968,10 +1975,7 @@ impl CaptureManager {
                     crate::frame_revision::warm_mux_stats_probe();
                 }
                 #[cfg(not(feature = "inproc-encoder"))]
-                if is_vaapi(&self.config.encoder) {
-                    // Overlap the shared FFmpeg help probe with display setup.
-                    tokio::spawn(vaapi_async_depth_supported(Codec::from_encoder(&self.config.encoder)));
-                }
+                warm_vaapi_async_depth(&self.config.encoder);
 
                 // A simultaneous settings change can replace the helper even
                 // during recovery. The new display still needs to be enabled.

@@ -322,6 +322,9 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
             ),
         },
     };
+    // The encoder's FFmpeg option list does not depend on its render node.
+    #[cfg(not(feature = "inproc-encoder"))]
+    capture::warm_vaapi_async_depth(&encoder);
     // Settle the VAAPI render node now, also for an encoder given on the
     // command line, which skips the probe that would otherwise do it.
     if encoder.contains("vaapi") {
