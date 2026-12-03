@@ -1713,7 +1713,11 @@ impl InputServer {
         let slot = uinput.clone();
         let ident_bg = ident.clone();
         let pointer_handoff = self.config.pointer_handoff;
-        let startup = self.admission.enter_when_open().await;
+        let startup = tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            startup = self.admission.enter_when_open() => startup,
+        };
         tokio::task::spawn_blocking(move || -> Result<()> {
             let _startup = startup;
             let mut devices = slot.lock().map_err(|_| anyhow::anyhow!("Input devices lock poisoned"))?;

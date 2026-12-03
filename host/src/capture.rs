@@ -912,6 +912,11 @@ impl CaptureManager {
         Ok(lease)
     }
 
+    pub(crate) fn staged_role_capture(&self, settings: &EncoderSettings) -> Result<CaptureEndpointIdentity> {
+        anyhow::ensure!(!settings.changes_capture_mode(&self.config), "The staged role capture mode changed");
+        self.role_capture.as_ref().context("The capture helper was not staged for a role")?.current()
+    }
+
     pub(crate) fn seed_capture_settings(config: &mut CaptureConfig, settings: &EncoderSettings) {
         let encoder = settings.effective_encoder();
         if config.encoder != encoder {
@@ -2813,7 +2818,7 @@ while IFS= read -n 1 -r byte; do :; done
         let (_assign, assigned) = watch::channel(vec![1]);
         let mut capture = CaptureManager::new(config.clone(), assigned);
         let (_settings, settings) = watch::channel(EncoderSettings {
-            encoder: config.encoder, tablet_software_avc: false, tablet_hevc_vaapi: false, fps: 90,
+            encoder: config.encoder.clone(), tablet_software_avc: false, tablet_hevc_vaapi: false, fps: 90,
             fps_choice: 90, fps_global_auto: false, panel_fps: None, bitrate: config.bitrate,
             width: config.width, height: config.height, quality: config.quality, width_mm: config.width_mm,
             height_mm: config.height_mm, stream_scale: config.stream_scale, requested_fps: Default::default(),
@@ -2867,6 +2872,8 @@ while IFS= read -n 1 -r byte; do :; done
         assert!(lease.current().is_err());
         assert!(CaptureManager::fifo_identity(&fifo).is_none());
         probe.context("The staged role capture did not deliver a fresh access unit")??;
+        std::fs::remove_file(root.join("primed"))?;
+        crate::tests::exercise_extra_session_custody(config).await?;
         Ok(())
     }
 
