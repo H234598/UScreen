@@ -445,10 +445,11 @@ internal class TabletMediaUpload(
                                 if (shortClip?.lower(queued, head) == true) {
                                     timeoutPhase = "rebuffer-threshold-timeout"
                                 } else {
-                                    padToThreshold(head, "rebuffer-direct")
+                                    next = frames.receiveWithin(0L)
+                                    if (next == null) padToThreshold(head, "rebuffer-direct")
                                 }
                             }
-                            primingHead = null
+                            if (next == null) primingHead = null
                         }
                     }
                 }

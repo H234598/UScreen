@@ -494,6 +494,32 @@ class SpeakerPcmQueueTest {
         assertEquals(80, threshold)
     }
 
+    @Test fun pcmArrivingDuringThresholdRestorationWinsOverRebufferPadding() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val packet = ByteArray(SpeakerOpusMode.PAN_72.packetBytes) { 7 }.toByteString()
+        val fullThreshold = SpeakerBufferProfile.HIGH_JITTER.trackFrames
+        var threshold = fullThreshold
+        var now = 0L
+        var padded = false
+        val clip = SpeakerShortClipThreshold(
+            playbackHead = { 64 },
+            startThreshold = { threshold },
+            setStartThreshold = { updated ->
+                threshold = updated
+                if (updated == fullThreshold) queue.offer(packet)
+                updated
+            },
+            nowNanos = { now },
+        )
+
+        assertTrue(clip.lower(480, 64))
+        now = SPEAKER_SHORT_CLIP_WAIT_MS * 1_000_000L
+
+        assertEquals(packet, clip.receive(queue) { padded = true })
+        assertTrue(!padded)
+        assertEquals(fullThreshold, threshold)
+    }
+
     @Test fun realPcmThatArrivesAfterTheTimeoutPollStillWinsOverPadding() = runBlocking {
         val queue = standardQueue()
         val pcm = ByteArray(320) { 7 }.toByteString()

@@ -279,10 +279,14 @@ internal class SpeakerShortClipThreshold(
         val headAfterWait = playbackHead()
         // A packet may arrive while the writer resumes after the timeout.
         // Check for it before restoring the larger threshold for padding.
-        val next = if (packet == null && headAfterWait == pending.head) frames.receiveWithin(0L) else packet
+        var next = if (packet == null && headAfterWait == pending.head) frames.receiveWithin(0L) else packet
         if (headAfterWait - pending.head > 0 || next == null) {
             restore(pending)
-            if (next == null && playbackHead() == pending.head) padIfUnplayed(pending.head)
+            if (next == null && playbackHead() == pending.head) {
+                // Real PCM can arrive while restoring the native threshold.
+                next = frames.receiveWithin(0L)
+                if (next == null) padIfUnplayed(pending.head)
+            }
         }
         return next ?: receiveNormal()
     }
