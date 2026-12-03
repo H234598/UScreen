@@ -1681,13 +1681,13 @@ static void preview_can_read_an_inflight_primary_frame(void) {
     snprintf(dir, sizeof(dir), "%s/uscreen-preview-main-blocked.XXXXXX", tmp ? tmp : "/tmp");
     assert(mkdtemp(dir));
     snprintf(base, sizeof(base), "%s/preview.fifo", dir);
-    snprintf(path, sizeof(path), "%s.256x64", base);
+    snprintf(path, sizeof(path), "%s.256x256", base);
     assert(mkfifo(path, 0600) == 0);
     int preview_reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(preview_reader >= 0);
     int main_pipe[2];
     assert(pipe2(main_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
-    mode(256, 64, FOURCC('X','R','2','4'));
+    mode(256, 256, FOURCC('X','R','2','4'));
     int capacity = fcntl(main_pipe[1], F_SETPIPE_SZ, 4096);
     assert(capacity > 0 && capacity < g_packed_size);
     black_frame();
