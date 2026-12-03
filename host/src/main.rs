@@ -132,7 +132,11 @@ enum Commands {
     /// Reload the executable without removing the displays
     Reload,
     /// Show daemon status
-    Status,
+    Status {
+        /// Check the current X11 layout against the saved Cinnamon profile
+        #[arg(long)]
+        check_x11_layout: bool,
+    },
     /// List available displays
     ListDisplays,
     /// Set the tablet up to connect over Wi-Fi, so the cable becomes optional
@@ -215,7 +219,8 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
         }
         Some(Commands::Stop) => stop_daemon().await?,
         Some(Commands::Reload) => live_rates::reload().await?,
-        Some(Commands::Status) => show_status().await?,
+        Some(Commands::Status { check_x11_layout: true }) => x11::check_saved_restart_layout()?,
+        Some(Commands::Status { check_x11_layout: false }) => show_status().await?,
         Some(Commands::ListDisplays) => list_displays().await?,
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
         Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,

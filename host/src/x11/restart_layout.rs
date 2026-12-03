@@ -264,6 +264,19 @@ pub(super) fn identity(t: Transform) -> bool {
         == [65536, 0, 0, 0, 65536, 0, 0, 0, 65536]
 }
 
+pub(super) fn check_saved_layout() -> Result<usize> {
+    let (conn, screen) = x11rb::connect(None)?;
+    current_server(&conn, screen)?;
+    let (_, scene) = scene(&conn, screen)?;
+    let xml = cinnamon::saved_layout_bytes().context("No saved Cinnamon layout for the current desktop")?;
+    let store = cinnamon::parse_saved_layout(std::str::from_utf8(&xml)?)
+        .context("Invalid saved Cinnamon monitor layout")?;
+    let outputs: Vec<_> = scene.outputs.iter().map(|(placement, _)| placement.as_output(scene.primary)).collect();
+    ensure!(cinnamon::matches_complete_layout(&store, &outputs),
+        "Active X11 outputs do not match one saved Cinnamon layout");
+    Ok(outputs.len())
+}
+
 fn scene(conn: &impl Connection, screen: usize) -> Result<(Window, Scene)> {
     let screen = &conn.setup().roots[screen];
     let root = screen.root;
@@ -282,10 +295,12 @@ fn scene(conn: &impl Connection, screen: usize) -> Result<(Window, Scene)> {
         if info.crtc == x11rb::NONE {
             continue;
         }
+        ensure!(info.connection == randr::Connection::CONNECTED,
+            "X11 output {} is {:?} with an active RandR CRTC", String::from_utf8_lossy(&info.name), info.connection);
         let crtc = conn.randr_get_crtc_info(info.crtc, resources.config_timestamp)?.reply()?;
-        ensure!(info.connection == randr::Connection::CONNECTED && crtc.status == randr::SetConfig::SUCCESS
+        ensure!(crtc.status == randr::SetConfig::SUCCESS
             && crtc.outputs == [id] && crtc.rotation == Rotation::ROTATE0,
-            "Unsupported connected, cloned or rotated output in the Cinnamon restart layout");
+            "Unsupported cloned or rotated X11 output in the Cinnamon restart layout");
         let transform = conn.randr_get_crtc_transform(info.crtc)?.reply()?;
         ensure!(!transform.has_transforms || (identity(transform.current_transform)
             && identity(transform.pending_transform) && transform.current_params.is_empty()

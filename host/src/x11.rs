@@ -395,6 +395,12 @@ fn disable_owned_crtcs(targets: &[Target], restart: Option<restart_layout::Befor
     Ok(())
 }
 
+pub(crate) fn check_saved_restart_layout() -> anyhow::Result<()> {
+    let outputs = restart_layout::check_saved_layout()?;
+    println!("Saved Cinnamon layout matches {outputs} active X11 outputs.");
+    Ok(())
+}
+
 pub(crate) async fn restart_pre(job: Option<&str>) -> anyhow::Result<()> {
     if let Some(job) = job {
         return restart_layout::claim(serde_json::from_str(job)?);
