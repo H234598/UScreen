@@ -114,6 +114,7 @@ const JOIN_REPLAY_FRAMES: usize = 256;
 pub struct VideoSessions {
     state: Mutex<VideoSessionState>,
     restart: Notify,
+    startup_restart_skipped: Notify,
     direct_latency: Option<LatencyTracker>,
     #[cfg(not(feature = "inproc-encoder"))]
     viewers_changed: Notify,
@@ -195,6 +196,7 @@ impl JoinReplay {
 struct VideoReader {
     live: broadcast::Receiver<VideoPacket>,
     replay: VecDeque<VideoPacket>,
+    startup_restart_generation: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -362,6 +364,7 @@ impl VideoSessions {
             self.viewers_changed.notify_one();
         }
         self.request_if_sole(&mut state);
+        let startup_restart_generation = (state.requested == Some(id)).then_some(state.generation);
         (
             VideoSession {
                 sessions: self,
@@ -373,7 +376,7 @@ impl VideoSessions {
                 codec: None,
                 bytes_written: AtomicU64::new(0),
             },
-            VideoReader { live, replay },
+            VideoReader { live, replay, startup_restart_generation },
         )
     }
 
@@ -437,7 +440,11 @@ impl VideoSessions {
             return Ok(false);
         };
         let generation = state.generation;
-        if state.peers.len() != 1 || state.peers.get(&requester) != Some(&Some(generation)) {
+        if state.peers.len() > 1 {
+            self.startup_restart_skipped.notify_waiters();
+            return Ok(false);
+        }
+        if state.peers.get(&requester) != Some(&Some(generation)) {
             return Ok(false);
         }
         state.peers.insert(requester, None);
@@ -757,7 +764,7 @@ impl StreamServer {
         reader: VideoReader,
         session: &VideoSession<'_>,
     ) -> Result<()> {
-        let VideoReader { live: mut rx, mut replay } = reader;
+        let VideoReader { live: mut rx, mut replay, mut startup_restart_generation } = reader;
         if !replay.is_empty() {
             info!(frames = replay.len(), "New viewer starting from cached keyframe");
         }
@@ -775,6 +782,30 @@ impl StreamServer {
 
         let mut pending = VecDeque::new();
         loop {
+            let restart_skipped = startup_restart_generation.and_then(|generation| {
+                // Observe a cancellation even if it races the state check or
+                // the encoder has no more data to wake this reader.
+                let skipped = session.sessions.startup_restart_skipped.notified();
+                let mut state = session.sessions.state.lock().unwrap();
+                if state.generation != generation {
+                    startup_restart_generation = None;
+                } else if state.requested != Some(session.id) && state.peers.len() > 1 {
+                    if let Some(keyframe) = state.gop.packets.front().filter(|start| {
+                        start.is_idr && start.codec_config.is_some() && start.generation == generation
+                            && session.accepts_codec(start)
+                    }) {
+                        replay_origin = Some((generation, keyframe.seq));
+                        replay = state.gop.packets.clone();
+                        rx = rx.resubscribe();
+                        pending.clear();
+                        // Reserve this IDR before the other viewer can leave
+                        // and rearm our sole-reader restart.
+                        state.peers.insert(session.id, None);
+                        startup_restart_generation = None;
+                    }
+                }
+                startup_restart_generation.map(|_| skipped)
+            });
             if let Some(origin) = replay_origin {
                 // Reconsider before selecting a packet, including before the
                 // first write. The shared cache retains the whole newer GOP even
@@ -807,7 +838,16 @@ impl StreamServer {
                 (packet, true)
             } else {
                 if pending.is_empty() {
-                    match rx.recv().await {
+                    let received = if let Some(skipped) = restart_skipped {
+                        tokio::select! {
+                            biased;
+                            _ = skipped => continue,
+                            packet = rx.recv() => packet,
+                        }
+                    } else {
+                        rx.recv().await
+                    };
+                    match received {
                         Ok(packet) => pending.push_back(packet),
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("Client lagged {} frames, resuming at next IDR", n);
@@ -892,6 +932,7 @@ impl StreamServer {
                 if !session.sessions.begin_idr(session.id, packet.generation) {
                     continue;
                 }
+                startup_restart_generation = None;
                 if dropped > 0 {
                     info!("Resumed at IDR after dropping {} frames", dropped);
                     dropped = 0;
@@ -971,6 +1012,7 @@ impl StreamServer {
                     generation = packet.generation,
                     seq,
                     elapsed_ms = session.joined.elapsed().as_millis() as u64,
+                    replayed,
                     "First IDR sent after opening video session"
                 );
             }
@@ -1394,6 +1436,66 @@ mod tests {
         assert!(sessions.restart_if_alone(|| Ok(())).unwrap());
         assert_eq!(sessions.allowed_generation(other.id), Some(1));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn warm_sole_waiter_replays_when_the_second_reader_prevents_restart() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let sessions = Arc::new(VideoSessions::default());
+            let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+            sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+            let token = "a".repeat(64);
+            let config = StreamConfig { token: Some(token.clone()), ..Default::default() };
+
+            let (mut first, server) = socket_pair().await;
+            first.write_all(token.as_bytes()).await.unwrap();
+            let first_task = tokio::spawn(StreamServer::handle_client(
+                server, rx.resubscribe(), sessions.clone(), config.clone(), Arc::default(),
+            ));
+            sessions.restart_requested().await;
+
+            let (mut second, server) = socket_pair().await;
+            second.write_all(token.as_bytes()).await.unwrap();
+            let second_task = tokio::spawn(StreamServer::handle_client(
+                server, rx.resubscribe(), sessions.clone(), config, Arc::default(),
+            ));
+            let entry = b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr";
+            let mut first_wire = [0; 23];
+            second.read_exact(&mut first_wire).await.unwrap();
+            assert_eq!(&first_wire, entry);
+
+            let mut delta = first_packet(0);
+            delta.seq = 1;
+            delta.is_idr = false;
+            delta.codec_config = None;
+            delta.data = Bytes::from_static(b"p");
+            sessions.publish_vaapi_packet(&tx, delta.clone());
+            let mut next = [0; 10];
+            second.read_exact(&mut next).await.unwrap();
+            assert_eq!(&next, b"\0\0\0\x06\x01\0\0\0\x01p");
+            assert!(matches!(first.try_read(&mut next), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
+
+            assert!(!sessions.restart_if_alone(|| panic!("a second reader still owns the generation")).unwrap());
+            assert_eq!(sessions.generation(), 0);
+            tokio::time::timeout(Duration::from_secs(1), first.read_exact(&mut first_wire)).await
+                .expect("the first reader should receive cached config and IDR without another encoder packet")
+                .unwrap();
+            assert_eq!(&first_wire, entry);
+            first.read_exact(&mut next).await.unwrap();
+            assert_eq!(&next, b"\0\0\0\x06\x01\0\0\0\x01p");
+
+            delta.seq = 2;
+            sessions.publish_vaapi_packet(&tx, delta);
+            for client in [&mut first, &mut second] {
+                client.read_exact(&mut next).await.unwrap();
+                assert_eq!(&next, b"\0\0\0\x06\x01\0\0\0\x02p");
+            }
+            drop(tx);
+            first_task.await.unwrap().unwrap();
+            second_task.await.unwrap().unwrap();
+            assert_eq!(first.read(&mut next).await.unwrap(), 0);
+            assert_eq!(second.read(&mut next).await.unwrap(), 0);
+        }).await.unwrap();
     }
 
     #[tokio::test]
