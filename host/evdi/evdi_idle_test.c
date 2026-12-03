@@ -91,6 +91,42 @@ static void static_damage(void) {
     assert(grabs == before + 120); /* every EVDI grab still gets serviced */
 }
 
+static void odd_mode_crops_to_even_nv12(void) {
+    assert(g_scale == 1);
+    mode(5, 5, FOURCC('X','R','2','4'));
+    consume(); /* mode seed */
+    assert(g_out_w == 4 && g_out_h == 4);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    for (int y = 0; y < 4; y++) {
+        unsigned char *row = g_framebuffer + (size_t)y * g_mode_stride;
+        for (int x = 0; x < 4; x++) {
+            unsigned char *pixel = row + (size_t)x * 4;
+            if (y < 2)
+                pixel[x < 2 ? g_off_r : g_off_g] = 255;
+            else if (x >= 2)
+                pixel[g_off_b] = 255;
+        }
+    }
+    grab_now();
+    consume();
+    const unsigned char expected[] = {
+        63, 63, 172, 172,
+        63, 63, 172, 172,
+        16, 16,  32,  32,
+        16, 16,  32,  32,
+        103, 240,  41,  26,
+        128, 128, 240, 118,
+    };
+    assert((size_t)g_packed_size == sizeof(expected));
+    assert(memcmp(g_write, expected, sizeof(expected)) == 0);
+
+    for (int y = 0; y < g_out_h; y++)
+        g_framebuffer[(size_t)y * g_mode_stride + (size_t)g_out_w * 4 + g_off_r] = 255;
+    int before = grabs;
+    grab_now();
+    assert(grabs == before + 1 && !g_latest_valid);
+}
+
 static void small_conversions_do_not_wake_the_pool(void) {
     if (g_nthreads == 1) return;
     mode(1920, 1202, FOURCC('X','R','2','4'));
@@ -1679,6 +1715,7 @@ int main(int argc, char **argv) {
     preview_waits_for_real_desktop_pixels();
     if (strcmp(test_mode, "writer") != 0) {
         static_damage();
+        odd_mode_crops_to_even_nv12();
         small_conversions_do_not_wake_the_pool();
         display_updates_do_not_wait_for_stream_rate();
         synchronous_rearm_requires_damage_and_yields();

@@ -742,10 +742,10 @@ static int set_pixel_order(unsigned int fmt) {
 
 typedef struct {
     const unsigned char *src;   /* 32-bit pixels, stride-padded; see g_off_* */
-    unsigned char *ydst;        /* Y plane, w bytes/row */
-    unsigned char *uvdst;       /* interleaved CbCr, w bytes per chroma row */
-    int w, h, stride;           /* source dimensions */
-    int ow, oh;                 /* destination dimensions (w/scale, h/scale) */
+    unsigned char *ydst;        /* Y plane, ow bytes/row */
+    unsigned char *uvdst;       /* interleaved CbCr, ow bytes per chroma row */
+    int h, stride;              /* source height and row stride */
+    int ow, oh;                 /* cropped, even destination dimensions */
     int scale;                  /* 1 = no downscale */
     int cy0, cy1;               /* chroma-row range [cy0, cy1) this job owns */
     const unsigned char *dirty; /* NULL = convert everything */
@@ -909,7 +909,7 @@ static inline void convert_strip_scaled(const conv_job_t *j) {
 }
 
 static inline void convert_strip(const conv_job_t *j) {
-    const int w = j->w, stride = j->stride;
+    const int ow = j->ow, stride = j->stride;
     const int or_ = g_off_r, og = g_off_g, ob = g_off_b;
     for (int cy = j->cy0; cy < j->cy1; cy++) {
         if (!row_is_dirty(j->dirty, cy))
@@ -917,13 +917,13 @@ static inline void convert_strip(const conv_job_t *j) {
         int y0 = cy * 2, y1 = y0 + 1;
         const unsigned char *row0 = j->src + (size_t)y0 * stride;
         const unsigned char *row1 = j->src + (size_t)y1 * stride;
-        unsigned char *yo0 = j->ydst + (size_t)y0 * w;
-        unsigned char *yo1 = j->ydst + (size_t)y1 * w;
-        unsigned char *uv  = j->uvdst + (size_t)cy * w;
+        unsigned char *yo0 = j->ydst + (size_t)y0 * ow;
+        unsigned char *yo1 = j->ydst + (size_t)y1 * ow;
+        unsigned char *uv  = j->uvdst + (size_t)cy * ow;
         unsigned char *ref0 = g_reference_frame && g_mode_bpp == 4
             ? g_reference_frame + (size_t)y0 * stride : NULL;
         unsigned char *ref1 = ref0 ? ref0 + stride : NULL;
-        convert_rows(row0, row1, yo0, yo1, uv, w, or_, og, ob, ref0, ref1);
+        convert_rows(row0, row1, yo0, yo1, uv, ow, or_, og, ob, ref0, ref1);
     }
 }
 
@@ -1012,7 +1012,7 @@ static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
                 cy1++;
             }
         }
-        g_jobs[i] = (conv_job_t){ src, ydst, uvdst, g_mode_w, g_mode_h, g_mode_stride,
+        g_jobs[i] = (conv_job_t){ src, ydst, uvdst, g_mode_h, g_mode_stride,
                                   g_out_w, g_out_h, g_scale, cy0, cy1, dirty };
         cy0 = cy1;
     }
@@ -1092,7 +1092,7 @@ static int framebuffer_changed(void) {
     unsigned char changed_rows[g_dirty_bytes];
     memset(changed_rows, 0, (size_t)g_dirty_bytes);
     int changed = 0;
-    int width = g_scale == 1 ? g_mode_w : g_out_w * g_scale;
+    int width = g_out_w * g_scale;
     if (width > g_mode_w) width = g_mode_w;
     for (int cy = 0; cy < g_chroma_rows; cy++) {
         int y0 = cy * 2 * g_scale, y1 = y0 + 2 * g_scale;
