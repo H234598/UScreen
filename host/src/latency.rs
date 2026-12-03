@@ -124,6 +124,8 @@ struct ReportWindow {
     codec_estimates: Vec<u32>,
     after_codec_timestamp_samples: Vec<u32>,
     queue_samples: Vec<u32>,
+    /// Time after the mirror's local write starts, excluding tablet processing.
+    transport_samples: Vec<u32>,
     retained: u64,
     /// Frames aged out before an acknowledgement arrived.
     lost: u64,
@@ -156,15 +158,28 @@ impl Inner {
 }
 
 impl ReportWindow {
-    fn record_sample(&mut self, total_us: u32, callback_us: i64, codec_us: Option<i64>, release_us: Option<i64>) {
+    fn record_sample(
+        &mut self,
+        total_us: u32,
+        callback_us: i64,
+        codec_us: Option<i64>,
+        release_us: Option<i64>,
+        queue_us: Option<u32>,
+    ) {
         if self.samples.len() == MAX_SAMPLES {
             return;
         }
         self.samples.push(total_us);
+        self.queue_samples.extend(queue_us);
         if let Ok(tablet_us) = u32::try_from(callback_us) {
             if (1..=total_us).contains(&tablet_us) {
+                let remainder = total_us - tablet_us;
                 self.tablet_samples.push(tablet_us);
-                self.remainder_samples.push(total_us - tablet_us);
+                self.remainder_samples.push(remainder);
+                // Pair all three durations for the same frame. The remainder
+                // includes time spent in the local write and ACK delivery.
+                self.transport_samples
+                    .extend(queue_us.and_then(|us| remainder.checked_sub(us)));
                 let bounded = |sample: Option<i64>| sample.and_then(|us| u32::try_from(us).ok())
                     .filter(|&us| us <= tablet_us);
                 let release_us = bounded(release_us);
@@ -332,11 +347,7 @@ impl LatencyTracker {
             g.last_direct_rendered = Some(seq);
             g.sent.drain(..=pos);
         }
-        let report = g.report_mut(stream);
-        if report.samples.len() < MAX_SAMPLES {
-            report.queue_samples.extend(queue_us);
-        }
-        report.record_sample(micros, callback_us, codec_us, release_us);
+        g.report_mut(stream).record_sample(micros, callback_us, codec_us, release_us, queue_us);
     }
 
     /// Log percentiles if the report window has elapsed. Cheap to call often.
@@ -361,7 +372,7 @@ impl LatencyTracker {
             mut samples, tablet_samples: mut tablet, remainder_samples: mut remainder,
             release_samples: mut release, after_release_samples: mut after_release,
             codec_estimates: mut codec, after_codec_timestamp_samples: mut after_codec,
-            queue_samples: mut queue, lost, retained, ..
+            queue_samples: mut queue, transport_samples: mut transport, lost, retained, ..
         } = std::mem::take(report);
         report.last_report = Some(Instant::now());
         let inflight = g.sent.iter().filter(|frame| frame.stream == stream).count();
@@ -415,6 +426,12 @@ impl LatencyTracker {
             info!(video_generation = stream, mirror = self.mirror,
                 "Mirror encoder output→write: p50 {:.1}ms  p95 {:.1}ms  ({} acknowledged frames)",
                 percentile_ms(&queue, 50), percentile_ms(&queue, 95), queue.len());
+        }
+        if !transport.is_empty() {
+            transport.sort_unstable();
+            info!(video_generation = stream, mirror = self.mirror,
+                "Mirror write start→video arrival + callback→host ACK: p50 {:.1}ms  p95 {:.1}ms  ({} paired samples)",
+                percentile_ms(&transport, 50), percentile_ms(&transport, 95), transport.len());
         }
         if !tablet.is_empty() {
             tablet.sort_unstable();
@@ -846,17 +863,53 @@ mod tests {
     }
 
     #[test]
+    fn mirror_reports_pair_transport_with_the_same_write_and_tablet_callback() {
+        let tracker = LatencyTracker::for_mirror(0);
+        let video = tracker.begin_mirror_video();
+        let track = |queue_us| {
+            let mut inner = tracker.inner.lock().unwrap();
+            let seq = inner.next_sequence();
+            inner.track(PendingFrame {
+                seq,
+                encoded_at: Instant::now() - std::time::Duration::from_secs(1),
+                queue_us,
+                stream: Some(video.generation),
+            });
+            seq
+        };
+        let paired = track(Some(17_000));
+        tracker.on_rendered(paired, 31_000, None, None);
+        let invalid = track(Some(u32::MAX));
+        tracker.on_rendered(invalid, 330_000, None, None);
+        let no_write_time = track(None);
+        tracker.on_rendered(no_write_time, 70_000, None, None);
+        let legacy = track(Some(23_000));
+        tracker.on_rendered(legacy, -1, None, None);
+
+        let (samples, queue_count, tablet_count, transport) = {
+            let inner = tracker.inner.lock().unwrap();
+            let report = &inner.mirror_reports[&video.generation];
+            (report.samples.clone(), report.queue_samples.len(), report.tablet_samples.len(),
+             report.transport_samples.clone())
+        };
+        assert_eq!(samples.len(), 4);
+        assert_eq!(queue_count, 3);
+        assert_eq!(tablet_count, 3);
+        assert_eq!(transport, [samples[0] - 31_000 - 17_000]);
+    }
+
+    #[test]
     fn latency_breakdown_pairs_samples_and_keeps_unpaired_totals() {
         let mut history = ReportWindow::default();
         for (total_us, tablet_us) in [(100_000, 1_000), (90_000, 80_000), (11_000, 10_000)] {
-            history.record_sample(total_us, tablet_us, None, None);
+            history.record_sample(total_us, tablet_us, None, None, None);
         }
         history.remainder_samples.sort_unstable();
         assert_eq!(percentile_ms(&history.remainder_samples, 50), 10.0);
         assert_eq!(percentile_ms(&history.remainder_samples, 95), 99.0);
 
-        history.record_sample(80_000, -1, None, None);
-        history.record_sample(20_000, 21_000, None, None);
+        history.record_sample(80_000, -1, None, None, None);
+        history.record_sample(20_000, 21_000, None, None, None);
         assert_eq!(history.samples.len(), 5);
         assert_eq!(history.tablet_samples.len(), 3);
         assert_eq!(history.remainder_samples.len(), 3);
@@ -865,13 +918,13 @@ mod tests {
     #[test]
     fn codec_estimates_and_output_release_have_independent_validation() {
         let mut history = ReportWindow::default();
-        history.record_sample(820_000, 720_000, Some(26_000), Some(12_000));
-        history.record_sample(80_000, 70_000, Some(70_000), None);
-        history.record_sample(100_000, 90_000, None, None);
-        history.record_sample(100_000, 90_000, Some(-1), Some(-1));
-        history.record_sample(100_000, 90_000, Some(90_001), Some(90_001));
-        history.record_sample(100_000, 120_000, Some(20_000), None);
-        history.record_sample(100_000, 90_000, Some(10_000), Some(15_000));
+        history.record_sample(820_000, 720_000, Some(26_000), Some(12_000), None);
+        history.record_sample(80_000, 70_000, Some(70_000), None, None);
+        history.record_sample(100_000, 90_000, None, None, None);
+        history.record_sample(100_000, 90_000, Some(-1), Some(-1), None);
+        history.record_sample(100_000, 90_000, Some(90_001), Some(90_001), None);
+        history.record_sample(100_000, 120_000, Some(20_000), None, None);
+        history.record_sample(100_000, 90_000, Some(10_000), Some(15_000), None);
         assert_eq!(history.codec_estimates, [126_000, 80_000]);
         assert_eq!(history.after_codec_timestamp_samples, [694_000, 0]);
         assert_eq!(history.release_samples, [12_000, 15_000]);

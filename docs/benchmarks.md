@@ -18,24 +18,31 @@ differ.
 
 ## How latency is measured
 
-The daemon stamps every encoded frame with a sequence number and starts a
-clock. The app hands the sequence number to the decoder as the presentation
-timestamp and, when Android's `onFrameRendered` callback fires for that frame,
-sends it back over the input socket with the time it spent on the tablet
-(arrival → on screen). The daemon then reports, every five seconds:
+The daemon stamps each encoded frame with a sequence number and a host
+timestamp. The app encodes that sequence in the decoder's presentation
+timestamp and echoes it over the input socket after Android's
+`onFrameRendered` callback. The host reports these timings every five seconds.
 
-- **encode→display**: total time from the frame leaving the encoder to being
-  on the tablet's screen, on the host's clock — no clock synchronisation
-  needed;
-- the tablet's **decode+render** share of that, and the remainder as **wire**.
+- **Encode→render ACK** measures encoder output to the host receiving the
+  acknowledgement. It includes send queues, transport in both directions,
+  tablet processing, and delivery of the Android callback.
+- **Tablet arrival→output release** and **output release→callback** split
+  the elapsed time on the tablet. A usable codec render timestamp also gives
+  an estimate that excludes callback delivery time and still includes the
+  return transport. Android can delay or batch the callback.
+- **Mirror write start→video arrival + callback→host ACK** uses the same
+  frame's encode→ACK time, then subtracts the time before the host starts
+  writing and the time spent on the tablet. It includes the local socket
+  write and both directions of transport.
 
-It does not include capture (compositor → encoder), which the helper reports
-separately (`capture→fifo`, typically 8–20 ms at 90 Hz and dominated by
-waiting for the next compositor frame).
+These intervals need no clock synchronisation. Capture is measured separately
+(`capture→fifo`, typically 8–20 ms at 90 Hz). To measure when a picture actually
+changes, compare a known visual marker on the source and tablet and account
+for the capture or readback overhead.
 
 ## Results
 
-### End-to-end, USB
+### Encode→render ACK over USB
 
 | codec | p50 | p95 | notes |
 | --- | --- | --- | --- |
@@ -43,8 +50,9 @@ waiting for the next compositor frame).
 | HEVC (NVENC) | 15–18 ms | 20–23 ms | tablet has a dedicated low-latency HEVC decoder |
 | HEVC Main10 (10-bit) | 16–17 ms | 19–22 ms | no measurable cost over 8-bit |
 
-Split of the ~22 ms H.264 figure: tablet decode+render ≈ 15 ms, USB/adb hop
-≈ 5–7 ms, encoder < 1 ms. The tablet's decoder is ~7–8 ms fixed plus ~1.2 ms
+In the ~22 ms H.264 measurement, tablet arrival→callback took about 15 ms.
+Host-side queueing and transport in both directions accounted for about
+5–7 ms. The tablet's decoder is ~7–8 ms fixed plus ~1.2 ms
 per megapixel, which is why `stream_scale = 2` (a quarter of the pixels)
 brought p50 from 22 ms to 16 ms at the cost of softer text.
 
