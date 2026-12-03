@@ -2188,18 +2188,19 @@ impl CaptureManager {
                 #[cfg(feature = "inproc-encoder")]
                 {
                     let (w, h) = encoder_mode.expect("encoder dimensions selected before encoding");
-                    let (name, fps, bitrate, quality) = (
+                    let (name, fps, bitrate, quality, ten_bit) = (
                         self.config.encoder.clone(),
                         self.config.fps,
                         self.config.bitrate,
                         self.config.quality,
+                        self.config.ten_bit,
                     );
                     // The in-process encoder feeds libavcodec NV12 straight
                     // from the FIFO, with no conversion step to hang 10-bit
                     // on. Say so rather than letting the setting quietly do
                     // nothing: a setting that is ignored in silence is worse
                     // than one that is refused out loud.
-                    if self.config.ten_bit {
+                    if ten_bit {
                         warn!(
                             "10-bit is not supported by the in-process encoder — \
                              encoding 8-bit. Build without --features inproc-encoder for 10-bit."
@@ -2214,7 +2215,7 @@ impl CaptureManager {
                     let fifo = fifo_path_for(self.config.instance);
                     tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
-                            &fifo, &name, w, h, fps, bitrate, quality, tx2, generation, idr, stopc,
+                            &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, stopc,
                             lat,
                         )
                     })

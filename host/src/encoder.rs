@@ -34,6 +34,7 @@ impl Encoder {
         fps: u32,
         bitrate_kbps: u32,
         quality: u32,
+        low_power: bool,
     ) -> Result<Self> {
         ffmpeg_next::init().context("initialise libavcodec")?;
 
@@ -98,9 +99,13 @@ impl Encoder {
                         av_result(ffi::av_opt_set(private, c"tier".as_ptr(), c"high".as_ptr(), 0))
                             .context("set VAAPI HEVC High tier")?;
                     }
-                    // The native path has no exact-mode low-power probe.
-                    av_result(ffi::av_opt_set_int(private, c"low_power".as_ptr(), 0, 0))
-                        .context("select the regular VAAPI HEVC entrypoint")?;
+                    av_result(ffi::av_opt_set_int(
+                        private,
+                        c"low_power".as_ptr(),
+                        i64::from(low_power),
+                        0,
+                    ))
+                    .context("select the VAAPI HEVC entrypoint")?;
                 }
             }
             bind_vaapi_frames(&mut ctx, name, width, height)?;
@@ -317,6 +322,22 @@ fn copy_plane(dst: &mut [u8], stride: usize, src: &[u8], row_bytes: usize, rows:
     }
 }
 
+fn start_hevc_low_power<T>(
+    mut encode_first: impl FnMut(bool) -> Result<(T, Vec<VideoPacket>)>,
+) -> Result<(T, Vec<VideoPacket>)> {
+    let preferred = encode_first(true).and_then(|(encoder, packets)| {
+        anyhow::ensure!(
+            packets.first().is_some_and(|packet| packet.is_idr && packet.codec_config.is_some()),
+            "first HEVC picture is not independently decodable"
+        );
+        Ok((encoder, packets))
+    });
+    preferred.or_else(|error| {
+        tracing::warn!(%error, "Low-power HEVC startup failed, retrying regular VAAPI HEVC");
+        encode_first(false)
+    })
+}
+
 /// Read whole NV12 frames from the helper's FIFO, encode them, and publish the
 /// access units. Replaces spawning ffmpeg and parsing Annex B out of its stdout.
 ///
@@ -331,6 +352,7 @@ pub fn run(
     fps: u32,
     bitrate_kbps: u32,
     quality: u32,
+    ten_bit: bool,
     tx: tokio::sync::broadcast::Sender<crate::capture::VideoPacket>,
     generation: u64,
     idr_wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -339,7 +361,9 @@ pub fn run(
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
 
-    let mut enc = Encoder::new(encoder_name, width, height, fps, bitrate_kbps, quality)?;
+    let open = |low_power| Encoder::new(encoder_name, width, height, fps, bitrate_kbps, quality, low_power);
+    let try_low_power = encoder_name == "hevc_vaapi" && fps >= 120 && !ten_bit;
+    let mut enc = if try_low_power { None } else { Some(open(false)?) };
     let frame_size = (width as usize) * (height as usize) * 3 / 2;
 
     // Opened non-blocking on purpose. A plain open() on a FIFO blocks until a
@@ -369,7 +393,19 @@ pub fn run(
         }
 
         let force = idr_wanted.swap(false, Ordering::Relaxed);
-        for mut packet in enc.encode(&buf, force)? {
+        let packets = if let Some(encoder) = &mut enc {
+            encoder.encode(&buf, force)?
+        } else {
+            // Qualify the exact mode with the first real frame before publishing any output.
+            let (encoder, packets) = start_hevc_low_power(|low_power| {
+                let mut encoder = open(low_power)?;
+                let packets = encoder.encode(&buf, true)?;
+                Ok((encoder, packets))
+            })?;
+            enc = Some(encoder);
+            packets
+        };
+        for mut packet in packets {
             if tx.receiver_count() > 0 {
                 packet.seq = latency.video_sequence();
                 packet.generation = generation;
@@ -419,6 +455,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hevc_start_publishes_only_the_selected_encoder_output() -> Result<()> {
+        use std::{cell::Cell, time::Instant};
+
+        struct Candidate<'a>(&'a Cell<bool>);
+        impl Drop for Candidate<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let packet = |data: &'static [u8], is_idr, configured: bool| VideoPacket {
+            data: data.into(),
+            codec: Codec::Hevc,
+            is_idr,
+            generation: 0,
+            encoded_at: Instant::now(),
+            codec_config: configured.then(|| bytes::Bytes::from_static(b"parameter sets")),
+            raw_revision: None,
+            seq: 0,
+        };
+
+        let (_, initial) = start_hevc_low_power(|low_power| {
+            assert!(low_power, "a working low-power start must stay selected");
+            Ok(((), vec![packet(b"low-power IDR", true, true)]))
+        })?;
+        assert_eq!(initial[0].data.as_ref(), b"low-power IDR");
+
+        for output in [
+            None,
+            Some(vec![]),
+            Some(vec![packet(b"dependent fragment", false, false)]),
+            Some(vec![packet(b"IDR without parameter sets", true, false)]),
+        ] {
+            let dropped = Cell::new(false);
+            let mut attempts = Vec::new();
+            let (_, initial) = start_hevc_low_power(|low_power| {
+                attempts.push(low_power);
+                if low_power {
+                    let candidate = Candidate(&dropped);
+                    return Ok((Some(candidate), output.clone().context("encode failed")?));
+                }
+                assert!(dropped.get(), "release the candidate before retrying");
+                Ok((None, vec![packet(b"regular IDR", true, true)]))
+            })?;
+            assert_eq!(attempts, [true, false]);
+            assert_eq!(initial.len(), 1);
+            assert_eq!(initial[0].data.as_ref(), b"regular IDR");
+        }
+
+        let mut attempts = Vec::new();
+        let failed = start_hevc_low_power::<()>(|low_power| {
+            attempts.push(low_power);
+            anyhow::bail!(if low_power { "low power failed" } else { "regular failed" });
+        });
+        assert_eq!(attempts, [true, false]);
+        assert_eq!(failed.err().expect("regular startup failed").to_string(), "regular failed");
+        Ok(())
+    }
+
+    #[test]
     fn fifo_reopen_keeps_the_next_raw_frame_intact() -> std::io::Result<()> {
         use std::{io::Cursor, sync::atomic::AtomicBool};
 
@@ -457,7 +553,7 @@ mod tests {
     #[ignore = "requires a VAAPI AVC render device"]
     fn vaapi_encoder_emits_configured_idrs() -> Result<()> {
         let (width, height) = (1024, 600);
-        let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16)?;
+        let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16, false)?;
         let mut nv12 = vec![128; (width * height * 3 / 2) as usize];
         for index in 0..5 {
             nv12[..(width * height) as usize].fill(32 + index * 32);
@@ -481,7 +577,7 @@ mod tests {
         let (width, height) = (1920, 1200);
         let luma_bytes = (width * height) as usize;
         for bitrate in [44_000, 60_000] {
-            let mut encoder = Encoder::new("hevc_vaapi", width, height, 120, bitrate, 16)?;
+            let mut encoder = Encoder::new("hevc_vaapi", width, height, 120, bitrate, 16, false)?;
             let mut nv12 = vec![128; luma_bytes * 3 / 2];
             let decoder_codec = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::HEVC)
                 .context("find independent software HEVC decoder")?;
