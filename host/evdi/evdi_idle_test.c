@@ -1,12 +1,21 @@
 /* No DRM/X11 connection: fake kernel-facing grabs and inject worker-start
    failures. Conversion, mode handling, triple buffers and FIFO writes are real. */
 #define _GNU_SOURCE
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 static int create_test_thread(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+static int observe_writer_poll(struct pollfd *, nfds_t, int);
+static int observe_writer_ppoll(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
 #define pthread_create create_test_thread
+#define poll observe_writer_poll
+#define ppoll observe_writer_ppoll
 #define main evdi_helper_main
 #include "evdi_helper.c"
 #undef main
+#undef ppoll
+#undef poll
 #undef pthread_create
 #include <assert.h>
 #include <limits.h>
@@ -19,6 +28,29 @@ static int update_requests;
 static int update_ready_immediately;
 static int check_rearm_after_grab = -1;
 static int remaining_worker_starts = -1;
+static atomic_int observed_fifo = -1;
+static atomic_bool observed_full_wait;
+
+static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
+    int observed = atomic_load(&observed_fifo);
+    if (observed < 0) return;
+    for (nfds_t i = 0; i < count; i++) {
+        if (fds[i].fd != observed || !(fds[i].events & POLLOUT)) continue;
+        struct pollfd probe = { .fd = observed, .events = POLLOUT };
+        if (poll(&probe, 1, 0) == 0) atomic_store(&observed_full_wait, true);
+    }
+}
+
+static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
+    if (ms > 0) observe_full_fifo_wait(fds, count);
+    return poll(fds, count, ms);
+}
+
+static int observe_writer_ppoll(struct pollfd *fds, nfds_t count,
+                                const struct timespec *timeout, const sigset_t *mask) {
+    observe_full_fifo_wait(fds, count);
+    return ppoll(fds, count, timeout, mask);
+}
 
 static int create_test_thread(pthread_t *thread, const pthread_attr_t *attr,
                               void *(*entry)(void *), void *arg) {
@@ -1401,6 +1433,79 @@ static void fifo_uses_latest_frame_at_pacing_deadline(void) {
     assert(second == 235 && "the next slot must carry the newest published frame");
 }
 
+static bool read_white_nv12(int fd, int width, int height, unsigned char *first) {
+    size_t luma = (size_t)width * height;
+    size_t length = luma + luma / 2;
+    size_t offset = 0;
+    unsigned char bytes[8192];
+    bool white = true;
+    struct pollfd readable = { .fd = fd, .events = POLLIN };
+    while (offset < length) {
+        size_t left = length - offset;
+        assert(poll(&readable, 1, 1000) == 1 && (readable.revents & POLLIN));
+        ssize_t got = read(fd, bytes, left < sizeof(bytes) ? left : sizeof(bytes));
+        assert(got > 0);
+        if (offset == 0) *first = bytes[0];
+        for (ssize_t i = 0; i < got; i++)
+            white &= bytes[i] == (offset++ < luma ? 235 : 128);
+    }
+    return white;
+}
+
+static bool fifo_uses_latest_frame_when_first_byte_can_start(int width, int height, unsigned int fps) {
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    unsigned char filler[4096] = {0};
+    int queued = 0;
+    ssize_t wrote;
+    while ((wrote = write(pipes[1], filler, sizeof(filler))) > 0)
+        queued += (int)wrote;
+    assert(queued > 0 && errno == EAGAIN);
+
+    mode(width, height, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    g_framebuffer[g_off_r] = 255;
+    grab_now();
+    g_capture_fifo_fd = pipes[1];
+    g_fps = fps;
+    atomic_store(&observed_full_wait, false);
+    atomic_store(&observed_fifo, pipes[1]);
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    long long deadline = now_ms() + 1000;
+    while (!atomic_load(&observed_full_wait) && now_ms() < deadline) usleep(1000);
+    assert(atomic_load(&observed_full_wait));
+
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    long long published_us = now_us();
+    int chunk = sizeof(filler);
+    while (queued > 0) {
+        if (queued < chunk) chunk = queued;
+        ssize_t got = read(pipes[0], filler, (size_t)chunk);
+        assert(got > 0);
+        queued -= (int)got;
+    }
+    unsigned char first;
+    bool newest_first = read_white_nv12(pipes[0], width, height, &first);
+    unsigned char newest;
+    if (!newest_first) assert(read_white_nv12(pipes[0], width, height, &newest));
+    long long newest_latency_us = now_us() - published_us;
+    fprintf(stderr, "Full FIFO before first byte: %dx%d@%u, first luma %u, complete newest frame after %lld us\n",
+            width, height, fps, first, newest_latency_us);
+
+    g_running = 0;
+    notify_writer();
+    pthread_join(writer, NULL);
+    atomic_store(&observed_fifo, -1);
+    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+    close(pipes[0]);
+    g_capture_fifo_fd = -1;
+    g_fps = 60;
+    return newest_first;
+}
+
 static void preview_half_scale_averages_luma_and_separate_chroma() {
     const unsigned char source[] = {
         0, 1, 2, 3, 4, 5, 6, 7,
@@ -1576,17 +1681,15 @@ static void preview_can_read_an_inflight_primary_frame(void) {
     snprintf(dir, sizeof(dir), "%s/uscreen-preview-main-blocked.XXXXXX", tmp ? tmp : "/tmp");
     assert(mkdtemp(dir));
     snprintf(base, sizeof(base), "%s/preview.fifo", dir);
-    snprintf(path, sizeof(path), "%s.4x4", base);
+    snprintf(path, sizeof(path), "%s.256x64", base);
     assert(mkfifo(path, 0600) == 0);
     int preview_reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(preview_reader >= 0);
     int main_pipe[2];
     assert(pipe2(main_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
-    unsigned char junk[4096] = {0};
-    while (write(main_pipe[1], junk, sizeof(junk)) > 0) {}
-    assert(errno == EAGAIN);
-
-    mode(4, 4, FOURCC('X','R','2','4'));
+    mode(256, 64, FOURCC('X','R','2','4'));
+    int capacity = fcntl(main_pipe[1], F_SETPIPE_SZ, 4096);
+    assert(capacity > 0 && capacity < g_packed_size);
     black_frame();
     g_framebuffer[g_off_r] = 255;
     grab_now();
@@ -1595,8 +1698,9 @@ static void preview_can_read_an_inflight_primary_frame(void) {
     g_running = 1;
     pthread_t main_writer, preview;
     assert(pthread_create(&main_writer, NULL, writer_thread, NULL) == 0);
-    long long deadline = now_ms() + 1000;
-    while (!main_writer_holds_frame() && now_ms() < deadline) usleep(1000);
+    /* A committed first chunk fills the pipe and leaves a real frame tail. */
+    struct pollfd written = { .fd = main_pipe[0], .events = POLLIN };
+    assert(poll(&written, 1, 1000) == 1 && (written.revents & POLLIN));
     assert(main_writer_holds_frame());
     assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
     assert(read_test_frame(preview_reader) == 63);
@@ -1737,6 +1841,9 @@ int main(int argc, char **argv) {
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
     fifo_uses_latest_frame_at_pacing_deadline();
+    bool newest_at_30hz = fifo_uses_latest_frame_when_first_byte_can_start(640, 480, 30);
+    bool newest_at_120hz = fifo_uses_latest_frame_when_first_byte_can_start(1920, 1200, 120);
+    assert(newest_at_30hz && newest_at_120hz && "new damage must win before the first byte can start");
     fifo_reports_raw_frame_identity();
     full_metadata_pipe_does_not_stall_frames();
     mode_change_does_not_wait_for_an_inflight_frame();

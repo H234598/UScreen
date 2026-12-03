@@ -1473,7 +1473,7 @@ static int try_open_fifo(int width, int height, const struct stat *stalled, stru
 
 /* Called with the swap mutex held. A running reader adds no poll events:
    POLLERR, even without POLLOUT requested, signals that it went away. */
-static void wait_for_writer_event(long long ns) {
+static void wait_for_writer_event(long long ns, short fifo_events) {
     const long long ns_per_second = 1000000000LL;
     struct timespec delay = {
         .tv_sec = ns < 0 ? 0 : ns / ns_per_second,
@@ -1481,7 +1481,7 @@ static void wait_for_writer_event(long long ns) {
     };
     struct pollfd fds[] = {
         { .fd = g_writer_event, .events = POLLIN },
-        { .fd = g_capture_fifo_fd, .events = 0 },
+        { .fd = g_capture_fifo_fd, .events = fifo_events },
     };
     pthread_mutex_unlock(&g_swap_mutex);
     if (ppoll(fds, 2, ns < 0 ? NULL : &delay, NULL) > 0) {
@@ -1550,9 +1550,9 @@ static bool two_repeats_at_fps(unsigned int fps) {
     return fps >= 30 && fps <= 60;
 }
 
-/* Writer thread: choose the newest frame when the rate limiter allows a write.
-   The grabber can replace a pending frame until then. An idle writer sleeps
-   until it has work or owes the encoder a keepalive.
+/* Writer thread: choose the newest frame when its slot is due and the FIFO
+   can accept its first bytes. An idle writer sleeps until it has work or
+   owes the encoder a keepalive.
 
    FIFO writes remain nonblocking after open so the writer can abandon an
    unresponsive encoder without holding a framebuffer indefinitely. */
@@ -1589,6 +1589,7 @@ static void *writer_thread(void *arg) {
         bool early_repeat = false;
         unsigned int configured_repeats = 0;
         uint64_t settled_repeat_epoch = 0;
+        long long awaiting_room_until_ns = 0;
         const int resuming_after_keepalive = last_write_ns != last_paced_write_ns;
         pthread_mutex_lock(&g_swap_mutex);
         while (g_running) {
@@ -1605,6 +1606,7 @@ static void *writer_thread(void *arg) {
                 early_repeats_left = 0;
                 previous_regular_repeat = false;
                 previous_settled_epoch = 0;
+                awaiting_room_until_ns = 0;
             }
             if (early_still_generation != g_early_still_generation) {
                 early_still_generation = g_early_still_generation;
@@ -1613,7 +1615,7 @@ static void *writer_thread(void *arg) {
                 previous_settled_epoch = 0;
             }
             if (!g_buffers_ready || (!g_latest_valid && !have_frame)) {
-                wait_for_writer_event(-1);
+                wait_for_writer_event(-1, 0);
                 continue;
             }
             const int width = size_bound ? g_out_w : 0;
@@ -1642,6 +1644,7 @@ static void *writer_thread(void *arg) {
                     early_repeats_left = 0;
                     previous_regular_repeat = false;
                     previous_settled_epoch = 0;
+                    awaiting_room_until_ns = 0;
                     opened_fifo = 1;
                     next_progress_ms = 0;
                 }
@@ -1696,15 +1699,30 @@ static void *writer_thread(void *arg) {
                     deadline = idle_deadline_ns;
             }
             if (now_ns >= deadline) {
-                if (early_repeat) {
-                    // Skip the earlier slot if this frame cannot start now.
-                    // Once started, finish it through the normal write path.
-                    struct pollfd fifo = { .fd = g_capture_fifo_fd, .events = POLLOUT };
-                    if (poll(&fifo, 1, 0) != 1 || fifo.revents != POLLOUT) {
+                struct pollfd fifo = { .fd = g_capture_fifo_fd, .events = POLLOUT };
+                if (poll(&fifo, 1, 0) != 1 || fifo.revents != POLLOUT) {
+                    if (early_repeat) {
+                        /* Skip an early repeat whose slot is already blocked. */
                         early_repeat_from_ns = 0;
                         early_repeats_left = 0;
                         continue;
                     }
+                    if (!awaiting_room_until_ns)
+                        awaiting_room_until_ns = now_ns + FIFO_WRITE_STALL_MS * 1000000LL;
+                    bool reader_lost = fifo.revents & (POLLERR | POLLHUP | POLLNVAL);
+                    if (reader_lost || now_ns >= awaiting_room_until_ns) {
+                        if (!reader_lost && have_fifo_identity) {
+                            stalled_fifo = fifo_identity;
+                            awaiting_replacement = 1;
+                            stall_report_pending = true;
+                        }
+                        fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
+                        close(g_capture_fifo_fd);
+                        g_capture_fifo_fd = -1;
+                        continue;
+                    }
+                    wait_for_writer_event(awaiting_room_until_ns - now_ns, POLLOUT);
+                    continue;
                 }
                 /* An already paced quiet picture can leave the decoder
                    waiting for two successors to a real content change. */
@@ -1714,7 +1732,8 @@ static void *writer_thread(void *arg) {
                 last_write_ns = now_ns;
                 break;
             }
-            wait_for_writer_event(deadline - now_ns);
+            awaiting_room_until_ns = 0;
+            wait_for_writer_event(deadline - now_ns, 0);
         }
         if (!g_running) {
             pthread_mutex_unlock(&g_swap_mutex);
@@ -1756,20 +1775,22 @@ static void *writer_thread(void *arg) {
         long long write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         bool first_write = true;
         while (remaining > 0 && g_running) {
-            struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
-            long long wait_ms = write_deadline - now_ms();
-            int pr = wait_ms > 0 ? poll(&wfd, 1, (int)wait_ms) : 0;
-            if (pr < 0 && errno == EINTR) continue;
-            if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                if (pr == 0 && have_fifo_identity) {
-                    stalled_fifo = fifo_identity;
-                    awaiting_replacement = 1;
-                    stall_report_pending = true;
+            if (!first_write) {
+                struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
+                long long wait_ms = write_deadline - now_ms();
+                int pr = wait_ms > 0 ? poll(&wfd, 1, (int)wait_ms) : 0;
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+                    if (pr == 0 && have_fifo_identity) {
+                        stalled_fifo = fifo_identity;
+                        awaiting_replacement = 1;
+                        stall_report_pending = true;
+                    }
+                    fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
+                    close(g_capture_fifo_fd);
+                    g_capture_fifo_fd = -1;
+                    break;
                 }
-                fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
-                close(g_capture_fifo_fd);
-                g_capture_fifo_fd = -1;
-                break;
             }
             if (first_write) {
                 first_write = false;
