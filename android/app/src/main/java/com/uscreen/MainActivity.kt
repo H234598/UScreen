@@ -654,10 +654,14 @@ class MainActivity : ComponentActivity() {
     private fun refreshMedia() {
         val secret = mediaSecret
         val control = touchCapture
-        if (!mediaForeground || secret == null || control == null ||
+        if (secret == null || control == null ||
             (!control.mediaAvailable && !control.mediaSpeakerAvailable)
         ) {
             stopMedia()
+            return
+        }
+        if (!mediaForeground) {
+            stopMedia(keepSpeaker = activityStarted && !isFinishing && control.mediaSpeakerAvailable)
             return
         }
         for (kind in TabletMediaKind.values()) {
@@ -703,11 +707,12 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun stopMedia() {
-        mediaUploads.values.forEach { it.stop() }
-        mediaUploads.clear()
+    private fun stopMedia(keepSpeaker: Boolean = false) {
         for (kind in TabletMediaKind.values()) {
-            if (prefs.mediaAllowed(kind)) mediaStatus[kind] = MediaShareStatus(true, getString(R.string.settings_media_waiting))
+            val allowed = prefs.mediaAllowed(kind)
+            if (keepSpeaker && kind == TabletMediaKind.SPEAKER && allowed) continue
+            mediaUploads.remove(kind)?.stop()
+            if (allowed) mediaStatus[kind] = MediaShareStatus(true, getString(R.string.settings_media_waiting))
         }
     }
 
@@ -767,7 +772,8 @@ class MainActivity : ComponentActivity() {
     override fun onPause() {
         mediaForeground = false
         externalInput.focus(false)
-        stopMedia()
+        // A visible activity can briefly lose focus. Keep authorized playback until onStop.
+        refreshMedia()
         super.onPause()
     }
 
