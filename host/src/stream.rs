@@ -1,7 +1,7 @@
 use crate::capture::{Codec, EncoderSettings, VideoPacket};
 use crate::latency::LatencyTracker;
 use anyhow::{Context, Result};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
@@ -1136,27 +1136,39 @@ impl StreamServer {
             &[]
         };
 
-        // Let TCP send the slices together. The buffer chain tracks partial
-        // writes without copying the encoded frame, including under backpressure.
-        let mut wire = Buf::chain(config_prefix, config.unwrap_or_default())
-            .chain(frame_header.as_slice())
-            .chain(prefix)
-            .chain(marker)
-            .chain(suffix);
-        while wire.has_remaining() {
+        // A frame has at most six wire slices. Keep that list across
+        // partial writes and readiness polls.
+        let mut parts = [io::IoSlice::new(&[]); 6];
+        let mut count = 0;
+        for chunk in [config_prefix, config.unwrap_or_default(), &frame_header, prefix, marker, suffix] {
+            if !chunk.is_empty() {
+                parts[count] = io::IoSlice::new(chunk);
+                count += 1;
+            }
+        }
+        let mut wire = &mut parts[..count];
+        while !wire.is_empty() {
+            let write = std::future::poll_fn(|cx| {
+                let socket = std::pin::Pin::new(&mut *socket);
+                if socket.is_write_vectored() {
+                    socket.poll_write_vectored(cx, wire)
+                } else {
+                    socket.poll_write(cx, &wire[0])
+                }
+            });
             let written = if let Some(deadline) = first_write_deadline.take() {
                 if tokio::time::Instant::now() >= deadline {
                     return Ok(false);
                 }
-                // write_buf is cancel-safe before its first positive write.
+                // A pending write has committed no bytes and can be cancelled.
                 // A config prefix also commits its associated frame.
                 tokio::select! {
                     biased;
                     _ = tokio::time::sleep_until(deadline) => return Ok(false),
-                    result = socket.write_buf(&mut wire) => result?,
+                    result = write => result?,
                 }
             } else {
-                tokio::time::timeout(VIDEO_WRITE_STALL_TIMEOUT, socket.write_buf(&mut wire))
+                tokio::time::timeout(VIDEO_WRITE_STALL_TIMEOUT, write)
                     .await
                     .map_err(|_| {
                         io::Error::new(io::ErrorKind::TimedOut, "video socket made no write progress")
@@ -1165,6 +1177,7 @@ impl StreamServer {
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
+            io::IoSlice::advance_slices(&mut wire, written);
             if let Some(bytes_written) = bytes_written {
                 bytes_written.fetch_add(written as u64, Ordering::Relaxed);
             }
@@ -2528,6 +2541,7 @@ mod tests {
             fn poll_write_vectored(
                 mut self: Pin<&mut Self>, _: &mut Context<'_>, chunks: &[IoSlice<'_>],
             ) -> Poll<io::Result<usize>> {
+                assert!(chunks.len() <= 6 && chunks.iter().all(|chunk| !chunk.is_empty()));
                 self.calls += 1;
                 let start = self.wire.len();
                 for chunk in chunks {
