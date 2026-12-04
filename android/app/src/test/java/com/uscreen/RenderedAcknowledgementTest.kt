@@ -29,4 +29,15 @@ class RenderedAcknowledgementTest {
         assertEquals(expected, renderedAcknowledgement(1, null, false))
         assertEquals(expected, renderedAcknowledgement(1, FrameTimings.Sample(12, decodeUs = 4), false))
     }
+
+    @Test fun subMicrosecondDurationsAreStillSerializedAsMeasurements() {
+        val timings = FrameTimings()
+        timings.arrived(1, 50_000)
+        timings.releasing(1, 50_001)
+        val sample = timings.observed(1, 10_000, 50_002, 50_003)
+        assertEquals(
+            """{"type":"rendered","seq":1,"decode_us":0,"release_us":0,"surface_us":0}""",
+            renderedAcknowledgement(1, sample, true),
+        )
+    }
 }

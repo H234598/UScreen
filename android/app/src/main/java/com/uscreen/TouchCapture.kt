@@ -53,8 +53,10 @@ internal fun renderedAcknowledgement(seq: Int, timing: FrameTimings.Sample?, pre
         } else if (timing != null) {
             // Older hosts understand decode_us without the optional timing fields.
             append(",\"decode_us\":").append(timing.acknowledgementUs)
-            timing.decodeUs?.let { append(",\"release_us\":").append(it) }
-            timing.arrivalToCodecTimestampUs?.let { append(",\"surface_us\":").append(it) }
+            if (timing.decodeUs != NO_FRAME_TIMING_US)
+                append(",\"release_us\":").append(timing.decodeUs)
+            if (timing.arrivalToCodecTimestampUs != NO_FRAME_TIMING_US)
+                append(",\"surface_us\":").append(timing.arrivalToCodecTimestampUs)
         }
         append('}')
     }

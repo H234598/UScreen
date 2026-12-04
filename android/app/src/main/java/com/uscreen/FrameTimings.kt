@@ -1,5 +1,8 @@
 package com.uscreen
 
+// Valid duration samples are nonnegative, including sub-microsecond intervals.
+internal const val NO_FRAME_TIMING_US = -1L
+
 /** Timing history for one decoder. The receiver, output thread and callback share it. */
 internal class FrameTimings {
     private val sequences = IntArray(64)
@@ -13,11 +16,11 @@ internal class FrameTimings {
 
     data class Sample(
         val acknowledgementUs: Int,
-        val decodeUs: Long? = null,
-        val releaseToCallbackUs: Long? = null,
-        val releaseToCodecTimestampUs: Long? = null,
-        val callbackDeliveryUs: Long? = null,
-        val arrivalToCodecTimestampUs: Long? = null,
+        val decodeUs: Long = NO_FRAME_TIMING_US,
+        val releaseToCallbackUs: Long = NO_FRAME_TIMING_US,
+        val releaseToCodecTimestampUs: Long = NO_FRAME_TIMING_US,
+        val callbackDeliveryUs: Long = NO_FRAME_TIMING_US,
+        val arrivalToCodecTimestampUs: Long = NO_FRAME_TIMING_US,
     )
 
     @Synchronized
@@ -91,14 +94,15 @@ internal class FrameTimings {
     private var lastReportNanos: Long? = null
 
     fun report(sample: Sample, nowNanos: Long): String? {
-        val decode = sample.decodeUs ?: return null
-        val afterRelease = sample.releaseToCallbackUs ?: return null
+        val decode = sample.decodeUs
+        val afterRelease = sample.releaseToCallbackUs
+        if (decode == NO_FRAME_TIMING_US || afterRelease == NO_FRAME_TIMING_US) return null
         decodeSumUs += decode
         afterReleaseSumUs += afterRelease
         outputCount++
         val surface = sample.releaseToCodecTimestampUs
         val callback = sample.callbackDeliveryUs
-        if (surface != null && callback != null) {
+        if (surface != NO_FRAME_TIMING_US && callback != NO_FRAME_TIMING_US) {
             surfaceSumUs += surface
             callbackSumUs += callback
             renderCount++

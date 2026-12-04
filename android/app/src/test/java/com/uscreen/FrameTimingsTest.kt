@@ -30,9 +30,9 @@ class FrameTimingsTest {
             val sample = requireNotNull(timings.observed(5, 50_000, renderNanos, 80_000_000))
             assertEquals(50_000, sample.acknowledgementUs)
             assertEquals(40_000L, sample.releaseToCallbackUs)
-            assertNull(sample.releaseToCodecTimestampUs)
-            assertNull(sample.callbackDeliveryUs)
-            assertNull(sample.arrivalToCodecTimestampUs)
+            assertEquals(NO_FRAME_TIMING_US, sample.releaseToCodecTimestampUs)
+            assertEquals(NO_FRAME_TIMING_US, sample.callbackDeliveryUs)
+            assertEquals(NO_FRAME_TIMING_US, sample.arrivalToCodecTimestampUs)
         }
     }
 
@@ -45,7 +45,7 @@ class FrameTimingsTest {
         current.arrived(1, 19_000)
         val sample = requireNotNull(current.observed(1, 10_000, 25_000, 30_000))
         assertEquals(11, sample.acknowledgementUs)
-        assertNull(sample.decodeUs)
+        assertEquals(NO_FRAME_TIMING_US, sample.decodeUs)
 
         for (seq in 2..65) current.arrived(seq, 22_000)
         assertNull(current.observed(1, 10_000, 25_000, 30_000))
