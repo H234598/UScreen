@@ -205,7 +205,7 @@ bool write_picture(AVCodecContext *codec, AVFormatContext *muxer, AVFrame *frame
     return true;
 }
 
-static bool encode(AVCodecContext *codec)
+static bool encode(AVCodecContext *codec, bool repeat_input)
 {
     bool success = false;
     AVFrame *frame = av_frame_alloc();
@@ -229,19 +229,28 @@ static bool encode(AVCodecContext *codec)
 
     unsigned same_picture_frames = 0;
     for (int64_t index = 0;; ++index) {
-        size_t bytes = fread(pixels, 1, FRAME_BYTES, stdin);
+        /* In repeat mode, a zero tag carries a full frame and one reuses the last frame. */
+        int kind = repeat_input ? fgetc(stdin) : 0;
+        if (kind == EOF && !ferror(stdin))
+            break;
+        bool repeat = kind == 1 && index > 0;
+        size_t bytes = kind == 0 ? fread(pixels, 1, FRAME_BYTES, stdin) : 0;
         if (ferror(stdin)) {
             perror("preview encoder: read NV12 input");
             goto done;
         }
-        if (bytes == 0)
+        if (kind != 0 && !repeat) {
+            fputs("preview encoder: invalid repeat input tag\n", stderr);
+            goto done;
+        }
+        if (bytes == 0 && !repeat_input)
             break;
-        if (bytes != FRAME_BYTES) {
+        if (!repeat && bytes != FRAME_BYTES) {
             fprintf(stderr, "preview encoder: partial NV12 frame (%zu of %d bytes)\n", bytes, FRAME_BYTES);
             goto done;
         }
         frame->pts = index;
-        bool unchanged = index > 0 && memcmp(previous, pixels, FRAME_BYTES) == 0;
+        bool unchanged = repeat || (index > 0 && memcmp(previous, pixels, FRAME_BYTES) == 0);
         // A viewer may omit a static run after one GOP of refinement. The
         // first changed picture must not depend on any omitted frame.
         frame->pict_type = !unchanged && same_picture_frames >= GOP ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -252,9 +261,11 @@ static bool encode(AVCodecContext *codec)
         if (!prepare_frame(frame, index ? previous : NULL, pixels, unchanged)
                 || !write_picture(codec, muxer, frame, packet))
             goto done;
-        uint8_t *swap = pixels;
-        pixels = previous;
-        previous = swap;
+        if (!repeat) {
+            uint8_t *swap = pixels;
+            pixels = previous;
+            previous = swap;
+        }
     }
     if (!av_ok(avcodec_send_frame(codec, NULL), "drain AVC encoder"))
         goto done;
@@ -283,9 +294,11 @@ int main(int argc, char **argv)
 #endif
     bool high_quality = argc > 1 && strcmp(argv[1], "--high-quality") == 0;
     int next = high_quality ? 2 : 1;
+    bool repeat_input = argc > next && strcmp(argv[next], "--repeat-input") == 0;
+    next += repeat_input;
     bool check = argc > next && strcmp(argv[next], "--check") == 0;
     if (argc != next + check) {
-        fputs("usage: uscreen-preview-encoder [--high-quality] [--check]\n", stderr);
+        fputs("usage: uscreen-preview-encoder [--high-quality] [--repeat-input] [--check]\n", stderr);
         return 2;
     }
     av_log_set_level(AV_LOG_WARNING);
@@ -294,9 +307,9 @@ int main(int argc, char **argv)
         return 1;
     }
     AVCodecContext *codec = NULL;
-    bool success = open_codec(&codec, high_quality) && (check || encode(codec));
+    bool success = open_codec(&codec, high_quality) && (check || encode(codec, repeat_input));
     avcodec_free_context(&codec);
     if (success && check)
-        puts("static-resume-v1");
+        puts(repeat_input ? "repeat-input-v1" : "static-resume-v1");
     return success ? 0 : 1;
 }

@@ -68,27 +68,36 @@ def sample_frames():
     return [base, base, changed, changed, base, base, changed, changed, changed]
 
 
-def check_stream(command, visible_height):
+def check_stream(command, visible_height, repeat_input=False):
     probe = subprocess.run([*command, "--check"], capture_output=True, check=True, timeout=5)
-    assert probe.stdout == b"static-resume-v1\n", "expected the existing static-resume capability"
+    expected_capability = b"repeat-input-v1\n" if repeat_input else b"static-resume-v1\n"
+    assert probe.stdout == expected_capability
+    packets = []
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
             reader = AviFrames()
+            previous = None
             for index, frame in enumerate(sample_frames()):
-                child.stdin.write(frame)
+                repeat = repeat_input and frame is previous
+                if repeat_input:
+                    child.stdin.write(b"\x01" if repeat else b"\x00")
+                if not repeat:
+                    child.stdin.write(frame)
                 child.stdin.flush()
                 packet = next_picture(child, reader)
+                packets.append(packet)
+                previous = frame
                 nals = nal_types(packet)
                 if index == 0:
                     geometry = subprocess.check_output(
-                        ["ffprobe", "-v", "error", "-f", "h264", "-i", "pipe:0",
+                        ["ffprobe", "-v", "error", "-threads", "1", "-f", "h264", "-i", "pipe:0",
                          "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"],
                         input=packet, timeout=5,
                     )
                     assert geometry.strip() == f"{WIDTH}x{visible_height}".encode(), geometry
                     raw = subprocess.check_output(
-                        ["ffmpeg", "-v", "error", "-f", "h264", "-i", "pipe:0",
-                         "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"],
+                        ["ffmpeg", "-v", "error", "-threads", "1", "-f", "h264", "-i", "pipe:0",
+                         "-frames:v", "1", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"],
                         input=packet, timeout=5,
                     )
                     assert len(raw) == WIDTH * visible_height * 3 // 2
@@ -110,11 +119,17 @@ def check_stream(command, visible_height):
     partial = subprocess.run(command, input=bytes(129), capture_output=True, timeout=5)
     assert partial.returncode != 0 and b"partial NV12 frame" in partial.stderr
     assert not AviFrames().push(partial.stdout), "partial input must not produce a video frame"
+    if repeat_input:
+        for invalid in (b"\x01", b"\x02", b"\x00"):
+            bad = subprocess.run(command, input=invalid, capture_output=True, timeout=5)
+            assert bad.returncode != 0 and not AviFrames().push(bad.stdout)
+    return packets
 
 
 def main(encoder):
-    check_stream([encoder], HEIGHT)
-    check_stream([encoder, "--high-quality"], 608)
+    for opts, height in (([], HEIGHT), (["--high-quality"], 608)):
+        baseline = check_stream([encoder, *opts], height)
+        assert check_stream([encoder, *opts, "--repeat-input"], height, repeat_input=True) == baseline
     print("Both AVC preview profiles preserve visible size, streaming, IDR and EOF handling")
 
 

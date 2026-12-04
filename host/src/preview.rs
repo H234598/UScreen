@@ -705,7 +705,15 @@ impl PreviewOutput {
 
 struct NativePreviewEncoder {
     path: PathBuf,
+    file_id: (u64, u64),
     resumes_with_idr: bool,
+    repeat_input: bool,
+}
+
+impl NativePreviewEncoder {
+    fn is_current(&self) -> bool {
+        std::fs::metadata(&self.path).is_ok_and(|file| (file.dev(), file.ino()) == self.file_id)
+    }
 }
 
 struct NativePreviewWarmup {
@@ -769,27 +777,36 @@ fn native_preview_paths() -> Option<[PathBuf; 3]> {
 
 async fn probe_native_preview_encoder(rendition: EvdiRendition) -> Option<NativePreviewEncoder> {
     for path in native_preview_paths()? {
-        if !path.is_file() {
+        let Ok(file) = std::fs::metadata(&path) else { continue };
+        if !file.is_file() {
             continue;
         }
-        let mut command = native_command(&path, rendition);
-        let check = command.arg("--check").stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output();
-        if let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(2), check).await {
-            if output.status.success() {
-                return Some(NativePreviewEncoder {
-                    path, resumes_with_idr: output.stdout == b"static-resume-v1\n",
-                });
+        let probe = async {
+            for repeat_input in [true, false] {
+                let output = native_command(&path, rendition, repeat_input).arg("--check")
+                    .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output().await;
+                let Ok(output) = output else { continue };
+                if output.status.success() && (!repeat_input || output.stdout == b"repeat-input-v1\n") {
+                    return Some((repeat_input || output.stdout == b"static-resume-v1\n", repeat_input));
+                }
             }
+            None
+        };
+        if let Ok(Some((resumes_with_idr, repeat_input))) = tokio::time::timeout(Duration::from_secs(2), probe).await {
+            return Some(NativePreviewEncoder { path, file_id: (file.dev(), file.ino()), resumes_with_idr, repeat_input });
         }
         warn!(path = %path.display(), "Native preview encoder check failed");
     }
     None
 }
 
-fn native_command(path: &std::path::Path, rendition: EvdiRendition) -> Command {
+fn native_command(path: &std::path::Path, rendition: EvdiRendition, repeat_input: bool) -> Command {
     let mut command = Command::new(path);
     if rendition == EvdiRendition::HighQuality {
         command.arg("--high-quality");
+    }
+    if repeat_input {
+        command.arg("--repeat-input");
     }
     command
 }
@@ -956,7 +973,11 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
     mut size_watch: Option<SizeWatch>, raw: Option<Arc<RawPreviewLease>>,
     mut idle: watch::Receiver<()>, frames: PreviewOutput, ready: &watch::Sender<bool>,
     mut pause: watch::Receiver<bool>) -> Result<()> {
-    let child = native.and_then(|(encoder, rendition)| match spawn_encoder(&mut native_command(&encoder.path, rendition), true) {
+    // A package can replace the helper while the daemon still holds its probe result.
+    let capabilities = native.filter(|(encoder, _)| encoder.is_current());
+    let repeat_input = capabilities.is_some_and(|(encoder, _)| encoder.repeat_input);
+    let child = native.and_then(|(encoder, rendition)| match spawn_encoder(
+        &mut native_command(&encoder.path, rendition, repeat_input), true) {
         Ok(child) => {
             info!(pid = child.id(), "Started native AVC preview encoder");
             Some(child)
@@ -966,7 +987,8 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
             None
         }
     });
-    let resumes_with_idr = child.is_some() && native.is_some_and(|(encoder, _)| encoder.resumes_with_idr);
+    let resumes_with_idr = child.is_some() && capabilities.is_some_and(|(encoder, _)| encoder.resumes_with_idr);
+    let repeat_input = child.is_some() && repeat_input;
     let advance_still = resumes_with_idr && native.is_some_and(|(_, rendition)| rendition == EvdiRendition::HighQuality);
     let mut child = match child {
         Some(child) => child,
@@ -998,7 +1020,7 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
                 let stdin = stdin.context("preview encoder stdin")?;
                 let (content_tx, content_rx) = mpsc::channel(2);
                 let source = Arc::downgrade(&raw);
-                let input = forward_raw_preview(raw, stdin, content_tx, advance_still);
+                let input = forward_raw_preview(raw, stdin, content_tx, advance_still, repeat_input);
                 let output = read_encoded_frames(stdout, &frames, Some((content_rx, source)), resumes_with_idr, None);
                 tokio::pin!(input, output);
                 tokio::select! {
@@ -1076,10 +1098,11 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::R
 }
 
 async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWrite + Unpin,
-    content: mpsc::Sender<u64>, advance_still: bool) -> Result<()> {
+    content: mpsc::Sender<u64>, advance_still: bool, repeat_input: bool) -> Result<()> {
     let mut frames = raw.frames.clone();
     let mut next = frames.borrow_and_update().clone().map(|frame| (frame, false));
     let mut revision = None;
+    let mut last_written = None;
     let mut regular_repeats = 0u8;
     let mut early_repeats_left = 0u8;
     let mut replaced_repeats = 0u8;
@@ -1111,7 +1134,14 @@ async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWri
                 // A zero-latency, passthrough encoder delivers one AVI video
                 // chunk per input. Publish the exact revision before its bytes.
                 content.send(frame.revision).await.context("preview ended before encoding its input")?;
-                stdin.write_all(&frame.pixels).await.context("feed preview encoder")?;
+                let repeat = repeat_input && last_written == Some(frame.revision);
+                if repeat_input {
+                    stdin.write_u8(u8::from(repeat)).await.context("feed preview encoder input tag")?;
+                }
+                if !repeat {
+                    stdin.write_all(&frame.pixels).await.context("feed preview encoder")?;
+                }
+                last_written = Some(frame.revision);
                 if early_repeats_left > 0 {
                     deadline = Instant::now() + HQ_STILL_SUCCESSOR_INTERVAL;
                 }
@@ -2719,6 +2749,47 @@ printf 'static-resume-v1\n'
         (frames, raw)
     }
 
+    #[test]
+    fn replaced_native_preview_helper_invalidates_cached_capabilities() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preview");
+        std::fs::write(&path, b"repeat-input-v1").unwrap();
+        let file = std::fs::metadata(&path).unwrap();
+        let encoder = NativePreviewEncoder {
+            path, file_id: (file.dev(), file.ino()), resumes_with_idr: true, repeat_input: true,
+        };
+        assert!(encoder.is_current());
+
+        let old_helper = directory.path().join("previous-preview");
+        std::fs::write(&old_helper, b"static-resume-v1").unwrap();
+        std::fs::rename(old_helper, &encoder.path).unwrap();
+        assert!(!encoder.is_current());
+    }
+
+    #[tokio::test]
+    async fn native_preview_repeat_input_preserves_one_sequence_per_picture() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (frames, raw) = test_raw_source();
+            let (content, mut revisions) = mpsc::channel(2);
+            let (mut encoder, stdin) = tokio::io::duplex(16);
+            let forward = tokio::spawn(forward_raw_preview(raw, stdin, content, false, true));
+
+            for (index, (revision, tag)) in [(1, 0), (1, 1), (2, 0), (2, 1), (1, 0)].into_iter().enumerate() {
+                if index > 0 {
+                    frames.send_replace(test_raw_frame(revision));
+                }
+                assert_eq!(revisions.recv().await, Some(u64::from(revision)));
+                assert_eq!(encoder.read_u8().await.unwrap(), tag);
+                if tag == 0 {
+                    assert_eq!(encoder.read_u8().await.unwrap(), revision);
+                }
+            }
+            drop(frames);
+            forward.await.unwrap().unwrap();
+            assert_eq!(encoder.read(&mut [0]).await.unwrap(), 0);
+        }).await.expect("native preview input must progress to EOF");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn high_quality_preview_advances_two_idle_successors_without_adding_steady_frames() {
         use tokio::time::advance;
@@ -2726,7 +2797,7 @@ printf 'static-resume-v1\n'
         let (frames, raw) = test_raw_source();
         let (content, mut revisions) = mpsc::channel(2);
         let (mut encoder, stdin) = tokio::io::duplex(16);
-        let forward = tokio::spawn(forward_raw_preview(raw, stdin, content, true));
+        let forward = tokio::spawn(forward_raw_preview(raw, stdin, content, true, false));
 
         async fn expect_frame(revisions: &mut mpsc::Receiver<u64>, encoder: &mut tokio::io::DuplexStream, expected: u8) {
             let revision = tokio::time::timeout(Duration::from_millis(1), revisions.recv()).await
@@ -2785,7 +2856,7 @@ printf 'static-resume-v1\n'
         let (frames, raw) = test_raw_source();
         let (content, mut revisions) = mpsc::channel(2);
         let (mut encoder, stdin) = tokio::io::duplex(16);
-        let forward = forward_raw_preview(raw, stdin, content, true);
+        let forward = forward_raw_preview(raw, stdin, content, true, false);
         tokio::pin!(forward);
 
         for revision in [1, 1, 1] {
