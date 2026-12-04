@@ -108,15 +108,19 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
         int row = y * WIDTH;
         if (memcmp(previous + row, pixels + row, WIDTH) == 0)
             continue;
-        for (int x = 0; x < WIDTH; ++x) {
-            int index = row + x;
-            if (abs((int)pixels[index] - previous[index]) < MIN_LUMA_CHANGE)
+        for (int block_x = 0; block_x < BLOCK_COLUMNS; ++block_x) {
+            int start = row + block_x * BLOCK;
+            if (memcmp(previous + start, pixels + start, BLOCK) == 0)
                 continue;
-            if (++changed > MAX_LUMA_DAMAGE)
+            unsigned block_damage = 0;
+            for (int x = 0; x < BLOCK; ++x)
+                block_damage += abs((int)pixels[start + x] - previous[start + x]) >= MIN_LUMA_CHANGE;
+            changed += block_damage;
+            if (changed > MAX_LUMA_DAMAGE)
                 return 0;
-            uint8_t *count = &damage[y / BLOCK][x / BLOCK];
-            if (*count < MIN_BLOCK_DAMAGE)
-                ++*count;
+            uint8_t *count = &damage[y / BLOCK][block_x];
+            unsigned total = *count + block_damage;
+            *count = total < MIN_BLOCK_DAMAGE ? total : MIN_BLOCK_DAMAGE;
         }
     }
 
