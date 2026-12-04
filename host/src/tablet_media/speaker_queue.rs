@@ -1,4 +1,5 @@
 use super::speaker_opus;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -47,25 +48,24 @@ impl Backlog {
         }
     }
 
-    fn push(&mut self, mut packet: Packet, now: Instant) {
+    fn push(&mut self, bytes: Cow<'_, [u8]>, frames: usize, pcm: bool, now: Instant) {
         self.discard_expired(now);
-        while self.frames + packet.frames > BACKLOG_FRAMES {
+        while self.frames + frames > BACKLOG_FRAMES {
             self.discard_front();
         }
-        self.frames += packet.frames;
+        self.frames += frames;
         // An arbitrary pipe read may be as short as one stereo frame. Pack
         // adjacent pending PCM reads into one legal WebSocket message so the
         // backlog is governed by audio duration even with tiny source chunks.
         if let Some(tail) = self.packets.back_mut().filter(|tail| {
-            packet.pcm
-                && tail.pcm
-                && tail.bytes.len() + packet.bytes.len() <= PCM_PACKET_BYTES
+            pcm && tail.pcm
+                && tail.bytes.len() + bytes.len() <= PCM_PACKET_BYTES
                 && now.saturating_duration_since(tail.queued) < PCM_PACKET_DURATION
         }) {
-            tail.frames += packet.frames;
-            tail.bytes.append(&mut packet.bytes);
+            tail.frames += frames;
+            tail.bytes.extend_from_slice(&bytes);
         } else {
-            self.packets.push_back(packet);
+            self.packets.push_back(Packet { bytes: bytes.into_owned(), frames, queued: now, pcm });
         }
     }
 
@@ -105,23 +105,23 @@ impl SpeakerQueue {
         }
     }
 
-    pub(super) fn push_pcm(&self, bytes: Vec<u8>) {
+    pub(super) fn push_pcm(&self, bytes: &[u8]) {
         debug_assert!(!bytes.is_empty() && bytes.len() <= PCM_PACKET_BYTES);
         debug_assert_eq!(bytes.len() % PCM_FRAME_BYTES, 0);
         let frames = bytes.len() / PCM_FRAME_BYTES;
-        self.push(bytes, frames, true);
+        self.push(Cow::Borrowed(bytes), frames, true);
     }
 
     pub(super) fn push_opus(&self, bytes: Vec<u8>, mode: speaker_opus::SpeakerOpusMode) {
         debug_assert_eq!(bytes.len(), mode.packet_bytes());
-        self.push(bytes, speaker_opus::PCM_BYTES / PCM_FRAME_BYTES, false);
+        self.push(Cow::Owned(bytes), speaker_opus::PCM_BYTES / PCM_FRAME_BYTES, false);
     }
 
-    fn push(&self, bytes: Vec<u8>, frames: usize, pcm: bool) {
+    fn push(&self, bytes: Cow<'_, [u8]>, frames: usize, pcm: bool) {
         let now = Instant::now();
         let loss = {
             let mut queue = self.backlog.lock().unwrap();
-            queue.push(Packet { bytes, frames, queued: now, pcm }, now);
+            queue.push(bytes, frames, pcm, now);
             queue.loss_report(now)
         };
         self.report_loss(loss);
@@ -158,13 +158,9 @@ impl SpeakerQueue {
 mod tests {
     use super::*;
 
-    fn pcm(frames: usize, marker: u8, queued: Instant) -> Packet {
-        Packet {
-            bytes: vec![marker; frames * PCM_FRAME_BYTES],
-            frames,
-            queued,
-            pcm: true,
-        }
+    fn push_pcm(backlog: &mut Backlog, frames: usize, marker: u8, now: Instant) {
+        let bytes = vec![marker; frames * PCM_FRAME_BYTES];
+        backlog.push(Cow::Borrowed(&bytes), frames, true, now);
     }
 
     #[test]
@@ -172,13 +168,16 @@ mod tests {
         let now = Instant::now();
         let mut backlog = Backlog::default();
         for marker in 0..100u8 {
-            backlog.push(pcm(3, marker, now), now);
+            let queued = now + Duration::from_micros(u64::from(marker) * 100);
+            push_pcm(&mut backlog, 3, marker, queued);
         }
-        let packet = backlog.pop(now).unwrap();
+        let received = now + Duration::from_millis(10);
+        let packet = backlog.pop(received).unwrap();
         assert_eq!(packet.frames, 300);
+        assert_eq!(packet.queued, now);
         assert!(packet.bytes.chunks_exact(12).enumerate()
             .all(|(marker, bytes)| bytes == [marker as u8; 12]));
-        assert!(backlog.pop(now).is_none());
+        assert!(backlog.pop(received).is_none());
     }
 
     #[test]
@@ -186,7 +185,7 @@ mod tests {
         let now = Instant::now();
         let mut backlog = Backlog::default();
         for marker in 0..15u8 {
-            backlog.push(pcm(960, marker, now), now);
+            push_pcm(&mut backlog, 960, marker, now);
         }
         assert_eq!(backlog.frames, BACKLOG_FRAMES);
         assert_eq!(backlog.loss_report(now), Some(3 * 960));
@@ -200,9 +199,9 @@ mod tests {
     fn a_quiet_capture_does_not_replay_stale_audio_after_a_long_stall() {
         let start = Instant::now();
         let mut backlog = Backlog::default();
-        backlog.push(pcm(32, 1, start), start);
+        push_pcm(&mut backlog, 32, 1, start);
         let current = start + Duration::from_millis(225);
-        backlog.push(pcm(32, 2, current), current);
+        push_pcm(&mut backlog, 32, 2, current);
         let resumed = start + Duration::from_millis(245);
         assert_eq!(backlog.pop(resumed).unwrap().bytes, vec![2; 128]);
         assert_eq!(backlog.loss_report(resumed), Some(32));

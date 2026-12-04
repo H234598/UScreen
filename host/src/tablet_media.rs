@@ -473,7 +473,7 @@ async fn capture_speaker_pcm(
         if complete == 0 {
             continue;
         }
-        audio.push_pcm(pcm[..complete].to_vec());
+        audio.push_pcm(&pcm[..complete]);
         pcm.copy_within(complete..buffered, 0);
         buffered -= complete;
         // Give a writable socket a turn during a burst from the capture pipe.
@@ -772,7 +772,7 @@ mod tests {
             server, tokio_tungstenite::tungstenite::protocol::Role::Server, None,
         ).await;
         let audio = SpeakerQueue::new(0);
-        audio.push_pcm(vec![1; PCM_FRAME_BYTES]);
+        audio.push_pcm(&[1; PCM_FRAME_BYTES]);
 
         let started = Instant::now();
         let error = send_speaker_audio(&mut ws, &audio, 0, SpeakerRoute::BluetoothPan).await.unwrap_err();
