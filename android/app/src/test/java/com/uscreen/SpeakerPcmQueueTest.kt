@@ -5,9 +5,13 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import okio.ByteString.Companion.toByteString
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -404,6 +408,52 @@ class SpeakerPcmQueueTest {
         assertEquals(1000, playedAt)
         assertEquals(first.size + second.size, written)
         assertEquals((first + second).toList(), pcm.toByteArray().toList())
+    }
+
+    @Test fun pcmScratchPreservesBytesAcrossPartialWritesAndPlaybackStart() = runBlocking {
+        val frames = standardQueue()
+        val before = ByteArray(16) { (it + 1).toByte() }
+        val crossing = ByteArray(16) { (it + 32).toByte() }
+        val short = ByteArray(12) { (it + 64).toByte() }
+        for (packet in listOf(before, crossing, short)) frames.offer(packet.toByteString())
+
+        val copyPcm = speakerPcmCopy(30)
+        val buffers = mutableListOf<ByteArray>()
+        val output = ByteArrayOutputStream()
+        var playedAt = -1
+        val written = primeSpeakerBuffer(
+            frames, 24,
+            decode = { copyPcm(it).also(buffers::add) },
+            write = { pcm, offset, size ->
+                // Model a writer that consumes only part of each request before suspending.
+                var cursor = offset
+                while (cursor < offset + size) {
+                    val count = minOf(3, offset + size - cursor)
+                    output.write(pcm, cursor, count)
+                    cursor += count
+                    yield()
+                }
+            },
+            play = { playedAt = output.size() },
+        )
+        assertEquals(24, playedAt)
+        assertEquals(32, written)
+        assertArrayEquals(before + crossing, output.toByteArray())
+        assertSame(buffers[0], buffers[1])
+        assertArrayEquals(short, copyPcm(frames.receive()))
+    }
+
+    @Test fun legacyPcmCopyKeepsFreshArraysAndModernPcmCopyReusesThem() {
+        val pcm = ByteArray(16) { it.toByte() }
+        val packet = pcm.toByteString()
+        for (api in listOf(23, 29, 30, 36)) {
+            val copyPcm = speakerPcmCopy(api)
+            val first = copyPcm(packet)
+            val second = copyPcm(packet)
+            assertArrayEquals(pcm, first)
+            assertArrayEquals(pcm, second)
+            if (api < 30) assertNotSame(first, second) else assertSame(first, second)
+        }
     }
 
     @Test fun shortSoundStartsAfterPaddingOnlyItsTail() = runBlocking {

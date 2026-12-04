@@ -308,6 +308,25 @@ internal class SpeakerShortClipThreshold(
     }
 }
 
+/** Playback owns the returned bytes until it copies the next packet. */
+internal class SpeakerPcmScratch {
+    private var pcm: ByteArray? = null
+
+    fun copy(packet: ByteString): ByteArray {
+        val current = pcm
+        if (current == null || current.size != packet.size) {
+            return packet.toByteArray().also { pcm = it }
+        }
+        packet.copyInto(target = current, byteCount = current.size)
+        return current
+    }
+}
+
+// Cloning PCM was faster on the measured legacy ART devices. Use the
+// scratch buffer from Android 11, where the copy gained CPU and allocations.
+internal fun speakerPcmCopy(androidApi: Int): (ByteString) -> ByteArray =
+    if (androidApi >= 30) SpeakerPcmScratch()::copy else ByteString::toByteArray
+
 /** Prime a stopped AudioTrack while leaving any excess PCM for the running track. */
 internal suspend fun primeSpeakerBuffer(
     frames: SpeakerPcmQueue,

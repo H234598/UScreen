@@ -460,7 +460,7 @@ internal class TabletMediaUpload(
             } else null
             onActive()
             val startFrames = speakerStartFrames(playback)
-            val decode: (ByteString) -> ByteArray = { packet -> opus?.decode(packet) ?: packet.toByteArray() }
+            val decode = opus?.let { it::decode } ?: speakerPcmCopy(Build.VERSION.SDK_INT)
             var paddingFrames = 0L
             var pendingPadding: SpeakerPaddingEvent? = null
             var lastTrackWriteCompletedNs = 0L
