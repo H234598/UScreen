@@ -68,9 +68,7 @@ fn early_still_repeats(encoder: &str, fps: u32, bitrate: u32, (width, height): (
 
 #[cfg(not(feature = "inproc-encoder"))]
 fn track_raw_revision(encoder: &str, fps: u32, bitrate: u32) -> bool {
-    (matches!(encoder, "h264_vaapi" | "vaapih264enc")
-        && fps <= 30 && bitrate <= LOW_BITRATE_AVC_KBPS)
-        || low_rate_x264(encoder, fps, bitrate)
+    is_vaapi(encoder) || low_rate_x264(encoder, fps, bitrate)
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
@@ -2228,9 +2226,9 @@ impl CaptureManager {
             let card = self.helper_card;
             let sessions = self.video_sessions.clone();
             #[cfg(not(feature = "inproc-encoder"))]
-            let quiet_x264 = encoder_fifo.filter(|_| low_rate_x264(&self.config.encoder, self.config.fps, self.config.bitrate));
+            let quiet_fifo = encoder_fifo.filter(|_| track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate));
             #[cfg(not(feature = "inproc-encoder"))]
-            let mut settled = quiet_x264.map(|_| sessions.settled_pictures());
+            let mut settled = quiet_fifo.map(|_| sessions.settled_pictures());
             #[cfg(not(feature = "inproc-encoder"))]
             let mut settled_pending = false;
             let encoder_started_at = Instant::now();
@@ -2306,7 +2304,7 @@ impl CaptureManager {
                     std::future::pending::<std::io::Result<()>>().await
                 } => {
                     #[cfg(not(feature = "inproc-encoder"))]
-                    if let (Some(fifo), Some(settled_rx), Some(helper)) = (quiet_x264, &mut settled, &self.helper_child) {
+                    if let (Some(fifo), Some(settled_rx), Some(helper)) = (quiet_fifo, &mut settled, &self.helper_child) {
                         let written = ready.and_then(|()| try_write_settled_control(&helper.control, settled_rx, fifo, generation));
                         settled_pending = match written {
                             Ok(()) => false,
@@ -3434,7 +3432,15 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires FFmpeg mux statistics and a VAAPI AVC encoder"]
     async fn low_rate_vaapi_pairs_complete_packets_with_native_revisions() -> Result<()> {
-        check_low_rate_avc_revisions("h264_vaapi").await
+        check_capture_revisions("h264_vaapi", 30, 4_000).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg mux statistics and VAAPI AVC and HEVC encoders"]
+    async fn high_rate_vaapi_pairs_complete_packets_with_native_revisions() -> Result<()> {
+        check_capture_revisions("h264_vaapi", 60, 44_000).await?;
+        check_capture_revisions("hevc_vaapi", 120, 12_000).await?;
+        check_capture_revisions("hevc_vaapi", 120, 60_000).await
     }
 
     #[tokio::test]
@@ -3442,15 +3448,16 @@ mod tests {
         if !crate::frame_revision::mux_stats_supported().await || !crate::preview::x264_available().await {
             return Ok(());
         }
-        check_low_rate_avc_revisions("libx264").await
+        check_capture_revisions("libx264", 30, 4_000).await
     }
 
-    async fn check_low_rate_avc_revisions(encoder: &str) -> Result<()> {
+    async fn check_capture_revisions(encoder: &str, fps: u32, bitrate: u32) -> Result<()> {
         use std::io::Write;
 
         assert!(crate::frame_revision::mux_stats_supported().await);
+        assert!(track_raw_revision(encoder, fps, bitrate));
         let config = CaptureConfig {
-            encoder: encoder.into(), fps: 30, bitrate: 4_000, quality: 16,
+            encoder: encoder.into(), fps, bitrate, quality: 16,
             width: 1920, height: 1200, ..CaptureConfig::default()
         };
         let size = (config.width, config.height);
@@ -3476,7 +3483,7 @@ mod tests {
         let cached_keyframe = cached_keyframe_encoder(encoder, config.fps, config.bitrate);
         tokio::time::timeout(Duration::from_secs(10), CaptureManager::read_loop(
             stdout, tx, Arc::new(crate::stream::VideoSessions::default()),
-            crate::latency::LatencyTracker::new(0), Codec::H264, 0, cached_keyframe,
+            crate::latency::LatencyTracker::new(0), Codec::from_encoder(encoder), 0, cached_keyframe,
             ready.clone(), Some((stderr, Some(revisions))),
         )).await??;
         assert!(child.wait().await?.success());

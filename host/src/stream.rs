@@ -994,12 +994,15 @@ impl StreamServer {
             let was_retaining = still.retaining;
             let reader_epoch = session.sessions.direct_latency.as_ref()
                 .and_then(|_| (!replayed).then(|| session.sole_reader_epoch(&packet)).flatten());
-            let marker_offset = session.sessions.direct_latency.as_ref().and_then(|latency| {
+            let retained_picture_offset = session.sessions.direct_latency.as_ref().and_then(|latency| {
                 still.marker_offset(&packet, reader_epoch, resuming || config.is_some(), latency)
             });
-            if was_retaining && marker_offset.is_none() {
+            if was_retaining && retained_picture_offset.is_none() {
                 session.revoke_settled();
             }
+            // HEVC can share the quiet capture lease. The hold-picture wire
+            // marker is an AVC SEI and must never be written to HEVC.
+            let marker_offset = retained_picture_offset.filter(|_| packet.codec == Codec::H264);
             if session.direct && !replayed {
                 if let Some(latency) = &session.sessions.direct_latency {
                     // The ACK may arrive on the control socket before this
@@ -1028,7 +1031,7 @@ impl StreamServer {
             }
             last_written = Some((packet.generation, packet.seq));
             #[cfg(not(feature = "inproc-encoder"))]
-            if let (Some(_), Some(epoch)) = (marker_offset, reader_epoch) {
+            if let (Some(_), Some(epoch)) = (retained_picture_offset, reader_epoch) {
                 session.renew_settled(&packet, epoch);
             }
             if marker_offset.is_some() && !was_retaining {
@@ -1297,10 +1300,15 @@ mod tests {
 
     #[tokio::test]
     async fn sole_tablet_holds_only_a_mature_presented_revision_and_resets_after_a_skip() {
-        fn packet(latency: &LatencyTracker, revision: Option<u64>, is_idr: bool) -> VideoPacket {
+        check_direct_still(Codec::H264).await;
+        check_direct_still(Codec::Hevc).await;
+    }
+
+    async fn check_direct_still(codec: Codec) {
+        let packet = |latency: &LatencyTracker, revision: Option<u64>, is_idr: bool| {
             let encoded_at = Instant::now();
             VideoPacket {
-                codec: Codec::H264,
+                codec,
                 raw_revision: revision,
                 data: Bytes::from_static(if is_idr { b"spsppsidr" } else { b"delta" }),
                 generation: 0,
@@ -1309,7 +1317,7 @@ mod tests {
                 encoded_at,
                 codec_config: is_idr.then(|| Bytes::from_static(b"spspps")),
             }
-        }
+        };
 
         async fn read_frame(
             wire: &mut tokio::io::DuplexStream,
@@ -1366,7 +1374,7 @@ mod tests {
             for is_idr in [true, false] {
                 let held = packet(&latency, Some(1), is_idr);
                 sessions.publish_vaapi_packet(&tx, held.clone());
-                read_frame(&mut wire, &held, true).await;
+                read_frame(&mut wire, &held, codec == Codec::H264).await;
                 #[cfg(not(feature = "inproc-encoder"))]
                 {
                     settled.changed().await.unwrap();

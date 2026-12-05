@@ -155,6 +155,7 @@ static volatile int g_buffers_ready = 0;
 #define SETTLED_LEASE_MS 2500
 #define SETTLED_OCTAL_DIGITS 22
 #define SETTLED_WORDS 4
+#define SMALL_FIFO_RESIZE_RETRY_MS 5000
 #define EARLY_STILL_REPEAT_MS 100
 #define VAAPI_STILL_REPEAT_MS 33
 #define FIFO_WRITE_STALL_MS 250
@@ -1432,6 +1433,15 @@ static void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data)
 
 /* (Re)open the capture FIFO without blocking forever: O_NONBLOCK open fails
    with ENXIO while no reader (ffmpeg) has the other end open. */
+static bool grow_capture_fifo(int fd) {
+    const int minimum_capacity = 1 << 16;
+    int capacity = fcntl(fd, F_GETPIPE_SZ);
+    /* A large request can be refused while a smaller increase is allowed. */
+    for (int size = 1 << 20; size >= minimum_capacity && size > capacity; size >>= 1)
+        if (fcntl(fd, F_SETPIPE_SZ, size) >= 0) return true;
+    return capacity >= minimum_capacity;
+}
+
 static int try_open_fifo(int width, int height, const struct stat *stalled, struct stat *identity) {
     char sized_path[PATH_MAX];
     const char *path = g_fifo_path;
@@ -1466,10 +1476,6 @@ static int try_open_fifo(int width, int height, const struct stat *stalled, stru
             return -1;
         }
     }
-    /* A large request can be refused while a smaller increase is allowed.
-       Avoid hundreds of small round-trips with the encoder in that case. */
-    for (int size = 1 << 20; size >= 1 << 16; size >>= 1)
-        if (fcntl(fd, F_SETPIPE_SZ, size) >= 0) break;
     *identity = info;
     fprintf(stderr, "[evdi-helper] Capture FIFO opened\n");
     return fd;
@@ -1574,6 +1580,7 @@ static void *writer_thread(void *arg) {
     bool previous_regular_repeat = false;
     uint64_t previous_settled_epoch = 0;
     long long next_progress_ms = 0;
+    long long retry_fifo_resize_ms = 0;
     uint64_t ordinal = 0;
     uint64_t revision = 0;
     uint64_t frame_revision = 0;
@@ -1639,6 +1646,7 @@ static void *writer_thread(void *arg) {
                     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
                     g_capture_fifo_fd = fd;
                     have_fifo_identity = true;
+                    retry_fifo_resize_ms = grow_capture_fifo(fd) ? 0 : now_ms() + SMALL_FIFO_RESIZE_RETRY_MS;
                     ordinal = 0;
                     fifo_w = width;
                     fifo_h = height;
@@ -1851,6 +1859,11 @@ static void *writer_thread(void *arg) {
             if (now >= next_progress_ms && have_fifo_identity) {
                 (void)report_fifo_status(output, "CAPTURE_FIFO_PROGRESS", &fifo_identity);
                 next_progress_ms = now + 1000;
+            }
+            /* A transient per-user pipe limit can leave a stream with just
+               two pages. Recheck after a complete frame without reopening it. */
+            if (retry_fifo_resize_ms && now >= retry_fifo_resize_ms) {
+                retry_fifo_resize_ms = grow_capture_fifo(g_capture_fifo_fd) ? 0 : now + SMALL_FIFO_RESIZE_RETRY_MS;
             }
         }
     }
