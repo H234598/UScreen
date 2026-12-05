@@ -627,11 +627,47 @@ static void no_reference_memory(void) {
     black_frame();
     free(g_reference_frame);
     g_reference_frame = NULL; /* optional cache unavailable, as after malloc failure */
-    grab_now(); consume();
+    grab_now();
+    assert(!capture_pixels_changed());
+    consume();
     assert(g_write[0] == 16);
     g_framebuffer[g_off_r] = 255;
-    grab_now(); consume();
+    grab_now();
+    assert(capture_pixels_changed());
+    consume();
     assert(g_write[0] == 63);
+}
+
+static void packed_dirty_rows_match_a_full_comparison(void) {
+    uint32_t random = 1;
+    for (int scale = 1; scale <= 2; scale++) {
+        int width = 37 + 2 * scale, height = 41 + 2 * scale;
+        g_scale = scale;
+        mode(width, height, FOURCC('X','R','2','4'));
+        assert(g_out_w == (width / scale & ~1) && g_out_h == (height / scale & ~1));
+        black_frame();
+        int equal = 0, changed = 0;
+        for (int i = 0; i < 400; i++) {
+            if (i == 200) {
+                /* The same stride can return with the red and blue bytes swapped. */
+                mode(width, height, FOURCC('X','B','2','4'));
+            }
+            if (!(i % 4)) memset(g_framebuffer, 0, (size_t)g_fb_size);
+            random = random * 1664525u + 1013904223u;
+            int y = (int)(random >> 24) % (g_out_h * scale);
+            int x = (int)((random >> 16) & 255) % (g_out_w * scale);
+            g_framebuffer[(size_t)y * g_mode_stride + 4 * x + g_off_b] = (i % 5 == 0 ? 255 : 1);
+            grab_now();
+            if (!g_latest_valid) continue;
+            bool differs = memcmp(g_latest, g_write, (size_t)g_packed_size) != 0;
+            assert(capture_pixels_changed() == differs);
+            if (differs) changed++;
+            else equal++;
+            if (!(random & 3)) consume();  /* Leave other frames queued across subsequent grabs. */
+        }
+        assert(equal > 50 && changed > 25);
+    }
+    g_scale = 1;
 }
 
 static FILE *capture_metadata_stdout(int *saved_stdout);
@@ -1903,6 +1939,7 @@ int main(int argc, char **argv) {
         scaled_pixels();
         lagging_writer();
         vectorized_colour_blocks();
+        packed_dirty_rows_match_a_full_comparison();
     }
     fifo_keepalive();
     settled_fifo_waits_longer_only_for_the_current_picture();

@@ -1129,9 +1129,10 @@ static void notify_writer(void) {
     notify_event(g_writer_event);
 }
 
-/* With g_swap_mutex held, look for a difference first in the dirty rows.
-   A staged change may revert or quantize to the same NV12 pixels. Verify
-   exact equality before dropping it, including when RGB history is absent. */
+/* With g_swap_mutex held, unchanged rows are shared in content by the last
+   written and latest complete pictures. The writer's mask travels with its
+   buffer and includes every change after selection, even an in-flight grab.
+   Compare the marked rows exactly: a change may revert or quantize away. */
 static bool capture_pixels_changed(void) {
     const size_t width = (size_t)g_out_w;
     const size_t luma_bytes = width * g_out_h;
@@ -1143,7 +1144,7 @@ static bool capture_pixels_changed(void) {
                 memcmp(g_latest + luma_bytes + row, g_write + luma_bytes + row, width) != 0)
             return true;
     }
-    return memcmp(g_latest, g_write, (size_t)g_packed_size) != 0;
+    return false;
 }
 
 /* Commit the preview mask and readiness under g_swap_mutex. A preview of
