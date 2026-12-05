@@ -104,6 +104,8 @@ static int g_packed_size = 0;          /* NV12 frame: out_w*out_h*3/2 */
 #define PREVIEW_PERIOD_MS 111       /* ~9 Hz when the preview pixels change */
 #define PREVIEW_WRITE_STALL_MS 100
 #define PREVIEW_OPEN_RETRY_MS 50
+#define PREVIEW_FIFO_CAPACITY_LIMIT (1 << 17)
+#define CAPTURE_FIFO_CAPACITY_LIMIT (1 << 20)
 static const char *g_preview_fifo_path = NULL;
 static int g_preview_fifo_fd = -1;
 static int g_preview_event = -1;
@@ -542,6 +544,16 @@ static void wait_for_preview_reader(int *watch, const char *fifo) {
     }
 }
 
+static bool grow_capture_fifo(int fd, int limit) {
+    const int minimum_capacity = 1 << 16;
+    if (limit < minimum_capacity) return false;
+    int capacity = fcntl(fd, F_GETPIPE_SZ);
+    /* A large request can be refused while a smaller increase is allowed. */
+    for (int size = CAPTURE_FIFO_CAPACITY_LIMIT; size >= minimum_capacity && size > capacity; size >>= 1)
+        if (size <= limit && fcntl(fd, F_SETPIPE_SZ, size) >= 0) return true;
+    return capacity >= minimum_capacity;
+}
+
 static int try_open_preview_fifo(const char *path, const struct stat *stalled, bool *retry) {
     struct stat expected, opened;
     *retry = false;
@@ -623,6 +635,10 @@ static void *preview_writer_thread(void *arg) {
                     preview_wait(now_ms() + PREVIEW_OPEN_RETRY_MS);
                 continue;
             }
+            /* Batch larger writes when a picture spans at least six chunks.
+               Keep the kernel default for smaller previews. */
+            if (w * h * 3 / 2 >= 6 * PREVIEW_FIFO_CAPACITY_LIMIT)
+                (void)grow_capture_fifo(fd, PREVIEW_FIFO_CAPACITY_LIMIT);
             g_preview_fifo_fd = fd;
             opened_generation = generation;
             opened_w = w;
@@ -1483,15 +1499,6 @@ static void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data)
 
 /* (Re)open the capture FIFO without blocking forever: O_NONBLOCK open fails
    with ENXIO while no reader (ffmpeg) has the other end open. */
-static bool grow_capture_fifo(int fd) {
-    const int minimum_capacity = 1 << 16;
-    int capacity = fcntl(fd, F_GETPIPE_SZ);
-    /* A large request can be refused while a smaller increase is allowed. */
-    for (int size = 1 << 20; size >= minimum_capacity && size > capacity; size >>= 1)
-        if (fcntl(fd, F_SETPIPE_SZ, size) >= 0) return true;
-    return capacity >= minimum_capacity;
-}
-
 static int try_open_fifo(int width, int height, const struct stat *stalled, struct stat *identity) {
     char sized_path[PATH_MAX];
     const char *path = g_fifo_path;
@@ -1696,7 +1703,7 @@ static void *writer_thread(void *arg) {
                     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
                     g_capture_fifo_fd = fd;
                     have_fifo_identity = true;
-                    retry_fifo_resize_ms = grow_capture_fifo(fd) ? 0 : now_ms() + SMALL_FIFO_RESIZE_RETRY_MS;
+                    retry_fifo_resize_ms = grow_capture_fifo(fd, CAPTURE_FIFO_CAPACITY_LIMIT) ? 0 : now_ms() + SMALL_FIFO_RESIZE_RETRY_MS;
                     ordinal = 0;
                     fifo_w = width;
                     fifo_h = height;
@@ -1919,7 +1926,7 @@ static void *writer_thread(void *arg) {
             /* A transient per-user pipe limit can leave a stream with just
                two pages. Recheck after a complete frame without reopening it. */
             if (retry_fifo_resize_ms && now >= retry_fifo_resize_ms) {
-                retry_fifo_resize_ms = grow_capture_fifo(g_capture_fifo_fd) ? 0 : now + SMALL_FIFO_RESIZE_RETRY_MS;
+                retry_fifo_resize_ms = grow_capture_fifo(g_capture_fifo_fd, CAPTURE_FIFO_CAPACITY_LIMIT) ? 0 : now + SMALL_FIFO_RESIZE_RETRY_MS;
             }
         }
     }
