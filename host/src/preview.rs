@@ -1062,6 +1062,7 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::R
     let bytes = width as usize * height as usize * 3 / 2;
     let mut current = vec![0; bytes];
     let mut previous: Option<RawPreviewFrame> = None;
+    let mut spare = None;
     tokio::select! {
         biased;
         _ = crate::admission::wait_paused(&mut pause) => Ok(()),
@@ -1069,14 +1070,16 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::R
         _ = idle.changed() => Ok(()),
         result = async {
             loop {
-                if pipe.read(&mut current[..1]).await.context("read preview producer")? == 0 {
+                let received = pipe.read(&mut current).await.context("read preview producer")?;
+                if received == 0 {
                     return Ok(());
                 }
                 startup_writer.take();
-                pipe.read_exact(&mut current[1..]).await.context("read complete preview pixels")?;
+                pipe.read_exact(&mut current[received..]).await.context("read complete preview pixels")?;
                 let picture = match &previous {
                     Some(frame) if *frame.pixels == current => {
                         frames.send_replace(Some(frame.clone()));
+                        spare = None;
                         continue;
                     }
                     old => {
@@ -1089,10 +1092,16 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::R
                 // writer. Each rendition can independently take the latest frame.
                 let displaced = frames.send_replace(Some(picture.clone()));
                 previous = Some(picture);
-                // Reclaim the old pixels only after releasing both producer
-                // references. An encoder may still be writing that image.
-                current = displaced.and_then(|frame| Arc::into_inner(frame.pixels))
-                    .unwrap_or_else(|| vec![0; bytes]);
+                // A rendition may still be writing the displaced image. Keep
+                // at most one such allocation to try again on the next change.
+                let reclaimed = displaced.and_then(|frame| match Arc::try_unwrap(frame.pixels) {
+                    Ok(buffer) => {
+                        spare = None;
+                        Some(buffer)
+                    }
+                    Err(shared) => spare.replace(shared).and_then(Arc::into_inner),
+                });
+                current = reclaimed.unwrap_or_else(|| vec![0; bytes]);
             }
         } => result,
     }
@@ -2764,6 +2773,47 @@ printf 'static-resume-v1\n'
             drop((writer, lease, reader));
             raw.reap().await;
         }).await.expect("raw preview must progress while a reader holds old pixels");
+    }
+
+    #[tokio::test]
+    async fn raw_preview_reclaims_pixels_released_one_picture_late() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo_base = dir.path().join("preview.fifo");
+            let size = (64, 32);
+            let fifo = sized_fifo(&fifo_base, size);
+            let (_mode, source_size) = watch::channel(Some(size));
+            let raw = EvdiPreviewSource::new(source_size, fifo_base);
+            let lease = raw.subscribe(size, crate::admission::Admission::default()).await.unwrap();
+            let mut reader = lease.frames.clone();
+            let mut writer = open_preview_fifo(&fifo).await.unwrap();
+            let planes = [0x11, 0x22, 0x33, 0x44].map(|level| vec![level; 64 * 32 * 3 / 2]);
+
+            writer.write_all(&planes[0]).await.unwrap();
+            reader.changed().await.unwrap();
+            let first = reader.borrow_and_update().clone().unwrap();
+            let first_buffer = first.pixels.as_ptr();
+            let first_allocation = Arc::downgrade(&first.pixels);
+            writer.write_all(&planes[1]).await.unwrap();
+            reader.changed().await.unwrap();
+            let second = reader.borrow_and_update().clone().unwrap();
+            assert_eq!(first.pixels.as_slice(), planes[0]);
+            drop(first);
+            assert!(first_allocation.upgrade().is_some(), "retain at most one displaced allocation for reuse");
+
+            writer.write_all(&planes[2]).await.unwrap();
+            reader.changed().await.unwrap();
+            assert_eq!(reader.borrow_and_update().as_ref().unwrap().pixels.as_slice(), planes[2]);
+            writer.write_all(&planes[3]).await.unwrap();
+            reader.changed().await.unwrap();
+            let fourth = reader.borrow_and_update().clone().unwrap();
+            assert_eq!(fourth.pixels.as_ptr(), first_buffer, "late-released buffer must be reused");
+            assert_eq!(fourth.pixels.as_slice(), planes[3]);
+            assert_eq!(fourth.revision, 4);
+            assert_eq!(second.pixels.as_slice(), planes[1], "held buffer must remain immutable");
+            drop((writer, lease, reader));
+            raw.reap().await;
+        }).await.expect("late-released preview pixels must not stall the source");
     }
 
     fn test_raw_frame(value: u8) -> Option<RawPreviewFrame> {
