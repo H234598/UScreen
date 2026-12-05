@@ -937,7 +937,8 @@ async fn encode(source: &Source, frames: PreviewOutput, mut idle: watch::Receive
             let display = std::env::var("DISPLAY").context("Missing X11 display")?;
             let support = *deduplicate.borrow();
             let deduplicate = if *preview { support.preview } else { support.full };
-            if !*preview && deduplicate && !native_failed.load(Ordering::Relaxed) {
+            // The native helper checks its own filters. The CLI probe only selects fallback flags.
+            if !*preview && !native_failed.load(Ordering::Relaxed) {
                 let native = tokio::select! {
                     biased;
                     _ = crate::admission::wait_paused(&mut pause) => return Ok(()),
@@ -1536,48 +1537,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_desktop_missing_or_old_helper_keeps_authenticated_ffmpeg_fallback() {
+    async fn desktop_uses_each_backends_capabilities_after_authentication() {
         const FIXTURE: &str = "USCREEN_TEST_DESKTOP_FALLBACK";
-        const TEST: &str = "preview::tests::native_desktop_missing_or_old_helper_keeps_authenticated_ffmpeg_fallback";
+        const TEST: &str = "preview::tests::desktop_uses_each_backends_capabilities_after_authentication";
         let Some(fixture) = std::env::var_os(FIXTURE) else {
             use std::os::unix::fs::PermissionsExt;
-            let fixture = tempfile::tempdir().unwrap();
-            let bin = fixture.path().join("bin");
-            std::fs::create_dir(&bin).unwrap();
-            let executable = bin.join("uscreen-test");
-            let original = std::env::current_exe().unwrap();
-            std::fs::hard_link(&original, &executable).or_else(|_| std::fs::copy(&original, &executable).map(|_| ())).unwrap();
-            let ffmpeg = bin.join("ffmpeg");
-            std::fs::write(&ffmpeg, r#"#!/bin/sh
+            for (kind, cli_dedup, low_rate) in [
+                ("missing", true, false),
+                ("old", true, false),
+                ("native", false, false),
+                ("old", false, false),
+                ("native", false, true),
+            ] {
+                let fixture = tempfile::tempdir().unwrap();
+                let bin = fixture.path().join("bin");
+                std::fs::create_dir(&bin).unwrap();
+                let executable = bin.join("uscreen-test");
+                let original = std::env::current_exe().unwrap();
+                std::fs::hard_link(&original, &executable).or_else(|_| std::fs::copy(&original, &executable).map(|_| ())).unwrap();
+                let ffmpeg = bin.join("ffmpeg");
+                std::fs::write(&ffmpeg, r#"#!/bin/sh
 printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/ffmpeg"
 /bin/cat "$USCREEN_TEST_DESKTOP_FALLBACK/startup.avi"
 exec /bin/sleep 60
 "#).unwrap();
-            std::fs::set_permissions(ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
-            std::fs::write(fixture.path().join("startup.avi"), desktop_avi(DESKTOP_IDR)).unwrap();
-            for old_helper in [false, true] {
-                if old_helper {
+                std::fs::set_permissions(ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::write(fixture.path().join("startup.avi"), desktop_avi(DESKTOP_IDR)).unwrap();
+                if kind != "missing" {
                     let helper = bin.join("uscreen-preview-encoder");
                     std::fs::write(&helper, r#"#!/bin/sh
-printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/probe"
-printf 'static-resume-v1\n'
+if [ "$1" = '--check-desktop-full' ]; then
+    printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/probe"
+    if [ "$USCREEN_TEST_DESKTOP_HELPER_KIND" = 'native' ]; then
+        printf 'desktop-packed-v1\n'
+    else
+        printf 'static-resume-v1\n'
+    fi
+    exit 0
+fi
+test "$1" = '--desktop-full' && test "$USCREEN_TEST_DESKTOP_HELPER_KIND" = 'native' || exit 1
+printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/native"
+/bin/cat "$USCREEN_TEST_DESKTOP_FALLBACK/startup.avi"
+exec /bin/sleep 60
 "#).unwrap();
                     std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-                    std::fs::remove_file(fixture.path().join("ffmpeg")).unwrap();
                 }
                 let result = std::process::Command::new(&executable).args(["--exact", TEST, "--nocapture"])
                     .env(FIXTURE, fixture.path()).env("PATH", &bin).env("DISPLAY", ":test-only")
-                    .env("USCREEN_TEST_OLD_DESKTOP_HELPER", i32::from(old_helper).to_string()).output().unwrap();
-                assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+                    .env("USCREEN_TEST_DESKTOP_HELPER_KIND", kind)
+                    .env("USCREEN_TEST_DESKTOP_CLI_DEDUP", if cli_dedup { "1" } else { "0" })
+                    .env("USCREEN_TEST_DESKTOP_LOW_RATE", if low_rate { "1" } else { "0" })
+                    .output().unwrap();
+                assert!(result.status.success(), "{kind}/{cli_dedup}/{low_rate}: {}{}",
+                        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
             }
             return;
         };
         let fixture = PathBuf::from(fixture);
-        let old_helper = std::env::var("USCREEN_TEST_OLD_DESKTOP_HELPER").unwrap() == "1";
-        let (_support, deduplicate) = watch::channel(DesktopDeduplication { full: true, preview: true });
+        let kind = std::env::var("USCREEN_TEST_DESKTOP_HELPER_KIND").unwrap();
+        let cli_dedup = std::env::var("USCREEN_TEST_DESKTOP_CLI_DEDUP").unwrap() == "1";
+        let low_rate = std::env::var("USCREEN_TEST_DESKTOP_LOW_RATE").unwrap() == "1";
+        let (_support, deduplicate) = watch::channel(DesktopDeduplication { full: cli_dedup, preview: cli_dedup });
         let source = Source::Desktop {
             region: crate::x11::DesktopRegion { x: 7, y: 9, width: 96, height: 64 },
-            preview: false, deduplicate, native_failed: AtomicBool::new(false),
+            preview: low_rate, deduplicate, native_failed: AtomicBool::new(false),
         };
         let encoder = SharedEncoder::new(source, crate::admission::Admission::default());
         let mirrors = MirrorViewers::new(["mirror".into()].into_iter(), 1).unwrap();
@@ -1586,7 +1609,7 @@ printf 'static-resume-v1\n'
         client.write_all(&[b'x'; 64]).await.unwrap();
         assert_eq!(serve(socket, &mirrors, &encoder, shutdown.clone()).await.unwrap_err().to_string(),
                    "invalid mirror video credential");
-        assert!(!fixture.join("ffmpeg").exists() && !fixture.join("probe").exists());
+        assert!(["ffmpeg", "probe", "native"].iter().all(|file| !fixture.join(file).exists()));
 
         let token = mirrors.iter().next().unwrap().1.token.clone();
         let (mut client, socket) = tokio::io::duplex(8192);
@@ -1600,10 +1623,17 @@ printf 'static-resume-v1\n'
             served.unwrap();
             encoder.reap().await;
         }).await.unwrap();
-        let args = std::fs::read_to_string(fixture.join("ffmpeg")).unwrap();
-        assert!(args.contains("-grab_x\n7\n-grab_y\n9\n-i\n:test-only\n"));
-        assert!(args.contains("mpdecimate=hi=0:lo=0:frac=0:max=4"));
-        if old_helper {
+        if kind == "native" && !low_rate {
+            assert!(!fixture.join("ffmpeg").exists(), "working native helper must not depend on CLI deduplication");
+            let args = std::fs::read_to_string(fixture.join("native")).unwrap();
+            assert_eq!(args, "--desktop-full\n:test-only\n7\n9\n96\n64\n96\n64\n");
+        } else {
+            assert!(!fixture.join("native").exists());
+            let args = std::fs::read_to_string(fixture.join("ffmpeg")).unwrap();
+            assert!(args.contains("-grab_x\n7\n-grab_y\n9\n-i\n:test-only\n"));
+            assert_eq!(args.contains("mpdecimate=hi=0:lo=0:frac=0:max=4"), cli_dedup);
+        }
+        if kind != "missing" && !low_rate {
             assert_eq!(std::fs::read_to_string(fixture.join("probe")).unwrap(), "--check-desktop-full\n");
         } else {
             assert!(!fixture.join("probe").exists());
