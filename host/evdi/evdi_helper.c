@@ -217,6 +217,10 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static inline int row_is_dirty(const unsigned char *mask, int cy) {
+    return mask == NULL || (mask[cy >> 3] & (1u << (cy & 7)));
+}
+
 static void preview_dimensions(int src_w, int src_h, int *w, int *h) {
     int out_w = src_w, out_h = src_h;
     if ((long long)out_w * PREVIEW_MAX_H > (long long)out_h * PREVIEW_MAX_W) {
@@ -237,8 +241,10 @@ static void preview_dimensions(int src_w, int src_h, int *w, int *h) {
 /* Box filter for the common exact 2:1 scale. A step of two keeps
  * interleaved U and V independent while averaging the same four samples. */
 static void preview_half_plane(const unsigned char *src, int sw,
-                               unsigned char *dst, int dw, int dh, int step) {
+                               unsigned char *dst, int dw, int dh, int step,
+                               const unsigned char *dirty) {
     for (int y = 0; y < dh; y++) {
+        if (!row_is_dirty(dirty, step == 1 ? y / 2 : y)) continue;
         const unsigned char *top = src + (size_t)(2 * y) * sw;
         const unsigned char *bottom = top + sw;
         unsigned char *out = dst + (size_t)y * dw;
@@ -277,13 +283,14 @@ static struct preview_span preview_span_for(int index, int src, int dst) {
    component, and step separates U and V in the interleaved plane. */
 static void preview_area_plane(const unsigned char *src, int sw, int sh,
                                unsigned char *dst, int dw, int dh, int step,
-                               unsigned int *row_sums) {
+                               unsigned int *row_sums, const unsigned char *dirty) {
     struct preview_span columns[PREVIEW_MAX_W];
     int input_stride = sw * step;
     for (int x = 0; x < dw; x++)
         columns[x] = preview_span_for(x, sw, dw);
     uint64_t area = (uint64_t)sw * sh;
     for (int y = 0; y < dh; y++) {
+        if (!row_is_dirty(dirty, step == 1 ? y / 2 : y)) continue;
         struct preview_span vertical = preview_span_for(y, sh, dh);
         const unsigned char *first = src + (size_t)vertical.first * input_stride;
         for (int x = 0; x < input_stride; x++)
@@ -311,22 +318,23 @@ static void preview_area_plane(const unsigned char *src, int sw, int sh,
 }
 
 static int preview_scale_nv12(const unsigned char *src, int sw, int sh,
-                               unsigned char *dst, int dw, int dh) {
+                               unsigned char *dst, int dw, int dh,
+                               const unsigned char *dirty) {
     if (sw == dw && sh == dh) {
         memcpy(dst, src, (size_t)sw * sh * 3 / 2);
         return 1;
     }
     if (sw == 2 * dw && sh == 2 * dh) {
-        preview_half_plane(src, sw, dst, dw, dh, 1);
+        preview_half_plane(src, sw, dst, dw, dh, 1, dirty);
         preview_half_plane(src + (size_t)sw * sh, sw,
-                           dst + (size_t)dw * dh, dw, dh / 2, 2);
+                           dst + (size_t)dw * dh, dw, dh / 2, 2, dirty);
         return 1;
     }
     unsigned int *row_sums = malloc((size_t)sw * sizeof(*row_sums));
     if (!row_sums) return 0;
-    preview_area_plane(src, sw, sh, dst, dw, dh, 1, row_sums);
+    preview_area_plane(src, sw, sh, dst, dw, dh, 1, row_sums, dirty);
     preview_area_plane(src + (size_t)sw * sh, sw / 2, sh / 2,
-                       dst + (size_t)dw * dh, dw / 2, dh / 2, 2, row_sums);
+                       dst + (size_t)dw * dh, dw / 2, dh / 2, 2, row_sums, dirty);
     free(row_sums);
     return 1;
 }
@@ -336,8 +344,8 @@ static void notify_event(int fd) {
     while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
 }
 
-/* Copy matching Y/UV runs from the newest complete NV12 frame. */
-static void preview_copy_rows(unsigned char *dst, const unsigned char *src, size_t width,
+/* Copy matching Y/UV runs and report whether any source rows were reused. */
+static bool preview_copy_rows(unsigned char *dst, const unsigned char *src, size_t width,
                               int height, const unsigned char *dirty) {
     int rows = height / 2;
     size_t uv_offset = width * height;
@@ -346,7 +354,7 @@ static void preview_copy_rows(unsigned char *dst, const unsigned char *src, size
     unsigned int tail = (1u << (rows & 7)) - 1;
     if (byte == rows / 8 && (!tail || (dirty[byte] & tail) == tail)) {
         memcpy(dst, src, uv_offset + uv_offset / 2);
-        return;
+        return false;
     }
 
     for (int row = 0; row < rows;) {
@@ -360,12 +368,32 @@ static void preview_copy_rows(unsigned char *dst, const unsigned char *src, size
         memcpy(dst + y, src + y, 2 * bytes);
         memcpy(dst + uv, src + uv, bytes);
     }
+    return true;
+}
+
+/* A destination chroma row covers the same vertical interval as its two luma
+   rows. Mark every output interval intersecting a dirty source row pair. */
+static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char *source,
+                                      int sh, int dh) {
+    const int input_rows = sh / 2, output_rows = dh / 2;
+    int marked = 0;
+    for (int cy = 0; cy < input_rows; cy++) {
+        if (!row_is_dirty(source, cy)) continue;
+        int first = (int)((long long)cy * output_rows / input_rows);
+        int last = (int)(((long long)(cy + 1) * output_rows - 1) / input_rows);
+        for (int row = first; row <= last; row++) {
+            if (!row_is_dirty(scaled, row)) marked++;
+            scaled[row >> 3] |= (unsigned char)(1u << (row & 7));
+        }
+    }
+    return marked < output_rows;
 }
 
 /* Return a preview or set a finite deadline if pacing or memory pressure
    deferred the sample. Capture events wake the writer while no frame exists. */
 static unsigned char *preview_sample_latest(unsigned int generation,
-        struct preview_snapshot *sample, size_t *frame_size, long long *retry_ms) {
+        struct preview_snapshot *sample, size_t *frame_size, long long *retry_ms,
+        const unsigned char *previous, size_t previous_size) {
     if (!atomic_load(&g_preview_dirty)) return NULL;
     long long now = now_ms();
     long long due = atomic_load(&g_preview_last_ms) + PREVIEW_PERIOD_MS;
@@ -374,7 +402,9 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         return NULL;
     }
 
-    int w, h;
+    int w, h, dw, dh;
+    unsigned char scaled_dirty[(PREVIEW_MAX_H / 2 + 7) / 8] = {0};
+    bool reuse_scaled = false;
     for (;;) {
         pthread_mutex_lock(&g_swap_mutex);
         const unsigned char *current = g_latest_valid ? g_latest : g_write;
@@ -388,10 +418,15 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         h = g_out_h;
         size_t size = (size_t)g_packed_size;
         if (sample->capacity >= size) {
-            if (sample->valid && sample->generation == generation && g_preview_dirty_rows)
-                preview_copy_rows(sample->data, current, w, h, g_preview_dirty_rows);
-            else
+            preview_dimensions(w, h, &dw, &dh);
+            *frame_size = (size_t)dw * dh * 3 / 2;
+            if (sample->valid && sample->generation == generation && g_preview_dirty_rows) {
+                bool reused_rows = preview_copy_rows(sample->data, current, w, h, g_preview_dirty_rows);
+                if (reused_rows && previous && previous_size == *frame_size && (w != dw || h != dh))
+                    reuse_scaled = preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh);
+            } else {
                 memcpy(sample->data, current, size);
+            }
             sample->valid = 1;
             sample->generation = generation;
             if (g_preview_dirty_rows)
@@ -412,12 +447,13 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     }
 
     long long sampled_ms = now_ms();
-    int dw, dh;
-    preview_dimensions(w, h, &dw, &dh);
-    *frame_size = (size_t)dw * dh * 3 / 2;
     unsigned char *frame = malloc(*frame_size);
-    if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh)) {
+    if (frame && reuse_scaled) memcpy(frame, previous, *frame_size);
+    if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh,
+                                     reuse_scaled ? scaled_dirty : NULL)) {
         free(frame);
+        /* Our source snapshot advanced but the caller still owns the older output. */
+        sample->valid = 0;
         atomic_store(&g_preview_dirty, 1);
         *retry_ms = now_ms() + 50;
         return NULL;
@@ -603,7 +639,7 @@ static void *preview_writer_thread(void *arg) {
         long long retry_ms = -1;
         unsigned int frame_generation = opened_generation;
         unsigned char *frame = preview_sample_latest(frame_generation,
-                &sample, &remaining, &retry_ms);
+                &sample, &remaining, &retry_ms, last_frame, last_size);
         if (!frame) {
             if (last_frame) {
                 long long keepalive_ms = last_write_ms + IDLE_KEEPALIVE_MS;
@@ -752,10 +788,6 @@ typedef struct {
     int cy0, cy1;               /* chroma-row range [cy0, cy1) this job owns */
     const unsigned char *dirty; /* NULL = convert everything */
 } conv_job_t;
-
-static inline int row_is_dirty(const unsigned char *mask, int cy) {
-    return mask == NULL || (mask[cy >> 3] & (1u << (cy & 7)));
-}
 
 static inline void snapshot_source_rows(const conv_job_t *j, int cy) {
     if (!g_reference_frame || g_mode_bpp != 4) return;

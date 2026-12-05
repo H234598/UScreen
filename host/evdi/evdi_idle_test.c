@@ -1622,7 +1622,7 @@ static void preview_half_scale_averages_luma_and_separate_chroma() {
     };
     const unsigned char expected[] = {3, 5, 11, 13, 40, 50};
     unsigned char actual[sizeof(expected)] = {0};
-    assert(preview_scale_nv12(source, 4, 4, actual, 2, 2));
+    assert(preview_scale_nv12(source, 4, 4, actual, 2, 2, NULL));
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
@@ -1642,7 +1642,7 @@ static void preview_fractional_scale_keeps_thin_strokes_and_chroma() {
     source[36 + 2 * 6 + 5] = 38;
     expected[16 + 4 + 2] = 168;
     expected[16 + 4 + 3] = 88;
-    assert(preview_scale_nv12(source, 6, 6, actual, 4, 4));
+    assert(preview_scale_nv12(source, 6, 6, actual, 4, 4, NULL));
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
@@ -1835,7 +1835,7 @@ static void preview_retries_at_the_pacing_deadline(void) {
     size_t frame_size = 0;
     long long retry = -1;
     assert(preview_sample_latest(atomic_load(&g_preview_generation),
-            &sample, &frame_size, &retry) == NULL);
+            &sample, &frame_size, &retry, NULL, 0) == NULL);
     assert(retry == stamp + 111 && sample.data == NULL);
 }
 
@@ -1844,12 +1844,56 @@ static void check_preview_snapshot(struct preview_snapshot *sample) {
     long long retry = -1;
     atomic_store(&g_preview_last_ms, 0);
     unsigned char *frame = preview_sample_latest(atomic_load(&g_preview_generation),
-            sample, &size, &retry);
+            sample, &size, &retry, NULL, 0);
     const unsigned char *expected = g_latest_valid ? g_latest : g_write;
     assert(frame && size == (size_t)g_packed_size);
     assert(memcmp(frame, expected, size) == 0);
     assert(memcmp(sample->data, expected, size) == 0);
     free(frame);
+}
+
+static void preview_scaled_rows_match_full_frames(void) {
+    const int geometries[][2] = {{1920, 1200}, {1280, 720}};
+    struct preview_snapshot sample = {0};
+    unsigned char *previous = NULL;
+    size_t previous_size = 0;
+    g_preview_fifo_path = "preview-fixture";
+    atomic_store(&g_preview_reader, 1);
+    for (size_t i = 0; i < sizeof(geometries) / sizeof(*geometries); i++) {
+        mode(geometries[i][0], geometries[i][1], FOURCC('X','R','2','4'));
+        black_frame();
+        bool saw_reusable_rows = false;
+        for (int step = 0; step < 5; step++) {
+            if (step) {
+                g_framebuffer[(size_t)(step * 5 + 2) * g_mode_stride + g_off_r] = 255;
+                grab_now();
+                g_framebuffer[(size_t)(g_mode_h - step - 1) * g_mode_stride + g_off_b] = 255;
+                grab_now();  /* Coalesce two changed regions into one preview. */
+                unsigned char rows[(PREVIEW_MAX_H / 2 + 7) / 8] = {0};
+                saw_reusable_rows |= preview_scaled_dirty_rows(rows, g_preview_dirty_rows,
+                        g_out_h, g_preview_h);
+            }
+            size_t size = 0;
+            long long retry = -1;
+            atomic_store(&g_preview_last_ms, 0);
+            unsigned char *frame = preview_sample_latest(atomic_load(&g_preview_generation),
+                    &sample, &size, &retry, previous, previous_size);
+            unsigned char *expected = malloc(size);
+            assert(frame && expected && size == (size_t)g_preview_w * g_preview_h * 3 / 2);
+            assert(preview_scale_nv12(sample.data, g_out_w, g_out_h,
+                    expected, g_preview_w, g_preview_h, NULL));
+            assert(memcmp(frame, expected, size) == 0);
+            free(expected);
+            free(previous);
+            previous = frame;
+            previous_size = size;
+        }
+        assert(saw_reusable_rows);
+    }
+    free(previous);
+    free(sample.data);
+    atomic_store(&g_preview_reader, 0);
+    g_preview_fifo_path = NULL;
 }
 
 static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) {
@@ -1965,6 +2009,7 @@ int main(int argc, char **argv) {
     preview_only_reader_gets_static_frame();
     preview_can_read_an_inflight_primary_frame();
     preview_retries_at_the_pacing_deadline();
+    preview_scaled_rows_match_full_frames();
     preview_tracks_committed_rows_across_skipped_frames_and_modes();
     pthread_mutex_lock(&g_pool_mtx);
     g_pool_shutdown = 1;
