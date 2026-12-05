@@ -155,8 +155,8 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
         }
         if (first_pts == AV_NOPTS_VALUE) first_pts = sample->pts;
         /* Match VFR behavior when adjacent capture timestamps round to the same tick. */
-        bool keep = !previous->buf || dropped == MAX_DUPLICATE_DROPS || !same_pixels(sample->data, previous->data, bytes);
-        if (!keep) {
+        bool duplicate = previous->buf && same_pixels(sample->data, previous->data, bytes);
+        if (duplicate && dropped < MAX_DUPLICATE_DROPS) {
             dropped++;
             av_packet_unref(sample);
             continue;
@@ -166,16 +166,20 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
         av_packet_move_ref(previous, sample);
         const int64_t elapsed = av_sat_sub64(previous->pts, first_pts);
         const int64_t tick = av_rescale_q(elapsed, clock, codec->time_base);
+        /* Invalidate the conversion even when the changed sample shares a tick. */
+        if (!duplicate) av_frame_unref(output);
         if (tick <= last_picture) continue;
-        input->format = AV_PIX_FMT_BGR0;
-        input->width = geometry->width;
-        input->height = geometry->height;
-        input->pts = elapsed;
-        input->data[0] = previous->data;
-        input->linesize[0] = 4 * geometry->width;
-        input->buf[0] = av_buffer_ref(previous->buf);
-        if (!input->buf[0] || !av_ok(av_buffersrc_add_frame_flags(source, input, 0), "queue packed X11 picture")
-                || !av_ok(av_buffersink_get_frame(sink, output), "convert X11 picture")) break;
+        if (!output->buf[0]) {
+            input->format = AV_PIX_FMT_BGR0;
+            input->width = geometry->width;
+            input->height = geometry->height;
+            input->pts = elapsed;
+            input->data[0] = previous->data;
+            input->linesize[0] = 4 * geometry->width;
+            input->buf[0] = av_buffer_ref(previous->buf);
+            if (!input->buf[0] || !av_ok(av_buffersrc_add_frame_flags(source, input, 0), "queue packed X11 picture")
+                    || !av_ok(av_buffersink_get_frame(sink, output), "convert X11 picture")) break;
+        }
 
         last_picture = tick;
         output->pts = tick;
@@ -186,7 +190,6 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
         }
         /* Publish AVI only once the capture contract and first picture are verified. */
         if ((!muxer && !open_avi(&muxer, codec)) || !write_picture(codec, muxer, output, encoded)) break;
-        av_frame_unref(output);
     }
 done:
     if (muxer && muxer->pb) avio_closep(&muxer->pb);
