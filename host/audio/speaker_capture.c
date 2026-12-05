@@ -25,6 +25,7 @@ struct recorder {
     atomic_uint overruns;
     int error;
     bool stopping;
+    bool waiting_for_output;  /* Only accessed on the main loop, not the capture thread. */
 };
 
 static void capture(void *userdata)
@@ -56,6 +57,19 @@ static void capture(void *userdata)
         pw_loop_signal_event(r->loop, r->ready);
 }
 
+static void watch_output(struct recorder *r, bool blocked)
+{
+    if (r->waiting_for_output == blocked) return;
+    const int result = pw_loop_update_io(r->loop, r->output, blocked ? SPA_IO_OUT : 0);
+    if (result < 0) {
+        fprintf(stderr, "Could not monitor PCM output: %s\n", strerror(-result));
+        r->error = 1;
+        pw_main_loop_quit(r->main_loop);
+        return;
+    }
+    r->waiting_for_output = blocked;
+}
+
 static void flush_output(struct recorder *r)
 {
     uint32_t index;
@@ -70,20 +84,21 @@ static void flush_output(struct recorder *r)
         }
         if (written < 0 && errno == EINTR) continue;
         if (written < 0 && errno == EAGAIN) {
-            pw_loop_update_io(r->loop, r->output, SPA_IO_OUT);
+            watch_output(r, true);
             return;
         }
         r->error = 1;
         pw_main_loop_quit(r->main_loop);
         return;
     }
-    pw_loop_update_io(r->loop, r->output, 0);
+    watch_output(r, false);
 }
 
 static void on_pcm_ready(void *userdata, uint64_t count)
 {
+    struct recorder *r = userdata;
     (void)count;
-    flush_output(userdata);
+    if (!r->waiting_for_output) flush_output(r);
 }
 
 static void on_writable(void *userdata, int fd, uint32_t mask)
