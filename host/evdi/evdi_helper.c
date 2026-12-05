@@ -1129,6 +1129,23 @@ static void notify_writer(void) {
     notify_event(g_writer_event);
 }
 
+/* With g_swap_mutex held, look for a difference first in the dirty rows.
+   A staged change may revert or quantize to the same NV12 pixels. Verify
+   exact equality before dropping it, including when RGB history is absent. */
+static bool capture_pixels_changed(void) {
+    const size_t width = (size_t)g_out_w;
+    const size_t luma_bytes = width * g_out_h;
+    for (int cy = 0; cy < g_chroma_rows; cy++) {
+        if (!row_is_dirty(g_dirty_write, cy))
+            continue;
+        const size_t row = width * cy;
+        if (memcmp(g_latest + 2 * row, g_write + 2 * row, 2 * width) != 0 ||
+                memcmp(g_latest + luma_bytes + row, g_write + luma_bytes + row, width) != 0)
+            return true;
+    }
+    return memcmp(g_latest, g_write, (size_t)g_packed_size) != 0;
+}
+
 /* Commit the preview mask and readiness under g_swap_mutex. A preview of
    the old frame must never acknowledge changes still being converted. */
 static void preview_commit_frame(const unsigned char *converted_rows) {
@@ -1740,6 +1757,12 @@ static void *writer_thread(void *arg) {
                         continue;
                     }
                     wait_for_writer_event(awaiting_room_until_ns - now_ns, POLLOUT);
+                    continue;
+                }
+                if (have_frame && !opened_fifo && g_latest_valid && !capture_pixels_changed()) {
+                    g_latest_valid = 0;
+                    /* Do not clear dirty rows. A newer grab may have marked
+                       rows for a frame that is still being converted. */
                     continue;
                 }
                 /* An already paced quiet picture can leave the decoder

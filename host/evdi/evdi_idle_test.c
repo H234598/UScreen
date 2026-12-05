@@ -744,6 +744,49 @@ static void offer_settled_picture(const struct stat *identity, unsigned long lon
     apply_capture_controls(controls + 64, 25, 0);
 }
 
+static void quantized_rgb_changes_do_not_write_a_new_nv12_frame(void) {
+    const unsigned int fps = atomic_load(&g_fps);
+    apply_capture_controls((const unsigned char[]){30}, 1, 0);
+    mode(8, 4, FOURCC('X','R','2','4'));
+    int pipes[2];
+    assert(pipe2(pipes, O_NONBLOCK | O_CLOEXEC) == 0);
+    struct stat identity;
+    assert(fstat(pipes[1], &identity) == 0);
+    g_capture_fifo_fd = pipes[1];
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    struct pollfd ready = { .fd = pipes[0], .events = POLLIN };
+    unsigned char frame[48];
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(poll(&ready, 1, 1000) == 1);
+    assert(read(pipes[0], frame, sizeof(frame)) == (ssize_t)sizeof(frame) && frame[0] == 16 && frame[32] == 128);
+    offer_settled_picture(&identity, 1, now_ms() + 2500);
+
+    g_framebuffer[g_off_b] = 1;
+    grab_now();
+    assert(poll(&ready, 1, 150) == 0 && "this RGB change left the packed Y and UV unchanged");
+
+    /* A real chroma change with the same luma must still be sent. */
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++)
+            g_framebuffer[y * g_mode_stride + x * 4 + g_off_b] = 7;
+    }
+    grab_now();
+    assert(poll(&ready, 1, 150) == 1);
+    assert(read(pipes[0], frame, sizeof(frame)) == (ssize_t)sizeof(frame));
+    assert(frame[0] == 16 && frame[32] == 131);
+
+    g_running = 0;
+    notify_writer();
+    assert(pthread_join(writer, NULL) == 0);
+    close(pipes[0]);
+    close(pipes[1]);
+    g_capture_fifo_fd = -1;
+    apply_capture_controls((const unsigned char[]){(unsigned char)fps}, 1, 0);
+}
+
 static void settled_fifo_waits_longer_only_for_the_current_picture(void) {
     const unsigned int fps = atomic_load(&g_fps);
     apply_capture_controls((const unsigned char[]){30, 244}, 2, 0);
@@ -1863,6 +1906,7 @@ int main(int argc, char **argv) {
     }
     fifo_keepalive();
     settled_fifo_waits_longer_only_for_the_current_picture();
+    quantized_rgb_changes_do_not_write_a_new_nv12_frame();
     fifo_advances_only_first_still_repeat_after_idle();
     fifo_advances_two_still_repeats_after_idle();
     full_fifo_keeps_new_damage_ahead_of_early_repeat(244, 96, 24);
