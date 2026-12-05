@@ -392,10 +392,11 @@ static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char
 }
 
 /* Return a preview or set a finite deadline if pacing or memory pressure
-   deferred the sample. Capture events wake the writer while no frame exists. */
+   deferred the sample. Only the writer owns the previous output, so unchanged
+   scaled rows may stay in place after its last write. */
 static unsigned char *preview_sample_latest(unsigned int generation,
         struct preview_snapshot *sample, size_t *frame_size, long long *retry_ms,
-        const unsigned char *previous, size_t previous_size) {
+        unsigned char *previous, size_t previous_size) {
     if (!atomic_load(&g_preview_dirty)) return NULL;
     long long now = now_ms();
     long long due = atomic_load(&g_preview_last_ms) + PREVIEW_PERIOD_MS;
@@ -449,11 +450,11 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     }
 
     long long sampled_ms = now_ms();
-    unsigned char *frame = malloc(*frame_size);
-    if (frame && reuse_scaled) memcpy(frame, previous, *frame_size);
+    unsigned char *frame = previous && previous_size == *frame_size ? previous : malloc(*frame_size);
+    /* Fractional scaling allocates its workspace before writing any pixels. */
     if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh,
                                      reuse_scaled ? scaled_dirty : NULL)) {
-        free(frame);
+        if (frame != previous) free(frame);
         /* Our source snapshot advanced but the caller still owns the older output. */
         sample->valid = 0;
         atomic_store(&g_preview_dirty, 1);
@@ -465,7 +466,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     if (current_generation) atomic_store(&g_preview_last_ms, sampled_ms);
     pthread_mutex_unlock(&g_preview_mutex);
     if (!current_generation) {
-        free(frame);
+        if (frame != previous) free(frame);
         return NULL;
     }
     return frame;

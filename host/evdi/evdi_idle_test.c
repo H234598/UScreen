@@ -1883,8 +1883,10 @@ static void preview_scaled_rows_match_full_frames(void) {
             assert(preview_scale_nv12(sample.data, g_out_w, g_out_h,
                     expected, g_preview_w, g_preview_h, NULL));
             assert(memcmp(frame, expected, size) == 0);
+            if (previous)
+                assert((frame == previous) == (size == previous_size));
             free(expected);
-            free(previous);
+            if (frame != previous) free(previous);
             previous = frame;
             previous_size = size;
         }
