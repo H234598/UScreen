@@ -327,6 +327,38 @@ internal class SpeakerPcmScratch {
 internal fun speakerPcmCopy(androidApi: Int): (ByteString) -> ByteArray =
     if (androidApi >= 30) SpeakerPcmScratch()::copy else ByteString::toByteArray
 
+private const val SPEAKER_WRITE_STALL_NS = 2_000_000_000L
+
+/** Return zero on completion, the native error code on failure, or null after a stall. */
+internal suspend inline fun writeSpeakerPcmFully(
+    offset: Int,
+    count: Int,
+    nowNanos: () -> Long = System::nanoTime,
+    waitForSpace: () -> Unit,
+    write: (offset: Int, count: Int) -> Int,
+): Int? {
+    val context = currentCoroutineContext()
+    var written = offset
+    val end = offset + count
+    var stalledAt: Long? = null
+    while (written < end) {
+        context.ensureActive()
+        // The track can briefly fill during valid playback. Only consecutive
+        // writes without progress count against the recovery deadline.
+        if (stalledAt != null && nowNanos() - stalledAt >= SPEAKER_WRITE_STALL_NS) return null
+        val size = write(written, end - written)
+        if (size < 0) return size
+        if (size == 0) {
+            if (stalledAt == null) stalledAt = nowNanos()
+            waitForSpace()
+        } else {
+            written += size
+            stalledAt = null
+        }
+    }
+    return 0
+}
+
 /** Prime a stopped AudioTrack while leaving any excess PCM for the running track. */
 internal suspend fun primeSpeakerBuffer(
     frames: SpeakerPcmQueue,

@@ -628,13 +628,13 @@ internal class TabletMediaUpload(
         offset: Int = 0,
         count: Int = pcm.size,
     ) {
-        currentCoroutineContext().ensureActive()
-        var written = offset
-        val end = offset + count
-        while (written < end) {
-            val size = playback.write(pcm, written, end - written, AudioTrack.WRITE_NON_BLOCKING)
-            check(size >= 0) { "Tablet speaker stopped accepting PCM ($size)" }
-            if (size == 0) delay(5) else written += size
+        val result = writeSpeakerPcmFully(offset, count, waitForSpace = { delay(5) }) { start, remaining ->
+            playback.write(pcm, start, remaining, AudioTrack.WRITE_NON_BLOCKING)
+        }
+        when (result) {
+            null -> throw MediaConnectionLost("Tablet speaker stopped accepting PCM")
+            AudioTrack.ERROR_DEAD_OBJECT -> throw MediaConnectionLost("Android lost the tablet speaker track")
+            else -> check(result >= 0) { "Tablet speaker stopped accepting PCM ($result)" }
         }
     }
 

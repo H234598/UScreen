@@ -3,6 +3,7 @@ package com.uscreen
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -18,6 +19,51 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class SpeakerPcmQueueTest {
+    @Test fun pcmWriteStallEndsAfterTwoSecondsWithoutProgress() = runBlocking {
+        var now = 0L
+        var writes = 0
+        val result = writeSpeakerPcmFully(
+            offset = 4, count = 8, nowNanos = { now }, waitForSpace = { now += 5_000_000L },
+        ) { offset, count ->
+            assertEquals(4, offset)
+            assertEquals(8, count)
+            writes++
+            0
+        }
+        assertNull(result)
+        assertEquals(2_000_000_000L, now)
+        assertEquals(400, writes)
+    }
+
+    @Test fun partialPcmWritesRenewTheStallLimitAndPreserveTheByteRange() = runBlocking {
+        var now = 0L
+        val results = listOf(0, 4, 0, 4).iterator()
+        val attempts = mutableListOf<Pair<Int, Int>>()
+        val result = writeSpeakerPcmFully(
+            offset = 4, count = 8, nowNanos = { now }, waitForSpace = { now += 1_500_000_000L },
+        ) { offset, count ->
+            attempts.add(offset to count)
+            results.next()
+        }
+        assertEquals(0, result)
+        assertEquals(3_000_000_000L, now)
+        assertEquals(listOf(4 to 8, 4 to 8, 8 to 4, 8 to 4), attempts)
+    }
+
+    @Test fun pcmWriteReturnsNativeErrorsAndPropagatesCancellation() = runBlocking {
+        val dead = writeSpeakerPcmFully(
+            offset = 0, count = 4, nowNanos = { error("write never stalled") },
+            waitForSpace = { error("native errors must end the write immediately") },
+        ) { _, _ -> -6 }
+        assertEquals(-6, dead)
+
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+            writeSpeakerPcmFully(0, 4, waitForSpace = { awaitCancellation() }) { _, _ -> 0 }
+        }
+        waiting.cancel()
+        assertTrue(runCatching { waiting.await() }.exceptionOrNull() is CancellationException)
+    }
+
     @Test fun packetObservationSharesTheReceiveClockAndDoesNotConsumeAudioOrStats() = runBlocking {
         val frames = standardQueue()
         val packet = ByteArray(SPEAKER_PACKET_BYTES).toByteString()
