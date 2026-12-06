@@ -2,6 +2,20 @@ use super::*;
 use super::super::{Choice, Request, tests::{authority, profile, BINDING, CHALLENGE, ID, KEY}};
 use std::{fs, process::Command};
 
+#[test]
+fn removing_the_mirror_grant_revokes_the_persisted_role() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("config.toml");
+    let hardware = authority().hardware;
+    let mut cfg = profile();
+    cfg.tablets.get_mut(&hardware).unwrap().mirror_source = Some("Pad200".into());
+    fixture(authority(), &mut cfg, path.clone())?;
+    cfg.tablets.get_mut(&hardware).unwrap().mirror_source = None;
+    ConfigStore::lock(path.clone())?.publish(toml::to_string_pretty(&cfg)?.as_bytes())?;
+    assert!(load(authority(), path)?.is_none(), "role authority must not outlive mirror permission");
+    Ok(())
+}
+
 fn resolve(record: &PersistedRole, outcome: Outcome) -> Checkpoint {
     let request = Request { choice: Choice::parse(ID, "extended").unwrap(), base_revision: 0 };
     record.checkpoint.resolve(&request, outcome).unwrap()

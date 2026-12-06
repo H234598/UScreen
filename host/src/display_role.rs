@@ -9,7 +9,9 @@ use std::{net::SocketAddr, path::Path};
 use tokio::{sync::watch, time::{timeout_at, Instant}};
 
 mod durable;
+mod enrollment;
 pub(super) use durable::RoleCommit;
+pub(super) use enrollment::enroll;
 
 const DOMAIN: &str = "uscreen-role-dump-v2";
 const COMPONENT: &str = "com.uscreen.MediaSessionReceiver";
@@ -163,9 +165,7 @@ pub(super) struct Authority {
 
 impl Authority {
     pub(super) fn new(hardware: &str, package: &str, android_user: u32, binding: &str, secret: &str) -> Result<Self> {
-        ensure!(!hardware.is_empty() && hardware.len() <= 128
-            && hardware.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-            && !is_fake_serial(hardware), "Invalid display role hardware identity");
+        ensure!(valid_hardware(hardware), "Invalid display role hardware identity");
         ensure!(package.len() <= 255 && package.contains('.') && package.split('.').all(|segment| {
             segment.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
                 && segment.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
@@ -231,6 +231,18 @@ impl Authority {
             Reply::Stale(request)
         })
     }
+}
+
+fn valid_hardware(hardware: &str) -> bool {
+    !hardware.is_empty() && hardware.len() <= 128
+        && hardware.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+        && !is_fake_serial(hardware)
+}
+
+fn granted(config: &config::FileConfig, hardware: &str) -> bool {
+    config.require_token && config.tablets.get(hardware).is_some_and(|profile| {
+        profile.apk_role_managed == Some(true) && profile.mirror_source.is_some()
+    })
 }
 
 fn fields<const N: usize>(wire: &str) -> Result<[&str; N]> {

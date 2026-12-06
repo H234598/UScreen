@@ -304,10 +304,9 @@ pub(crate) async fn select_transport(address: SocketAddr, serial: &str, transpor
     Ok(Some(socket))
 }
 
-#[cfg(test)]
 pub(crate) async fn selected_shell(mut socket: TcpStream, command: &str, max_reply: usize) -> Result<Vec<u8>> {
-    // Explicit, noninteractive shell works with older adbd. The role poll
-    // deliberately sends no key and requires the signed application result.
+    // Explicit, noninteractive shell works with older adbd. The caller does
+    // not put a private command into the host process arguments or logs.
     let service = format!("shell:{command}");
     let length = u16::try_from(service.len()).context("ADB shell request is too long")?;
     send_request(&mut socket, format!("{length:04X}{service}").as_bytes()).await?;
@@ -330,7 +329,6 @@ pub struct DeviceEvents {
 struct DeviceSnapshot {
     rows: Option<Vec<u8>>,
     generation: u64,
-    #[cfg(test)]
     track_socket: Option<std::sync::Arc<TrackSocket>>,
 }
 
@@ -352,7 +350,6 @@ impl TrackedDevices {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn lease(&self, generation: u64, check: impl FnOnce(&[u8]) -> bool) -> Option<TrackLease> {
         let mut receiver = self.0.clone();
         let socket = {
@@ -373,19 +370,16 @@ impl TrackedDevices {
     }
 }
 
-#[cfg(test)]
 struct TrackSocket {
     address: SocketAddr,
     fd: std::os::fd::OwnedFd,
 }
 
-#[cfg(test)]
 pub(crate) struct TrackLease {
     receiver: watch::Receiver<DeviceSnapshot>,
     socket: std::sync::Arc<TrackSocket>,
 }
 
-#[cfg(test)]
 impl TrackLease {
     pub(crate) fn address(&self) -> SocketAddr {
         self.socket.address
@@ -458,15 +452,13 @@ async fn track_devices(address: SocketAddr, wake: &watch::Sender<DeviceSnapshot>
     }).await.context("opening the ADB device subscription timed out")??;
 
     // The first frame may include a change that happened before subscribing.
-    #[cfg(test)]
     let socket_witness = {
         use std::os::fd::AsFd;
         std::sync::Arc::new(TrackSocket { address: socket.peer_addr()?, fd: socket.as_fd().try_clone_to_owned()? })
     };
     wake.send_modify(|snapshot| {
         snapshot.rows = Some(initial);
-        #[cfg(test)]
-        { snapshot.track_socket = Some(socket_witness); }
+        snapshot.track_socket = Some(socket_witness);
     });
     loop {
         match read_frame(&mut socket, PROBE_TIMEOUT).await {
@@ -485,8 +477,7 @@ async fn track_devices(address: SocketAddr, wake: &watch::Sender<DeviceSnapshot>
                 wake.send_modify(|snapshot| {
                     snapshot.rows = None;
                     snapshot.generation = snapshot.generation.wrapping_add(1);
-                    #[cfg(test)]
-                    { snapshot.track_socket = None; }
+                    snapshot.track_socket = None;
                 });
                 return Err(error);
             }

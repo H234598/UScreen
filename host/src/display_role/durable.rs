@@ -60,7 +60,7 @@ impl Profile {
     }
 }
 
-fn read_private(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read_private(path: &Path) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path)?;
     let metadata = file.metadata()?;
     // geteuid has no pointer or side effects.
@@ -71,14 +71,15 @@ fn read_private(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Result<FileConfig> {
+pub(super) fn decode(bytes: &[u8]) -> Result<FileConfig> {
     toml::from_str(std::str::from_utf8(bytes)?).map_err(|_| anyhow::anyhow!("Cannot parse the display role profile"))
 }
 
 fn record_of(config: &FileConfig, authority: &Authority) -> Result<Option<(DiskRecord, Checkpoint, Option<u32>)>> {
-    let Some(profile) = config.tablets.get(&authority.hardware)
-        .filter(|profile| config.require_token && profile.apk_role_managed == Some(true))
-        else { return Ok(None) };
+    if !super::granted(config, &authority.hardware) {
+        return Ok(None);
+    }
+    let profile = &config.tablets[&authority.hardware];
     let Some(value) = profile.extra.get(PROFILE_KEY) else { return Ok(None) };
     let record: DiskRecord = value.clone().try_into().map_err(|_| anyhow::anyhow!("Invalid display role record"))?;
     let fingerprint: [u8; 32] = Sha256::digest(authority.secret.as_bytes()).into();
@@ -89,6 +90,34 @@ fn record_of(config: &FileConfig, authority: &Authority) -> Result<Option<(DiskR
     ensure!(checkpoint.effective != Role::Extended || profile.display_slot.is_some(),
         "The durable extended role has no display slot");
     Ok(Some((record, checkpoint, profile.display_slot)))
+}
+
+pub(super) fn has_record(config: &FileConfig, hardware: &str) -> bool {
+    config.tablets.get(hardware).is_some_and(|tablet| tablet.extra.contains_key(PROFILE_KEY))
+}
+
+pub(super) fn check_enrollment(config: &FileConfig, authority: &Authority) -> Result<()> {
+    ensure!(super::granted(config, &authority.hardware), "The display role grant is disabled");
+    if has_record(config, &authority.hardware) {
+        record_of(config, authority)?.context("The existing display role enrollment does not match")?;
+    }
+    Ok(())
+}
+
+pub(super) fn record_enrollment(config: &mut FileConfig, authority: &Authority, checkpoint: Checkpoint) -> Result<bool> {
+    check_enrollment(config, authority)?;
+    if has_record(config, &authority.hardware) {
+        return Ok(false); // Idempotent USB recovery never resets an active checkpoint.
+    }
+    let tablet = config.tablets.get_mut(&authority.hardware).context("The enrolled tablet profile disappeared")?;
+    tablet.extra.insert(PROFILE_KEY.into(), toml::Value::try_from(DiskRecord {
+        package: authority.package.clone(),
+        android_user: authority.android_user,
+        binding: authority.binding.clone(),
+        key_sha256: Sha256::digest(authority.secret.as_bytes()).into(),
+        checkpoint: checkpoint.wire(),
+    })?);
+    Ok(true)
 }
 
 pub(super) fn load(authority: Authority, path: PathBuf) -> Result<Option<PersistedRole>> {

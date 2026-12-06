@@ -14,8 +14,8 @@ mod cosmic;
 mod daemon_handover;
 #[cfg(not(feature = "inproc-encoder"))]
 mod desktop_mirror;
-// The role transaction must be integrated and tested before enabling v2.
-#[cfg(test)]
+// Production may provision a device. The route actor is not yet admitted.
+#[allow(dead_code)]
 mod display_role;
 #[path = "../../shared/daemon_process.rs"]
 mod daemon_process;
@@ -156,6 +156,12 @@ enum Commands {
         /// The tablet's PAN address and current ADB connection port
         endpoint: std::net::SocketAddr,
     },
+    /// Provision display-role authority on one explicitly enabled USB tablet
+    EnrollDisplayRole {
+        hardware: String,
+        #[arg(long, default_value_t = 0)]
+        android_user: u32,
+    },
     /// Diagnose the whole setup and report what is wrong
     Doctor,
     /// Check that an encoder can encode a test frame, without starting the daemon
@@ -230,6 +236,11 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
         Some(Commands::ListDisplays) => list_displays().await?,
         Some(Commands::Wifi { off }) => setup_wifi(*off).await?,
         Some(Commands::Bluetooth { endpoint }) => bluetooth::connect(*endpoint).await?,
+        Some(Commands::EnrollDisplayRole { hardware, android_user }) => {
+            let package = std::env::var("USCREEN_ANDROID_PACKAGE").unwrap_or_else(|_| "com.uscreen".into());
+            display_role::enroll(hardware, &package, *android_user).await?;
+            info!("Display-role authority provisioned for {hardware}");
+        }
         Some(Commands::Doctor) => doctor::run().await?,
         Some(Commands::X11Quiesce { helpers, restart }) => x11::quiesce_in_child(helpers, restart.as_deref())?,
         Some(Commands::X11DisableCapture { helper }) => x11::role_output::disable_capture_in_child(helper)?,

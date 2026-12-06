@@ -107,7 +107,9 @@ fn an_older_base_can_only_advance_a_terminal_changed_checkpoint() {
 
 pub(super) fn profile() -> config::FileConfig {
     let mut profile = config::FileConfig { require_token: true, ..Default::default() };
-    profile.tablets.entry(HARDWARE.into()).or_default().apk_role_managed = Some(true);
+    let tablet = profile.tablets.entry(HARDWARE.into()).or_default();
+    tablet.apk_role_managed = Some(true);
+    tablet.mirror_source = Some("PAD".into());
     profile
 }
 
