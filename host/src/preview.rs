@@ -1512,7 +1512,11 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         }
         // Once any packet is skipped, P-frames may refer to it. Do not send
         // them until a fresh IDR supplies an independent reference picture.
-        let expires_at = Instant::from_std(packet.encoded_at) + MAX_PENDING_AGE;
+        // A cached IDR still represents the desktop if its source revision
+        // matches at the first write. Bound how long this new viewer can wait
+        // to send it, independently of how long the picture was cached.
+        let encoded_at = seed_source.is_none().then_some(packet.encoded_at);
+        let expires_at = encoded_at.map_or(now, Instant::from_std) + MAX_PENDING_AGE;
         if now >= expires_at || (need_idr && (!packet.is_idr || packet.codec_config.is_none())) {
             need_idr = true;
             dropped += 1;
@@ -1569,7 +1573,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         };
         let still_current = || seed_source.as_ref().is_none_or(|source| PreviewJoin::is_current(source, content));
         let preview_write = PreviewWrite {
-            timing: &timing, encoded_at: packet.encoded_at, wire_bytes, refinement,
+            timing: &timing, encoded_at, wire_bytes, refinement,
             expires_at: expires_at.min(frame_deadline),
             still_current: &still_current,
         };
@@ -2140,9 +2144,12 @@ printf 'static-resume-v1\n'
             drop(near);
 
             tokio::time::sleep(MAX_PENDING_AGE).await;
-            let mut expired = connect("late").await;
-            assert!(tokio::time::timeout(Duration::from_millis(40), read_packet(&mut expired)).await.is_err(),
-                "an expired cache entry must not start a new stream");
+            let mut still = connect("late").await;
+            let (still_config, still_idr) = tokio::time::timeout(Duration::from_millis(300), async {
+                (read_packet(&mut still).await.unwrap(), read_packet(&mut still).await.unwrap())
+            }).await.expect("a cached IDR for the current pixels must still start a new stream");
+            assert_eq!(still_config, current_config);
+            assert_eq!(&still_idr[5..], &current[5..]);
             stop.send_replace(true);
             encoder.reap().await;
         }).await.unwrap();
@@ -2165,6 +2172,52 @@ printf 'static-resume-v1\n'
         assert!(!PreviewJoin::is_current(&source, Some(1)));
         drop(lease);
         assert!(!PreviewJoin::is_current(&source, Some(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_preview_sends_an_old_idr_for_current_pixels_without_measuring_its_cache_age() {
+        let size = (64, 48);
+        let (_mode, mode) = watch::channel(Some(size));
+        let (_pixels, pixels) = watch::channel(test_raw_frame(7));
+        let raw = Arc::new(RawPreviewLease { size, producer: None, producer_watch: None, mode, frames: pixels,
+            error: Arc::new(OnceLock::new()), _lifetime: watch::channel(()).0 });
+        let packet = |seq, key, encoded_at: Instant| PreviewFrame {
+            packet: VideoPacket {
+                codec: Codec::H264,
+                data: bytes::Bytes::from_static(if key { b"sps-ppsimage" } else { b"next" }),
+                is_idr: key,
+                generation: 0,
+                encoded_at: encoded_at.into_std(),
+                codec_config: key.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                raw_revision: None,
+                seq,
+            },
+            content: Some(7),
+            resumes_with_idr: true,
+        };
+        let join = PreviewJoin {
+            frame: packet(12, true, Instant::now() - Duration::from_secs(30)),
+            source: Arc::downgrade(&raw),
+        };
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, server) = tokio::io::duplex(128);
+        let latency = crate::latency::LatencyTracker::for_mirror(0);
+        let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+            Some(EvdiRendition::Constrained), Some(join)));
+        let (config, first) = tokio::time::timeout(Duration::from_millis(100), async {
+            (read_packet(&mut client).await.unwrap(), read_packet(&mut client).await.unwrap())
+        }).await.expect("the current still must be delivered without waiting for the encoder");
+        assert_eq!(config, b"\0sps-pps");
+        assert_eq!(&first[5..], b"sps-ppsimage");
+        latency.on_rendered(u32::from_be_bytes(first[1..5].try_into().unwrap()), -1, None, None);
+        assert!(latency.mirror_sample_values().is_empty(), "cache residency is not encoding latency");
+
+        assert!(frames.send(packet(13, false, Instant::now())).is_ok());
+        let next = read_packet(&mut client).await.unwrap();
+        assert_eq!(&next[5..], b"next");
+        latency.on_rendered(u32::from_be_bytes(next[1..5].try_into().unwrap()), -1, None, None);
+        assert_eq!(latency.mirror_sample_values().len(), 1);
+        writer.abort();
     }
 
     #[tokio::test]

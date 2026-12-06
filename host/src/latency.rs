@@ -744,7 +744,7 @@ impl MirrorVideoTiming {
     pub fn frame_sequence_for_preview(&self, encoded_at: Instant, wire_bytes: usize) -> u32 {
         let mut g = self.tracker.inner.lock().unwrap();
         let seq = g.next_sequence();
-        self.track_preview_write(&mut g, seq, encoded_at, wire_bytes, None);
+        self.track_preview_write(&mut g, seq, Some(encoded_at), wire_bytes, None);
         seq
     }
 
@@ -760,7 +760,7 @@ impl MirrorVideoTiming {
     }
 
     pub(crate) fn poll_preview_write(
-        &self, seq: u32, encoded_at: Instant, wire_bytes: usize,
+        &self, seq: u32, encoded_at: Option<Instant>, wire_bytes: usize,
         refinement: Option<PreviewRefinementTarget>, expires_at: tokio::time::Instant,
         write: impl FnOnce() -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<Option<usize>>> {
@@ -783,10 +783,14 @@ impl MirrorVideoTiming {
         result.map(|result| result.map(Some))
     }
 
-    fn track_preview_write(&self, g: &mut Inner, seq: u32, encoded_at: Instant, wire_bytes: usize,
+    fn track_preview_write(&self, g: &mut Inner, seq: u32, encoded_at: Option<Instant>, wire_bytes: usize,
         refinement: Option<PreviewRefinementTarget>) -> Option<u64>
     {
-        self.track_frame(g, seq, encoded_at);
+        // A warm join replays existing bytes. Track their transport credit
+        // normally, without including their cache residency in encode timing.
+        if let Some(encoded_at) = encoded_at {
+            self.track_frame(g, seq, encoded_at);
+        }
         if let Some(window) = g.preview_windows.get_mut(&self.generation) {
             window.track(seq, wire_bytes);
             if let Some(target) = refinement {

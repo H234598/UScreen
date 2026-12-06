@@ -23,7 +23,7 @@ pub(crate) const KEEP_PICTURE_SEI: &[u8] = b"\0\0\0\x01\x06\x05\x10UScreenStill.
 
 pub(crate) struct PreviewWrite<'a> {
     pub timing: &'a MirrorVideoTiming,
-    pub encoded_at: Instant,
+    pub encoded_at: Option<Instant>,
     pub wire_bytes: usize,
     pub refinement: Option<PreviewRefinementTarget>,
     pub expires_at: tokio::time::Instant,
