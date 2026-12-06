@@ -12,6 +12,7 @@ mod durable;
 mod enrollment;
 mod native;
 mod runtime_ingress;
+mod runtime_role;
 pub(super) use durable::RoleCommit;
 pub(super) use enrollment::enroll;
 
