@@ -244,6 +244,7 @@ struct VideoSessionState {
     requested: Option<u64>,
     generation: u64,
     vaapi_ready: bool,
+    native_keyframe_request: Option<Arc<AtomicBool>>,
     gop: JoinReplay,
 }
 
@@ -350,12 +351,19 @@ impl VideoSession<'_> {
         self.sessions.state.lock().unwrap().revoke_settled();
     }
 
-    fn request_resync(&self, generation: u64) -> bool {
+    fn request_resync(&self, generation: u64, allow_restart: bool) -> bool {
         if !self.can_restart {
             return false;
         }
         let mut state = self.sessions.state.lock().unwrap();
-        if !state.vaapi_ready || state.generation != generation || state.peers.len() != 1 {
+        if state.generation != generation || state.peers.len() != 1 {
+            return false;
+        }
+        if let Some(request) = &state.native_keyframe_request {
+            request.store(true, Ordering::Relaxed);
+            return true;
+        }
+        if !allow_restart || !state.vaapi_ready {
             return false;
         }
         state.peers.insert(self.id, Some(generation));
@@ -447,6 +455,7 @@ impl VideoSessionState {
     fn close_generation(&mut self) {
         self.generation += 1;
         self.vaapi_ready = false;
+        self.native_keyframe_request = None;
         self.requested = None;
         self.gop.clear();
         self.revoke_settled();
@@ -579,6 +588,14 @@ impl VideoSessions {
 
     pub fn generation(&self) -> u64 {
         self.state.lock().unwrap().generation
+    }
+
+    #[cfg(any(feature = "inproc-encoder", test))]
+    pub(crate) fn set_native_keyframe_request(&self, generation: u64, request: Arc<AtomicBool>) {
+        let mut state = self.state.lock().unwrap();
+        if state.generation == generation {
+            state.native_keyframe_request = Some(request);
+        }
     }
 
     pub fn publish_first_vaapi_idr(
@@ -1057,8 +1074,8 @@ impl StreamServer {
                             }
                         }
                         if !resync_requested {
-                            // Rearm a sole reader's restart only after healthy delivery.
-                            resync_requested = session.request_resync(packet.generation);
+                            // Rearm recovery only after healthy delivery.
+                            resync_requested = session.request_resync(packet.generation, true);
                         }
                     }
                     continue;
@@ -1124,6 +1141,12 @@ impl StreamServer {
                 still = DirectStillPresentation::default();
                 dropped += 1;
                 wait_for_idr = true;
+                if first_idr_sent && !resync_requested && rx.is_empty()
+                    && !pending.iter().any(|packet| packet.is_idr)
+                {
+                    // Request a native keyframe without waiting for another delta.
+                    resync_requested = session.request_resync(packet.generation, false);
+                }
                 continue;
             }
             last_written = Some((packet.generation, packet.seq));
@@ -2421,6 +2444,8 @@ mod tests {
     async fn unsent_live_delta_expires_and_does_not_register_a_latency_sample() {
         let latency = LatencyTracker::new(0);
         let sessions = VideoSessions::with_latency(latency.clone());
+        let native_keyframe = Arc::new(AtomicBool::new(false));
+        sessions.set_native_keyframe_request(0, native_keyframe.clone());
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
         let (session, rx) = sessions.join(&rx, Viewer::Tablet);
         let (mut wire, mut writer) = tokio::io::duplex(12);
@@ -2443,14 +2468,18 @@ mod tests {
         // deadline of the next packet has passed.
         assert!(futures_util::poll!(&mut send).is_pending());
         assert_eq!(session.bytes_written.load(Ordering::Relaxed), 12);
+        assert!(!native_keyframe.load(Ordering::Relaxed));
         tokio::time::advance(Duration::from_millis(510)).await;
         assert!(futures_util::poll!(&mut send).is_pending());
         assert_eq!(session.bytes_written.load(Ordering::Relaxed), 12);
+        assert!(native_keyframe.swap(false, Ordering::Relaxed),
+            "an expired delta must request a native keyframe before another picture arrives");
         latency.on_rendered(expired, -1, None, None);
         let stale_sample_registered = latency.presented_directly_in(expired, expired);
 
         let dependent = publish(&tx, false);
         assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(!native_keyframe.load(Ordering::Relaxed), "one resync request per overrun");
         let resumed = publish(&tx, true);
         let next = publish(&tx, false);
         let receive = async {
@@ -2469,6 +2498,32 @@ mod tests {
             tokio::join!(&mut send, receive)
         }).await.unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    fn native_resync_requires_a_sole_direct_reader_and_the_active_generation() {
+        let sessions = VideoSessions::default();
+        let (_, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let old_keyframe = Arc::new(AtomicBool::new(false));
+        sessions.set_native_keyframe_request(0, old_keyframe.clone());
+        let (mirror, _) = sessions.join(&rx, Viewer::Mirror);
+        assert!(!mirror.request_resync(0, false));
+        let (direct, _) = sessions.join(&rx, Viewer::Tablet);
+        assert!(!direct.request_resync(0, false));
+        assert!(!old_keyframe.load(Ordering::Relaxed));
+        drop(mirror);
+        assert!(direct.request_resync(0, false));
+        assert!(old_keyframe.swap(false, Ordering::Relaxed));
+
+        sessions.close_generation();
+        sessions.set_native_keyframe_request(0, old_keyframe.clone());
+        assert!(!direct.request_resync(0, false));
+        assert!(!direct.request_resync(1, false));
+        assert!(!old_keyframe.load(Ordering::Relaxed));
+        let new_keyframe = Arc::new(AtomicBool::new(false));
+        sessions.set_native_keyframe_request(1, new_keyframe.clone());
+        assert!(direct.request_resync(1, false));
+        assert!(new_keyframe.load(Ordering::Relaxed));
     }
 
     #[derive(Debug, PartialEq, Eq)]
