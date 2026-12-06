@@ -41,8 +41,15 @@
     <string name="settings_update">UScreen %1$s is available</string>
     <string name="settings_update_detail">Open release notes and downloads.</string>
     <string name="settings_display_mode">Display mode</string>
-    <string name="settings_mirror_screen">Show mirror image</string>
-    <string name="settings_mirror_screen_detail">Show or hide the image on this device. Set the display role on the computer. Use ⇄ to change the mirror source.</string>
+    <string name="settings_display_role_unmanaged">The computer sets the display mode for this tablet.</string>
+    <string name="settings_display_role_pending">Waiting to switch to %1$s.</string>
+    <string name="settings_display_role_waiting">Waiting for the computer to confirm that it can switch display roles.</string>
+    <string name="settings_display_role_active">Active: %1$s</string>
+    <string name="settings_display_role_last_confirmed">Last confirmed: %1$s</string>
+    <string name="settings_display_role_no_slot">The computer has no free slot for another display.</string>
+    <string name="settings_display_role_changed">The computer’s display state changed. Choose the role again.</string>
+    <string name="settings_display_role_unavailable">The computer could not switch to the requested role.</string>
+    <string name="settings_display_role_save_failed">The display role request could not be saved.</string>
     <string name="settings_graphics_tablet">Use as a graphics tablet</string>
     <string name="settings_graphics_tablet_detail">Draw with the pen on the computer’s display. Turn off to use this tablet as a second display.</string>
     <string name="settings_orientation">Landscape orientation</string>

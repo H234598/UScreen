@@ -40,8 +40,15 @@
     <string name="settings_update">UScreen %1$s ist verfügbar</string>
     <string name="settings_update_detail">Versionshinweise und Downloads öffnen.</string>
     <string name="settings_display_mode">Anzeigemodus</string>
-    <string name="settings_mirror_screen">Spiegelbild anzeigen</string>
-    <string name="settings_mirror_screen_detail">Blende das Spiegelbild auf diesem Gerät ein oder aus. Die Bildschirmrolle stellst du am Computer ein. Mit ⇄ wechselst du die Spiegelquelle.</string>
+    <string name="settings_display_role_unmanaged">Der Computer legt den Anzeigemodus für dieses Tablet fest.</string>
+    <string name="settings_display_role_pending">Wechsel zu „%1$s“ angefragt.</string>
+    <string name="settings_display_role_waiting">Warte darauf, dass der Computer den Rollenwechsel freigibt.</string>
+    <string name="settings_display_role_active">Aktuell: %1$s</string>
+    <string name="settings_display_role_last_confirmed">Zuletzt bestätigt: %1$s</string>
+    <string name="settings_display_role_no_slot">Am Computer ist kein Platz für einen weiteren Bildschirm frei.</string>
+    <string name="settings_display_role_changed">Der Anzeigezustand am Computer hat sich geändert. Wähle die Rolle erneut.</string>
+    <string name="settings_display_role_unavailable">Der Computer konnte die gewünschte Rolle nicht bereitstellen.</string>
+    <string name="settings_display_role_save_failed">Die angefragte Bildschirmrolle konnte nicht gespeichert werden.</string>
     <string name="settings_graphics_tablet">Als Grafiktablett nutzen</string>
     <string name="settings_graphics_tablet_detail">Überträgt Stifteingaben auf den Monitor des Computers. Ausgeschaltet dient das Tablet als Zweitbildschirm.</string>
     <string name="settings_orientation">Ausrichtung im Querformat</string>

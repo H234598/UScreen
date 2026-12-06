@@ -38,6 +38,7 @@ class Prefs(context: Context) {
 
     companion object {
         const val MEDIA_SECRET_KEY = "media_session_secret"
+        private const val DISPLAY_ROLE_REQUEST_KEY = "display_role_request_v1"
         /**
          * Defaults deliberately match the host's own defaults. They used to be
          * 200 Mbps / 90 fps, which the app pushed to the host on every start —
@@ -134,9 +135,8 @@ class Prefs(context: Context) {
         get() = sp.getString("control_token", null)
         set(value) = sp.edit().putString("control_token", value).apply()
 
-    var mirrorScreen: Boolean
-        get() = sp.getBoolean("mirror_screen", true)
-        set(value) = sp.edit().putBoolean("mirror_screen", value).apply()
+    internal val displayRoleRequest: DisplayRoleRequest?
+        get() = DisplayRoleRequest.fromStoredValue(sp.getString(DISPLAY_ROLE_REQUEST_KEY, null))
 
     var mirrorInput: Boolean
         get() = sp.getBoolean("mirror_input", false)

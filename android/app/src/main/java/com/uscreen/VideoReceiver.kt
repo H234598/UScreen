@@ -556,9 +556,6 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         return runEpoch
     }
 
-    @Synchronized
-    fun hasSurface(): Boolean = pendingSurface.value?.isValid == true
-
     private suspend fun connectAndReceive() {
         val owner = currentCoroutineContext()
         var openMirrorAhead = true
