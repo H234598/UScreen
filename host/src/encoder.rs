@@ -180,24 +180,7 @@ impl Encoder {
     ///
     /// `force_idr` requests an intra picture for a reader that needs to resume.
     pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<VideoPacket>> {
-        let (w, h) = (self.frame.width() as usize, self.frame.height() as usize);
-        if nv12.len() < w * h * 3 / 2 {
-            anyhow::bail!("short NV12 frame: {} bytes for {}x{}", nv12.len(), w, h);
-        }
-
-        // libavcodec frames are stride-padded; the helper packs tightly, so
-        // copy row by row rather than assuming the two agree. Strides are read
-        // first: taking them while a mutable borrow of the plane is live would
-        // not pass the borrow checker.
-        let (y_stride, uv_stride) = (self.frame.stride(0), self.frame.stride(1));
-        copy_plane(self.frame.data_mut(0), y_stride, &nv12[..w * h], w, h);
-        copy_plane(
-            self.frame.data_mut(1),
-            uv_stride,
-            &nv12[w * h..w * h * 3 / 2],
-            w,
-            h / 2,
-        );
+        load_packed_nv12(&mut self.frame, nv12)?;
 
         self.frame.set_pts(Some(self.pts));
         self.pts += 1;
@@ -310,6 +293,30 @@ fn av_result(code: i32) -> std::result::Result<(), ffmpeg_next::Error> {
     } else {
         Ok(())
     }
+}
+
+fn load_packed_nv12(frame: &mut ffmpeg_next::frame::Video, nv12: &[u8]) -> Result<()> {
+    let (w, h) = (frame.width() as usize, frame.height() as usize);
+    if nv12.len() < w * h * 3 / 2 {
+        anyhow::bail!("short NV12 frame: {} bytes for {}x{}", nv12.len(), w, h);
+    }
+
+    // The encoder may still hold references to the previous input frame.
+    unsafe { av_result(ffi::av_frame_make_writable(frame.as_mut_ptr())) }
+        .context("make NV12 frame writable")?;
+
+    // libavcodec frames are stride-padded; the helper packs tightly, so copy
+    // row by row rather than assuming the two agree.
+    let (y_stride, uv_stride) = (frame.stride(0), frame.stride(1));
+    copy_plane(frame.data_mut(0), y_stride, &nv12[..w * h], w, h);
+    copy_plane(
+        frame.data_mut(1),
+        uv_stride,
+        &nv12[w * h..w * h * 3 / 2],
+        w,
+        h / 2,
+    );
+    Ok(())
 }
 
 fn copy_plane(dst: &mut [u8], stride: usize, src: &[u8], row_bytes: usize, rows: usize) {
@@ -511,6 +518,45 @@ mod tests {
         });
         assert_eq!(attempts, [true, false]);
         assert_eq!(failed.err().expect("regular startup failed").to_string(), "regular failed");
+        Ok(())
+    }
+
+    #[test]
+    fn writing_next_nv12_frame_does_not_mutate_retained_avframe() -> Result<()> {
+        let (width, height) = (4usize, 4usize);
+        let mut frame = ffmpeg_next::frame::Video::new(
+            ffmpeg_next::format::Pixel::NV12,
+            width as u32,
+            height as u32,
+        );
+        frame.data_mut(0).fill(0x11);
+        frame.data_mut(1).fill(0x22);
+
+        let mut retained = ffmpeg_next::frame::Video::empty();
+        unsafe {
+            av_result(ffi::av_frame_ref(retained.as_mut_ptr(), frame.as_ptr()))?;
+        }
+
+        let next = vec![0x33; width * height * 3 / 2];
+        load_packed_nv12(&mut frame, &next)?;
+
+        for row in 0..height {
+            assert!(retained.data(0)[row * retained.stride(0)..row * retained.stride(0) + width]
+                .iter()
+                .all(|byte| *byte == 0x11));
+            assert!(frame.data(0)[row * frame.stride(0)..row * frame.stride(0) + width]
+                .iter()
+                .all(|byte| *byte == 0x33));
+        }
+        for row in 0..height / 2 {
+            assert!(retained.data(1)
+                [row * retained.stride(1)..row * retained.stride(1) + width]
+                .iter()
+                .all(|byte| *byte == 0x22));
+            assert!(frame.data(1)[row * frame.stride(1)..row * frame.stride(1) + width]
+                .iter()
+                .all(|byte| *byte == 0x33));
+        }
         Ok(())
     }
 
