@@ -4064,9 +4064,6 @@ mod tests {
         let mut writer = tokio::net::unix::pipe::OpenOptions::new()
             .read_write(true).open_sender(&path)?;
         let mut child = CaptureManager::spawn_external_encoder(&config, size, fifo.into(), &mut None, false).await?;
-        let cmdline = std::fs::read(format!("/proc/{}/cmdline", child.id().context("missing encoder PID")?))?;
-        assert!(cmdline.split(|byte| *byte == 0).any(|arg| arg == b"-nostats"),
-            "external encoders must disable periodic console progress");
         let mut stdout = child.stdout.take().context("missing encoder stdout")?;
 
         let luma_bytes = (size.0 * size.1) as usize;
@@ -4090,6 +4087,10 @@ mod tests {
                 }
             }
         }).await.context("first raw FIFO frame was not delivered")??;
+        // The first IDR proves FFmpeg has finished exec; the open FIFO keeps it alive.
+        let cmdline = std::fs::read(format!("/proc/{}/cmdline", child.id().context("missing encoder PID")?))?;
+        assert!(cmdline.split(|byte| *byte == 0).any(|arg| arg == b"-nostats"),
+            "external encoders must disable periodic console progress");
         child.kill().await?;
         Ok(())
     }
