@@ -128,15 +128,19 @@ impl SpeakerQueue {
         self.available.notify_one();
     }
 
+    pub(super) fn try_recv(&self) -> Option<Packet> {
+        let now = Instant::now();
+        let (packet, loss) = {
+            let mut queue = self.backlog.lock().unwrap();
+            (queue.pop(now), queue.loss_report(now))
+        };
+        self.report_loss(loss);
+        packet
+    }
+
     pub(super) async fn recv(&self) -> Packet {
         loop {
-            let now = Instant::now();
-            let (packet, loss) = {
-                let mut queue = self.backlog.lock().unwrap();
-                (queue.pop(now), queue.loss_report(now))
-            };
-            self.report_loss(loss);
-            if let Some(packet) = packet {
+            if let Some(packet) = self.try_recv() {
                 return packet;
             }
             self.available.notified().await;

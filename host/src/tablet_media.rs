@@ -126,7 +126,7 @@ mod camera;
 mod speaker_opus;
 mod speaker_queue;
 use speaker_opus::{SpeakerOpusEncoder, SpeakerOpusMode};
-use speaker_queue::{SpeakerQueue, PCM_FRAME_BYTES, PCM_PACKET_BYTES};
+use speaker_queue::{Packet as SpeakerPacket, SpeakerQueue, PCM_FRAME_BYTES, PCM_PACKET_BYTES};
 
 enum SpeakerFormat {
     Pcm { chunks: bool },
@@ -388,20 +388,26 @@ async fn play_on_tablet(
     // A burst of short capture chunks must have the same continuity budget
     // as one of full-sized packets while the network catches up.
     let audio = SpeakerQueue::new(instance);
+    let batch_packets = if speaker_route.is_pan() && matches!(&speaker, SpeakerFormat::Opus(_)) {
+        PAN_OPUS_BATCH_PACKETS
+    } else {
+        1
+    };
     let capture = async {
         match speaker {
             SpeakerFormat::Pcm { chunks } => capture_speaker_pcm(stdout, &audio, chunks).await,
-            SpeakerFormat::Opus(encoder) => capture_speaker_opus(stdout, &audio, encoder).await,
+            SpeakerFormat::Opus(encoder) => capture_speaker_opus(stdout, &audio, encoder, batch_packets).await,
         }
     };
     tokio::select! {
         status = child.wait() => bail!("Linux speaker sink stopped ({})", status?),
         result = capture => result,
-        result = send_speaker_audio(ws, &audio, instance, speaker_route) => result,
+        result = send_speaker_audio(ws, &audio, instance, speaker_route, batch_packets) => result,
     }
 }
 
 const SPEAKER_CAPTURE_IDLE: Duration = Duration::from_millis(40);
+const PAN_OPUS_BATCH_PACKETS: usize = 4;
 
 async fn read_speaker_input(
     source: &mut (impl AsyncRead + Unpin), output: &mut [u8], flush_on_idle: bool,
@@ -436,6 +442,7 @@ async fn capture_speaker_opus(
     mut stdout: impl AsyncRead + Unpin,
     audio: &SpeakerQueue,
     mut encoder: SpeakerOpusEncoder,
+    batch_packets: usize,
 ) -> Result<()> {
     let mut pcm = [0; speaker_opus::PCM_BYTES];
     let mode = encoder.mode();
@@ -444,6 +451,7 @@ async fn capture_speaker_opus(
     // on every successful read so normal quanta form a continuous sample stream.
     let mut buffered = 0;
     let mut flush_lookahead = false;
+    let mut packets_since_yield = 0;
     loop {
         let flush_on_idle = buffered >= PCM_FRAME_BYTES || flush_lookahead;
         if let Some(count) = read_speaker_input(&mut stdout, &mut pcm[buffered..], flush_on_idle).await? {
@@ -460,7 +468,13 @@ async fn capture_speaker_opus(
         audio.push_opus(encoder.encode(&pcm)?, mode);
         pcm[..remainder].copy_from_slice(&tail[..remainder]);
         buffered = remainder;
-        tokio::task::yield_now().await;
+        // A single captured quantum can hold several Opus packets. Let the
+        // socket drain them together while bounding capture work per poll.
+        packets_since_yield += 1;
+        if packets_since_yield == batch_packets {
+            packets_since_yield = 0;
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -524,13 +538,17 @@ fn speaker_socket_error(error: WebSocketError) -> anyhow::Error {
 struct SpeakerWriteWindow {
     start: Option<Instant>,
     frames: usize,
+    packets: usize,
+    flushes: usize,
     max_queue: Duration,
     max_write: Duration,
 }
 
 impl SpeakerWriteWindow {
-    fn record(&mut self, frames: usize, queued: Instant, started: Instant, finished: Instant) -> Option<(Duration, Self)> {
+    fn record(&mut self, frames: usize, packets: usize, queued: Instant, started: Instant, finished: Instant) -> Option<(Duration, Self)> {
         self.frames += frames;
+        self.packets += packets;
+        self.flushes += 1;
         self.max_queue = self.max_queue.max(started - queued);
         self.max_write = self.max_write.max(finished - started);
         let duration = finished - *self.start.get_or_insert(started);
@@ -543,26 +561,54 @@ impl SpeakerWriteWindow {
     }
 }
 
+async fn write_speaker_batch(
+    ws: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
+    audio: &SpeakerQueue,
+    mut packet: SpeakerPacket,
+    batch_packets: usize,
+) -> std::result::Result<(usize, usize), WebSocketError> {
+    let mut frames = 0;
+    let mut packets = 0;
+    loop {
+        frames += packet.frames;
+        packets += 1;
+        ws.feed(Message::Binary(packet.bytes)).await?;
+        if packets >= batch_packets {
+            break;
+        }
+        // Keep the original message boundaries. Share the socket write
+        // only when another complete, unexpired message is already queued.
+        let Some(next) = audio.try_recv() else { break };
+        packet = next;
+    }
+    ws.flush().await?;
+    Ok((frames, packets))
+}
+
 async fn send_speaker_audio(
     ws: &mut WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
     audio: &SpeakerQueue,
     instance: u32,
     route: SpeakerRoute,
+    batch_packets: usize,
 ) -> Result<()> {
     let mut window = (route != SpeakerRoute::Unspecified).then(SpeakerWriteWindow::default);
     loop {
         tokio::select! {
             packet = audio.recv() => {
                 let started = window.as_ref().map(|_| Instant::now());
-                tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Binary(packet.bytes)))
+                let queued = packet.queued;
+                let (frames, packets) = tokio::time::timeout(Duration::from_secs(2),
+                    write_speaker_batch(ws, audio, packet, batch_packets))
                     .await.context(SpeakerConnectionLost)
                     .context("Tablet speaker connection stopped accepting audio")?
                     .map_err(speaker_socket_error)?;
                 if let (Some(window), Some(started)) = (&mut window, started) {
                     // This ends at the local WebSocket write, before ADB and Android playout.
-                    if let Some((duration, report)) = window.record(packet.frames, packet.queued, started, Instant::now()) {
+                    if let Some((duration, report)) = window.record(frames, packets, queued, started, Instant::now()) {
                         tracing::info!(slot = instance + 1, ?route, window_ms = duration.as_millis() as u64,
-                            sent_frames = report.frames, queue_max_us = report.max_queue.as_micros() as u64,
+                            sent_frames = report.frames, sent_packets = report.packets,
+                            socket_flushes = report.flushes, queue_max_us = report.max_queue.as_micros() as u64,
                             write_max_us = report.max_write.as_micros() as u64, "Tablet speaker local socket counters");
                     }
                 }
@@ -772,17 +818,70 @@ mod tests {
         let mut window = SpeakerWriteWindow::default();
         let start = Instant::now();
         let queued = start + Duration::from_secs(5) - Duration::from_millis(80);
-        assert!(window.record(480, start, start, start + Duration::from_millis(1)).is_none());
-        let (duration, report) = window.record(960, queued, start + Duration::from_secs(5),
+        assert!(window.record(480, 1, start, start, start + Duration::from_millis(1)).is_none());
+        let (duration, report) = window.record(960, 2, queued, start + Duration::from_secs(5),
             start + Duration::from_secs(5) + Duration::from_millis(20)).unwrap();
         assert_eq!(duration, Duration::from_millis(5020));
         assert_eq!(report.frames, 1440);
+        assert_eq!(report.packets, 3);
+        assert_eq!(report.flushes, 2);
         assert_eq!(report.max_queue, Duration::from_millis(80));
         assert_eq!(report.max_write, Duration::from_millis(20));
         let resumed = start + Duration::from_secs(6);
-        assert!(window.record(480, resumed, resumed, resumed).is_none());
+        assert!(window.record(480, 1, resumed, resumed, resumed).is_none());
         assert_eq!(window.frames, 480);
         assert_eq!(window.max_write, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speaker_batches_ready_opus_without_waiting_or_changing_message_boundaries() {
+        use std::{io, pin::Pin, task::{Context, Poll}};
+        use tokio_tungstenite::tungstenite::{protocol::Role, WebSocket};
+
+        #[derive(Default)]
+        struct Writes(Vec<Vec<u8>>);
+        impl AsyncRead for Writes {
+            fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for Writes {
+            fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+                self.0.push(data.to_vec());
+                Poll::Ready(Ok(data.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mode = SpeakerOpusMode::Pan72;
+        for (limit, expected_groups) in [(1, vec![1; 5]), (PAN_OPUS_BATCH_PACKETS, vec![4, 1])] {
+            let audio = SpeakerQueue::new(0);
+            for marker in 1..=5 {
+                audio.push_opus(vec![marker; mode.packet_bytes()], mode);
+            }
+            let mut ws = WebSocketStream::from_raw_socket(Writes::default(), Role::Server, None).await;
+            let started = Instant::now();
+            let mut observed = Vec::new();
+            while let Some(first) = audio.try_recv() {
+                let (frames, packets) = write_speaker_batch(&mut ws, &audio, first, limit).await.unwrap();
+                assert_eq!(frames, packets * 480);
+                observed.push(packets);
+            }
+            assert_eq!(started.elapsed(), Duration::ZERO);
+            assert_eq!(observed, expected_groups);
+            let writes = &ws.get_ref().0;
+            assert_eq!(writes.len(), expected_groups.len());
+            let bytes = writes.concat();
+            let mut tablet = WebSocket::from_raw_socket(io::Cursor::new(bytes), Role::Client, None);
+            for marker in 1..=5 {
+                assert_eq!(tablet.read().unwrap(), Message::Binary(vec![marker; mode.packet_bytes()]));
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -795,7 +894,7 @@ mod tests {
         audio.push_pcm(&[1; PCM_FRAME_BYTES]);
 
         let started = Instant::now();
-        let error = send_speaker_audio(&mut ws, &audio, 0, SpeakerRoute::BluetoothPan).await.unwrap_err();
+        let error = send_speaker_audio(&mut ws, &audio, 0, SpeakerRoute::BluetoothPan, 1).await.unwrap_err();
         assert_eq!(started.elapsed(), Duration::from_secs(2));
         assert!(error.is::<SpeakerConnectionLost>(), "{error:#}");
     }
@@ -810,7 +909,7 @@ mod tests {
 
         let started = Instant::now();
         let (ping, result) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(tablet.send(Message::Ping(vec![])), send_speaker_audio(&mut ws, &audio, 0, SpeakerRoute::Unspecified))
+            tokio::join!(tablet.send(Message::Ping(vec![])), send_speaker_audio(&mut ws, &audio, 0, SpeakerRoute::Unspecified, 1))
         }).await.unwrap();
         ping.unwrap();
         let error = result.unwrap_err();
@@ -1009,7 +1108,8 @@ mod tests {
             let packets = Arc::new(SpeakerQueue::new(0));
             let audio = packets.clone();
             let Ok(encoder) = SpeakerOpusEncoder::open(mode) else { continue };
-            let mut capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
+            let batch_packets = if matches!(mode, Pan72) { PAN_OPUS_BATCH_PACKETS } else { 1 };
+            let mut capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder, batch_packets).await });
 
             // Both inputs contain a whole number of 480-sample Opus frames.
             let blocks = 15;
@@ -1054,7 +1154,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(16);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();
-        let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
+        let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder, 1).await });
         writer.write_all(&[1, 2, 3, 4, 5]).await.unwrap();
         let first = tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.unwrap();
         assert_eq!(first.bytes.len(), mode.packet_bytes());
@@ -1076,7 +1176,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(speaker_opus::PCM_BYTES);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();
-        let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder).await });
+        let capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder, 1).await });
 
         async fn receive(packets: &SpeakerQueue) -> Vec<u8> {
             tokio::time::timeout(Duration::from_millis(100), packets.recv()).await
