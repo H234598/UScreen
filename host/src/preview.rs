@@ -1389,6 +1389,9 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
                 Err(_) => break false,
             }
         };
+        if !admitted {
+            timing.preview_credit_expired();
+        }
         if !admitted || seed_source.as_ref().is_some_and(|source| {
             !PreviewJoin::is_current(source, content) || Instant::now() >= expires_at
         }) {

@@ -20,6 +20,8 @@ use std::time::Instant;
 use tokio::sync::{watch, Notify};
 use tracing::{debug, info};
 
+const PREVIEW_CREDIT_TARGET: &str = "uscreen::preview_credit";
+
 use crate::{capture::Codec, tablet_media::SpeakerRoute};
 
 /// How many in-flight frames to remember. At 60 fps this is ~4s of history,
@@ -44,6 +46,24 @@ struct PreviewWindow {
     sent: VecDeque<(u32, usize)>,
     room_changed: Arc<Notify>,
     control: Option<u64>,
+    credit_report: Option<PreviewCreditReport>,
+}
+
+#[derive(Default)]
+struct PreviewCreditReport {
+    ack_seen: bool,
+    tracked_frames: usize,
+    tracked_bytes: u64,
+    peak_tracked_frames: usize,
+    peak_tracked_bytes: u64,
+    registered_frames: usize,
+    registered_wire_bytes: u64,
+    max_frame_bytes: usize,
+    credit_waits: usize,
+    cancelled_credit_waits: usize,
+    credit_wait_total_us: u64,
+    max_credit_wait_us: u64,
+    expired_at_credit_gate: usize,
 }
 
 struct PreviewRefinement {
@@ -60,6 +80,29 @@ impl PreviewWindow {
         if self.last_acknowledged.is_none() && self.sent.len() > MAX_TRACKED {
             self.sent.pop_front();
         }
+        if let Some(report) = self.credit_report.as_mut() {
+            let tracked_bytes = self.sent.iter().map(|&(_, bytes)| bytes as u64).sum();
+            report.peak_tracked_frames = report.peak_tracked_frames.max(self.sent.len());
+            report.peak_tracked_bytes = report.peak_tracked_bytes.max(tracked_bytes);
+            report.registered_frames += 1;
+            report.registered_wire_bytes += wire_bytes as u64;
+            report.max_frame_bytes = report.max_frame_bytes.max(wire_bytes);
+        }
+    }
+
+    fn take_credit_report(&mut self) -> Option<PreviewCreditReport> {
+        let report = self.credit_report.as_mut()?;
+        if report.registered_frames == 0 && report.credit_waits == 0 && report.expired_at_credit_gate == 0 {
+            return None;
+        }
+        let mut completed = std::mem::take(report);
+        completed.ack_seen = self.last_acknowledged.is_some();
+        completed.tracked_frames = self.sent.len();
+        completed.tracked_bytes = self.sent.iter().map(|&(_, bytes)| bytes as u64).sum();
+        // The next window starts with any credit still held by these frames.
+        report.peak_tracked_frames = completed.tracked_frames;
+        report.peak_tracked_bytes = completed.tracked_bytes;
+        Some(completed)
     }
 
     fn acknowledge(&mut self, position: usize) {
@@ -258,6 +301,7 @@ impl LatencyTracker {
     }
 
     fn begin_mirror(&self, preview: bool, constrained: bool) -> MirrorVideoTiming {
+        let measure_credit = preview && tracing::enabled!(target: PREVIEW_CREDIT_TARGET, tracing::Level::DEBUG);
         let mut g = self.inner.lock().unwrap();
         g.video_generation = g.video_generation.wrapping_add(1);
         let generation = g.video_generation;
@@ -267,7 +311,8 @@ impl LatencyTracker {
         let bootstrap = control.filter(|c| c.proven && !c.failed)
             .map(|c| (c.generation, c.route.clone(), c.codec.clone()));
         let preview_room = preview.then(|| {
-            let window = PreviewWindow { control: control_generation, ..PreviewWindow::default() };
+            let window = PreviewWindow { control: control_generation,
+                credit_report: measure_credit.then(PreviewCreditReport::default), ..PreviewWindow::default() };
             let room_changed = Arc::clone(&window.room_changed);
             g.preview_windows.insert(generation, window);
             room_changed
@@ -403,7 +448,7 @@ impl LatencyTracker {
 
     /// Log percentiles if the report window has elapsed. Cheap to call often.
     pub fn maybe_report(&self) {
-        self.report(None, false);
+        self.report(None, false, None);
     }
 
     #[cfg(test)]
@@ -412,7 +457,7 @@ impl LatencyTracker {
             .flat_map(|report| report.samples.iter().copied()).collect()
     }
 
-    fn report(&self, stream: Option<u64>, flush: bool) {
+    fn report(&self, stream: Option<u64>, flush: bool, closing_credit: Option<PreviewCreditReport>) {
         let Ok(mut g) = self.inner.lock() else { return };
         let report = g.report_mut(stream);
         let Some(last) = report.last_report else { return };
@@ -427,7 +472,20 @@ impl LatencyTracker {
         } = std::mem::take(report);
         report.last_report = Some(Instant::now());
         let inflight = g.sent.iter().filter(|frame| frame.stream == stream).count();
+        let credit = closing_credit.or_else(|| stream.and_then(|id| g.preview_windows.get_mut(&id))
+            .and_then(PreviewWindow::take_credit_report));
         drop(g);
+
+        if let Some(c) = credit {
+            debug!(target: PREVIEW_CREDIT_TARGET, video_generation = stream, mirror = self.mirror,
+                ack_seen = c.ack_seen, tracked_frames = c.tracked_frames, tracked_bytes = c.tracked_bytes,
+                peak_tracked_frames = c.peak_tracked_frames, peak_tracked_bytes = c.peak_tracked_bytes,
+                registered_frames = c.registered_frames, registered_wire_bytes = c.registered_wire_bytes,
+                max_frame_bytes = c.max_frame_bytes, credit_waits = c.credit_waits,
+                cancelled_credit_waits = c.cancelled_credit_waits,
+                credit_wait_total_us = c.credit_wait_total_us, max_credit_wait_us = c.max_credit_wait_us,
+                expired_at_credit_gate = c.expired_at_credit_gate, "Mirror preview credit");
+        }
 
         if retained > 0 {
             let message = if self.mirror.is_some() {
@@ -560,6 +618,27 @@ pub struct MirrorVideoTiming {
     bootstrap: Option<(u64, watch::Receiver<SpeakerRoute>, watch::Receiver<Option<Codec>>)>,
 }
 
+// timeout_at drops the wait future. Capture blocked time even when room never opens.
+struct PreviewCreditWait<'a> {
+    timing: &'a MirrorVideoTiming,
+    since: Option<tokio::time::Instant>,
+    resolved: bool,
+}
+
+impl Drop for PreviewCreditWait<'_> {
+    fn drop(&mut self) {
+        let Some(since) = self.since else { return };
+        let wait_us = since.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let Ok(mut g) = self.timing.tracker.inner.lock() else { return };
+        if let Some(report) = g.preview_windows.get_mut(&self.timing.generation).and_then(|w| w.credit_report.as_mut()) {
+            report.credit_waits += 1;
+            report.cancelled_credit_waits += usize::from(!self.resolved);
+            report.credit_wait_total_us += wait_us;
+            report.max_credit_wait_us = report.max_credit_wait_us.max(wait_us);
+        }
+    }
+}
+
 impl MirrorVideoTiming {
     pub(crate) fn has_bounded_bootstrap(&self) -> bool {
         self.bootstrap.is_some()
@@ -656,6 +735,7 @@ impl MirrorVideoTiming {
         let Some(room_changed) = &self.preview_room else {
             return;
         };
+        let mut wait = PreviewCreditWait { timing: self, since: None, resolved: false };
         loop {
             // notify_waiters() also wakes a Notified made before it was called
             // but not yet polled. Create it before checking the window.
@@ -663,13 +743,27 @@ impl MirrorVideoTiming {
             let has_room = {
                 let g = self.tracker.inner.lock().unwrap();
                 g.preview_windows.get(&self.generation).is_none_or(|window| {
-                    window.has_room(wire_bytes, max_frames, max_bytes)
+                    let has_room = window.has_room(wire_bytes, max_frames, max_bytes);
+                    if !has_room && window.credit_report.is_some() {
+                        wait.since.get_or_insert_with(tokio::time::Instant::now);
+                    }
+                    has_room
                 })
             };
             if has_room {
+                wait.resolved = true;
                 return;
             }
             changed.await;
+        }
+    }
+
+    pub(crate) fn preview_credit_expired(&self) {
+        if tracing::enabled!(target: PREVIEW_CREDIT_TARGET, tracing::Level::DEBUG) {
+            let mut g = self.tracker.inner.lock().unwrap();
+            if let Some(report) = g.preview_windows.get_mut(&self.generation).and_then(|w| w.credit_report.as_mut()) {
+                report.expired_at_credit_gate += 1;
+            }
         }
     }
 
@@ -684,20 +778,20 @@ impl MirrorVideoTiming {
     }
 
     pub fn maybe_report(&self) {
-        self.tracker.report(Some(self.generation), false);
+        self.tracker.report(Some(self.generation), false, None);
     }
 }
 
 impl Drop for MirrorVideoTiming {
     fn drop(&mut self) {
         let mut g = self.tracker.inner.lock().unwrap();
-        g.preview_windows.remove(&self.generation);
+        let credit = g.preview_windows.remove(&self.generation).and_then(|mut window| window.take_credit_report());
         let before = g.sent.len();
         g.sent.retain(|frame| frame.stream != Some(self.generation));
         let lost = (before - g.sent.len()) as u64;
         g.report_mut(Some(self.generation)).lost += lost;
         drop(g);
-        self.tracker.report(Some(self.generation), true);
+        self.tracker.report(Some(self.generation), true, credit);
         self.tracker.inner.lock().unwrap().mirror_reports.remove(&self.generation);
     }
 }
@@ -713,6 +807,63 @@ fn percentile_ms(sorted: &[u32], percent: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_credit_report_separates_blocked_wait_from_unacknowledged_startup() {
+        use std::io::{Read, Seek};
+
+        let mut log = tempfile::tempfile().unwrap();
+        let writer = log.try_clone().unwrap();
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::fmt()
+            .without_time().with_ansi(false).with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.try_clone().unwrap()).finish());
+        let tracker = LatencyTracker::for_mirror(0);
+        let preview = tracker.begin_constrained_preview();
+        let legacy = tracker.begin_constrained_preview();
+        let encoded_at = Instant::now();
+
+        let first = preview.frame_sequence_for_preview(encoded_at, 9_000);
+        let next = preview.frame_sequence_for_preview(encoded_at, 4_000);
+        tracker.on_rendered(first, -1, None, None);
+        {
+            let mut cancelled = std::pin::pin!(preview.wait_for_preview_room(5_000, 4, 8_000));
+            assert!(futures_util::poll!(cancelled.as_mut()).is_pending());
+            tokio::time::advance(std::time::Duration::from_millis(25)).await;
+        }
+        {
+            let mut credit = std::pin::pin!(preview.wait_for_preview_room(5_000, 4, 8_000));
+            assert!(futures_util::poll!(credit.as_mut()).is_pending());
+            tokio::time::advance(std::time::Duration::from_millis(125)).await;
+            tracker.on_decoded(next);
+            credit.await;
+        }
+        let carried = preview.frame_sequence_for_preview(encoded_at, 5_000);
+
+        legacy.frame_sequence_for_preview(encoded_at, 20_000);
+        legacy.wait_for_preview_room(6_000, 4, 8_000).await;
+        drop(legacy);
+        tracker.report(Some(preview.generation), true, None);
+        tracker.on_decoded(carried);
+        preview.frame_sequence_for_preview(encoded_at, 100);
+        drop(preview);
+
+        log.rewind().unwrap();
+        let mut output = String::new();
+        log.read_to_string(&mut output).unwrap();
+        let reports: Vec<_> = output.lines().filter(|line| line.contains("Mirror preview credit")).collect();
+        assert_eq!(reports.len(), 3, "one credit summary per report window and connection: {output}");
+        for field in ["ack_seen=true", "tracked_bytes=5000", "peak_tracked_bytes=13000",
+            "max_frame_bytes=9000", " credit_waits=2", "cancelled_credit_waits=1",
+            "credit_wait_total_us=150000", "max_credit_wait_us=125000"] {
+            assert!(reports[1].contains(field), "missing {field}: {}", reports[1]);
+        }
+        for field in ["ack_seen=false", "tracked_bytes=20000", " credit_waits=0"] {
+            assert!(reports[0].contains(field), "missing {field}: {}", reports[0]);
+        }
+        for field in ["tracked_bytes=100", "peak_tracked_bytes=5000", " credit_waits=0"] {
+            assert!(reports[2].contains(field), "missing {field}: {}", reports[2]);
+        }
+    }
 
     #[test]
     fn direct_presentation_evidence_ignores_holds_and_mirrors_across_sequence_wrap() {
