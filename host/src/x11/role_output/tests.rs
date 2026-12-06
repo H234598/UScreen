@@ -215,7 +215,7 @@ fn planned_role_change_uses_only_an_idle_compatible_crtc() -> Result<()> {
     assert!(Prepared::plan(&conn, screen, &fixture.target, Some((1, 1))).is_err());
     assert_same(&idle, &Scene::read(&conn, root, None)?);
 
-    let on = Prepared::plan(&conn, screen, &fixture.target, Some(size))?;
+    let on = Prepared::plan(&conn, screen, &fixture.target, Some(size)).context("Plan native extension")?;
     let crtc = on.crtc;
     let frame = on.frame;
     let before = Scene::read(&conn, root, Some(crtc))?;
@@ -228,7 +228,11 @@ fn planned_role_change_uses_only_an_idle_compatible_crtc() -> Result<()> {
     before.verify_applied(&enabled, fixture.output, crtc, &wanted, frame)?;
     assert!(Prepared::plan(&conn, screen, &fixture.target, Some(size)).is_err());
 
-    let off = Prepared::plan(&conn, screen, &fixture.target, None)?;
+    // The setup dimensions are the X11 connection's opening snapshot, used
+    // deliberately by the density guard. Use the same fresh connection as a
+    // separate production role request after a framebuffer size change.
+    let (conn, screen) = super::tests::fixture()?;
+    let off = Prepared::plan(&conn, screen, &fixture.target, None).context("Plan return to mirror")?;
     off.commit(&conn, screen, || Ok(()), || Ok(()))?;
     enabled.verify_applied(&Scene::read(&conn, root, Some(crtc))?, fixture.output, crtc, &CrtcConfig::off(), frame)?;
     Ok(())
