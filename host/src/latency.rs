@@ -15,7 +15,9 @@
 //! The helper reports capture→FIFO separately.
 
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Instant;
 use tokio::sync::{watch, Notify};
 use tracing::{debug, info};
@@ -70,6 +72,12 @@ struct PreviewRefinement {
     seq: u32,
     presented: bool,
     traced_content: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PreviewRefinementTarget {
+    HighQuality,
+    Constrained(u64),
 }
 
 impl PreviewWindow {
@@ -690,28 +698,65 @@ impl MirrorVideoTiming {
 
     pub fn frame_sequence(&self, encoded_at: Option<Instant>) -> u32 {
         let mut g = self.tracker.inner.lock().unwrap();
-        self.track_frame(&mut g, encoded_at)
-    }
-
-    pub fn frame_sequence_for_preview(&self, encoded_at: Instant, wire_bytes: usize) -> u32 {
-        let mut g = self.tracker.inner.lock().unwrap();
-        let seq = self.track_frame(&mut g, Some(encoded_at));
-        if let Some(window) = g.preview_windows.get_mut(&self.generation) {
-            window.track(seq, wire_bytes);
+        let seq = g.next_sequence();
+        if let Some(encoded_at) = encoded_at {
+            self.track_frame(&mut g, seq, encoded_at);
         }
         seq
     }
 
-    pub(crate) fn watch_preview_refinement(&self, seq: u32, trace_content: Option<u64>) {
+    #[cfg(test)]
+    pub fn frame_sequence_for_preview(&self, encoded_at: Instant, wire_bytes: usize) -> u32 {
         let mut g = self.tracker.inner.lock().unwrap();
-        let Some(window) = g.preview_windows.get_mut(&self.generation) else { return };
-        let traced_content = trace_content.filter(|_| window.control.is_some());
-        window.refinement = Some(PreviewRefinement { seq, presented: false, traced_content });
+        let seq = g.next_sequence();
+        self.track_preview_write(&mut g, seq, encoded_at, wire_bytes, None);
+        seq
+    }
+
+    pub(crate) fn reserve_sequence(&self) -> u32 {
+        self.tracker.video_sequence()
+    }
+
+    pub(crate) fn poll_preview_write(
+        &self, seq: u32, encoded_at: Instant, wire_bytes: usize,
+        refinement: Option<PreviewRefinementTarget>, expires_at: tokio::time::Instant,
+        write: impl FnOnce() -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<Option<usize>>> {
+        // A peer can ACK a complete frame before its writer returns. Share
+        // the ACK lock for this nonblocking poll, and register only progress.
+        let mut g = self.tracker.inner.lock().unwrap();
+        if tokio::time::Instant::now() >= expires_at {
+            return Poll::Ready(Ok(None));
+        }
+        let result = write();
+        let traced_content = match result {
+            Poll::Ready(Ok(bytes)) if bytes > 0 => self.track_preview_write(&mut g, seq, encoded_at, wire_bytes, refinement),
+            _ => None,
+        };
         drop(g);
         if let Some(content_revision) = traced_content {
             debug!(mirror = self.tracker.mirror, video_generation = self.generation, wire_seq = seq,
                 content_revision, "Mirror preview refinement queued");
         }
+        result.map(|result| result.map(Some))
+    }
+
+    fn track_preview_write(&self, g: &mut Inner, seq: u32, encoded_at: Instant, wire_bytes: usize,
+        refinement: Option<PreviewRefinementTarget>) -> Option<u64>
+    {
+        self.track_frame(g, seq, encoded_at);
+        if let Some(window) = g.preview_windows.get_mut(&self.generation) {
+            window.track(seq, wire_bytes);
+            if let Some(target) = refinement {
+                let traced_content = match target {
+                    PreviewRefinementTarget::Constrained(revision) if window.control.is_some() => Some(revision),
+                    _ => None,
+                };
+                window.refinement = Some(PreviewRefinement { seq, presented: false, traced_content });
+                return traced_content;
+            }
+        }
+        None
     }
 
     pub(crate) fn preview_refinement_presented(&self) -> bool {
@@ -767,14 +812,10 @@ impl MirrorVideoTiming {
         }
     }
 
-    fn track_frame(&self, g: &mut Inner, encoded_at: Option<Instant>) -> u32 {
-        let seq = g.next_sequence();
-        if let Some(encoded_at) = encoded_at {
-            g.track(PendingFrame {
-                seq, encoded_at, queue_us: Some(elapsed_us(encoded_at)), stream: Some(self.generation),
-            });
-        }
-        seq
+    fn track_frame(&self, g: &mut Inner, seq: u32, encoded_at: Instant) {
+        g.track(PendingFrame {
+            seq, encoded_at, queue_us: Some(elapsed_us(encoded_at)), stream: Some(self.generation),
+        });
     }
 
     pub fn maybe_report(&self) {

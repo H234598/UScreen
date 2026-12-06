@@ -1,5 +1,5 @@
 use crate::capture::{Codec, EncoderSettings, VideoPacket};
-use crate::latency::LatencyTracker;
+use crate::latency::{LatencyTracker, MirrorVideoTiming, PreviewRefinementTarget};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +20,21 @@ const PACKET_TYPE_FRAME: u8 = 1;
 pub(crate) const CONFIG_HEADER_BYTES: usize = 5;
 pub(crate) const FRAME_HEADER_BYTES: usize = 9;
 pub(crate) const KEEP_PICTURE_SEI: &[u8] = b"\0\0\0\x01\x06\x05\x10UScreenStill.v1!\x80";
+
+pub(crate) struct PreviewWrite<'a> {
+    pub timing: &'a MirrorVideoTiming,
+    pub encoded_at: Instant,
+    pub wire_bytes: usize,
+    pub refinement: Option<PreviewRefinementTarget>,
+    pub expires_at: tokio::time::Instant,
+    pub still_current: &'a (dyn Fn() -> bool + Sync),
+}
+
+enum FirstWrite<'a> {
+    Before(tokio::time::Instant),
+    Preview(PreviewWrite<'a>),
+}
+
 const STILL_SETTLED_FRAMES: u8 = 16;
 
 /// If more than this many frames are queued for a client, skip ahead to the
@@ -1078,8 +1094,8 @@ impl StreamServer {
                     latency.on_direct_frame_write(seq, packet.encoded_at);
                 }
             }
-            let first_write_deadline = recovery_replay.then(|| {
-                tokio::time::Instant::from_std(packet.encoded_at) + RECOVERY_REPLAY_MAX_AGE
+            let first_write = recovery_replay.then(|| {
+                FirstWrite::Before(tokio::time::Instant::from_std(packet.encoded_at) + RECOVERY_REPLAY_MAX_AGE)
             });
             if !Self::write_frame_parts(
                 socket,
@@ -1088,7 +1104,7 @@ impl StreamServer {
                 config.map(Bytes::as_ref),
                 marker_offset,
                 Some(&session.bytes_written),
-                first_write_deadline,
+                first_write,
             )
             .await? {
                 // No config or frame bytes were committed. Later cached and
@@ -1167,6 +1183,7 @@ impl StreamServer {
     /// byte. The tablet hands it to the decoder as the presentation timestamp
     /// and echoes it back once the frame is on screen, which is what makes
     /// end-to-end latency measurable on a single clock.
+    #[cfg(test)]
     pub(crate) async fn write_frame(
         socket: &mut (impl AsyncWrite + Unpin),
         seq: u32,
@@ -1179,6 +1196,18 @@ impl StreamServer {
             .map(|_| ())
     }
 
+    pub(crate) async fn write_preview_frame(
+        socket: &mut (impl AsyncWrite + Unpin),
+        payload: &[u8],
+        config: Option<&[u8]>,
+        marker_offset: Option<usize>,
+        preview: PreviewWrite<'_>,
+    ) -> Result<bool> {
+        let seq = preview.timing.reserve_sequence();
+        Self::write_frame_parts(socket, seq, payload, config, marker_offset,
+            None, Some(FirstWrite::Preview(preview))).await
+    }
+
     async fn write_frame_parts(
         socket: &mut (impl AsyncWrite + Unpin),
         seq: u32,
@@ -1186,7 +1215,7 @@ impl StreamServer {
         config: Option<&[u8]>,
         marker_offset: Option<usize>,
         bytes_written: Option<&AtomicU64>,
-        mut first_write_deadline: Option<tokio::time::Instant>,
+        mut first_write: Option<FirstWrite<'_>>,
     ) -> Result<bool> {
         let (prefix, marker, suffix) = match marker_offset {
             Some(offset) => (&payload[..offset], KEEP_PICTURE_SEI, &payload[offset..]),
@@ -1218,15 +1247,31 @@ impl StreamServer {
         }
         let mut wire = &mut parts[..count];
         while !wire.is_empty() {
+            let first = first_write.take();
+            let deadline = first.as_ref().map(|start| match start {
+                FirstWrite::Before(deadline) => *deadline,
+                FirstWrite::Preview(preview) => preview.expires_at,
+            });
             let write = std::future::poll_fn(|cx| {
-                let socket = std::pin::Pin::new(&mut *socket);
-                if socket.is_write_vectored() {
-                    socket.poll_write_vectored(cx, wire)
+                let mut write = || {
+                    let socket = std::pin::Pin::new(&mut *socket);
+                    if socket.is_write_vectored() {
+                        socket.poll_write_vectored(cx, wire)
+                    } else {
+                        socket.poll_write(cx, &wire[0])
+                    }
+                };
+                if let Some(FirstWrite::Preview(preview)) = &first {
+                    if !(preview.still_current)() {
+                        return Poll::Ready(Ok(None));
+                    }
+                    preview.timing.poll_preview_write(seq, preview.encoded_at, preview.wire_bytes,
+                        preview.refinement, preview.expires_at, write)
                 } else {
-                    socket.poll_write(cx, &wire[0])
+                    write().map(|result| result.map(Some))
                 }
             });
-            let written = if let Some(deadline) = first_write_deadline.take() {
+            let written = if let Some(deadline) = deadline {
                 if tokio::time::Instant::now() >= deadline {
                     return Ok(false);
                 }
@@ -1244,6 +1289,7 @@ impl StreamServer {
                         io::Error::new(io::ErrorKind::TimedOut, "video socket made no write progress")
                     })??
             };
+            let Some(written) = written else { return Ok(false) };
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
@@ -2470,7 +2516,8 @@ mod tests {
                 writer.write_all(b"X").await.unwrap();
             }
             let send = StreamServer::write_frame_parts(
-                &mut writer, 2, b"idr", Some(b"config"), None, Some(&bytes_written), Some(deadline),
+                &mut writer, 2, b"idr", Some(b"config"), None, Some(&bytes_written),
+                Some(FirstWrite::Before(deadline)),
             );
             let receive = async {
                 if socket_full {

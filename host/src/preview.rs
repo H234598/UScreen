@@ -2,8 +2,8 @@
 //! Each source and rendition has one encoder while it has authenticated viewers.
 
 use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
-use crate::latency::MirrorVideoTiming;
-use crate::stream::MirrorViewers;
+use crate::latency::{MirrorVideoTiming, PreviewRefinementTarget};
+use crate::stream::{MirrorViewers, PreviewWrite, StreamServer};
 use anyhow::{Context, Result};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -1553,10 +1553,37 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         };
         if !admitted {
             timing.preview_credit_expired();
+            need_idr = true;
+            dropped += 1;
+            continue;
         }
-        if !admitted || seed_source.as_ref().is_some_and(|source| {
-            !PreviewJoin::is_current(source, content) || Instant::now() >= expires_at
-        }) {
+        let refinement = if !hold_static && next.refined(content) {
+            if high_quality {
+                Some(PreviewRefinementTarget::HighQuality)
+            } else if resumes_with_idr && rendition == Some(EvdiRendition::Constrained) {
+                content.map(PreviewRefinementTarget::Constrained)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let still_current = || seed_source.as_ref().is_none_or(|source| PreviewJoin::is_current(source, content));
+        let preview_write = PreviewWrite {
+            timing: &timing, encoded_at: packet.encoded_at, wire_bytes, refinement,
+            expires_at: expires_at.min(frame_deadline),
+            still_current: &still_current,
+        };
+        let written = tokio::time::timeout(Duration::from_secs(3),
+            StreamServer::write_preview_frame(
+                &mut socket, &packet.data, config.as_deref(), marker_offset, preview_write,
+            )).await.context("preview client held a frame for over 3 seconds")??;
+        if !written {
+            if Instant::now() >= frame_deadline
+                && !timing.extend_preview_deadline(&mut frame_deadline, FRAME_TIMEOUT, ack_deadline_limit)
+            {
+                anyhow::bail!("preview client did not accept a fresh frame");
+            }
             need_idr = true;
             dropped += 1;
             continue;
@@ -1566,17 +1593,6 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             debug!(dropped, seq = packet.seq, "Resumed mirror at a fresh IDR");
             dropped = 0;
         }
-        let seq = timing.frame_sequence_for_preview(packet.encoded_at, wire_bytes);
-        if !hold_static && next.refined(content) {
-            if high_quality {
-                timing.watch_preview_refinement(seq, None);
-            } else if resumes_with_idr && rendition == Some(EvdiRendition::Constrained) {
-                timing.watch_preview_refinement(seq, content);
-            }
-        }
-        tokio::time::timeout(Duration::from_secs(3),
-            crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data, config.as_deref(), marker_offset)).await
-            .context("preview client held a frame for over 3 seconds")??;
         if seed_source.is_some() {
             joined_at = Some(packet.seq);
         }
@@ -2423,6 +2439,62 @@ printf 'static-resume-v1\n'
             assert_eq!(&frame[..5], b"\x01\0\0\0\x03");
             assert_eq!(frame[5..], [5; 512]);
             writer.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_expires_before_the_first_socket_byte_and_finishes_a_started_frame() {
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, mut server) = tokio::io::duplex(1);
+        server.write_u8(b'x').await.unwrap();
+        let latency = crate::latency::LatencyTracker::for_mirror(0);
+        let send = send_preview_frames(server, pending, latency.begin_mirror_preview(), None, None);
+        tokio::pin!(send);
+        let publish = |seq: u32, key: bool, config: &'static [u8]| {
+            let packet = VideoPacket {
+                codec: Codec::H264,
+                data: bytes::Bytes::from(vec![seq as u8; 16]),
+                is_idr: key,
+                generation: 0,
+                encoded_at: Instant::now().into_std(),
+                codec_config: key.then(|| bytes::Bytes::from_static(config)),
+                raw_revision: None,
+                seq,
+            };
+            assert!(frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).is_ok());
+        };
+
+        publish(0, true, b"cfg-stale");
+        assert!(futures_util::poll!(&mut send).is_pending());
+        tokio::time::advance(MAX_PENDING_AGE + Duration::from_millis(1)).await;
+        assert!(futures_util::poll!(&mut send).is_pending());
+        latency.on_rendered(0, -1, None, None);
+        assert!(latency.mirror_sample_values().is_empty(), "a blocked write never entered ACK tracking");
+
+        let receive = async {
+            assert_eq!(client.read_u8().await.unwrap(), b'x');
+            publish(1, false, b"");
+            publish(2, true, b"cfg-fresh");
+            assert_eq!(read_packet(&mut client).await.unwrap(), b"\0cfg-fresh");
+            let fresh = read_packet(&mut client).await.unwrap();
+            assert_eq!(&fresh[5..], [2; 16]);
+            let seq = u32::from_be_bytes(fresh[1..5].try_into().unwrap());
+            latency.on_rendered(seq, -1, None, None);
+            assert_eq!(latency.mirror_sample_values().len(), 1);
+
+            publish(3, true, b"cfg-started");
+            let first = [client.read_u8().await.unwrap()];
+            assert_eq!(first, [0]);
+            tokio::time::advance(MAX_PENDING_AGE + Duration::from_millis(1)).await;
+            let mut started = first.as_slice().chain(&mut client);
+            assert_eq!(read_packet(&mut started).await.unwrap(), b"\0cfg-started");
+            assert_eq!(&read_packet(&mut started).await.unwrap()[5..], [3; 16]);
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut send => panic!("preview sender stopped: {result:?}"),
+                _ = receive => {},
+            }
         }).await.unwrap();
     }
 
