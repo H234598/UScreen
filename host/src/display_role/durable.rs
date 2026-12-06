@@ -183,7 +183,7 @@ impl<'a> RoleCommit<'a> {
             "The durable display role or preferred slot changed");
         let hardware = &self.record.authority.hardware;
         if let Some(slot) = slot {
-            ensure!(!config.tablets.iter().any(|(id, tablet)| id != hardware && tablet.display_slot == Some(slot)),
+            ensure!(super::permits_slot(&config, hardware, slot),
                 "The display slot is reserved by another tablet profile");
         }
         let tablet = config.tablets.get_mut(hardware).context("The tablet profile disappeared")?;

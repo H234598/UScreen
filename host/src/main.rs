@@ -2754,10 +2754,11 @@ async fn adb_monitor(
                         || reserved.get(&slot).is_some_and(|assigned| assigned != hardware);
                     let free_slot = match role {
                         display_role::Role::Extended => recorded_slot.filter(|&slot| {
-                            owner.extended().is_some_and(|session| session.instance == slot) || !used(slot)
+                            owner.extended().is_some_and(|session| session.instance == slot)
+                                || (!used(slot) && display_role::permits_slot(cfg, hardware, slot))
                         }),
-                        display_role::Role::Mirror => extra_display_slot(extra.slot_count,
-                            display_slots.get(hardware).copied(), used, |_| false),
+                        display_role::Role::Mirror => free_role_slot(cfg, hardware, extra.slot_count,
+                            display_slots.get(hardware).copied(), used),
                     };
                     if owner.ingress().is_none() {
                         if !auto_launch && app_states.get(alias) != Some(&Some(true)) { continue; }
@@ -4097,6 +4098,14 @@ fn extra_display_slot(
 ) -> Option<u32> {
     preferred.filter(|slot| (1..capacity).contains(slot) && !used(*slot))
         .or_else(|| (1..capacity).find(|slot| !used(*slot) && !reserved(*slot)))
+}
+
+fn free_role_slot(
+    cfg: &config::FileConfig, hardware: &str, capacity: u32, preferred: Option<u32>,
+    occupied: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    extra_display_slot(capacity, preferred,
+        |slot| occupied(slot) || !display_role::permits_slot(cfg, hardware, slot), |_| false)
 }
 
 fn eligible_tablets(
@@ -6317,6 +6326,16 @@ esac
         assert_eq!(extra_display_slot(3, Some(2), |_| false, |_| true), Some(2));
         assert_eq!(extra_display_slot(3, None, |_| false, |slot| slot == 1), Some(2));
         assert_eq!(extra_display_slot(3, None, |slot| slot == 2, |_| true), None);
+    }
+
+    #[test]
+    fn role_slot_preflight_cannot_take_a_disconnected_tablets_saved_slot() {
+        let mut cfg = config::FileConfig::default();
+        cfg.tablets.entry("temporarily-away".into()).or_default().display_slot = Some(1);
+        cfg.tablets.entry("switch-requester".into()).or_default().display_slot = Some(3);
+        assert_eq!(free_role_slot(&cfg, "switch-requester", 4, Some(1), |_| false), Some(2));
+        assert_eq!(free_role_slot(&cfg, "switch-requester", 4, Some(3), |slot| slot == 2), Some(3));
+        assert_eq!(free_role_slot(&cfg, "switch-requester", 4, Some(3), |slot| slot > 1), None);
     }
 
     #[test]

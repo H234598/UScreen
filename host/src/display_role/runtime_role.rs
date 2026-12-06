@@ -103,24 +103,25 @@ impl RuntimeRole {
         let ingress = runtime_ingress::reopen(tick.template, &self.record.authority, tick.selected.clone(),
             tick.tracked.clone(), target, tick.mirror.role_credentials(&self.record.authority.hardware),
             control_slot, handoff, deadline).await?;
-        current()?;
-        ingress.check(deadline)?;
+        if let Err(error) = current().and_then(|_| ingress.check(deadline)) {
+            return Err(ingress.reject(error).await);
+        }
         if let Some(native::StagedExtended { output, session, capture, video, admission }) = started {
-            let relay = capture.commit_and_promote(session.instance, || {
+            let committed = capture.commit_and_promote(session.instance, || {
                 output.commit(|| {
                     ensure!(tick.template.admission.permits(&admission) && video.current(),
                         "The reopened role renderer lost its backend owner");
                     ingress.check(deadline)?;
                     current()
-                })?;
-                Ok(ingress.publish())
-            })?;
+                })
+            });
+            if let Err(error) = committed {
+                return Err(ingress.reject(error).await);
+            }
             self.renderer = Some(video);
             self.extended = Some(session);
-            self.relay = Some(relay);
-        } else {
-            self.relay = Some(ingress.publish());
         }
+        self.relay = Some(ingress.publish());
         Ok(())
     }
 
