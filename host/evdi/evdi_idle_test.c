@@ -2731,17 +2731,19 @@ static void preview_retries_at_the_pacing_deadline(void) {
     assert(retry == stamp + 111 && sample.data == NULL);
 }
 
-static void check_preview_snapshot(struct preview_snapshot *sample) {
+static unsigned char *check_unscaled_preview(struct preview_snapshot *sample,
+                                              unsigned char *previous) {
     size_t size = 0;
     long long retry = -1;
     atomic_store(&g_preview_last_ms, 0);
     unsigned char *frame = preview_sample_latest(atomic_load(&g_preview_generation),
-            sample, &size, &retry, NULL, 0);
+            sample, &size, &retry, previous, previous ? (size_t)g_packed_size : 0);
     const unsigned char *expected = g_latest_valid ? g_latest : g_write;
     assert(frame && size == (size_t)g_packed_size);
     assert(memcmp(frame, expected, size) == 0);
-    assert(memcmp(sample->data, expected, size) == 0);
-    free(frame);
+    assert(sample->data == NULL && sample->capacity == 0);
+    assert(!previous || frame == previous);
+    return frame;
 }
 
 static void preview_scaled_rows_match_full_frames(void) {
@@ -2801,7 +2803,7 @@ static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) 
         consume();
     }
     struct preview_snapshot sample = {0};
-    check_preview_snapshot(&sample);
+    unsigned char *previous = check_unscaled_preview(&sample, NULL);
 
     g_framebuffer[g_off_r] = 255;
     grab_now();
@@ -2820,21 +2822,21 @@ static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) 
     assert(framebuffer_changed());
     /* A conversion in progress must not erase the next publication's mask. */
     assert(!(g_preview_dirty_rows[0] & (1u << 3)));
-    check_preview_snapshot(&sample);
+    check_unscaled_preview(&sample, previous);
     grab_now();
-    check_preview_snapshot(&sample);
+    check_unscaled_preview(&sample, previous);
 
     atomic_store(&g_preview_reader, 0);
-    size_t previous_capacity = sample.capacity;
+    int previous_size = g_packed_size;
     mode(12, 8, FOURCC('X','R','2','4'));
     black_frame();
-    assert((size_t)g_packed_size == previous_capacity && g_preview_dirty_rows[0] == 0);
+    assert(g_packed_size == previous_size && g_preview_dirty_rows[0] == 0);
     atomic_store(&g_preview_reader, 1);
     atomic_store(&g_preview_dirty, 1);
-    check_preview_snapshot(&sample);
+    check_unscaled_preview(&sample, previous);
     atomic_store(&g_preview_reader, 0);
     g_preview_fifo_path = NULL;
-    free(sample.data);
+    free(previous);
 }
 
 int main(int argc, char **argv) {

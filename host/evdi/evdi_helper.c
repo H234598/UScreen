@@ -133,6 +133,8 @@ static const unsigned char *g_preview_in_flight = NULL;
 static unsigned char *g_preview_dirty_rows = NULL;
 
 struct preview_snapshot {
+    /* Full-size source snapshot when scaling. Unscaled previews keep their
+       last snapshot in the output buffer owned by the FIFO writer. */
     unsigned char *data;
     size_t capacity;
     unsigned int generation;
@@ -492,7 +494,7 @@ static int single_preview_dirty_pair(const unsigned char *mask, int rows) {
 
 /* Return a preview or set a finite deadline if pacing or memory pressure
    deferred the sample. Only the writer owns the previous output, so unchanged
-   scaled rows may stay in place after its last write. */
+   rows may stay in place after its last write. */
 static unsigned char *preview_sample_latest(unsigned int generation,
         struct preview_snapshot *sample, size_t *frame_size, long long *retry_ms,
         unsigned char *previous, size_t previous_size) {
@@ -506,6 +508,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     }
 
     int w, h, dw, dh;
+    unsigned char *frame = NULL;
     unsigned char scaled_dirty[(PREVIEW_MAX_H / 2 + 7) / 8] = {0};
     bool reuse_scaled = false;
     for (;;) {
@@ -520,15 +523,26 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         w = g_out_w;
         h = g_out_h;
         size_t size = (size_t)g_packed_size;
-        if (sample->capacity >= size) {
-            preview_dimensions(w, h, &dw, &dh);
-            *frame_size = (size_t)dw * dh * 3 / 2;
-            if (sample->valid && sample->generation == generation && g_preview_dirty_rows) {
-                bool reused_rows = preview_copy_rows(sample->data, current, w, h, g_preview_dirty_rows);
-                if (reused_rows && previous && previous_size == *frame_size && (w != dw || h != dh))
+        preview_dimensions(w, h, &dw, &dh);
+        *frame_size = (size_t)dw * dh * 3 / 2;
+        bool scaled = w != dw || h != dh;
+        if (!scaled && previous && previous_size == *frame_size)
+            frame = previous;
+        bool fits = scaled ? sample->capacity >= size : sample->capacity == size;
+        if (frame || fits) {
+            unsigned char *snapshot = frame ? frame : sample->data;
+            if ((scaled || frame) && sample->valid && sample->generation == generation && g_preview_dirty_rows) {
+                bool reused_rows = preview_copy_rows(snapshot, current, w, h, g_preview_dirty_rows);
+                if (scaled && reused_rows && previous && previous_size == *frame_size)
                     reuse_scaled = preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh);
             } else {
-                memcpy(sample->data, current, size);
+                memcpy(snapshot, current, size);
+            }
+            if (!scaled && !frame) {
+                /* The first unscaled snapshot is already the complete output. */
+                frame = sample->data;
+                sample->data = NULL;
+                sample->capacity = 0;
             }
             sample->valid = 1;
             sample->generation = generation;
@@ -550,30 +564,32 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     }
 
     long long sampled_ms = now_ms();
-    unsigned char *frame = previous && previous_size == *frame_size ? previous : malloc(*frame_size);
     int pair = -1;
     unsigned char before[3 * PREVIEW_MAX_W];
     size_t y = 0, uv = 0;
     /* A real source change can round away in the half scaler. Compare at most
        one output row pair and only when this FIFO can repeat the last frame. */
-    if (sample->check_equal_output && reuse_scaled && w == 2 * dw && h == 2 * dh) {
-        pair = single_preview_dirty_pair(scaled_dirty, dh / 2);
-        if (pair >= 0) {
-            y = (size_t)pair * 2 * dw;
-            uv = (size_t)dw * dh + (size_t)pair * dw;
-            memcpy(before, frame + y, 2 * dw);
-            memcpy(before + 2 * dw, frame + uv, dw);
+    if (!frame) {
+        frame = previous && previous_size == *frame_size ? previous : malloc(*frame_size);
+        if (sample->check_equal_output && reuse_scaled && w == 2 * dw && h == 2 * dh) {
+            pair = single_preview_dirty_pair(scaled_dirty, dh / 2);
+            if (pair >= 0) {
+                y = (size_t)pair * 2 * dw;
+                uv = (size_t)dw * dh + (size_t)pair * dw;
+                memcpy(before, frame + y, 2 * dw);
+                memcpy(before + 2 * dw, frame + uv, dw);
+            }
         }
-    }
-    /* Fractional scaling allocates its workspace before writing any pixels. */
-    if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh,
-                                     reuse_scaled ? scaled_dirty : NULL)) {
-        if (frame != previous) free(frame);
-        /* Our source snapshot advanced but the caller still owns the older output. */
-        sample->valid = 0;
-        atomic_store(&g_preview_dirty, 1);
-        *retry_ms = now_ms() + 50;
-        return NULL;
+        /* Fractional scaling allocates its workspace before writing any pixels. */
+        if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh,
+                                         reuse_scaled ? scaled_dirty : NULL)) {
+            if (frame != previous) free(frame);
+            /* Our source snapshot advanced but the caller still owns the older output. */
+            sample->valid = 0;
+            atomic_store(&g_preview_dirty, 1);
+            *retry_ms = now_ms() + 50;
+            return NULL;
+        }
     }
     pthread_mutex_lock(&g_preview_mutex);
     int current_generation = generation == atomic_load(&g_preview_generation);
