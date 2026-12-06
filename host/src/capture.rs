@@ -596,17 +596,52 @@ struct CaptureGeometry {
 static CAPTURE_ENDPOINTS: Mutex<BTreeMap<u32, Weak<CaptureEndpoint>>> = Mutex::new(BTreeMap::new());
 
 #[derive(Clone)]
-pub(crate) struct RoleCaptureLease(Weak<CaptureEndpoint>);
+pub(crate) struct RoleCaptureLease {
+    endpoint: Weak<CaptureEndpoint>,
+    owner: Arc<Mutex<RoleCaptureOwner>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoleCaptureOwner {
+    Staged,
+    Abandoned,
+    ExtraSession,
+}
 
 impl RoleCaptureLease {
     pub(crate) fn current(&self) -> Result<CaptureEndpointIdentity> {
-        let endpoint = self.0.upgrade().context("The staged role capture ended")?;
+        let endpoint = self.endpoint.upgrade().context("The staged role capture ended")?;
         let registered = CAPTURE_ENDPOINTS.lock().unwrap().get(&endpoint.info.instance).and_then(Weak::upgrade)
             .context("The staged role capture is no longer registered")?;
         anyhow::ensure!(Arc::ptr_eq(&endpoint, &registered)
             && HelperIdentity::for_parent(endpoint.info.helper.pid, std::process::id())? == endpoint.info.helper,
             "The staged role capture owner changed");
         Ok(endpoint.info)
+    }
+
+    /// Hold the staged capture through RandR, durable commit and relay publication.
+    /// The callback may verify this helper via `current` but must not stop it.
+    #[allow(dead_code)] // Called by the role actor when its live route is wired.
+    pub(crate) fn commit_and_promote<T>(&self, slot: u32, publish: impl FnOnce() -> Result<T>) -> Result<T> {
+        let mut owner = self.owner.lock().map_err(|_| anyhow::anyhow!("Role capture ownership lock failed"))?;
+        anyhow::ensure!(*owner == RoleCaptureOwner::Staged, "The role capture is no longer staged");
+        anyhow::ensure!(self.current()?.instance == slot, "The role commit belongs to another capture slot");
+        let published = publish()?;
+        *owner = RoleCaptureOwner::ExtraSession;
+        Ok(published)
+    }
+
+    fn actor_owns_layout(&self) -> bool {
+        self.owner.lock().map_or(true, |owner| *owner != RoleCaptureOwner::ExtraSession)
+    }
+
+    fn abandon_if_staged(&self) -> bool {
+        let Ok(mut owner) = self.owner.lock() else { return true };
+        if *owner == RoleCaptureOwner::ExtraSession {
+            return false;
+        }
+        *owner = RoleCaptureOwner::Abandoned;
+        true
     }
 }
 
@@ -934,7 +969,10 @@ impl CaptureManager {
             anyhow::ensure!(!*shutdown.borrow() && *display.borrow(), "The reserved role capture lost its owner");
             let registered = self.helper_child.as_ref().and_then(|helper| helper.handoff.as_ref())
                 .context("The staged role capture did not register its helper and pipes")?;
-            let lease = RoleCaptureLease(Arc::downgrade(registered));
+            let lease = RoleCaptureLease {
+                endpoint: Arc::downgrade(registered),
+                owner: Arc::new(Mutex::new(RoleCaptureOwner::Staged)),
+            };
             lease.current()?;
             Ok(lease)
         });
@@ -952,6 +990,16 @@ impl CaptureManager {
     pub(crate) fn staged_role_capture(&self, settings: &EncoderSettings) -> Result<CaptureEndpointIdentity> {
         anyhow::ensure!(!settings.changes_capture_mode(&self.config), "The staged role capture mode changed");
         self.role_capture.as_ref().context("The capture helper was not staged for a role")?.current()
+    }
+
+    // Cancel preparation before invalidating its helper. A successful role
+    // publication instead hands all subsequent layout operations to this slot.
+    fn abandon_role_preparation(&self) -> bool {
+        self.role_capture.as_ref().is_some_and(RoleCaptureLease::abandon_if_staged)
+    }
+
+    fn role_actor_owns_layout(&self) -> bool {
+        self.role_capture.as_ref().is_some_and(RoleCaptureLease::actor_owns_layout)
     }
 
     pub(crate) fn seed_capture_settings(config: &mut CaptureConfig, settings: &EncoderSettings) {
@@ -1904,7 +1952,6 @@ impl CaptureManager {
         let mut mode_rx = self.mode_rx.clone();
         let mut stream_rx = self.stream_rx.clone();
         let mut x11_layout = JoinSet::new();
-        let actor_layout = self.role_capture.is_some();
         // Frame size the running encoder was configured for, so a later mode
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
@@ -1918,6 +1965,7 @@ impl CaptureManager {
 
         'pipeline: loop {
             if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
+                let actor_layout = self.abandon_role_preparation();
                 x11_layout.shutdown().await;
                 if self.helper_child.is_some() && !actor_layout {
                     Self::disable_evdi_display(self.helper_card).await;
@@ -1931,14 +1979,16 @@ impl CaptureManager {
                 activity = admission.enter_when_open() => activity,
             };
             let mut recovering = std::mem::take(&mut recovering_encoder);
-            if let Some(role) = &self.role_capture {
-                if !*display_rx.borrow() {
+            if let Some(role) = self.role_capture.as_ref().filter(|role| role.actor_owns_layout()) {
+                if !*display_rx.borrow() && role.abandon_if_staged() {
                     self.shutdown().await;
                     return Ok(());
                 }
                 if let Err(error) = role.current() {
-                    self.shutdown().await;
-                    return Err(error);
+                    if role.abandon_if_staged() {
+                        self.shutdown().await;
+                        return Err(error);
+                    }
                 }
             }
             // Apply the latest runtime settings before (re)starting anything
@@ -1949,7 +1999,7 @@ impl CaptureManager {
                 let needs_helper_restart = self.helper_child.is_some()
                     && s.changes_capture_mode(&self.config);
                 if needs_helper_restart {
-                    if actor_layout {
+                    if self.abandon_role_preparation() {
                         self.shutdown().await;
                         anyhow::bail!("The role capture requires a new RandR transaction for the changed mode");
                     }
@@ -2051,7 +2101,7 @@ impl CaptureManager {
 
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
-                anyhow::ensure!(!actor_layout, "The role capture cannot replace its staged helper");
+                anyhow::ensure!(!self.abandon_role_preparation(), "The role capture cannot replace its staged helper");
                 #[cfg(not(feature = "inproc-encoder"))]
                 if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
                     crate::frame_revision::warm_mux_stats_probe();
@@ -2095,7 +2145,7 @@ impl CaptureManager {
             // enabling it unconditionally puts a monitor on the desktop that
             // nobody can see, and KDE happily moves windows onto it. The
             // display_rx branch below enables it the moment that changes.
-            if !actor_layout && !recovering && *display_rx.borrow() {
+            if !self.role_actor_owns_layout() && !recovering && *display_rx.borrow() {
                 Self::enable_evdi_display(self.helper_card, self.config.position, &mut x11_layout, &self.assigned_tablets).await;
             }
 
@@ -2519,7 +2569,7 @@ impl CaptureManager {
                     let wanted = *display_rx.borrow();
                     if wanted {
                         info!("Tablet is a screen — enabling the virtual display");
-                        if !actor_layout {
+                        if !self.role_actor_owns_layout() {
                             Self::enable_evdi_display(card, self.config.position, &mut x11_layout, &self.assigned_tablets).await;
                         }
                         resume_same_encoder = true;
@@ -2529,6 +2579,7 @@ impl CaptureManager {
                         // with the session, and the top of the outer loop
                         // waits for a tablet before bringing anything back.
                         info!("Tablet is not a screen — disabling the virtual display");
+                        let actor_layout = self.abandon_role_preparation();
                         x11_layout.shutdown().await;
                         if !actor_layout {
                             Self::disable_evdi_display(card).await;
@@ -2538,6 +2589,7 @@ impl CaptureManager {
                 }
                 _ = shutdown_rx.changed() => {
                     info!("Shutdown requested — tearing down the capture pipeline");
+                    let actor_layout = self.abandon_role_preparation();
                     // Drop the encode task, which closes our read end of the
                     // pipe. Nothing drains it during shutdown, so ffmpeg would
                     // otherwise block writing into a full pipe and never reach
@@ -2566,6 +2618,9 @@ impl CaptureManager {
                 reconfigure_encoder = true;
             }
             if reconfigure_encoder {
+                if settings_rx.borrow().changes_capture_mode(&self.config) {
+                    self.abandon_role_preparation();
+                }
                 // The old FIFO may still hold part of a raw frame. Isolate it
                 // before starting the next reader.
                 match Self::rotate_fifo(&fifo_path_for(self.config.instance)) {
@@ -2617,6 +2672,7 @@ impl CaptureManager {
                 continue 'session;
             }
 
+            self.abandon_role_preparation();
             sessions.close_generation();
             // Wind the encoder down before rebuilding it.
             #[cfg(feature = "inproc-encoder")]
@@ -2827,6 +2883,7 @@ impl CaptureManager {
     }
 
     pub fn stop(&mut self) {
+        self.abandon_role_preparation();
         if let Some(task) = self.helper_stdout_task.take() {
             task.abort();
         }
@@ -2845,6 +2902,7 @@ impl CaptureManager {
     /// with an immediate restart — which is exactly what "Apply & restart" in
     /// the GUI does — and two processes on one FIFO produce torn frames.
     pub async fn shutdown(&mut self) {
+        self.abandon_role_preparation();
         if let Some(task) = self.helper_stdout_task.take() {
             task.abort();
         }
@@ -2901,7 +2959,7 @@ mod helper_snapshot_tests {
 
     #[cfg(not(feature = "inproc-encoder"))]
     #[test]
-    fn role_capture_hands_the_exact_started_helper_to_the_encoder() -> Result<()> {
+    fn role_capture_reuses_the_staged_helper_then_resumes_ordinary_capture() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let status = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "capture::helper_snapshot_tests::role_capture_stage_child", "--ignored", "--nocapture"])
@@ -2941,11 +2999,12 @@ while (($#)); do
     shift
 done
 printf 'EVDI_CONNECTED card%s\n' "$card"
-IFS= read -n 1 -r byte
+IFS= read -n 1 -r
 while [[ ! -e "$USCREEN_PRIVATE_ROLE_CAPTURE/primed" ]]; do sleep 0.02; done
 printf 'MODE_CHANGED 320 240 90\nSTREAM_SIZE 320 240\n'
-cat "$USCREEN_PRIVATE_ROLE_CAPTURE/synthetic.nv12" > "$fifo"
-while IFS= read -n 1 -r byte; do :; done
+exec 3> "$fifo"
+cat "$USCREEN_PRIVATE_ROLE_CAPTURE/synthetic.nv12" >&3
+while IFS= read -n 1 -r; do :; done
 "#)?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
         let edid = root.join("fixture-edid");
@@ -2958,7 +3017,7 @@ while IFS= read -n 1 -r byte; do :; done
         };
         let (_assign, assigned) = watch::channel(vec![1]);
         let mut capture = CaptureManager::new(config.clone(), assigned);
-        let (_settings, settings) = watch::channel(EncoderSettings {
+        let (control, settings) = watch::channel(EncoderSettings {
             encoder: config.encoder.clone(), tablet_software_avc: false, tablet_hevc_vaapi: false, fps: 90,
             fps_choice: 90, fps_global_auto: false, panel_fps: None, bitrate: config.bitrate,
             width: config.width, height: config.height, quality: config.quality, width_mm: config.width_mm,
@@ -2966,7 +3025,7 @@ while IFS= read -n 1 -r byte; do :; done
             requested_bitrate: Default::default(),
         });
         let (stop, shutdown) = watch::channel(false);
-        let (_tablet, display) = watch::channel(true);
+        let (tablet, display) = watch::channel(true);
         let lease = capture.stage_role_capture(shutdown.clone(), display.clone(), settings.clone()).await?;
         let original = lease.current()?;
         assert_eq!((original.instance, original.card), (1, 109));
@@ -3006,13 +3065,57 @@ while IFS= read -n 1 -r byte; do :; done
             let first = packets.recv().await?;
             anyhow::ensure!(first.is_idr && first.codec_config.is_some(), "The staged FIFO returned no startup IDR");
             assert_eq!(lease.current()?, original);
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(first.generation)
         }).await;
+        let before = probe.context("The staged role capture did not deliver a fresh access unit")??;
+
+        // A refused publication must leave the exact helper under the staging
+        // actor. A later successful publication hands it to ordinary capture.
+        assert!(lease.commit_and_promote(2, || -> Result<()> { panic!("wrong-slot commit was called") }).is_err());
+        let refused = lease.commit_and_promote(1, || -> Result<()> { anyhow::bail!("fixture refused publication") });
+        assert_eq!(refused.unwrap_err().to_string(), "fixture refused publication");
+        assert!(lease.actor_owns_layout());
+        assert_eq!(lease.current()?, original);
+        lease.commit_and_promote(1, || Ok(std::fs::write(root.join("committed"), [])?))?;
+        assert!(!lease.actor_owns_layout());
+        assert!(lease.commit_and_promote(1, || -> Result<()> { panic!("repeated commit was called") }).is_err());
+        assert_eq!(lease.current()?, original);
+
+        control.send_modify(|current| current.width_mm += 10);
+        let changed = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let packet = packets.recv().await?;
+                if packet.generation > before && packet.is_idr {
+                    break Ok::<_, anyhow::Error>(packet.generation);
+                }
+            }
+        }).await.context("A committed role never resumed capture after its mode changed")?
+            .context("A committed role abandoned capture on an ordinary mode change")?;
+        assert!(lease.current().is_err(), "A changed EDID must replace the staged helper");
+
+        // A normal detach parks the capture until reattachment. The staged
+        // abnormal-stop path instead exits the pipeline permanently.
+        tablet.send_replace(false);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while CAPTURE_ENDPOINTS.lock().unwrap().get(&1).and_then(Weak::upgrade).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.context("The committed role did not release its helper on detach")?;
+        assert!(!task.is_finished(), "A committed role must allow reattachment");
+        tablet.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let packet = packets.recv().await?;
+                if packet.generation > changed && packet.is_idr {
+                    break Ok::<_, anyhow::Error>(());
+                }
+            }
+        }).await.context("Reattaching the committed role did not resume capture")??;
+
         stop.send_replace(true);
         task.await??;
         assert!(lease.current().is_err());
         assert!(CaptureManager::fifo_identity(&fifo).is_none());
-        probe.context("The staged role capture did not deliver a fresh access unit")??;
         std::fs::remove_file(root.join("primed"))?;
         crate::tests::exercise_extra_session_custody(config).await?;
         Ok(())
