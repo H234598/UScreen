@@ -16,10 +16,12 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -886,17 +888,33 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         connection: Socket, stream: InputStream, buffer: ByteArray, length: Int, deadlineNanos: Long?
     ) {
         var offset = 0
-        while (offset < length) {
-            if (deadlineNanos != null) {
-                // SO_TIMEOUT applies to one read. Recompute it even after a
-                // partial read so incoming bytes cannot extend the AVC sync budget.
-                val remaining = deadlineNanos - System.nanoTime()
-                if (remaining <= 0) throw SocketTimeoutException("Video stream startup timed out")
-                connection.soTimeout = ((remaining + 999_999L) / 1_000_000L).toInt()
+        try {
+            while (offset < length) {
+                if (deadlineNanos != null) {
+                    // SO_TIMEOUT applies to one read. Recompute it even after a
+                    // partial read so incoming bytes cannot extend the AVC sync budget.
+                    val remaining = deadlineNanos - System.nanoTime()
+                    if (remaining <= 0) throw SocketTimeoutException("Video stream startup timed out")
+                    connection.soTimeout = ((remaining + 999_999L) / 1_000_000L).toInt()
+                }
+                val read = stream.read(buffer, offset, length - offset)
+                if (read < 0) throw EOFException("Stream closed")
+                offset += read
             }
-            val read = stream.read(buffer, offset, length - offset)
-            if (read < 0) throw java.io.EOFException("Stream closed")
-            offset += read
+        } catch (error: IOException) {
+            if (error is EOFException || error is SocketException) retryAfterTransportLoss(connection)
+            throw error
+        }
+    }
+
+    @Synchronized
+    private fun retryAfterTransportLoss(connection: Socket) {
+        // A replacement earns a fast retry only after it has decoded a
+        // stable stream itself. A listener that closes during startup backs off.
+        if (isRunning && codecAlive && socket === connection && streamingSocket === connection &&
+            outputsSinceStall >= STABLE_OUTPUT_FRAMES
+        ) {
+            retryImmediately = true
         }
     }
 
