@@ -104,6 +104,12 @@ pub(super) fn check_enrollment(config: &FileConfig, authority: &Authority) -> Re
     Ok(())
 }
 
+pub(super) fn verify_grant(record: &PersistedRole) -> Result<()> {
+    let cfg = decode(&read_private(&record.profile.path)?)?;
+    record_of(&cfg, &record.authority)?.context("The display role grant was revoked")?;
+    Ok(())
+}
+
 pub(super) fn record_enrollment(config: &mut FileConfig, authority: &Authority, checkpoint: Checkpoint) -> Result<bool> {
     check_enrollment(config, authority)?;
     if has_record(config, &authority.hardware) {

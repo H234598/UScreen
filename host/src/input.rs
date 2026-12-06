@@ -1632,6 +1632,11 @@ pub(crate) struct RoleControlLease {
 impl RoleControlLease {
     pub(crate) fn nonce(&self) -> &str { &self.nonce }
 
+    pub(crate) fn replacement(&self) -> Option<Self> {
+        let next = self.slot.role_epoch()?;
+        (next.generation != self.generation && next.nonce != self.nonce).then_some(next)
+    }
+
     fn lock_current(&self) -> Option<MutexGuard<'_, InjectDevices>> {
         self.slot.0.lock().ok().filter(|state| state.session_generation == self.generation
             && state.role_epoch.as_deref() == Some(&self.nonce))
@@ -3395,6 +3400,7 @@ mod tests {
             let mut old = connect(&config.input_token, &first_epoch, true).await;
             let previous = slot.role_epoch().unwrap();
             assert_eq!(previous.nonce(), first_epoch);
+            assert!(previous.replacement().is_none());
             assert_eq!(previous.next_poll_serial().unwrap(), 1);
             assert_eq!(slot.role_epoch().unwrap().next_poll_serial().unwrap(), 2);
             let initial = latency.begin_constrained_preview();
@@ -3408,6 +3414,7 @@ mod tests {
             assert!(previous.next_poll_serial().is_err());
             let current_lease = slot.role_epoch().unwrap();
             assert_eq!(current_lease.nonce(), next_epoch);
+            assert_eq!(previous.replacement().unwrap().nonce(), next_epoch);
             assert_eq!(current_lease.next_poll_serial().unwrap(), 1);
             let preview = latency.begin_constrained_preview();
             let seq = preview.frame_sequence_for_preview(std::time::Instant::now(), 1024);

@@ -293,7 +293,7 @@ pub(super) struct Owner {
 
 impl Owner {
     pub(super) fn from_profile(cfg: &config::FileConfig, hardware: &str, device: &AdbDevice, generation: u64) -> Option<Self> {
-        if !cfg.require_token || cfg.tablets.get(hardware)?.apk_role_managed != Some(true)
+        if !granted(cfg, hardware)
             || is_fake_serial(&device.serial) || is_fake_serial(hardware)
         {
             return None;
@@ -340,19 +340,19 @@ impl Ticket {
     }
 
     fn check(&self, authority: &Authority, sysfs: &Path, deadline: Instant) -> Result<()> {
-        self.check_transport(authority, sysfs, deadline)?;
+        self.check_transport(&authority.hardware, sysfs, deadline)?;
         ensure!(self.control.as_ref().is_none_or(input::RoleControlLease::current),
             "Display role owner changed");
         Ok(())
     }
 
-    fn check_transport(&self, authority: &Authority, sysfs: &Path, deadline: Instant) -> Result<()> {
+    fn check_transport(&self, hardware: &str, sysfs: &Path, deadline: Instant) -> Result<()> {
         ensure!(Instant::now() < deadline, "Display role exchange expired");
-        ensure!(authority.hardware == self.owner.hardware && self.selected.has_changed().ok() == Some(false)
+        ensure!(hardware == self.owner.hardware && self.selected.has_changed().ok() == Some(false)
             && self.tracked.current(),
             "Display role owner changed");
         if let Some(path) = self.owner.usb_path.as_deref() {
-            ensure!(usb_slot_presence::role_usb_present(sysfs, path, &authority.hardware),
+            ensure!(usb_slot_presence::role_usb_present(sysfs, path, hardware),
                 "Display role USB owner is not physically authorized");
         }
         Ok(())
@@ -526,6 +526,7 @@ async fn exchange(address: SocketAddr, record: &PersistedRole, ticket: &Ticket,
     ensure!(address == ticket.tracked.address(), "Display role poll does not match the tracked ADB endpoint");
     ensure!(lower_hex(challenge, 32), "Invalid display role challenge");
     record.profile.ready()?;
+    durable::verify_grant(record)?;
     let authority = &record.authority;
     ticket.check(authority, sysfs, deadline)?;
     timeout_at(deadline, async {

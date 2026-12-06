@@ -267,15 +267,14 @@ fn selected_owner_requires_one_ready_alias_and_one_transport_id() {
 }
 
 #[test]
-fn apk_role_management_does_not_depend_on_the_current_mirror_setting() -> Result<()> {
+fn removing_the_mirror_grant_invalidates_the_selected_role_owner() -> Result<()> {
     let mut profile: config::FileConfig = toml::from_str(
         "require_token = true\n[tablets.TABLET]\napk_role_managed = true\nmirror_source = \"Desk\"\n",
     )?;
     let device = ready_adb_device(NET).unwrap();
     assert!(Owner::from_profile(&profile, HARDWARE, &device, 0).is_some());
     profile.tablets.get_mut(HARDWARE).unwrap().mirror_source = None;
-    assert!(Owner::from_profile(&profile, HARDWARE, &device, 0).is_some(),
-        "A committed extended role must retain its selected owner's Android management path");
+    assert!(Owner::from_profile(&profile, HARDWARE, &device, 0).is_none());
     Ok(())
 }
 
@@ -305,6 +304,25 @@ async fn native_poll_uses_one_selected_socket_and_the_pinned_numeric_user() -> R
         assert_eq!(checkpoint.resolve(request, Outcome::Confirmed)?.wire(), format!("1:extended:confirmed:{ID}:extended"));
         Ok(())
     })
+}
+
+#[tokio::test]
+async fn revoked_mirror_grant_fences_a_live_role_poll_before_adb() -> Result<()> {
+    let stub = Stub::start(NET).await?;
+    let (_owner, selected) = watch::channel(Some(selected(NET)));
+    let mut record = record()?;
+    let ticket = stub.ticket(selected)?;
+    let text = std::fs::read_to_string(&record.path)?;
+    let mut cfg: config::FileConfig = toml::from_str(&text)?;
+    cfg.tablets.get_mut(HARDWARE).unwrap().mirror_source = None;
+    crate::config_store::ConfigStore::lock(record.path.clone())?
+        .publish(toml::to_string_pretty(&cfg)?.as_bytes())?;
+    let result = poll_on(stub.address, &mut record, ticket, CHALLENGE,
+        Path::new("/nonexistent-test-sysfs"), deadline()).await;
+    assert!(matches!(result, Err(error) if error.to_string() == "The display role grant was revoked"));
+    let listener = stub.listener.as_ref().unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(20), listener.accept()).await.is_err());
+    Ok(())
 }
 
 #[tokio::test]
@@ -534,7 +552,7 @@ async fn both_direction_commits_keep_the_same_tablet_managed() -> Result<()> {
                 assert_eq!(*active, from);
                 checkpoint.stage((desired == Role::Extended).then_some(1))?.commit()?;
                 *active = desired;
-                cfg.tablets.get_mut(HARDWARE).unwrap().mirror_source = (*active == Role::Mirror).then(|| "Desk".into());
+                assert_eq!(cfg.tablets[HARDWARE].mirror_source.as_deref(), Some("Desk"));
                 Ok(())
             }),
             role_shell(listener, &wire, &pending),
