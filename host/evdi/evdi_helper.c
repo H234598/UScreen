@@ -1944,10 +1944,12 @@ static void *writer_thread(void *arg) {
         long long write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         bool first_write = true;
         while (remaining > 0 && g_running) {
-            if (!first_write) {
+            long long wait_ms = first_write ? 0 : write_deadline - now_ms();
+            /* The reader may free space while this thread is descheduled past its deadline. */
+            bool expired_write_attempt = !first_write && wait_ms <= 0;
+            if (wait_ms > 0) {
                 struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
-                long long wait_ms = write_deadline - now_ms();
-                int pr = wait_ms > 0 ? poll(&wfd, 1, (int)wait_ms) : 0;
+                int pr = poll(&wfd, 1, (int)wait_ms);
                 if (pr < 0 && errno == EINTR) continue;
                 if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
                     if (pr == 0 && have_fifo_identity) {
@@ -1968,8 +1970,18 @@ static void *writer_thread(void *arg) {
             }
             ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
             if (written <= 0) {
-                if (written < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-                fprintf(stderr, "[evdi-helper] FIFO write failed: %s\n", strerror(errno));
+                const bool transient = written < 0 && (errno == EINTR || errno == EAGAIN);
+                if (transient && !expired_write_attempt) continue;
+                bool expired_without_progress = expired_write_attempt && (written == 0 || transient);
+                if (expired_without_progress && have_fifo_identity) {
+                    stalled_fifo = fifo_identity;
+                    awaiting_replacement = 1;
+                    stall_report_pending = true;
+                }
+                if (expired_without_progress)
+                    fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
+                else
+                    fprintf(stderr, "[evdi-helper] FIFO write failed: %s\n", strerror(errno));
                 close(g_capture_fifo_fd);
                 g_capture_fifo_fd = -1;
                 break;

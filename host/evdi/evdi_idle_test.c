@@ -6,17 +6,21 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <unistd.h>
 static int create_test_thread(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static int observe_writer_poll(struct pollfd *, nfds_t, int);
 static int observe_writer_ppoll(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
 static int preview_fixture_clock_gettime(clockid_t, struct timespec *);
+static ssize_t capture_fixture_write(int, const void *, size_t);
 #define pthread_create create_test_thread
 #define poll observe_writer_poll
 #define ppoll observe_writer_ppoll
 #define clock_gettime preview_fixture_clock_gettime
+#define write capture_fixture_write
 #define main evdi_helper_main
 #include "evdi_helper.c"
 #undef main
+#undef write
 #undef clock_gettime
 #undef ppoll
 #undef poll
@@ -36,8 +40,42 @@ static atomic_int observed_fifo = -1;
 static atomic_bool observed_full_wait;
 static atomic_llong preview_fixture_now_ms;
 static _Thread_local bool use_preview_fixture_clock;
+static atomic_llong capture_fixture_now_ms;
+static atomic_int capture_fixture_write_count;
+static atomic_bool capture_fixture_rescue_done;
+static atomic_bool capture_fixture_drain_on_expiry;
+static int capture_fixture_reader = -1;
+static unsigned char *capture_fixture_rescued;
+static size_t capture_fixture_rescued_size;
+static _Thread_local bool use_capture_fixture_clock;
+static _Thread_local bool capture_fixture_after_first_write;
 
 static int preview_fixture_clock_gettime(clockid_t clock, struct timespec *time) {
+    if (use_capture_fixture_clock && clock == CLOCK_MONOTONIC) {
+        long long ms = atomic_load(&capture_fixture_now_ms);
+        if (atomic_load(&capture_fixture_write_count) > 0) {
+            if (!capture_fixture_after_first_write) {
+                capture_fixture_after_first_write = true;
+            } else if (!atomic_load(&capture_fixture_rescue_done)) {
+                size_t used = 0;
+                if (atomic_load(&capture_fixture_drain_on_expiry)) {
+                    while (used < (size_t)g_packed_size) {
+                        ssize_t n = read(capture_fixture_reader, capture_fixture_rescued + used,
+                                (size_t)g_packed_size - used);
+                        if (n <= 0) break;
+                        used += (size_t)n;
+                    }
+                }
+                capture_fixture_rescued_size = used;
+                atomic_store(&capture_fixture_rescue_done, true);
+                ms += FIFO_WRITE_STALL_MS + 1;
+            }
+        }
+        atomic_store(&capture_fixture_now_ms, ms);
+        time->tv_sec = ms / 1000;
+        time->tv_nsec = (ms % 1000) * 1000000;
+        return 0;
+    }
     if (!use_preview_fixture_clock || clock != CLOCK_MONOTONIC)
         return clock_gettime(clock, time);
     long long ms = atomic_load(&preview_fixture_now_ms);
@@ -49,6 +87,18 @@ static int preview_fixture_clock_gettime(clockid_t clock, struct timespec *time)
 static void *preview_writer_with_fixture_clock(void *arg) {
     use_preview_fixture_clock = true;
     return preview_writer_thread(arg);
+}
+
+static void *capture_writer_with_fixture_clock(void *arg) {
+    use_capture_fixture_clock = true;
+    return writer_thread(arg);
+}
+
+static ssize_t capture_fixture_write(int fd, const void *buffer, size_t count) {
+    ssize_t written = write(fd, buffer, count);
+    if (written > 0 && use_capture_fixture_clock && fd == g_capture_fifo_fd)
+        atomic_fetch_add(&capture_fixture_write_count, 1);
+    return written;
 }
 
 static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
@@ -776,6 +826,125 @@ static void stalled_fifo_releases_the_writer(void) {
     close(replacement);
     restore_metadata_stdout(lines, saved_stdout);
     assert(unlink(path) == 0 && rmdir(dir) == 0);
+}
+
+static void run_late_writer_deadline_case(bool drain_after_expiry) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], path[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-late-writer.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(path, sizeof(path), "%s/capture.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(path) && mkfifo(path, 0600) == 0);
+
+    int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0);
+    mode(1920, 1200, FOURCC('X','R','2','4'));
+    if (g_latest_valid) consume();
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    unsigned char expected_y = 235;
+    if (!g_latest_valid) {
+        memset(g_framebuffer, 0, (size_t)g_fb_size);
+        grab_now();
+        expected_y = 16;
+    }
+    assert(g_latest_valid);
+    capture_fixture_reader = reader;
+    capture_fixture_rescued = malloc((size_t)g_packed_size);
+    assert(capture_fixture_rescued);
+    capture_fixture_rescued_size = 0;
+    atomic_store(&capture_fixture_now_ms, 10000);
+    atomic_store(&capture_fixture_write_count, 0);
+    atomic_store(&capture_fixture_rescue_done, false);
+    atomic_store(&capture_fixture_drain_on_expiry, drain_after_expiry);
+    int saved_stdout;
+    FILE *lines = capture_metadata_stdout(&saved_stdout);
+    g_fifo_path = path;
+    g_running = 1;
+
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, capture_writer_with_fixture_clock, NULL) == 0);
+    long long wait_until = now_ms() + 1000;
+    while (!atomic_load(&capture_fixture_rescue_done) && now_ms() < wait_until) usleep(1000);
+    if (!atomic_load(&capture_fixture_rescue_done))
+        fprintf(stderr, "late writer fixture did not reach first partial write: writes=%d fd=%d latest=%d grab_us=%lld buffers_ready=%d running=%d\n",
+                atomic_load(&capture_fixture_write_count), g_capture_fifo_fd, g_latest_valid,
+                g_latest_grab_us, g_buffers_ready, g_running);
+    assert(atomic_load(&capture_fixture_rescue_done));
+    struct stat identity;
+    assert(fstat(reader, &identity) == 0);
+
+    if (drain_after_expiry) {
+        assert(capture_fixture_rescued_size > 0 && capture_fixture_rescued_size < (size_t)g_packed_size);
+        size_t total = capture_fixture_rescued_size;
+        long long deadline = now_ms() + 1500;
+        struct pollfd ready = { .fd = reader, .events = POLLIN };
+        while (total < (size_t)g_packed_size && now_ms() < deadline) {
+            if (poll(&ready, 1, 50) != 1 || !(ready.revents & POLLIN)) continue;
+            ssize_t n = read(reader, capture_fixture_rescued + total, (size_t)g_packed_size - total);
+            if (n > 0) total += (size_t)n;
+            else break;
+        }
+
+        g_running = 0;
+        pthread_mutex_lock(&g_swap_mutex);
+        notify_writer();
+        pthread_mutex_unlock(&g_swap_mutex);
+        pthread_join(writer, NULL);
+        assert(total == (size_t)g_packed_size && "late writer must finish a healthy frame after the FIFO becomes writable");
+        for (size_t i = 0; i < total; i++)
+            assert(capture_fixture_rescued[i] == (i < (size_t)1920 * 1200 ? expected_y : 128));
+        struct stat still_open;
+        assert(g_capture_fifo_fd >= 0 && fstat(g_capture_fifo_fd, &still_open) == 0);
+        assert(still_open.st_dev == identity.st_dev && still_open.st_ino == identity.st_ino);
+        char status[256];
+        while (fgets(status, sizeof(status), lines)) {
+            uintmax_t dev, ino;
+            assert(sscanf(status, "CAPTURE_FIFO_STALLED %ju %ju", &dev, &ino) != 2);
+        }
+        clearerr(lines);
+    } else {
+        struct pollfd ready = { .fd = fileno(lines), .events = POLLIN };
+        assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+        char line[128];
+        uintmax_t dev, ino;
+        assert(fgets(line, sizeof(line), lines));
+        assert(sscanf(line, "CAPTURE_FIFO_STALLED %ju %ju", &dev, &ino) == 2);
+        assert(dev == (uintmax_t)identity.st_dev && ino == (uintmax_t)identity.st_ino);
+
+        size_t partial = 0;
+        unsigned char buffer[65536];
+        ssize_t n;
+        do {
+            n = read(reader, buffer, sizeof(buffer));
+            if (n > 0) partial += (size_t)n;
+        } while (n > 0);
+        assert(n == 0 && partial > 0 && partial < (size_t)g_packed_size);
+
+        g_running = 0;
+        pthread_mutex_lock(&g_swap_mutex);
+        notify_writer();
+        pthread_mutex_unlock(&g_swap_mutex);
+        pthread_join(writer, NULL);
+    }
+
+    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    g_fifo_path = NULL;
+    capture_fixture_reader = -1;
+    free(capture_fixture_rescued);
+    capture_fixture_rescued = NULL;
+    close(reader);
+    restore_metadata_stdout(lines, saved_stdout);
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+}
+
+static void late_writer_rechecks_for_progress_after_deadline(void) {
+    run_late_writer_deadline_case(true);
+}
+
+static void expired_final_write_quarantines_partial_fifo(void) {
+    run_late_writer_deadline_case(false);
 }
 
 static unsigned char read_test_frame(int fd) {
@@ -2192,6 +2361,24 @@ int main(int argc, char **argv) {
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
     const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "late-writer") == 0) {
+        late_writer_rechecks_for_progress_after_deadline();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "expired-eagain") == 0) {
+        expired_final_write_quarantines_partial_fifo();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "writer-stall") == 0) {
+        stalled_fifo_releases_the_writer();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "preview-quantized-repeat") == 0) {
         preview_repeats_quantization_equivalent_half_scale();
         close(g_writer_event);
@@ -2240,6 +2427,8 @@ int main(int argc, char **argv) {
     full_fifo_keeps_new_damage_ahead_of_early_repeat(246, 24, 96);
     fifo_reopen_replays_static_frame();
     stalled_fifo_releases_the_writer();
+    late_writer_rechecks_for_progress_after_deadline();
+    expired_final_write_quarantines_partial_fifo();
     fifo_uses_latest_frame_at_pacing_deadline();
     bool newest_at_30hz = fifo_uses_latest_frame_when_first_byte_can_start(640, 480, 30);
     bool newest_at_120hz = fifo_uses_latest_frame_when_first_byte_can_start(1920, 1200, 120);
