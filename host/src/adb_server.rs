@@ -247,6 +247,15 @@ pub async fn rebind_reverse_pair(serial: &str, transport_id: u64, ports: [(u16, 
 
 async fn rebind_reverse_pair_on(address: SocketAddr, serial: &str, transport_id: u64,
     ports: [(u16, u16); 2]) -> Result<bool> {
+    rebind_reverse_pair_fenced(address, serial, transport_id, ports, || Ok(())).await
+}
+
+/// Check retained device/route authority after opening both exact sockets
+/// and before allowing either socket to mutate a reverse mapping.
+pub(crate) async fn rebind_reverse_pair_fenced(
+    address: SocketAddr, serial: &str, transport_id: u64, ports: [(u16, u16); 2],
+    current: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     tokio::time::timeout(REVERSE_TIMEOUT, async {
         let (video, control) = tokio::join!(
             select_transport(address, serial, transport_id),
@@ -257,6 +266,7 @@ async fn rebind_reverse_pair_on(address: SocketAddr, serial: &str, transport_id:
             (None, None) => return Ok(false),
             _ => anyhow::bail!("ADB transport selection changed while opening reverse routes"),
         };
+        current()?;
         // A failure on one port must not cancel the other command halfway
         // through. The caller treats either failure as an unconfirmed pair.
         let (video, control) = tokio::join!(set_reverse(&mut video, ports[0]), set_reverse(&mut control, ports[1]));
@@ -572,6 +582,32 @@ mod tests {
 
     const REVERSE_TEST_SERIAL: &str = "192.0.2.1:1234";
     const REVERSE_TEST_SELECTOR: &[u8; 36] = b"0020host:tport:serial:192.0.2.1:1234";
+
+    #[tokio::test]
+    async fn fenced_role_reverse_does_not_mutate_either_selected_socket_after_owner_loss() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mock = tokio::spawn(async move {
+            let (mut video, _) = listener.accept().await?;
+            let (mut control, _) = listener.accept().await?;
+            for socket in [&mut video, &mut control] {
+                let mut selection = [0; REVERSE_TEST_SELECTOR.len()];
+                socket.read_exact(&mut selection).await?;
+                assert_eq!(&selection, REVERSE_TEST_SELECTOR);
+                socket.write_all(b"OKAY").await?;
+                socket.write_all(&19_u64.to_ne_bytes()).await?;
+            }
+            for socket in [&mut video, &mut control] {
+                assert_eq!(socket.read(&mut [0]).await?, 0, "an unauthorized reverse command was sent");
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let result = rebind_reverse_pair_fenced(address, REVERSE_TEST_SERIAL, 19, [(8890, 31890), (8891, 31891)],
+            || anyhow::bail!("selected role owner retired")).await;
+        assert_eq!(result.unwrap_err().root_cause().to_string(), "selected role owner retired");
+        mock.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reverse_listing_reads_only_after_selecting_the_expected_transport() {

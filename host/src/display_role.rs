@@ -11,6 +11,7 @@ use tokio::{sync::watch, time::{timeout_at, Instant}};
 mod durable;
 mod enrollment;
 mod native;
+mod runtime_ingress;
 pub(super) use durable::RoleCommit;
 pub(super) use enrollment::enroll;
 
@@ -339,9 +340,16 @@ impl Ticket {
     }
 
     fn check(&self, authority: &Authority, sysfs: &Path, deadline: Instant) -> Result<()> {
+        self.check_transport(authority, sysfs, deadline)?;
+        ensure!(self.control.as_ref().is_none_or(input::RoleControlLease::current),
+            "Display role owner changed");
+        Ok(())
+    }
+
+    fn check_transport(&self, authority: &Authority, sysfs: &Path, deadline: Instant) -> Result<()> {
         ensure!(Instant::now() < deadline, "Display role exchange expired");
         ensure!(authority.hardware == self.owner.hardware && self.selected.has_changed().ok() == Some(false)
-            && self.tracked.current() && self.control.as_ref().is_none_or(input::RoleControlLease::current),
+            && self.tracked.current(),
             "Display role owner changed");
         if let Some(path) = self.owner.usb_path.as_deref() {
             ensure!(usb_slot_presence::role_usb_present(sysfs, path, &authority.hardware),
