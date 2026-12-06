@@ -238,6 +238,31 @@ internal class SpeakerPcmQueue {
 
 internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
 
+/** A bounded refill window after an underrun during bursty PAN playback. */
+internal class SpeakerRebuffer(
+    val head: Int,
+    profile: SpeakerBufferProfile,
+    previousWriteNs: Long,
+    writtenAtNs: Long,
+    receiveQueuedBytes: Int,
+) {
+    private val burstDeadlineNs: Long? = if (
+        profile == SpeakerBufferProfile.BLUETOOTH_PAN &&
+        previousWriteNs != 0L &&
+        writtenAtNs - previousWriteNs in 0..profile.receiveMs * 1_000_000L &&
+        receiveQueuedBytes >= SPEAKER_SHORT_CLIP_WAIT_MS * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES
+    ) {
+        // There is a real burst to refill the track with. An empty queue
+        // between deliveries should not immediately restart a tiny clip.
+        writtenAtNs + profile.trackMs * 1_000_000L
+    } else null
+
+    fun packetWaitMillis(nowNanos: Long): Long {
+        val deadline = burstDeadlineNs ?: return SPEAKER_SHORT_CLIP_WAIT_MS
+        return ((deadline - nowNanos).coerceAtLeast(0L) + 999_999L) / 1_000_000L
+    }
+}
+
 internal data class SpeakerPaddingEvent(val startedNs: Long, val startFrame: Int, val frames: Int) {
     // AudioTrack's playback head and our written position wrap at 32 bits.
     fun remainingAt(playbackHead: Int): Int = (startFrame + frames - playbackHead).coerceIn(0, frames)

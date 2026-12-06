@@ -511,7 +511,7 @@ internal class TabletMediaUpload(
             var timeoutPhase = "startup-threshold-timeout"
             val padAfterThresholdTimeout: suspend (Int) -> Unit = { head -> padToThreshold(head, timeoutPhase) }
             val underruns = SpeakerUnderruns(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0)
-            var primingHead: Int? = null
+            var rebuffer: SpeakerRebuffer? = null
             frames.takeArrivalStats()
             val trackStartedNs = System.nanoTime()
             var lastBufferReportNs = trackStartedNs
@@ -527,15 +527,16 @@ internal class TabletMediaUpload(
             }
             while (true) {
                 var next: ByteString? = null
-                if (primingHead != null && shortClip?.isPending != true) {
+                val refilling = rebuffer
+                if (refilling != null && shortClip?.isPending != true) {
                     val head = playback.playbackHeadPosition
                     // Both frame counters wrap at 32 bits; the pending buffer is small.
                     val queued = writtenFrames - head
                     val threshold = speakerStartFrames(playback)
-                    if (head != primingHead || queued >= threshold) {
-                        primingHead = null
+                    if (head != refilling.head || queued >= threshold) {
+                        rebuffer = null
                     } else if (queued > 0) {
-                        next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
+                        next = frames.receiveWithin(refilling.packetWaitMillis(System.nanoTime()))
                         if (next == null) {
                             // Unlike initial startup, an active track can
                             // restart from a lower threshold without play().
@@ -547,7 +548,7 @@ internal class TabletMediaUpload(
                                     if (next == null) padToThreshold(head, "rebuffer-direct")
                                 }
                             }
-                            if (next == null) primingHead = null
+                            if (next == null) rebuffer = null
                         }
                     }
                 }
@@ -576,20 +577,30 @@ internal class TabletMediaUpload(
                     val detail = currentUnderruns > 0 && speakerUnderrunDetails < SPEAKER_UNDERRUN_DETAILS
                     val observedNs = if (detail) System.nanoTime() else 0L
                     val head = playback.playbackHeadPosition
-                    primingHead = head
+                    val newHead = rebuffer?.head != head
+                    val receive = if (detail || (newHead && profile == SpeakerBufferProfile.BLUETOOTH_PAN)) {
+                        frames.observePending()
+                    } else null
+                    if (newHead) {
+                        rebuffer = SpeakerRebuffer(
+                            head, profile, previousTrackWriteCompletedNs, lastTrackWriteCompletedNs,
+                            receive?.queuedPcmBytes ?: 0,
+                        )
+                    }
                     if (detail) {
                         speakerUnderrunDetails++
                         // AudioTrack exposes a cumulative count. These values describe this post-write check.
                         val track = SpeakerTrackSnapshot(writtenFrames, head, playback.bufferSizeInFrames)
-                        val receive = frames.observePending()
+                        val pending = checkNotNull(receive)
                         Log.i("UScreenMedia", "Tablet speaker post-write underrun observation " +
                             "detail=$speakerUnderrunDetails/$SPEAKER_UNDERRUN_DETAILS trackStartedNs=$trackStartedNs, " +
-                            "observedNs=$observedNs receiveSampledNs=${receive.sampledNs}, " +
-                            "lastReceiveNs=${receive.lastReceiveNs} windowMaxReceiveGapUs=${receive.windowMaxReceiveGapNs / 1_000}, " +
-                            "receiveQueuedFrames=${receive.queuedPcmBytes / SPEAKER_FRAME_BYTES}, " +
+                            "observedNs=$observedNs receiveSampledNs=${pending.sampledNs}, " +
+                            "lastReceiveNs=${pending.lastReceiveNs} windowMaxReceiveGapUs=${pending.windowMaxReceiveGapNs / 1_000}, " +
+                            "receiveQueuedFrames=${pending.queuedPcmBytes / SPEAKER_FRAME_BYTES}, " +
                             "trackQueuedFrames=${track.queuedFrames ?: -1} trackCapacityFrames=${track.capacityFrames}, " +
                             "trackHeadFrames=$head trackWrittenFrames=$writtenFrames, " +
                             "previousWriteCompletedNs=$previousTrackWriteCompletedNs " +
+                            "rebufferWaitMs=${rebuffer?.packetWaitMillis(observedNs)}, " +
                             "lastWriteCompletedNs=$lastTrackWriteCompletedNs underrunsBefore=$previousUnderruns " +
                             "underruns=$currentUnderruns")
                     }

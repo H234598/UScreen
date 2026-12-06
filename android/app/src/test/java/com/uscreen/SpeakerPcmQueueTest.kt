@@ -19,6 +19,40 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 
 class SpeakerPcmQueueTest {
+    @Test fun panRecoveryBurstKeepsTheNativeThresholdAcrossShortQueueGaps() {
+        val observed = 2_000_000_000L
+        val recovery = SpeakerRebuffer(
+            head = 397_440,
+            profile = SpeakerBufferProfile.BLUETOOTH_PAN,
+            previousWriteNs = observed - 404_200_000L,
+            writtenAtNs = observed,
+            receiveQueuedBytes = 13_440 * SPEAKER_FRAME_BYTES,
+        )
+        assertEquals(397_440, recovery.head)
+        assertEquals(680L, recovery.packetWaitMillis(observed))
+        assertEquals(640L, recovery.packetWaitMillis(observed + 40_000_000L))
+        assertEquals(276L, recovery.packetWaitMillis(observed + 404_000_000L))
+        assertEquals(1L, recovery.packetWaitMillis(observed + 679_999_999L))
+        assertEquals(0L, recovery.packetWaitMillis(observed + 680_000_000L))
+        assertEquals(0L, recovery.packetWaitMillis(observed + 894_000_000L))
+    }
+
+    @Test fun isolatedClipsAndOtherTransportsKeepTheShortRecoveryWait() {
+        val observed = 120_000_000_000L
+        val pendingBytes = 13_440 * SPEAKER_FRAME_BYTES
+        val cases = listOf(
+            SpeakerRebuffer(0, SpeakerBufferProfile.STANDARD, observed - 10_000_000L, observed, pendingBytes),
+            SpeakerRebuffer(0, SpeakerBufferProfile.HIGH_JITTER, observed - 10_000_000L, observed, pendingBytes),
+            SpeakerRebuffer(0, SpeakerBufferProfile.BLUETOOTH_PAN, observed - 110_000_000_000L, observed, pendingBytes),
+            SpeakerRebuffer(0, SpeakerBufferProfile.BLUETOOTH_PAN, observed - 10_000_000L, observed, 480 * SPEAKER_FRAME_BYTES),
+            SpeakerRebuffer(0, SpeakerBufferProfile.BLUETOOTH_PAN, 0, observed, pendingBytes),
+        )
+        for (recovery in cases) {
+            assertEquals(SPEAKER_SHORT_CLIP_WAIT_MS, recovery.packetWaitMillis(observed))
+            assertEquals(SPEAKER_SHORT_CLIP_WAIT_MS, recovery.packetWaitMillis(observed + 680_000_000L))
+        }
+    }
+
     @Test fun pcmWriteStallEndsAfterTwoSecondsWithoutProgress() = runBlocking {
         var now = 0L
         var writes = 0
