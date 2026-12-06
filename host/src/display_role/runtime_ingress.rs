@@ -28,7 +28,15 @@ impl PendingIngress {
         if still_selected().is_ok() {
             timeout_at(deadline, async {
                 if let Some(old) = self.old {
-                    rebind(&self.ticket, old, still_selected).await?;
+                    let rows = adb_server::reverse_listing(&self.ticket.owner.alias, self.ticket.owner.transport_id)
+                        .await?.context("ADB cannot describe the current role reverse pair")?;
+                    let current = previous_role_ports(&rows).context("The staged role reverse pair is no longer identifiable")?
+                        .context("The staged role reverse pair disappeared")?;
+                    let staged = self.relay.ports();
+                    ensure!(rollback_owns_pair(old, staged, current), "Another owner replaced a role forward");
+                    if current != old {
+                        rebind(&self.ticket, old, still_selected).await?;
+                    }
                 } else {
                     let ports = self.relay.ports();
                     adb_server::remove_role_reverse_if_ours(self.ticket.tracked.address(),
@@ -40,6 +48,11 @@ impl PendingIngress {
         }
         Ok(())
     }
+}
+
+fn rollback_owns_pair(old: RolePorts, staged: RolePorts, current: RolePorts) -> bool {
+    (current.video == old.video || current.video == staged.video)
+        && (current.control == old.control || current.control == staged.control)
 }
 
 pub(super) struct RestoreIngress(Option<PendingIngress>);
@@ -55,6 +68,15 @@ impl RestoreIngress {
 
     pub(super) fn publish(mut self) -> RoleRelay {
         self.0.take().expect("Only a prepared ingress can be published").relay
+    }
+
+    pub(super) async fn reject(mut self, error: anyhow::Error) -> anyhow::Error {
+        let restored = self.0.as_ref().expect("Only a prepared ingress can be rejected").rollback().await;
+        self.0.take();
+        match restored {
+            Ok(()) => error,
+            Err(rollback) => error.context(format!("Could not restore the previous ADB pair: {rollback:#}")),
+        }
     }
 }
 
@@ -172,14 +194,7 @@ pub(super) async fn reopen(
             pending.0.as_mut().unwrap().fresh = Some(fresh);
             Ok(pending)
         }
-        Err(error) => {
-            let restored = pending.0.as_ref().unwrap().rollback().await;
-            let _ = pending.0.take();
-            if let Err(rollback) = restored {
-                return Err(error.context(format!("Could not restore the previous ADB pair: {rollback:#}")));
-            }
-            Err(error)
-        }
+        Err(error) => Err(pending.reject(error).await),
     }
 }
 
@@ -203,4 +218,15 @@ fn previous_role_ports(rows: &str) -> Result<Option<RolePorts>> {
         (Some(video), Some(control)) if video != control => Ok(Some(RolePorts { video, control })),
         _ => anyhow::bail!("The previous role forward pair is incomplete"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rollback_only_reclaims_lanes_from_its_own_staging_attempt() {
+    let old = RolePorts { video: 23400, control: 23401 };
+    let staged = RolePorts { video: 23500, control: 23501 };
+    assert!(rollback_owns_pair(old, staged, old));
+    assert!(rollback_owns_pair(old, staged, staged));
+    assert!(rollback_owns_pair(old, staged, RolePorts { video: staged.video, control: old.control }));
+    assert!(!rollback_owns_pair(old, staged, RolePorts { video: staged.video, control: 23601 }));
 }

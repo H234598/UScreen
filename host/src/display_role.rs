@@ -248,6 +248,10 @@ pub(super) fn granted(config: &config::FileConfig, hardware: &str) -> bool {
     })
 }
 
+pub(super) fn permits_slot(config: &config::FileConfig, hardware: &str, slot: u32) -> bool {
+    !config.tablets.iter().any(|(id, tablet)| id != hardware && tablet.display_slot == Some(slot))
+}
+
 fn fields<const N: usize>(wire: &str) -> Result<[&str; N]> {
     let mut fields = wire.split(':');
     let result = std::array::from_fn(|_| fields.next());
