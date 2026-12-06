@@ -5,6 +5,7 @@ use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
 use crate::latency::{MirrorVideoTiming, PreviewRefinementTarget};
 use crate::stream::{MirrorViewers, PreviewWrite, StreamServer};
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -1444,6 +1445,41 @@ fn retain_picture_offset(packet: &VideoPacket) -> Option<usize> {
     }
 }
 
+fn preview_wire_bytes(packet: &VideoPacket, config: Option<&bytes::Bytes>, marked: bool) -> usize {
+    packet.data.len() + crate::stream::FRAME_HEADER_BYTES
+        + if marked { KEEP_PICTURE_SEI.len() } else { 0 }
+        + config.map_or(0, |set| set.len() + crate::stream::CONFIG_HEADER_BYTES)
+}
+
+type PendingPreview = Result<PreviewFrame, broadcast::error::RecvError>;
+
+async fn wait_for_constrained_preview_room(
+    timing: &MirrorVideoTiming, wire_bytes: usize, pending: &mut broadcast::Receiver<PreviewFrame>,
+    prefetched: &mut VecDeque<PendingPreview>, idr_wire_bytes: impl Fn(&PreviewFrame) -> Option<usize>,
+) -> Option<usize> {
+    loop {
+        let replacement = prefetched.iter().enumerate().filter_map(|(index, frame)| {
+            let bytes = idr_wire_bytes(frame.as_ref().ok()?)?;
+            (bytes < wire_bytes).then_some((index, bytes))
+        }).min_by_key(|&(_, bytes)| bytes);
+        let required = replacement.map_or(wire_bytes, |(_, bytes)| bytes);
+        // Wait for either packet's credit. If both fit, preserve wire order.
+        // Buffer at most one queue's worth of frames and preserve any gap
+        // notification in its original position.
+        tokio::select! {
+            biased;
+            credit = timing.wait_for_preview_room(required, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES) => {
+                return replacement.filter(|_| credit < wire_bytes).map(|(index, _)| index);
+            }
+            frame = pending.recv(),
+                if prefetched.len() < PREVIEW_QUEUE && prefetched.back().is_none_or(Result::is_ok) =>
+            {
+                prefetched.push_back(frame);
+            }
+        }
+    }
+}
+
 async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<PreviewFrame>,
     timing: MirrorVideoTiming, rendition: Option<EvdiRendition>, mut join: Option<PreviewJoin>) -> Result<()> {
     let max_unacknowledged_bytes = rendition.map_or(MAX_UNACKNOWLEDGED_BYTES, EvdiRendition::in_flight_bytes);
@@ -1457,7 +1493,8 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
     let mut frame_deadline = static_pulse_at + START_TIMEOUT;
     let mut ack_deadline_limit = frame_deadline;
     let mut bootstrap_left = timing.has_bounded_bootstrap().then_some(PAN_REOPEN_DECODER_PREFIX);
-    loop {
+    let mut prefetched = VecDeque::new();
+    'frames: loop {
         if bootstrap_left == Some(0) {
             // Preserve a full decoder prefix regardless of the initial IDR's
             // size. A delayed ACK has its own budget once those AUs are sent.
@@ -1470,7 +1507,12 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         }
         let (frame, seed_source) = match join.take() {
             Some(join) => (join.frame, Some(join.source)),
-            None => match tokio::time::timeout_at(frame_deadline, pending.recv()).await {
+            None => match tokio::time::timeout_at(frame_deadline, async {
+                match prefetched.pop_front() {
+                    Some(frame) => frame,
+                    None => pending.recv().await,
+                }
+            }).await {
                 Ok(Ok(frame)) => (frame, None),
                 Ok(Err(broadcast::error::RecvError::Lagged(count))) => {
                     need_idr = true;
@@ -1536,16 +1578,41 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         }
         let marker_offset = (retain || drain_refinement).then(|| retain_picture_offset(&packet)).flatten();
         let config = packet.codec_config.take().filter(|_| config_changed);
-        let wire_bytes = packet.data.len() + crate::stream::FRAME_HEADER_BYTES
-            + marker_offset.map_or(0, |_| KEEP_PICTURE_SEI.len())
-            + config.as_ref().map_or(0, |set| set.len() + crate::stream::CONFIG_HEADER_BYTES);
+        let wire_bytes = preview_wire_bytes(&packet, config.as_ref(), marker_offset.is_some());
+        let idr_wire_bytes = |frame: &PreviewFrame| {
+            let candidate = &frame.packet;
+            if !candidate.is_idr || candidate.encoded_at < packet.encoded_at {
+                return None;
+            }
+            let candidate_config = candidate.codec_config.as_ref().filter(|set| !set.is_empty())?;
+            let config = (last_sent_config.as_ref() != Some(candidate_config)).then_some(candidate_config);
+            if frame.resumes_with_idr && config.is_none() && presentation.refined(frame.content) {
+                return None;
+            }
+            Some(preview_wire_bytes(candidate, config, false))
+        };
         // ADB can immediately accept local writes while its Bluetooth transport
         // queues them. A packet which expires while waiting must give way to
         // a fresh IDR that can fit in the remaining window.
         let admitted = loop {
-            let room = timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, max_unacknowledged_bytes);
+            let room = async {
+                if rendition == Some(EvdiRendition::Constrained)
+                    && last_sent_config.is_some() && bootstrap_left.is_none()
+                {
+                    wait_for_constrained_preview_room(&timing, wire_bytes, &mut pending, &mut prefetched, idr_wire_bytes).await
+                } else {
+                    timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, max_unacknowledged_bytes).await;
+                    None
+                }
+            };
             match tokio::time::timeout_at(frame_deadline.min(expires_at), room).await {
-                Ok(()) => break Instant::now() < expires_at,
+                Ok(Some(index)) => {
+                    drop(prefetched.drain(..index));
+                    dropped += index as u64 + 1;
+                    need_idr = true;
+                    continue 'frames;
+                }
+                Ok(None) => break Instant::now() < expires_at,
                 Err(error) if frame_deadline <= expires_at => {
                     if !timing.extend_preview_deadline(&mut frame_deadline, FRAME_TIMEOUT, ack_deadline_limit) {
                         return Err(error).context("mirror tablet stopped acknowledging preview video");
@@ -2492,6 +2559,64 @@ printf 'static-resume-v1\n'
             assert_eq!(frame[5..], [5; 512]);
             writer.abort();
         }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn constrained_preview_uses_a_fitting_idr_without_waiting_for_blocked_packet_expiry() {
+        // A successor can fit immediately or only after one ACK. If that ACK
+        // also admits the original picture, preserve the original order.
+        for (first, second, blocked, smaller, ack, expected) in [
+            (8192, 7168, 2048, 512, false, 5u8),
+            (2048, 13312, 4096, 1536, true, 5),
+            (8192, 7168, 2048, 1536, true, 3),
+        ] {
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let (mut client, server) = tokio::io::duplex(32 * 1024);
+            let latency = crate::latency::LatencyTracker::for_mirror(0);
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+                Some(EvdiRendition::Constrained), None));
+            let publish = |seq: u32, size, key: bool| {
+                let packet = VideoPacket {
+                    codec: Codec::H264,
+                    data: bytes::Bytes::from(vec![seq as u8; size]),
+                    is_idr: key,
+                    generation: 0,
+                    encoded_at: Instant::now().into_std(),
+                    codec_config: key.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                    raw_revision: None,
+                    seq,
+                };
+                assert!(frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).is_ok());
+            };
+            publish(0, 128, true);
+            assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+            let initial = read_packet(&mut client).await.unwrap();
+            latency.on_rendered(u32::from_be_bytes(initial[1..5].try_into().unwrap()), -1, None, None);
+            for (seq, size) in [(1, first), (2, second)] {
+                publish(seq, size, false);
+                assert_eq!(read_packet(&mut client).await.unwrap()[5], seq as u8);
+            }
+            publish(3, blocked, true);
+            assert!(tokio::time::timeout(Duration::from_millis(20), read_packet(&mut client)).await.is_err());
+            publish(4, 128, false);
+            publish(5, smaller, true);
+            if ack {
+                assert!(tokio::time::timeout(Duration::from_millis(20), read_packet(&mut client)).await.is_err());
+                latency.on_decoded(1);
+            }
+            let received = tokio::time::timeout(Duration::from_millis(100), read_packet(&mut client)).await
+                .expect("a fitting IDR is already available within the byte budget").unwrap();
+            assert_eq!(&received[..5], b"\x01\0\0\0\x03");
+            let size = if expected == 5 { smaller } else { blocked };
+            assert_eq!(received.len(), size + 5);
+            assert!(received[5..].iter().all(|&byte| byte == expected));
+            if expected == 3 {
+                assert_eq!(read_packet(&mut client).await.unwrap()[5], 4);
+                assert_eq!(read_packet(&mut client).await.unwrap()[5], 5);
+            }
+            writer.abort();
+            let _ = writer.await;
+        }
     }
 
     #[tokio::test(start_paused = true)]

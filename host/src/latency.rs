@@ -119,23 +119,16 @@ impl PreviewWindow {
         self.room_changed.notify_waiters();
     }
 
-    fn has_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) -> bool {
+    fn byte_credit(&self, max_frames: usize, max_bytes: usize) -> Option<usize> {
         // Once the tablet acknowledges frames, bound all later writes. An
         // empty window still admits one frame so even a large IDR can progress.
         if self.last_acknowledged.is_none() || self.sent.is_empty() {
-            return true;
+            return Some(usize::MAX);
         }
-        let Some(remaining_bytes) = max_bytes.checked_sub(wire_bytes) else {
-            return false;
-        };
-        self.sent.len() < max_frames
-            && self
-                .sent
-                .iter()
-                .try_fold(remaining_bytes, |remaining, &(_, bytes)| {
-                    remaining.checked_sub(bytes)
-                })
-                .is_some()
+        if self.sent.len() >= max_frames {
+            return None;
+        }
+        self.sent.iter().try_fold(max_bytes, |remaining, &(_, bytes)| remaining.checked_sub(bytes))
     }
 }
 
@@ -822,28 +815,28 @@ impl MirrorVideoTiming {
     }
 
     /// The connection's single writer waits before recording and sending a frame.
-    pub async fn wait_for_preview_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) {
+    pub async fn wait_for_preview_room(&self, wire_bytes: usize, max_frames: usize, max_bytes: usize) -> usize {
         let Some(room_changed) = &self.preview_room else {
-            return;
+            return usize::MAX;
         };
         let mut wait = PreviewCreditWait { timing: self, since: None, resolved: false };
         loop {
             // notify_waiters() also wakes a Notified made before it was called
             // but not yet polled. Create it before checking the window.
             let changed = room_changed.notified();
-            let has_room = {
+            let credit = {
                 let g = self.tracker.inner.lock().unwrap();
-                g.preview_windows.get(&self.generation).is_none_or(|window| {
-                    let has_room = window.has_room(wire_bytes, max_frames, max_bytes);
-                    if !has_room && window.credit_report.is_some() {
+                g.preview_windows.get(&self.generation).map_or(Some(usize::MAX), |window| {
+                    let credit = window.byte_credit(max_frames, max_bytes).filter(|&bytes| bytes >= wire_bytes);
+                    if credit.is_none() && window.credit_report.is_some() {
                         wait.since.get_or_insert_with(tokio::time::Instant::now);
                     }
-                    has_room
+                    credit
                 })
             };
-            if has_room {
+            if let Some(bytes) = credit {
                 wait.resolved = true;
-                return;
+                return bytes;
             }
             changed.await;
         }
