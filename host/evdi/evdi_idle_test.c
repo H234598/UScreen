@@ -356,7 +356,7 @@ static void small_conversions_do_not_wake_the_pool(void) {
     g_framebuffer[g_off_g] = 255;
     int generation = g_pool_gen;
 
-    bgra_to_nv12(g_framebuffer, output, dirty);
+    bgra_to_nv12(g_framebuffer, output, dirty, NULL);
     assert(g_pool_gen == generation);
     assert(output[0] == 172);
     assert(output[2 * g_out_w] == 0xff);
@@ -370,7 +370,7 @@ static void small_conversions_do_not_wake_the_pool(void) {
     dirty[clustered_rows / 8] = 1u;
     dirty[sizeof(dirty) - 1] = 0xfe; /* padding in the 601st row's mask byte */
     memset(output, 0xff, (size_t)g_packed_size);
-    bgra_to_nv12(g_framebuffer, output, dirty);
+    bgra_to_nv12(g_framebuffer, output, dirty, NULL);
     assert(g_pool_gen == generation + 1);
     for (int i = 0; i < g_nthreads; i++) {
         int rows = 0;
@@ -384,7 +384,7 @@ static void small_conversions_do_not_wake_the_pool(void) {
     assert(output[2 * clustered_rows * g_out_w] == 0xff);
 
     memset(dirty, 0xff, sizeof(dirty));
-    bgra_to_nv12(g_framebuffer, output, dirty);
+    bgra_to_nv12(g_framebuffer, output, dirty, NULL);
     assert(g_pool_gen == generation + 2);
     assert(output[0] == 172 && output[2 * g_out_w] == 16);
     free(output);
@@ -555,6 +555,33 @@ static void comparison_boundaries(void) {
             }
         }
     }
+}
+
+static void older_conversion_rows_leave_the_current_rgb_reference_alone(void) {
+    for (int scale = 1; scale <= 2; scale++) {
+        g_scale = scale;
+        mode(64 * scale, 40 * scale, FOURCC('X','R','2','4'));
+        black_frame();
+        const size_t older = (size_t)2 * scale * g_mode_stride;
+        const size_t newer = (size_t)4 * scale * g_mode_stride;
+        g_framebuffer[older + g_off_r] = 255;
+        grab_now();
+        consume();
+        assert(g_reference_frame[older + g_off_r] == 255);
+        assert(g_reference_frame[older + 3] == 0);
+        assert(row_is_dirty(g_dirty_fill, 1));
+
+        g_framebuffer[older + 3] = 0xff; /* ignored X byte in an older dirty row */
+        g_framebuffer[newer + g_off_g] = 255;
+        grab_now();
+        assert(g_latest_valid);
+        assert(g_reference_frame[older + 3] == 0);
+        assert(g_reference_frame[newer + g_off_g] == 255);
+        consume();
+        grab_now();
+        assert(!g_latest_valid);
+    }
+    g_scale = 1;
 }
 
 static void buffer_rotation_and_mode(void) {
@@ -2803,6 +2830,7 @@ static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) 
         consume();
     }
     struct preview_snapshot sample = {0};
+    unsigned char changed_rows[g_dirty_bytes];
     unsigned char *previous = check_unscaled_preview(&sample, NULL);
 
     g_framebuffer[g_off_r] = 255;
@@ -2811,7 +2839,7 @@ static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) 
     for (int i = 0; i < 3; i++) {
         g_framebuffer[4 * g_mode_stride + g_off_g] = i % 2 == 0 ? 255 : 0;
         if (i == 2) {
-            assert(framebuffer_changed());
+            assert(framebuffer_changed(changed_rows));
             assert(!(g_dirty_fill[0] & 1u));
         }
         grab_now();
@@ -2819,7 +2847,7 @@ static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) 
     }
     assert(g_preview_dirty_rows[0] & 1u);
     g_framebuffer[6 * g_mode_stride + g_off_b] = 255;
-    assert(framebuffer_changed());
+    assert(framebuffer_changed(changed_rows));
     /* A conversion in progress must not erase the next publication's mask. */
     assert(!(g_preview_dirty_rows[0] & (1u << 3)));
     check_unscaled_preview(&sample, previous);
@@ -2935,6 +2963,7 @@ int main(int argc, char **argv) {
         synchronous_rearm_requires_damage_and_yields();
         padding_and_unused_channel();
         comparison_boundaries();
+        older_conversion_rows_leave_the_current_rgb_reference_alone();
         buffer_rotation_and_mode();
         scaled_pixels();
         lagging_writer();

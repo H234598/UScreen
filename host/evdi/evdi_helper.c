@@ -997,10 +997,11 @@ typedef struct {
     int scale;                  /* 1 = no downscale */
     int cy0, cy1;               /* chroma-row range [cy0, cy1) this job owns */
     const unsigned char *dirty; /* NULL = convert everything */
+    const unsigned char *reference_dirty; /* NULL = snapshot every converted row */
 } conv_job_t;
 
 static inline void snapshot_source_rows(const conv_job_t *j, int cy) {
-    if (!g_reference_frame || g_mode_bpp != 4) return;
+    if (!g_reference_frame || g_mode_bpp != 4 || !row_is_dirty(j->reference_dirty, cy)) return;
     int y0 = cy * 2 * j->scale, rows = 2 * j->scale;
     if (y0 >= j->h) return;
     if (rows > j->h - y0) rows = j->h - y0;
@@ -1163,7 +1164,7 @@ static inline void convert_strip_layout(const conv_job_t *j, int or_, int og, in
         unsigned char *yo0 = j->ydst + (size_t)y0 * ow;
         unsigned char *yo1 = j->ydst + (size_t)y1 * ow;
         unsigned char *uv  = j->uvdst + (size_t)cy * ow;
-        unsigned char *ref0 = g_reference_frame && g_mode_bpp == 4
+        unsigned char *ref0 = g_reference_frame && g_mode_bpp == 4 && row_is_dirty(j->reference_dirty, cy)
             ? g_reference_frame + (size_t)y0 * stride : NULL;
         unsigned char *ref1 = ref0 ? ref0 + stride : NULL;
         convert_rows(row0, row1, yo0, yo1, uv, ow, or_, og, ob, ref0, ref1);
@@ -1240,7 +1241,7 @@ static int count_dirty_rows(const unsigned char *dirty, int rows) {
 }
 
 static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
-                         const unsigned char *dirty) {
+                         const unsigned char *dirty, const unsigned char *reference_dirty) {
     int ch = g_out_h / 2;
     int rows = g_nthreads > 1 ? count_dirty_rows(dirty, ch) : ch;
     /* Each dirty chroma row converts two luma rows. Small unscaled changes
@@ -1263,7 +1264,7 @@ static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
             }
         }
         g_jobs[i] = (conv_job_t){ src, ydst, uvdst, g_mode_h, g_mode_stride,
-                                  g_out_w, g_out_h, g_scale, cy0, cy1, dirty };
+                                  g_out_w, g_out_h, g_scale, cy0, cy1, dirty, reference_dirty };
         cy0 = cy1;
     }
     if (threads > 1) {
@@ -1329,7 +1330,7 @@ static inline int rgb_row_changed(const u32a *src, const u32a *ref,
     return 0;
 }
 
-static int framebuffer_changed(void) {
+static int framebuffer_changed(unsigned char *changed_rows) {
     if (!g_reference_frame || g_mode_bpp != 4)
         return 1;  /* allocation failure/unsupported layout: keep streaming */
 
@@ -1339,7 +1340,6 @@ static int framebuffer_changed(void) {
     channels[g_off_r] = channels[g_off_g] = channels[g_off_b] = 0xff;
     uint32_t mask;
     memcpy(&mask, channels, sizeof(mask));
-    unsigned char changed_rows[g_dirty_bytes];
     memset(changed_rows, 0, (size_t)g_dirty_bytes);
     int changed = 0;
     int width = g_out_w * g_scale;
@@ -1414,7 +1414,9 @@ static void publish_frame(long long grab_us) {
     if (!g_buffers_ready || !g_framebuffer)
         return;
     bool first_capture = grab_us > 0 && !g_preview_source_ready;
-    if (!framebuffer_changed()) {
+    unsigned char changed_rows[g_dirty_bytes];
+    const bool reference_ready = g_reference_valid && g_reference_frame && g_mode_bpp == 4;
+    if (!framebuffer_changed(changed_rows)) {
         /* A real desktop can have the same pixels as the mode seed. */
         if (first_capture) {
             pthread_mutex_lock(&g_swap_mutex);
@@ -1428,8 +1430,8 @@ static void publish_frame(long long grab_us) {
         return;  /* writer retains the last frame and its normal idle keepalive */
     }
 
-    /* Only the rows this particular buffer is missing. */
-    bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill);
+    /* An older NV12 buffer can lack rows already present in the RGB reference. */
+    bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill, reference_ready ? changed_rows : NULL);
     g_reference_valid = g_reference_frame && g_mode_bpp == 4;
 
     pthread_mutex_lock(&g_swap_mutex);
