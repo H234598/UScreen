@@ -2168,6 +2168,24 @@ static void preview_fractional_scale_keeps_thin_strokes_and_chroma() {
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
+static void preview_three_quarters_matches_area_filter() {
+    unsigned char source[8 * 8 * 3 / 2];
+    unsigned char expected[6 * 6 * 3 / 2], actual[sizeof(expected)];
+    unsigned int row_sums[8];
+    const unsigned char dirty = 0x02;
+    const unsigned char *damage[] = {NULL, &dirty};
+    for (size_t i = 0; i < sizeof(source); i++)
+        source[i] = (i * 71 + i / 3) % 256;
+    for (size_t i = 0; i < sizeof(damage) / sizeof(*damage); i++) {
+        memset(expected, 0x61, sizeof(expected));
+        memset(actual, 0x61, sizeof(actual));
+        preview_area_plane(source, 8, 8, expected, 6, 6, 1, row_sums, damage[i]);
+        preview_area_plane(source + 64, 4, 4, expected + 36, 3, 3, 2, row_sums, damage[i]);
+        assert(preview_scale_nv12(source, 8, 8, actual, 6, 6, damage[i]));
+        assert(memcmp(expected, actual, sizeof(expected)) == 0);
+    }
+}
+
 static void blocked_preview_never_stalls_main_fifo(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
@@ -2945,6 +2963,7 @@ int main(int argc, char **argv) {
     no_reference_memory();
     preview_half_scale_averages_luma_and_separate_chroma();
     preview_fractional_scale_keeps_thin_strokes_and_chroma();
+    preview_three_quarters_matches_area_filter();
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
     preview_repeats_quantization_equivalent_half_scale();

@@ -270,6 +270,36 @@ static void preview_half_plane(const unsigned char *src, int sw,
     }
 }
 
+/* Exact box filter for 1280x720 previews at 960x540 and other 4:3 scales.
+   Every four samples produce three with weights (3,1), (2,2), (1,3). */
+static void preview_three_quarters_plane(const unsigned char *src, int sw,
+                                         unsigned char *dst, int dw, int dh, int step,
+                                         const unsigned char *dirty) {
+    const int input_stride = sw * step;
+    for (int y = 0; y < dh; y++) {
+        if (!row_is_dirty(dirty, step == 1 ? y / 2 : y)) continue;
+        const int phase = y % 3;
+        const int top_weight = 3 - phase;
+        const int bottom_weight = 1 + phase;
+        const unsigned char *top = src + (size_t)(y + y / 3) * input_stride;
+        const unsigned char *bottom = top + input_stride;
+        unsigned char *out = dst + (size_t)y * dw * step;
+        for (int x = 0; x < dw; x += 3) {
+            int input = (x + x / 3) * step;
+            for (int component = 0; component < step; component++) {
+                int at = input + component;
+                int a = top[at] * top_weight + bottom[at] * bottom_weight;
+                int b = top[at + step] * top_weight + bottom[at + step] * bottom_weight;
+                int c = top[at + 2 * step] * top_weight + bottom[at + 2 * step] * bottom_weight;
+                int d = top[at + 3 * step] * top_weight + bottom[at + 3 * step] * bottom_weight;
+                out[x * step + component] = (3 * a + b + 8) / 16;
+                out[(x + 1) * step + component] = (b + c + 4) / 8;
+                out[(x + 2) * step + component] = (c + 3 * d + 8) / 16;
+            }
+        }
+    }
+}
+
 struct preview_span {
     int first, last;
     unsigned int head, tail;
@@ -340,6 +370,12 @@ static int preview_scale_nv12(const unsigned char *src, int sw, int sh,
         preview_half_plane(src, sw, dst, dw, dh, 1, dirty);
         preview_half_plane(src + (size_t)sw * sh, sw,
                            dst + (size_t)dw * dh, dw, dh / 2, 2, dirty);
+        return 1;
+    }
+    if (3LL * sw == 4LL * dw && 3LL * sh == 4LL * dh) {
+        preview_three_quarters_plane(src, sw, dst, dw, dh, 1, dirty);
+        preview_three_quarters_plane(src + (size_t)sw * sh, sw / 2,
+                                    dst + (size_t)dw * dh, dw / 2, dh / 2, 2, dirty);
         return 1;
     }
     unsigned int *row_sums = malloc((size_t)sw * sizeof(*row_sums));
