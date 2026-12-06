@@ -23,6 +23,8 @@ use tracing::{error, info, warn};
 const RECONNECT_DELAY_MS: u64 = 2000;
 #[cfg(not(feature = "inproc-encoder"))]
 const ENCODER_IDLE_GRACE: Duration = Duration::from_secs(8);
+#[cfg(not(feature = "inproc-encoder"))]
+const VAAPI_OPTION_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 // libevdi can scan /proc while waiting for the DRM master, then retry open.
 // Allow for both waits and the helper's device discovery.
 const HELPER_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -91,11 +93,36 @@ fn vaapi_async_depth_probe(codec: Codec) -> (&'static str, &'static tokio::sync:
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
+async fn cached_async_depth_probe<Fut>(
+    encoder: &str,
+    supported: &tokio::sync::OnceCell<bool>,
+    probe: impl FnOnce() -> Fut,
+) -> bool
+where
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    match tokio::time::timeout(VAAPI_OPTION_QUERY_TIMEOUT, supported.get_or_try_init(probe)).await {
+        Ok(Ok(value)) => *value,
+        Ok(Err(error)) => {
+            warn!(encoder, %error, "Could not query VAAPI async-depth support; retrying on next generation");
+            false
+        }
+        Err(_) => {
+            warn!(encoder, "Timed out waiting for VAAPI async-depth probe; retrying on next generation");
+            false
+        }
+    }
+}
+
+#[cfg(not(feature = "inproc-encoder"))]
 async fn vaapi_async_depth_supported(codec: Codec) -> bool {
     let (encoder, supported) = vaapi_async_depth_probe(codec);
-    *supported
-        .get_or_init(|| crate::encoders::has_option(encoder, "async_depth"))
-        .await
+    cached_async_depth_probe(
+        encoder,
+        supported,
+        || crate::encoders::has_option(encoder, "async_depth"),
+    )
+    .await
 }
 
 #[cfg(not(feature = "inproc-encoder"))]
@@ -3097,6 +3124,90 @@ impl Drop for CaptureManager {
 mod helper_snapshot_tests {
     use super::*;
     use std::os::{fd::AsFd, unix::ffi::OsStrExt};
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[tokio::test]
+    async fn vaapi_async_depth_probe_retries_transient_failure_then_caches_support() {
+        use std::cell::Cell;
+
+        let supported = tokio::sync::OnceCell::new();
+        let calls = Cell::new(0);
+        assert!(!cached_async_depth_probe("h264_vaapi", &supported, || async {
+            calls.set(calls.get() + 1);
+            anyhow::bail!("temporary ffmpeg spawn failure")
+        }).await);
+        assert!(!supported.initialized(), "operational failure must not be cached");
+
+        assert!(cached_async_depth_probe("h264_vaapi", &supported, || async {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        }).await);
+        assert!(cached_async_depth_probe("h264_vaapi", &supported, || async {
+            calls.set(calls.get() + 1);
+            Ok(false)
+        }).await);
+        assert_eq!(calls.get(), 2, "successful capability result must be cached");
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[tokio::test]
+    async fn vaapi_async_depth_probe_caches_conclusive_absence() {
+        use std::cell::Cell;
+
+        let supported = tokio::sync::OnceCell::new();
+        let calls = Cell::new(0);
+        assert!(!cached_async_depth_probe("hevc_vaapi", &supported, || async {
+            calls.set(calls.get() + 1);
+            Ok(false)
+        }).await);
+        assert!(!cached_async_depth_probe("hevc_vaapi", &supported, || async {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        }).await);
+        assert_eq!(calls.get(), 1, "conclusive absence must be cached");
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_vaapi_async_depth_waiters_timeout_and_allow_retry() {
+        let supported = Arc::new(tokio::sync::OnceCell::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+
+        let owner_cell = Arc::clone(&supported);
+        let owner_started = Arc::clone(&started);
+        let owner = tokio::spawn(async move {
+            cached_async_depth_probe(
+                "h264_vaapi",
+                &owner_cell,
+                || {
+                    owner_started.notify_one();
+                    std::future::pending::<anyhow::Result<bool>>()
+                },
+            )
+            .await
+        });
+        started.notified().await;
+
+        let waiter_cell = Arc::clone(&supported);
+        let waiter = tokio::spawn(async move {
+            cached_async_depth_probe(
+                "h264_vaapi",
+                &waiter_cell,
+                || std::future::pending::<anyhow::Result<bool>>(),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        let started_at = tokio::time::Instant::now();
+        tokio::time::advance(VAAPI_OPTION_QUERY_TIMEOUT).await;
+
+        assert!(!owner.await.expect("owner task panicked"));
+        assert!(!waiter.await.expect("waiter task panicked"));
+        assert!(tokio::time::Instant::now() - started_at <= VAAPI_OPTION_QUERY_TIMEOUT);
+        assert!(!supported.initialized(), "timed-out query must remain retryable");
+        assert!(cached_async_depth_probe("h264_vaapi", &supported, || async { Ok(true) }).await);
+        assert!(supported.initialized(), "later successful probe must initialize the cache");
+    }
 
     #[test]
     fn fifo_stall_retry_rotates_only_current_inode_and_closes_generation() -> Result<()> {

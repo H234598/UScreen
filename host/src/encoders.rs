@@ -210,28 +210,40 @@ async fn probe_sample(
     }
 }
 
-/// Whether this ffmpeg's `encoder` accepts `-option`. Options come and go
-/// between ffmpeg versions, and an unknown one stops the encoder from starting.
-pub async fn has_option(encoder: &str, option: &str) -> bool {
-    let help = tokio::process::Command::new("ffmpeg")
+/// Whether this ffmpeg's `encoder` accepts `-option`. A successful help
+/// response naming that encoder without the option is conclusive; operational
+/// failures are returned so callers do not cache them as absence.
+pub async fn has_option(encoder: &str, option: &str) -> anyhow::Result<bool> {
+    let out = tokio::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-h", &format!("encoder={}", encoder)])
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(std::time::Duration::from_secs(3), help).await {
-        Ok(Ok(out)) if out.status.success() => {
-            help_lists_option(&String::from_utf8_lossy(&out.stdout), option)
-        }
-        Ok(Ok(_)) => false,
-        Ok(Err(e)) => {
-            warn!("Could not ask ffmpeg about {}: {}", encoder, e);
-            false
-        }
-        Err(_) => {
-            warn!("Timed out asking ffmpeg about {}", encoder);
-            false
-        }
+        .output()
+        .await
+        .map_err(|error| anyhow::anyhow!("could not ask ffmpeg about {}: {}", encoder, error))?;
+    if out.status.success() {
+        let help = String::from_utf8_lossy(&out.stdout);
+        parse_option_help(&help, encoder, option)
+    } else {
+        anyhow::bail!("ffmpeg help for {} exited with {}", encoder, out.status)
     }
+}
+
+fn parse_option_help(help: &str, encoder: &str, option: &str) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        help_describes_encoder(help, encoder),
+        "ffmpeg help did not identify encoder {}",
+        encoder,
+    );
+    Ok(help_lists_option(help, option))
+}
+
+fn help_describes_encoder(help: &str, encoder: &str) -> bool {
+    help.lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("Encoder "))
+        .and_then(|description| description.split_whitespace().next())
+        == Some(encoder)
 }
 
 fn help_lists_option(help: &str, option: &str) -> bool {
@@ -315,6 +327,25 @@ mod tests {
         assert!(help_lists_option(help, "low_power"));
         assert!(!help_lists_option(help, "async"));
         assert!(!help_lists_option("h264_vaapi AVOptions:\n", "async_depth"));
+    }
+
+    #[test]
+    fn help_query_must_identify_the_requested_encoder() {
+        assert!(!parse_option_help(
+            "Encoder h264_vaapi [H.264/AVC (VAAPI)]:\nAVOptions:\n  -other_option <int>",
+            "h264_vaapi",
+            "async_depth",
+        ).unwrap(), "named encoder without option is conclusive absence");
+        assert!(parse_option_help(
+            "Codec 'h264_vaapi' is not recognized by FFmpeg.\n",
+            "h264_vaapi",
+            "async_depth",
+        ).is_err(), "unknown encoder output must remain retryable");
+        assert!(parse_option_help(
+            "Encoder hevc_vaapi [HEVC (VAAPI)]:\n  -async_depth <int>",
+            "h264_vaapi",
+            "async_depth",
+        ).is_err(), "a mismatched heading is not a conclusive query");
     }
 
     #[tokio::test]
