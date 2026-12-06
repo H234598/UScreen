@@ -22,6 +22,9 @@ use tracing::{debug, info, warn};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(8);
+const NATIVE_PREVIEW_PATH_TIMEOUT: Duration = Duration::from_secs(2);
+// Three search paths, including the two libdir layouts. Include cache wait time.
+const NATIVE_PREVIEW_PROBE_BUDGET: Duration = Duration::from_secs(6);
 const NATIVE_DESKTOP_START_TIMEOUT: Duration = Duration::from_secs(2);
 // Full capture emits at least every five 30 Hz samples. Retire a stalled
 // child before the viewer timeout can end the lease and hide the failure.
@@ -457,7 +460,7 @@ impl PreviewServer {
         let mut clients = tokio::task::JoinSet::new();
         if let (Some(_), Source::Evdi { raw, .. }) = (&higher_quality, &*encoder.source) {
             clients.spawn(HIGH_QUALITY_NATIVE.warmup(raw.size.clone(), self.admission.clone(),
-                probe_native_preview_encoder(EvdiRendition::HighQuality)));
+                async { probe_native_preview_encoder(EvdiRendition::HighQuality).await.ok().flatten() }));
         }
         let result = loop {
             let accepted = tokio::select! {
@@ -821,6 +824,24 @@ impl NativePreviewWarmup {
 
 static HIGH_QUALITY_NATIVE: NativePreviewWarmup = NativePreviewWarmup::new();
 
+async fn cached_native_preview_probe<F>(cache: &OnceCell<Option<NativePreviewEncoder>>,
+    probe: impl FnOnce() -> F) -> Option<&NativePreviewEncoder>
+where
+    F: std::future::Future<Output = Result<Option<NativePreviewEncoder>>>,
+{
+    match tokio::time::timeout(NATIVE_PREVIEW_PROBE_BUDGET, cache.get_or_try_init(probe)).await {
+        Ok(Ok(native)) => native.as_ref(),
+        Ok(Err(error)) => {
+            warn!(%error, "Native preview probe failed; using FFmpeg for this generation");
+            None
+        }
+        Err(_) => {
+            warn!("Timed out waiting for native preview probe; using FFmpeg for this generation");
+            None
+        }
+    }
+}
+
 async fn native_preview_encoder(dimensions: FrameSize, rendition: EvdiRendition) -> Option<&'static NativePreviewEncoder> {
     if dimensions != EVDI_PREVIEW_DIMENSIONS {
         return None;
@@ -830,7 +851,7 @@ async fn native_preview_encoder(dimensions: FrameSize, rendition: EvdiRendition)
         EvdiRendition::Constrained => &CONSTRAINED,
         EvdiRendition::HighQuality => &HIGH_QUALITY_NATIVE.encoder,
     };
-    cache.get_or_init(|| probe_native_preview_encoder(rendition)).await.as_ref()
+    cached_native_preview_probe(cache, || probe_native_preview_encoder(rendition)).await
 }
 
 fn native_preview_paths() -> Option<[PathBuf; 3]> {
@@ -842,29 +863,58 @@ fn native_preview_paths() -> Option<[PathBuf; 3]> {
           prefix.join("lib64/uscreen/uscreen-preview-encoder")])
 }
 
-async fn probe_native_preview_encoder(rendition: EvdiRendition) -> Option<NativePreviewEncoder> {
-    for path in native_preview_paths()? {
-        let Ok(file) = std::fs::metadata(&path) else { continue };
+async fn probe_native_preview_encoder(rendition: EvdiRendition) -> Result<Option<NativePreviewEncoder>> {
+    let paths = native_preview_paths().context("resolve native preview helper paths")?;
+    probe_native_preview_paths(paths, rendition).await
+}
+
+async fn probe_native_preview_paths(paths: impl IntoIterator<Item = PathBuf>,
+    rendition: EvdiRendition) -> Result<Option<NativePreviewEncoder>> {
+    let mut transient = None;
+    for path in paths {
+        let file = match std::fs::metadata(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                transient = Some(anyhow::Error::new(error).context(format!("read metadata for {}", path.display())));
+                continue;
+            }
+        };
         if !file.is_file() {
             continue;
         }
         let probe = async {
             for repeat_input in [true, false] {
                 let output = native_command(&path, rendition, repeat_input).arg("--check")
-                    .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output().await;
-                let Ok(output) = output else { continue };
-                if output.status.success() && (!repeat_input || output.stdout == b"repeat-input-v1\n") {
-                    return Some((repeat_input || output.stdout == b"static-resume-v1\n", repeat_input));
+                    .stdin(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true).output().await;
+                match output {
+                    Ok(output) if output.status.success() && (!repeat_input || output.stdout == b"repeat-input-v1\n") => {
+                        return Ok(Some((repeat_input || output.stdout == b"static-resume-v1\n", repeat_input)));
+                    }
+                    _ if repeat_input => continue,
+                    Ok(output) if preview_check_unsupported(&output) => return Ok(None),
+                    Ok(output) => anyhow::bail!("native preview check exited with {}", output.status),
+                    Err(error) => return Err(error.into()),
                 }
             }
-            None
+            Ok(None)
         };
-        if let Ok(Some((resumes_with_idr, repeat_input))) = tokio::time::timeout(Duration::from_secs(2), probe).await {
-            return Some(NativePreviewEncoder { path, file_id: (file.dev(), file.ino()), resumes_with_idr, repeat_input });
+        match tokio::time::timeout(NATIVE_PREVIEW_PATH_TIMEOUT, probe).await {
+            Ok(Ok(Some((resumes_with_idr, repeat_input)))) => return Ok(Some(NativePreviewEncoder {
+                path, file_id: (file.dev(), file.ino()), resumes_with_idr, repeat_input,
+            })),
+            Ok(Ok(None)) => {},
+            Ok(Err(error)) => transient = Some(error.context(format!("check {}", path.display()))),
+            Err(_) => transient = Some(anyhow::anyhow!("timed out checking {}", path.display())),
         }
-        warn!(path = %path.display(), "Native preview encoder check failed");
     }
-    None
+    transient.map_or(Ok(None), Err)
+}
+
+fn preview_check_unsupported(output: &std::process::Output) -> bool {
+    output.status.code() == Some(2)
+        || output.stderr.split(|&byte| byte == b'\n').any(|line| matches!(line,
+            b"preview encoder: libx264 is unavailable" | b"preview encoder: AVI or stdio unavailable"))
 }
 
 fn native_command(path: &std::path::Path, rendition: EvdiRendition, repeat_input: bool) -> Command {
@@ -1857,6 +1907,37 @@ printf 'static-resume-v1\n'
         assert!(warmup.encoder.get().is_none());
         assert!(warmup.encoder.get_or_init(unavailable).await.is_none());
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn native_preview_cache_retries_after_an_operational_probe_failure() {
+        let cache = OnceCell::new();
+        let first = cached_native_preview_probe(&cache, || async {
+            anyhow::bail!("native helper temporarily could not start")
+        }).await;
+        assert!(first.is_none(), "the failed viewer falls back to FFmpeg");
+
+        let second = cached_native_preview_probe(&cache, || async {
+            Ok(Some(NativePreviewEncoder {
+                path: PathBuf::from("/test-uscreen-preview-encoder"), file_id: (17, 29),
+                resumes_with_idr: true, repeat_input: true,
+            }))
+        }).await;
+        assert!(second.is_some_and(|encoder| encoder.repeat_input),
+            "the next generation must regain native repeat input");
+    }
+
+    #[tokio::test]
+    async fn native_preview_cache_remembers_a_missing_optional_helper() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = OnceCell::new();
+        let unavailable = [directory.path().join("uscreen-preview-encoder")];
+        assert!(cached_native_preview_probe(&cache, || {
+            probe_native_preview_paths(unavailable, EvdiRendition::Constrained)
+        }).await.is_none());
+        assert!(cached_native_preview_probe(&cache, || async {
+            panic!("a build without the local helper should not reprobe for each viewer")
+        }).await.is_none());
     }
 
     #[tokio::test]
