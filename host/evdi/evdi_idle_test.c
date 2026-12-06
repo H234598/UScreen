@@ -2803,6 +2803,49 @@ static unsigned char *check_unscaled_preview(struct preview_snapshot *sample,
     return frame;
 }
 
+static void paced_preview_coalesces_notifications(void) {
+    g_preview_fifo_path = "preview-fixture";
+    mode(20, 8, FOURCC('X','R','2','4'));
+    atomic_store(&g_preview_reader, 1);
+    eventfd_t wake;
+    int drained = eventfd_read(g_preview_event, &wake);
+    assert(drained == 0 || errno == EAGAIN);
+
+    /* A reader arms the preview before the first desktop grab. */
+    assert(!g_preview_source_ready);
+    atomic_store(&g_preview_dirty, 1);
+    grab_now();
+    assert(eventfd_read(g_preview_event, &wake) == 0 && wake == 1);
+    struct preview_snapshot sample = {0};
+    unsigned char *previous = check_unscaled_preview(&sample, NULL);
+
+    /* Accumulate actual desktop changes while the preview is paced. */
+    long long paused_at = now_ms() + 10000;
+    atomic_store(&g_preview_last_ms, paused_at);
+    for (int i = 0; i < 120; i++) {
+        g_framebuffer[(size_t)(i % g_mode_h) * g_mode_stride + g_off_r] ^= 0xff;
+        grab_now();
+    }
+    size_t size = 0;
+    long long retry = -1;
+    assert(preview_sample_latest(atomic_load(&g_preview_generation), &sample, &size, &retry,
+            previous, (size_t)g_packed_size) == NULL);
+    assert(retry == paused_at + PREVIEW_PERIOD_MS);
+    assert(eventfd_read(g_preview_event, &wake) == 0);
+    fprintf(stderr, "Preview wake notifications for 120 captures: %llu\n", (unsigned long long)wake);
+    assert(wake == 1);
+    assert(check_unscaled_preview(&sample, previous) == previous);
+
+    /* Consuming the pending preview lets the next grab wake the writer. */
+    g_framebuffer[g_off_b] ^= 0xff;
+    grab_now();
+    assert(eventfd_read(g_preview_event, &wake) == 0 && wake == 1);
+    assert(check_unscaled_preview(&sample, previous) == previous);
+    free(previous);
+    atomic_store(&g_preview_reader, 0);
+    g_preview_fifo_path = NULL;
+}
+
 static void preview_scaled_rows_match_full_frames(void) {
     const int geometries[][2] = {{1920, 1200}, {1280, 720}, {2560, 1600}};
     struct preview_snapshot sample = {0};
@@ -2913,6 +2956,12 @@ int main(int argc, char **argv) {
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
     const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "preview-wake-coalescing") == 0) {
+        paced_preview_coalesces_notifications();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "late-writer") == 0) {
         late_writer_rechecks_for_progress_after_deadline();
         close(g_writer_event);
@@ -3037,6 +3086,7 @@ int main(int argc, char **argv) {
     preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
     preview_can_read_an_inflight_primary_frame();
     preview_retries_at_the_pacing_deadline();
+    paced_preview_coalesces_notifications();
     preview_scaled_rows_match_full_frames();
     preview_tracks_committed_rows_across_skipped_frames_and_modes();
     pthread_mutex_lock(&g_pool_mtx);

@@ -1399,14 +1399,20 @@ static bool capture_pixels_changed(void) {
 /* Commit the preview mask and readiness under g_swap_mutex. A preview of
    the old frame must never acknowledge changes still being converted. */
 static void preview_commit_frame(const unsigned char *converted_rows) {
+    const bool first_source = !g_preview_source_ready;
     g_preview_source_ready = 1;
     if (!g_preview_fifo_path || !atomic_load(&g_preview_reader)) return;
     if (g_preview_dirty_rows && converted_rows) {
         for (int i = 0; i < g_dirty_bytes; i++)
             g_preview_dirty_rows[i] |= converted_rows[i];
     }
-    atomic_store(&g_preview_dirty, 1);
-    notify_event(g_preview_event);
+    /* A pending snapshot already has a wake or a pacing deadline. The
+       sampler clears its flag under this same lock. First desktop pixels
+       must also wake a reader that armed the preview before the first grab. */
+    if (first_source || !atomic_load(&g_preview_dirty)) {
+        atomic_store(&g_preview_dirty, 1);
+        notify_event(g_preview_event);
+    }
 }
 
 /* Convert the stride-padded BGRA framebuffer into the NV12 fill buffer.
