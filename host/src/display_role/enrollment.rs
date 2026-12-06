@@ -94,6 +94,41 @@ mod tests {
         assert!(verify_receipt(&key, &challenge, b"Broadcast completed: result=0\n").is_err());
         Ok(())
     }
+
+    #[test]
+    fn sync_failure_after_enrollment_rename_restores_the_original_grant() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("config.toml");
+        let old = b"# keep the previous profile bytes\nrequire_token = true\n[tablets.Tablet_123]\nmirror_source = \"Pad200\"\n";
+        let store = ConfigStore::lock(path.clone())?;
+        store.publish(old)?;
+        let key = prepare_key(&key_path(&path, "Tablet_123")?, "Tablet_123", "com.uscreen", 0)?;
+        let mut cfg = super::super::durable::decode(old)?;
+        cfg.tablets.get_mut("Tablet_123").unwrap().apk_role_managed = Some(true);
+        assert!(super::super::durable::record_enrollment(&mut cfg, &key, Checkpoint::initial(Role::Mirror))?);
+        let next = toml::to_string_pretty(&cfg)?;
+
+        let mut syncs = 0;
+        let result = publish_enrollment(&store, &path, old, next.as_bytes(), || Ok(()), |dir| {
+            syncs += 1;
+            if syncs == 1 {
+                assert_eq!(fs::read(&path)?, next.as_bytes(), "inject after the new profile is visible");
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            assert_eq!(fs::read(&path)?, old, "restore before syncing the directory again");
+            dir.sync_all()
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path)?, old, "a failed enrollment must not leave the new grant visible");
+        assert_eq!(syncs, 2);
+        drop(store);
+
+        let retry = load_key(&path, "Tablet_123", "com.uscreen")?.context("The provisioned key was lost")?;
+        assert_eq!(retry.binding, key.binding);
+        assert_eq!(retry.secret, key.secret);
+        assert!(super::super::durable::load(retry, path)?.is_none(), "the grant must also be inactive on reopen");
+        Ok(())
+    }
 }
 
 fn read_key(path: &Path) -> Result<Option<Key>> {
@@ -148,6 +183,29 @@ fn verify_receipt(authority: &Authority, challenge: &str, output: &[u8]) -> Resu
     let expected = authority.proof("provisioned", &format!("{binding}:{nonce}"));
     ensure!(prefix == "USCREEN_ROLE_PROVISION_V2" && binding == authority.binding && nonce == challenge
         && lower_hex(proof, 64) && runtime::token_matches(&expected, proof), "Invalid Android role provisioning receipt");
+    Ok(())
+}
+
+fn publish_enrollment(
+    store: &ConfigStore, path: &Path, original: &[u8], next: &[u8],
+    current: impl FnOnce() -> Result<()>, mut sync_directory: impl FnMut(&File) -> io::Result<()>,
+) -> Result<()> {
+    let directory = File::open(path.parent().context("Missing role profile directory")?)?;
+    let staged = store.stage(next)?;
+    // Keep the previous profile staged under the same writer lock until the
+    // new directory entry is durable, as for ordinary role commits.
+    let rollback = store.stage(original)?;
+    ensure!(super::durable::read_private(path)? == original, "The role profile changed during enrollment");
+    current()?;
+    staged.persist(path).map_err(|error| error.error).context("Publish enrolled role profile")?;
+    if let Err(failure) = sync_directory(&directory) {
+        let restored = rollback.persist(path).map_err(|error| error.error)
+            .and_then(|_| sync_directory(&directory));
+        if let Err(rollback) = restored {
+            anyhow::bail!("Role enrollment profile durability is uncertain: {failure}; rollback failed: {rollback}");
+        }
+        return Err(failure).context("Role enrollment profile sync failed; previous profile restored");
+    }
     Ok(())
 }
 
@@ -211,10 +269,8 @@ pub(crate) async fn enroll(hardware: &str, package: &str, android_user: u32) -> 
     ensure!(super::durable::read_private(&path)? == original, "The role profile changed during enrollment");
     let recorded = super::durable::record_enrollment(&mut cfg, &authority, Checkpoint::initial(Role::Mirror))?;
     if recorded || !enabled {
-        let staged = store.stage(toml::to_string_pretty(&cfg)?.as_bytes())?;
-        ticket.check(&authority, sysfs, deadline)?;
-        staged.persist(&path).map_err(|error| error.error).context("Publish enrolled role profile")?;
-        File::open(path.parent().context("Missing role profile directory")?)?.sync_all()?;
+        publish_enrollment(&store, &path, &original, toml::to_string_pretty(&cfg)?.as_bytes(),
+            || ticket.check(&authority, sysfs, deadline), File::sync_all)?;
     }
     Ok(())
 }
