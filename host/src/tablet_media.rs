@@ -401,6 +401,37 @@ async fn play_on_tablet(
     }
 }
 
+const SPEAKER_CAPTURE_IDLE: Duration = Duration::from_millis(40);
+
+async fn read_speaker_input(
+    source: &mut (impl AsyncRead + Unpin), output: &mut [u8], flush_on_idle: bool,
+) -> Result<Option<usize>> {
+    let read = source.read(output);
+    let count = if flush_on_idle {
+        match tokio::time::timeout(SPEAKER_CAPTURE_IDLE, read).await {
+            Ok(result) => result,
+            Err(_) => return Ok(None),
+        }
+    } else {
+        read.await
+    }
+    .context("Could not read the Linux speaker sink")?;
+    if count == 0 {
+        bail!("Linux speaker sink closed");
+    }
+    Ok(Some(count))
+}
+
+// Pad whole stereo samples. Preserve an incomplete sample for the next packet.
+fn pad_speaker_packet(pcm: &mut [u8], buffered: usize) -> ([u8; PCM_FRAME_BYTES - 1], usize) {
+    let complete = buffered - buffered % PCM_FRAME_BYTES;
+    let remainder = buffered - complete;
+    let mut tail = [0; PCM_FRAME_BYTES - 1];
+    tail[..remainder].copy_from_slice(&pcm[complete..buffered]);
+    pcm[complete..].fill(0);
+    (tail, remainder)
+}
+
 async fn capture_speaker_opus(
     mut stdout: impl AsyncRead + Unpin,
     audio: &SpeakerQueue,
@@ -411,41 +442,24 @@ async fn capture_speaker_opus(
     // PipeWire delivers PCM in graph quanta, which can arrive more than one
     // Opus frame apart. Only pad after a gap in input, restarting the timeout
     // on every successful read so normal quanta form a continuous sample stream.
-    const CAPTURE_IDLE: Duration = Duration::from_millis(40);
     let mut buffered = 0;
     let mut flush_lookahead = false;
     loop {
-        let read = if buffered >= PCM_FRAME_BYTES || flush_lookahead {
-            tokio::time::timeout(CAPTURE_IDLE, stdout.read(&mut pcm[buffered..]))
-                .await
-                .ok()
-        } else {
-            Some(stdout.read(&mut pcm[buffered..]).await)
-        };
-        if let Some(read) = read {
-            let size = read.context("Could not read the Linux speaker sink")?;
-            if size == 0 {
-                bail!("Linux speaker sink closed");
-            }
-            buffered += size;
+        let flush_on_idle = buffered >= PCM_FRAME_BYTES || flush_lookahead;
+        if let Some(count) = read_speaker_input(&mut stdout, &mut pcm[buffered..], flush_on_idle).await? {
+            buffered += count;
             if buffered < pcm.len() {
                 continue;
             }
         }
-        // A short final PCM burst must be audible when PipeWire goes idle.
-        // Pad whole stereo samples, carrying any partial sample to the next packet.
-        let complete = buffered - buffered % PCM_FRAME_BYTES;
-        let remainder = buffered - complete;
-        let mut tail = [0; PCM_FRAME_BYTES - 1];
-        tail[..remainder].copy_from_slice(&pcm[complete..buffered]);
-        pcm[complete..].fill(0);
+        // The encoder retains some of the last samples even after an exact
+        // 10 ms input packet. Send one silent packet when capture goes idle.
+        flush_lookahead = buffered >= PCM_FRAME_BYTES;
+        let (tail, remainder) = pad_speaker_packet(&mut pcm, buffered);
         // Every captured frame advances the source clock, including silence.
         audio.push_opus(encoder.encode(&pcm)?, mode);
         pcm[..remainder].copy_from_slice(&tail[..remainder]);
         buffered = remainder;
-        // The encoder retains some of the last samples even after an exact
-        // 10 ms input packet. Send one silent packet when capture goes idle.
-        flush_lookahead = complete != 0;
         tokio::task::yield_now().await;
     }
 }
@@ -459,23 +473,29 @@ async fn capture_speaker_pcm(
     let mut pcm = [0; PCM_PACKET_BYTES];
     let mut buffered = 0;
     loop {
-        if speaker_chunks {
-            let count = stdout.read(&mut pcm[buffered..]).await.context("Could not read the Linux speaker sink")?;
-            if count == 0 {
-                bail!("Linux speaker sink closed");
+        let flush_on_idle = !speaker_chunks && buffered >= PCM_FRAME_BYTES;
+        match read_speaker_input(&mut stdout, &mut pcm[buffered..], flush_on_idle).await? {
+            Some(count) => {
+                buffered += count;
+                if !speaker_chunks && buffered < pcm.len() {
+                    continue;
+                }
+                let complete = buffered - buffered % PCM_FRAME_BYTES;
+                if complete == 0 {
+                    continue;
+                }
+                audio.push_pcm(&pcm[..complete]);
+                pcm.copy_within(complete..buffered, 0);
+                buffered -= complete;
             }
-            buffered += count;
-        } else {
-            stdout.read_exact(&mut pcm).await.context("Could not read the Linux speaker sink")?;
-            buffered = pcm.len();
+            None => {
+                // A legacy receiver accepts only full 20 ms packets.
+                let (tail, remainder) = pad_speaker_packet(&mut pcm, buffered);
+                audio.push_pcm(&pcm);
+                pcm[..remainder].copy_from_slice(&tail[..remainder]);
+                buffered = remainder;
+            }
         }
-        let complete = buffered - buffered % PCM_FRAME_BYTES;
-        if complete == 0 {
-            continue;
-        }
-        audio.push_pcm(&pcm[..complete]);
-        pcm.copy_within(complete..buffered, 0);
-        buffered -= complete;
         // Give a writable socket a turn during a burst from the capture pipe.
         tokio::task::yield_now().await;
     }
@@ -1111,6 +1131,51 @@ mod tests {
             received
         }).await.unwrap();
         assert_eq!(received, [1, 2, 3, 4, 5, 6, 7, 8]);
+        drop(writer);
+        assert!(capture.await.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_pcm_releases_an_idle_clip_without_splitting_stereo_samples() {
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let packets = Arc::new(SpeakerQueue::new(0));
+        let audio = packets.clone();
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, false).await });
+
+        writer.write_all(&[1, 2, 3]).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(80), packets.recv()).await.is_err());
+        for (input, sample) in [([4, 5, 6], [1, 2, 3, 4]), ([7, 8, 9], [5, 6, 7, 8])] {
+            writer.write_all(&input).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(20), packets.recv()).await.is_err());
+            let packet = tokio::time::timeout(Duration::from_millis(30), packets.recv()).await
+                .expect("legacy PCM must emit the held samples when capture goes idle");
+            assert_eq!(packet.bytes.len(), PCM_PACKET_BYTES);
+            assert_eq!(packet.frames, PCM_PACKET_BYTES / PCM_FRAME_BYTES);
+            assert_eq!(&packet.bytes[..PCM_FRAME_BYTES], &sample);
+            assert!(packet.bytes[PCM_FRAME_BYTES..].iter().all(|&byte| byte == 0));
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(120), packets.recv()).await.is_err());
+        drop(writer);
+        assert_eq!(capture.await.unwrap().unwrap_err().to_string(), "Linux speaker sink closed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_pcm_does_not_pad_between_capture_quanta() {
+        let (mut writer, reader) = tokio::io::duplex(PCM_PACKET_BYTES);
+        let packets = Arc::new(SpeakerQueue::new(0));
+        let audio = packets.clone();
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, false).await });
+        let expected = [23, 51, 82].repeat(PCM_PACKET_BYTES / 3);
+        let mut quanta = expected.chunks_exact(PCM_PACKET_BYTES / 3);
+        for quantum in quanta.by_ref().take(2) {
+            writer.write_all(quantum).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_millis(25), packets.recv()).await.is_err());
+        }
+        writer.write_all(quanta.next().unwrap()).await.unwrap();
+        let whole = tokio::time::timeout(Duration::from_millis(5), packets.recv()).await
+            .expect("a full legacy packet must be forwarded immediately");
+        assert_eq!(whole.bytes, expected);
+        assert!(tokio::time::timeout(Duration::from_millis(80), packets.recv()).await.is_err());
         drop(writer);
         assert!(capture.await.unwrap().is_err());
     }
