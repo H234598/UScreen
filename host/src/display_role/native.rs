@@ -1,5 +1,5 @@
 //! Prepare the actual slot and renderer without publishing them to the tablet.
-use super::{Preparation, RoleDestination, RoleTransition};
+use super::{PollReceipt, Preparation, Role, RoleDestination, RoleTransition};
 use crate::{DirectListeners, ExtraSession, ExtraSessionTemplate, MirrorControl, apply_tablet_profile,
     prepare_extra_session, role_relay::{RoleRelay, RoleTargets}, x11};
 use anyhow::{Context, Result, ensure};
@@ -11,6 +11,77 @@ pub(super) struct PreparedNativeRole {
     pub(super) transition: RoleTransition,
     pub(super) extended: Option<ExtraSession>,
     pub(super) capture: Option<crate::capture::RoleCaptureLease>,
+}
+
+pub(super) struct NativeActor<'a> {
+    pub(super) template: &'a ExtraSessionTemplate,
+    pub(super) mirror: &'a MirrorControl,
+    pub(super) relay: &'a mut RoleRelay,
+    pub(super) hardware: &'a str,
+    pub(super) alias: &'a str,
+    pub(super) free_slot: Option<u32>,
+    pub(super) active: Option<&'a ExtraSession>,
+    pub(super) mirror_target: Option<&'a RoleTargets>,
+    pub(super) verify_destination: &'a (dyn Fn(Role) -> Result<()> + Sync),
+}
+
+/// Return an actual publication to the routing owner. Unchanged and rejected
+/// requests get a terminal checkpoint, never a backend or layout mutation.
+pub(super) struct PublishedNativeRole {
+    pub(super) role: Role,
+    pub(super) started: Option<ExtraSession>,
+    pub(super) renderer: Option<crate::stream::ReadyRoleVideo>,
+}
+
+pub(super) async fn apply(
+    receipt: PollReceipt<'_>,
+    actor: &mut NativeActor<'_>,
+) -> Result<Option<PublishedNativeRole>> {
+    enum Draft {
+        Same,
+        Change(Role, PreparedNativeRole),
+    }
+
+    let (active, _) = receipt.record.committed_role()?;
+    let mut published = None;
+    receipt.apply(actor, async |actor, requested| {
+        if active == requested {
+            return Ok(Preparation::Ready(Draft::Same));
+        }
+        let prepared = match requested {
+            Role::Extended => extend(actor.template, actor.relay, actor.mirror, actor.hardware,
+                actor.alias, actor.free_slot).await?,
+            Role::Mirror => {
+                let Some(session) = actor.active else { return Ok(Preparation::Unavailable) };
+                mirror(actor.template, actor.relay, session, actor.mirror_target).await?
+            }
+        };
+        Ok(match prepared {
+            Preparation::Ready(change) => Preparation::Ready(Draft::Change(requested, change)),
+            Preparation::NoSlot => Preparation::NoSlot,
+            Preparation::Unavailable => Preparation::Unavailable,
+        })
+    }, |actor, draft, commit| {
+        let Some(Draft::Change(role, prepared)) = draft else {
+            return commit.stage(commit.active_slot())?.commit();
+        };
+        let PreparedNativeRole { transition, extended, capture } = prepared;
+        let verify = || {
+            ensure!(!*actor.template.admission.subscribe().borrow() && !*actor.template.mode_tx.borrow()
+                && !*actor.template.shutdown_rx.borrow(), "The admitted role transaction is no longer active");
+            if let Some(capture) = &capture { capture.current()?; }
+            (actor.verify_destination)(role)
+        };
+        let publish = || commit.commit_route(actor.relay, transition, verify);
+        let renderer = match (&capture, extended.as_ref()) {
+            (Some(lease), Some(session)) => lease.commit_and_promote(session.instance, publish)?,
+            (None, None) => publish()?,
+            _ => anyhow::bail!("The prepared role lost its exact capture custody"),
+        };
+        published = Some(PublishedNativeRole { role, started: extended, renderer });
+        Ok(())
+    }).await?;
+    Ok(published)
 }
 
 pub(super) async fn extend(
