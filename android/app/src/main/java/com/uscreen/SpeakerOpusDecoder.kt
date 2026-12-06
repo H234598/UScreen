@@ -15,15 +15,13 @@ internal class SpeakerOpusDecoder private constructor(
 ) : AutoCloseable {
     private val info = MediaCodec.BufferInfo()
     private val pcm = ByteArray(PCM_BYTES)
+    private val inputWriter = SpeakerOpusPacketWriter()
     private var timestampUs = 0L
 
     fun decode(packet: ByteString): ByteArray = decodeOrFail(mode) {
         val input = codec.dequeueInputBuffer(30_000)
         check(input >= 0) { "No Opus input buffer" }
-        checkNotNull(codec.getInputBuffer(input)).apply {
-            clear()
-            put(packet.asByteBuffer())
-        }
+        inputWriter.copy(packet, checkNotNull(codec.getInputBuffer(input)))
         codec.queueInputBuffer(input, 0, packet.size, timestampUs, 0)
         var output = codec.dequeueOutputBuffer(info, 50_000)
         while (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || output == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
