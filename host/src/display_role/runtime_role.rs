@@ -137,7 +137,7 @@ impl RuntimeRole {
                 .and_then(input::InputDeviceSlot::role_epoch),
             _ => anyhow::bail!("The current role lost its backend owner"),
         };
-        let Some(control) = control else { return Ok(()) };
+        let Some(control) = control.filter(|lease| relay.owns_control(lease)) else { return Ok(()) };
         let hardware = self.record.authority.hardware.clone();
         let activated = poll(&mut self.record, tick.selected, tick.tracked, Some(control), deadline).await?;
         // The current role has an authorized controller again. It no longer

@@ -61,7 +61,7 @@ impl RestoreIngress {
     pub(super) fn check(&self, deadline: Instant) -> Result<()> {
         let pending = self.0.as_ref().context("Role ingress custody was released")?;
         pending.ticket.check_transport(&pending.hardware, Path::new("/sys/bus/usb/devices"), deadline)?;
-        ensure!(pending.fresh.as_ref().is_some_and(input::RoleControlLease::current),
+        ensure!(pending.fresh.as_ref().is_some_and(|lease| pending.relay.owns_control(lease)),
             "The reopened role control owner changed");
         Ok(())
     }
@@ -173,19 +173,19 @@ pub(super) async fn reopen(
         // its authenticated role epoch before the ADB owner adopts this pair.
         let fresh = loop {
             transport_current()?;
-            if staged.relay.control_admissions() > 0 {
-                let next = if let Some(previous) = prior_slot.as_ref() {
-                    previous.replacement()
-                } else {
-                    slot.role_epoch()
-                };
-                if let Some(next) = next { break next; }
+            let next = if let Some(previous) = prior_slot.as_ref() {
+                previous.replacement()
+            } else {
+                slot.role_epoch()
+            };
+            if let Some(next) = next.filter(|lease| staged.relay.owns_control(lease)) {
+                break next;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         transport_current()?;
         listed(ticket, staged.relay.ports()).await?;
-        ensure!(fresh.current(), "The reopened role control session was replaced");
+        ensure!(staged.relay.owns_control(&fresh), "The reopened role control session was replaced");
         transport_current()?;
         Ok::<_, anyhow::Error>(fresh)
     }).await.context("The role ingress did not reopen in time").and_then(|result| result);
