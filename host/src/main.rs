@@ -1227,7 +1227,6 @@ struct MirrorControl {
     speaker_route: watch::Sender<SpeakerRoute>,
     video_switch: Arc<input::MirrorVideoSwitch>,
     video_relay: Option<mirror_video::MirrorVideoRelay>,
-    #[allow(dead_code)] // Consumed by the explicitly enrolled role actor.
     role_targets: Option<role_relay::RoleTargets>,
     #[cfg(not(feature = "inproc-encoder"))]
     prefer_preview: bool,
@@ -1238,7 +1237,6 @@ struct MirrorControl {
 }
 
 impl MirrorControl {
-    #[allow(dead_code)] // The private role backend is not admitted from ordinary ADB routing.
     fn role_credentials(&self, hardware: &str) -> RoleBackendCredentials {
         RoleBackendCredentials {
             hardware: hardware.to_owned(),
@@ -1458,7 +1456,7 @@ struct PreparedExtraSession<'a> {
     capture: capture::CaptureManager,
     settings: watch::Sender<capture::EncoderSettings>,
     listeners: Option<DirectListeners>,
-    role_backend: Option<(RoleBackendCredentials, role_relay::RoleTargets)>,
+    role_backend: Option<(RoleBackendCredentials, role_relay::RoleTargets, bool)>,
 }
 
 fn prepare_extra_session<'a>(
@@ -1513,12 +1511,12 @@ impl PreparedExtraSession<'_> {
         anyhow::ensure!(self.listeners.is_none() && lease.instance == instance
             && Some(lease.card) == self.config.card, "The staged capture belongs to another display slot");
         capture::CaptureManager::seed_capture_settings(&mut self.config, &settings);
-        self.start_with_role_listeners(listeners, credentials, admission)
+        self.start_with_role_listeners(listeners, credentials, admission, true)
     }
 
     #[allow(dead_code)] // Cold reopen of a durably committed role by the ADB owner.
     fn start_with_role_listeners(mut self, listeners: DirectListeners, credentials: RoleBackendCredentials,
-        admission: &tokio::sync::OwnedRwLockReadGuard<()>) -> Result<ExtraSession> {
+        admission: &tokio::sync::OwnedRwLockReadGuard<()>, attached: bool) -> Result<ExtraSession> {
         let instance = self.config.instance;
         anyhow::ensure!(self.listeners.is_none(), "This role slot already has a listener pair");
         let expected = [
@@ -1536,7 +1534,7 @@ impl PreparedExtraSession<'_> {
             "The staged role requires its own tablet credentials");
         let targets = role_relay::RoleTargets::from_listeners(&listeners.video, &listeners.input)?;
         self.listeners = Some(listeners);
-        self.role_backend = Some((credentials, targets));
+        self.role_backend = Some((credentials, targets, attached));
         start_prepared_extra_session(self).context("The staged role lost its slot bindings")
     }
 }
@@ -1547,7 +1545,7 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let instance = cfg.instance;
     let video_port = t.video_port + 2 * instance as u16;
     let input_port = t.input_port + 2 * instance as u16;
-    let attached = listeners.is_some();
+    let attached = role_backend.as_ref().map_or(listeners.is_some(), |(_, _, attached)| *attached);
     let settings_rx = settings_tx.subscribe();
     let settings_tx_keep = settings_tx.clone();
     let card_rx = cap.card_rx();
@@ -1556,7 +1554,7 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
     let (video_token, input_token, media_token) = match role_backend.as_ref() {
-        Some((credentials, _)) => (Some(credentials.video.clone()), Some(credentials.input.clone()), Some(credentials.media.clone())),
+        Some((credentials, _, _)) => (Some(credentials.video.clone()), Some(credentials.input.clone()), Some(credentials.media.clone())),
         None => (t.token.clone(), t.token.clone(), t.media_token.clone()),
     };
     let sessions = cap.video_sessions();
@@ -1603,7 +1601,7 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let preview_video_port = None;
     let (video_tx, _) = broadcast::channel(stream::VIDEO_QUEUE_CAPACITY);
     let video_rx = video_tx.subscribe();
-    let role_backend = role_backend.map(|(credentials, targets)| RoleBackend {
+    let role_backend = role_backend.map(|(credentials, targets, _)| RoleBackend {
         credentials, targets, packets: video_tx.downgrade(), sessions,
     });
     // Either the whole daemon stopping or this session being torn down
@@ -1710,6 +1708,23 @@ fn within_transport_grace(now: Instant, since: Instant, verified_wifi: bool) -> 
     now.duration_since(since) < if verified_wifi { WIFI_DISPLAY_GRACE } else { TRANSPORT_GRACE }
 }
 
+fn is_verified_wlan_alias(serial: &str, link: Option<&bluetooth::AdbLink>) -> bool {
+    !is_fake_serial(serial) && (serial.contains("._adb-tls-connect._tcp")
+        || matches!(link, Some(bluetooth::AdbLink::NonPan)))
+}
+
+struct ConfirmedRoleTransport {
+    key: (String, u64, u64),
+    verified_wifi: bool,
+}
+
+impl ConfirmedRoleTransport {
+    fn late_wlan_return(&self, alias: &str, missing_since: Option<&Instant>, now: Instant) -> bool {
+        self.verified_wifi && is_network_serial(alias) && !is_fake_serial(alias)
+            && missing_since.is_some_and(|&since| !within_transport_grace(now, since, true))
+    }
+}
+
 // Leave a late returning owner out for one reconciliation, so normal detach
 // completes before the tablet is admitted again.
 fn filter_wlan_handoff_candidates(
@@ -1757,6 +1772,19 @@ fn wifi_port_change_keeps_display_for_sixty_seconds() {
     }
     assert!(!within_transport_grace(start + Duration::from_secs(60), start, true));
     assert!(!within_transport_grace(start + Duration::from_secs(15), start, false));
+}
+
+#[test]
+fn role_wlan_port_change_admits_early_return_and_usb_handoff() {
+    let start = Instant::now();
+    let role = ConfirmedRoleTransport {
+        key: ("192.168.66.54:50204".into(), 1, 2),
+        verified_wifi: true,
+    };
+    let late = start + WIFI_DISPLAY_GRACE;
+    assert!(!role.late_wlan_return("192.168.66.54:50321", Some(&start), late - Duration::from_secs(1)));
+    assert!(role.late_wlan_return("192.168.66.54:50321", Some(&start), late));
+    assert!(!role.late_wlan_return("12345", Some(&start), late));
 }
 
 struct RelaunchBackoff {
@@ -1867,6 +1895,21 @@ async fn adb_monitor(
     let mut retry_forwarding = std::collections::HashSet::new();
     let mut handoff_launches = HashMap::new();
     let mut next_handoff_id = 1u64;
+    let mut role_owners = HashMap::new();
+    let mut role_transports: HashMap<String, ConfirmedRoleTransport> = HashMap::new();
+    let mut role_missing = HashMap::new();
+    let mut revoked_roles = HashSet::new();
+    if adb_server::managed_default() && x11::active() {
+        let cfg = config::FileConfig::load();
+        for (hardware, mirror) in &extra.mirror_controls {
+            if mirror.role_targets.is_none() { continue; }
+            match display_role::runtime_role::RuntimeRole::load(hardware, &extra.app_package, &cfg) {
+                Ok(Some(owner)) => { role_owners.insert(hardware.clone(), owner); }
+                Ok(None) => {}
+                Err(error) => warn!(%hardware, "Could not read the enrolled display role: {error:#}"),
+            }
+        }
+    }
     let mut mirror_routes: HashMap<String, (String, MirrorRoute)> = HashMap::new();
     let mut mirror_selections = std::collections::HashMap::new();
     let mut pending_mirror_selections = std::collections::HashMap::new();
@@ -2003,7 +2046,7 @@ async fn adb_monitor(
                     request = live_rates::accept(&rate_listener) => {
                         if let Some(socket) = request {
                             serve_live_control(socket, &extra, &settings_tx,
-                                current.as_deref(), &serial_tx, &extras).await;
+                                current.as_deref(), &serial_tx, &extras, &role_owners).await;
                         } else {
                             rate_listener = None;
                         }
@@ -2143,17 +2186,71 @@ async fn adb_monitor(
         }
         // A reused WLAN address belongs to the new peer. Do not select it,
         // clean its forwards, or interpret its app state on behalf of the old slot.
+        // A known role alias must not fall through to legacy attach while
+        // a renewed ADB endpoint has no verified hardware identity yet.
+        let unverified_role_wlan = role_transports.iter().filter_map(|(hardware, transport)| {
+            let alias = &transport.key.0;
+            (transport.verified_wifi && hardware_ids.get(alias) != Some(hardware)).then_some(alias)
+        });
         let foreign_wlan: HashSet<_> = wlan_owners.iter().filter(|(alias, owner)| {
             network_owner_changed(alias, owner, &hardware_ids)
-        }).map(|(alias, _)| alias.clone()).collect();
+        }).map(|(alias, _)| alias).chain(unverified_role_wlan).cloned().collect();
         devices.retain(|serial| !foreign_wlan.contains(serial));
+        let role_config = (!role_owners.is_empty() || !revoked_roles.is_empty()).then(config::FileConfig::load);
+        if let Some(cfg) = &role_config {
+            let revoked: Vec<_> = role_owners.keys().filter(|hardware|
+                !display_role::granted(cfg, hardware)).cloned().collect();
+            for hardware in revoked {
+                if let Some(owner) = role_owners.remove(&hardware) {
+                    owner.withdraw().await;
+                }
+                role_transports.remove(&hardware);
+                role_missing.remove(&hardware);
+                if let Some(control) = extra.mirror_controls.get(&hardware) {
+                    control.clear_video_relay();
+                    control.set_codec(None);
+                }
+                if cfg.tablets.get(&hardware).and_then(|profile| profile.mirror_source.as_ref()).is_none() {
+                    revoked_roles.insert(hardware);
+                }
+            }
+        }
+        let role_now = Instant::now();
+        let role_devices: HashMap<_, _> = devices.iter().filter_map(|serial| {
+            let hardware = hardware_id(serial, &hardware_ids);
+            let late_wlan_return = role_transports.get(hardware).is_some_and(|transport| {
+                transport.late_wlan_return(serial, role_missing.get(hardware), role_now)
+            });
+            (role_owners.contains_key(hardware) && !late_wlan_return)
+                .then(|| (hardware.to_owned(), serial.clone()))
+        }).collect();
+        for (hardware, owner) in &mut role_owners {
+            if role_devices.contains_key(hardware) {
+                role_missing.remove(hardware);
+            } else if owner.ingress().is_some() {
+                let verified_wifi = role_transports.get(hardware).is_some_and(|transport| transport.verified_wifi);
+                let since = *role_missing.entry(hardware.clone())
+                    .or_insert(if verified_wifi { listing_started } else { role_now });
+                if !within_transport_grace(role_now, since, verified_wifi) {
+                    owner.detach().await;
+                    role_transports.remove(hardware);
+                    role_missing.remove(hardware);
+                }
+            }
+        }
         mirror_reconnect.observe_selected(
             &devices, &hardware_ids, &bluetooth_routes, &extra.mirror_sources, live_network,
         );
         mirror_reconnect.start(&adb_transport, &discovery_hardware);
         let candidates = scanned.then(|| devices.clone()).unwrap_or_default();
+        // The enrolled owner must be exclusive: normal attach/repair must
+        // never change its pair or issue the shared direct credentials.
         let (mirrors, mut normal): (Vec<_>, Vec<_>) = devices.into_iter()
-            .partition(|serial| extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids)));
+            .filter(|serial| !role_owners.contains_key(hardware_id(serial, &hardware_ids)))
+            .partition(|serial| {
+                let hardware = hardware_id(serial, &hardware_ids);
+                extra.mirror_sources.contains_key(hardware) && !revoked_roles.contains(hardware)
+            });
         let now = Instant::now();
         filter_wlan_handoff_candidates(&mut normal, &wlan_owners, &hardware_ids, &missing_since, now);
         let primary_hardware = serial_tx.borrow().clone();
@@ -2388,7 +2485,12 @@ async fn adb_monitor(
                 if extras.contains_key(&serial) {
                     continue;
                 }
-                let used = |slot| extras.values().any(|s| s.instance == slot);
+                let used = |slot| extras.values().any(|s| s.instance == slot)
+                    || role_owners.iter().any(|(hardware, owner)| {
+                        owner.extended().is_some_and(|session| session.instance == slot)
+                            || (role_devices.contains_key(hardware) && owner.committed().ok()
+                                == Some((display_role::Role::Extended, Some(slot))))
+                    });
                 let Some(instance) = extra_display_slot(
                     extra.slot_count, preferred_slot(&serial), used,
                     |slot| devices.iter().any(|device| preferred_slot(device) == Some(slot)),
@@ -2413,8 +2515,7 @@ async fn adb_monitor(
         wlan_owners.retain(|serial, _| current.as_ref() == Some(serial) || extras.contains_key(serial));
         for serial in current.iter().chain(extras.keys()).filter(|s| devices.contains(*s)) {
             if let Some(owner) = hardware_ids.get(serial) {
-                if !is_fake_serial(serial) && (serial.contains("._adb-tls-connect._tcp")
-                    || matches!(bluetooth_routes.get(serial), Some(bluetooth::AdbLink::NonPan))) {
+                if is_verified_wlan_alias(serial, bluetooth_routes.get(serial)) {
                     wlan_owners.insert(serial.clone(), owner.clone());
                 } else {
                     wlan_owners.remove(serial);
@@ -2428,7 +2529,8 @@ async fn adb_monitor(
         }
         // Publish the complete assignment before enabling any new output.
         let mut slots: Vec<_> = current.iter().map(|_| 0)
-            .chain(extras.values().map(|session| session.instance)).collect();
+            .chain(extras.values().map(|session| session.instance))
+            .chain(role_owners.values().filter_map(|owner| owner.extended().map(|session| session.instance))).collect();
         slots.sort_unstable();
         extra.assigned_tablets.send_if_modified(|previous| {
             if *previous == slots {
@@ -2519,6 +2621,7 @@ async fn adb_monitor(
             mirror_routes.retain(|serial, _| mirrors.contains(serial)
                 || attached.contains(serial) && is_network_serial(serial) && !hardware_ids.contains_key(serial));
             for (hardware, control) in &extra.mirror_controls {
+                if role_owners.contains_key(hardware) { continue; }
                 if !mirror_routes.values().any(|(active, _)| active == hardware) {
                     control.set_speaker_route(SpeakerRoute::Unspecified);
                     control.clear_video_relay();
@@ -2536,7 +2639,9 @@ async fn adb_monitor(
             let mut sources: Vec<_> = primary_hardware.map(|hardware| (MirrorSourceId::Tablet(hardware), 1))
                 .into_iter().chain(extras.values().map(|session| {
                     (MirrorSourceId::Tablet(session.hardware.clone()), mirror_monitor_number(video_port, session.video_port))
-                })).filter(|_| display_mode).collect();
+                })).chain(role_owners.values().filter_map(|owner| owner.extended().map(|session| {
+                    (MirrorSourceId::Tablet(session.hardware.clone()), mirror_monitor_number(video_port, session.video_port))
+                }))).filter(|_| display_mode).collect();
             #[cfg(not(feature = "inproc-encoder"))]
             sources.extend(desktop_mirrors.active.iter().map(|(name, mirror)| {
                 (MirrorSourceId::X11Output(name.clone()), mirror.number)
@@ -2546,6 +2651,7 @@ async fn adb_monitor(
             let mut mirror_devices: Vec<_> = mirrors.iter().collect();
             mirror_devices.sort_unstable_by(|a, b| hardware_id(a, &hardware_ids).cmp(hardware_id(b, &hardware_ids)));
             for (hardware, control) in &extra.mirror_controls {
+                if role_owners.contains_key(hardware) { continue; }
                 if !mirror_devices.iter().any(|serial| hardware_id(serial, &hardware_ids) == hardware) {
                     control.target.send_if_modified(|target| target.take().is_some());
                     control.monitors.send_if_modified(|state| state.update(sources.clone(), None));
@@ -2600,7 +2706,8 @@ async fn adb_monitor(
                     let (preview, card, settings) = if full_port == video_port {
                         (extra.preview_video_port, *extra.primary_card.borrow(), &settings_tx)
                     } else {
-                        let session = extras.values().find(|session| session.video_port == full_port)?;
+                        let session = extras.values().chain(role_owners.values().filter_map(|owner| owner.extended()))
+                            .find(|session| session.video_port == full_port)?;
                         (session.preview_video_port, *session.card.borrow(), &session.settings_tx)
                     };
                     let preview = preview.filter(|_| use_preview)
@@ -2686,6 +2793,153 @@ async fn adb_monitor(
                     mirror_routes.remove(serial);
                 }
             }
+            if let Some(cfg) = role_config.as_ref() {
+                // Snapshot peer routes before mutating one enrolled owner.
+                // Relay changes, unlike ADB aliases, retain the native slot.
+                let peers: HashMap<_, _> = extras.values().chain(role_owners.values().filter_map(|owner| owner.extended()))
+                    .map(|session| (session.video_port, (session.preview_video_port, session.card.clone(), session.settings_tx.clone())))
+                    .collect();
+                let occupied: HashSet<_> = peers.keys().map(|port| u32::from((*port - video_port) / 2)).collect();
+                let reserved: HashMap<_, _> = role_owners.iter().filter_map(|(hardware, runtime)| {
+                    let (_, slot) = runtime.committed().ok()?;
+                    Some((slot?, hardware.clone()))
+                }).collect();
+                for (hardware, alias) in &role_devices {
+                    let Some(owner) = role_owners.get_mut(hardware) else { continue };
+                    let Some(device) = detected.iter().find(|device| device.serial == *alias) else { continue };
+                    let Some(id) = device.transport_id else { continue };
+                    let Some(selected) = display_role::Owner::from_profile(cfg, hardware, device, generation) else { continue };
+                    let Some(control) = extra.mirror_controls.get(hardware) else { continue };
+                    let Some(video_relay) = control.video_relay.as_ref() else { continue };
+                    let Ok((role, recorded_slot)) = owner.committed() else { continue };
+                    let key = (alias.clone(), generation, id);
+                    let has_ingress = owner.ingress().is_some()
+                        && role_transports.get(hardware).is_some_and(|transport| transport.key == key);
+                    let preferred = &extra.mirror_sources[hardware];
+                    let own_source = MirrorSourceId::Tablet(hardware.clone());
+                    let available: Arc<[_]> = sources.iter().filter(|(source, _)| source != &own_source)
+                        .cloned().collect::<Vec<_>>().into();
+                    let selected_source = mirror_selections.entry(hardware.clone()).or_default();
+                    let command = control.selection.lock().unwrap().take();
+                    let last = control.monitors.borrow().active_source().cloned();
+                    let mut selection = selected_source.clone();
+                    let chosen = select_mirror_source(preferred, &available, &mut selection, last.as_ref(), command);
+                    let link = bluetooth_routes.get(alias);
+                    let speaker_route = speaker_route_for(alias, link, local_adb, Some(id));
+                    #[cfg(not(feature = "inproc-encoder"))]
+                    let use_preview = can_preview && (speaker_route.is_pan() || control.prefer_preview);
+                    #[cfg(feature = "inproc-encoder")]
+                    let use_preview = false;
+                    let mut source = chosen.and_then(|(source, number)| {
+                        #[cfg(not(feature = "inproc-encoder"))]
+                        if let MirrorSourceId::X11Output(output) = source {
+                            return desktop_mirrors.active.get(output).map(|desktop| (
+                                desktop.port(use_preview), capture::Codec::H264, Some(input::MirrorTarget::X11Output(output.clone())),
+                            ));
+                        }
+                        let full_port = video_port + (number - 1) * 2;
+                        let (preview, card, settings) = if full_port == video_port {
+                            (extra.preview_video_port, &extra.primary_card, &settings_tx)
+                        } else {
+                            let (preview, card, settings) = peers.get(&full_port)?;
+                            (*preview, card, settings)
+                        };
+                        let preview = preview.filter(|_| use_preview)
+                            .map(|ports| ports.for_transport(preview_link_has_headroom(alias, link, local_adb)));
+                        let codec = if preview.is_some() { capture::Codec::H264 } else { settings.borrow().codec() };
+                        let card = (*card.borrow())?;
+                        Some((preview.unwrap_or(full_port), codec, Some(input::MirrorTarget::Card(card))))
+                    });
+                    if let Some((port, codec, _)) = source.as_ref() {
+                        let previous = video_relay.selected_port();
+                        let prior_codec = *control.codec.borrow();
+                        if previous != Some(*port) || prior_codec != Some(*codec) {
+                            video_relay.select(*port);
+                            control.set_codec(Some(*codec));
+                            if role == display_role::Role::Mirror && has_ingress
+                                && previous.is_some() && !control.video_switch.restart(Duration::from_secs(5)).await
+                            {
+                                video_relay.select(previous.unwrap());
+                                control.set_codec(prior_codec);
+                                source = None;
+                            }
+                        }
+                    }
+                    if let Some((port, codec, target)) = source.as_ref() {
+                        let route = MirrorRoute { video_port: *port, forward_port: video_relay.port, transport_id: Some(id), codec: *codec };
+                        control.finish_warm_switch(route, speaker_route, target.clone());
+                        if role == display_role::Role::Mirror {
+                            control.monitors.send_if_modified(|state| state.update(available.clone(), chosen));
+                        }
+                        if selection != *selected_source {
+                            if let Some(choice) = &selection {
+                                pending_mirror_selections.insert(hardware.clone(), choice.clone());
+                            }
+                            *selected_source = selection;
+                        }
+                    }
+                    let used = |slot| occupied.contains(&slot)
+                        || reserved.get(&slot).is_some_and(|assigned| assigned != hardware);
+                    let free_slot = match role {
+                        display_role::Role::Extended => recorded_slot.filter(|&slot| {
+                            owner.extended().is_some_and(|session| session.instance == slot) || !used(slot)
+                        }),
+                        display_role::Role::Mirror => extra_display_slot(extra.slot_count,
+                            display_slots.get(hardware).copied(), used, |_| false),
+                    };
+                    if owner.ingress().is_none() {
+                        if !auto_launch && app_states.get(alias) != Some(&Some(true)) { continue; }
+                        if role == display_role::Role::Mirror && source.is_none() { continue; }
+                        if role == display_role::Role::Extended && free_slot.is_none() { continue; }
+                    }
+                    let (_selected, selected) = watch::channel(Some(selected));
+                    let verify = |goal| {
+                        anyhow::ensure!(!*extra.shutdown_rx.borrow() && !*extra.mode_tx.borrow(), "The role outputs are stopping");
+                        if goal == display_role::Role::Mirror {
+                            anyhow::ensure!(source.as_ref().is_some_and(|(port, _, _)| video_relay.is_selected(*port)),
+                                "The role mirror destination is no longer available");
+                        }
+                        Ok(())
+                    };
+                    let tick = display_role::runtime_role::RouteTick {
+                        template: &extra, mirror: control, selected, tracked: tracked_adb.clone(), alias,
+                        free_slot, mirror_target: source.as_ref().and(control.role_targets.as_ref()),
+                        verify_destination: &verify,
+                    };
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(14);
+                    let prior_slot = owner.extended().map(|session| session.instance);
+                    let result = if !has_ingress {
+                        let handoff = next_handoff_id;
+                        next_handoff_id += 1;
+                        let result = owner.reopen(&tick, handoff, deadline).await;
+                        if result.is_ok() {
+                            let verified_wifi = hardware_ids.get(alias) == Some(hardware)
+                                && is_verified_wlan_alias(alias, link);
+                            role_transports.insert(hardware.clone(), ConfirmedRoleTransport { key, verified_wifi });
+                        }
+                        result
+                    } else {
+                        owner.step(tick, deadline).await
+                    };
+                    if let Err(error) = result {
+                        tracing::debug!(%hardware, "Display role owner has no publishable route: {error:#}");
+                    } else if let Ok((next_role, _)) = owner.committed() {
+                        let new_slot = owner.extended().map(|session| session.instance);
+                        if prior_slot != new_slot {
+                            extra.assigned_tablets.send_modify(|slots| {
+                                if let Some(old) = prior_slot { slots.retain(|&slot| slot != old); }
+                                if let Some(slot) = new_slot { if !slots.contains(&slot) { slots.push(slot); slots.sort_unstable(); } }
+                            });
+                        }
+                        if next_role != role || prior_slot != new_slot {
+                            if let Some(slot) = new_slot { display_slots.insert(hardware.clone(), slot); }
+                            // Rebuild peer/source/slot snapshots before the next request.
+                            list_again = true;
+                            break;
+                        }
+                    }
+                }
+            }
             if list_again {
                 continue;
             }
@@ -2743,7 +2997,7 @@ async fn adb_monitor(
             request = live_rates::accept(&rate_listener) => {
                 if let Some(socket) = request {
                     serve_live_control(socket, &extra, &settings_tx,
-                        current.as_deref(), &serial_tx, &extras).await;
+                        current.as_deref(), &serial_tx, &extras, &role_owners).await;
                 } else {
                     rate_listener = None;
                 }
@@ -3047,8 +3301,12 @@ async fn serve_live_control(
     current: Option<&str>,
     hardware: &watch::Sender<Option<String>>,
     extras: &HashMap<String, ExtraSession>,
+    owners: &HashMap<String, display_role::runtime_role::RuntimeRole>,
 ) {
     let result = match live_rates::receive(&mut socket).await {
+        Ok(live_rates::Request::Reload(_)) if owners.values().any(|owner| owner.active()) => {
+            Err(anyhow::anyhow!("An active tablet role owns listeners that cannot be transferred during live reload"))
+        }
         Ok(live_rates::Request::Reload(request)) => {
             reload_host(&socket, extra, primary, current, hardware, extras, request.adb_libusb).await
         }
@@ -3063,6 +3321,9 @@ async fn serve_live_control(
             for (serial, session) in extras {
                 let profile = tablet_profile(&cfg, serial, &session.hardware);
                 extra.cli_rates.apply_live(&session.settings_tx, edits, profile.as_deref());
+            }
+            for session in owners.values().filter_map(|owner| owner.extended()) {
+                extra.cli_rates.apply_live(&session.settings_tx, edits, cfg.tablets.get(&session.hardware));
             }
             Ok(())
         })(),

@@ -13,6 +13,15 @@ pub(super) struct PreparedNativeRole {
     pub(super) capture: Option<crate::capture::RoleCaptureLease>,
 }
 
+pub(super) struct StagedExtended {
+    // Error or cancellation restores the target before its helper is dropped.
+    pub(super) output: x11::role_output::PrimedRoleOutput,
+    pub(super) session: ExtraSession,
+    pub(super) capture: crate::capture::RoleCaptureLease,
+    pub(super) video: crate::stream::ReadyRoleVideo,
+    pub(super) admission: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
 pub(super) struct NativeActor<'a> {
     pub(super) template: &'a ExtraSessionTemplate,
     pub(super) mirror: &'a MirrorControl,
@@ -44,26 +53,32 @@ pub(super) async fn apply(
 
     let (active, _) = receipt.record.committed_role()?;
     let mut published = None;
-    receipt.apply(actor, async |actor, requested| {
-        if active == requested {
-            return Ok(Preparation::Ready(Draft::Same));
-        }
-        let prepared = match requested {
-            Role::Extended => extend(actor.template, actor.relay, actor.mirror, actor.hardware,
-                actor.alias, actor.free_slot).await?,
-            Role::Mirror => {
-                let Some(session) = actor.active else { return Ok(Preparation::Unavailable) };
-                mirror(actor.template, actor.relay, session, actor.mirror_target).await?
+    let prepared = if let Some(requested) = receipt.pending_role()? {
+        Some(tokio::time::timeout_at(receipt.deadline, async {
+            if active == requested {
+                return Ok::<_, anyhow::Error>(Preparation::Ready(Draft::Same));
             }
-        };
-        Ok(match prepared {
-            Preparation::Ready(change) => Preparation::Ready(Draft::Change(requested, change)),
-            Preparation::NoSlot => Preparation::NoSlot,
-            Preparation::Unavailable => Preparation::Unavailable,
-        })
-    }, |actor, draft, commit| {
+            let prepared = match requested {
+                Role::Extended => extend(actor.template, actor.relay, actor.mirror, actor.hardware,
+                    actor.alias, actor.free_slot).await?,
+                Role::Mirror => {
+                    let Some(session) = actor.active else { return Ok(Preparation::Unavailable) };
+                    mirror(actor.template, actor.relay, session, actor.mirror_target).await?
+                }
+            };
+            Ok(match prepared {
+                Preparation::Ready(change) => Preparation::Ready(Draft::Change(requested, change)),
+                Preparation::NoSlot => Preparation::NoSlot,
+                Preparation::Unavailable => Preparation::Unavailable,
+            })
+        }).await.context("Display role preparation expired")??)
+    } else {
+        None
+    };
+    receipt.resolve(prepared, |draft, commit| {
         let Some(Draft::Change(role, prepared)) = draft else {
-            return commit.stage(commit.active_slot())?.commit();
+            let slot = commit.active_slot();
+            return commit.stage(slot)?.commit();
         };
         let PreparedNativeRole { transition, extended, capture } = prepared;
         let verify = || {
@@ -96,6 +111,28 @@ pub(super) async fn extend(
     if !x11::active() || *template.mode_tx.borrow() || *template.shutdown_rx.borrow() {
         return Ok(Preparation::Unavailable);
     }
+    let staged = stage_extended(template, mirror, hardware, alias, slot, || Ok(())).await?;
+    let backend = staged.session.role_backend.as_ref().context("The staged role lost its backend")?;
+    let pair = role_relay.prepare(role_relay.revision(), backend.targets.clone()).await?;
+    let StagedExtended { output, session, capture, video, admission } = staged;
+    Ok(Preparation::Ready(PreparedNativeRole {
+        transition: RoleTransition { pair, output: RoleDestination::Extended { output, slot, video },
+            _admission: admission },
+        extended: Some(session),
+        capture: Some(capture),
+    }))
+}
+
+pub(super) async fn stage_extended(
+    template: &ExtraSessionTemplate,
+    mirror: &MirrorControl,
+    hardware: &str,
+    alias: &str,
+    slot: u32,
+    verify_owner: impl Fn() -> Result<()>,
+) -> Result<StagedExtended> {
+    ensure!(x11::active() && !*template.mode_tx.borrow() && !*template.shutdown_rx.borrow(),
+        "The native role outputs are unavailable");
     // The ADB owner reserves the slot while polling and rechecks the
     // assignment on commit. This is a separate guard on actual resources.
     ensure!((1..template.slot_count).contains(&slot) && !template.assigned_tablets.borrow().contains(&slot),
@@ -110,6 +147,7 @@ pub(super) async fn extend(
     };
     let listeners = DirectListeners::bind(template.video_port + 2 * slot as u16,
         template.input_port + 2 * slot as u16).await?;
+    verify_owner()?;
     let (_capture_active, present) = watch::channel(true);
     let capture = prepared.capture.stage_role_capture(template.shutdown_rx.clone(),
         present, prepared.settings.subscribe()).await?;
@@ -117,18 +155,13 @@ pub(super) async fn extend(
     let session = prepared.start_staged(listeners, mirror.role_credentials(hardware), &guard)?;
     let backend = session.role_backend.as_ref().context("The staged role lost its backend")?;
     let output = x11::role_output::plan_role_output(card, Some(bounds)).await?;
-    let pair = role_relay.prepare(role_relay.revision(), backend.targets.clone()).await?;
     let renderer = backend.probe().await?;
+    verify_owner()?;
     let activated = Instant::now();
     let output = output.prime()?;
     let video = renderer.ready_after(activated).await?;
     capture.current()?;
-    Ok(Preparation::Ready(PreparedNativeRole {
-        transition: RoleTransition { pair, output: RoleDestination::Extended { output, slot, video },
-            _admission: guard },
-        extended: Some(session),
-        capture: Some(capture),
-    }))
+    Ok(StagedExtended { output, session, capture, video, admission: guard })
 }
 
 /// Prepare the teardown of exactly the previously published extended slot.

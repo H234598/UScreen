@@ -65,7 +65,11 @@ impl MirrorVideoRelay {
     }
 
     pub fn is_selected(&self, port: u16) -> bool {
-        self.route.borrow().destination.as_ref().is_some_and(|target| target.port == port)
+        self.selected_port() == Some(port)
+    }
+
+    pub fn selected_port(&self) -> Option<u16> {
+        self.route.borrow().destination.as_ref().map(|target| target.port)
     }
 
     pub fn available(&self) -> bool {
