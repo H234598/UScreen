@@ -571,6 +571,12 @@ struct RunningHelper {
     handoff: Option<Arc<CaptureEndpoint>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FifoStallAction {
+    Stale,
+    RetryEncoder { delay: bool },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct CaptureEndpointIdentity {
     pub(crate) instance: u32,
@@ -1118,6 +1124,25 @@ impl CaptureManager {
             return Err(error).context("replace capture FIFO");
         }
         Ok(())
+    }
+
+    fn prepare_fifo_stall_retry(
+        path: &str,
+        stalled: Option<(u64, u64)>,
+        changed_profile: impl FnOnce() -> bool,
+        last_fifo_repair: &mut Option<Instant>,
+        sessions: &crate::stream::VideoSessions,
+    ) -> Result<FifoStallAction> {
+        if stalled.is_none() || stalled != Self::fifo_identity(path) {
+            return Ok(FifoStallAction::Stale);
+        }
+        let changed_profile = changed_profile();
+        let delay = !changed_profile && last_fifo_repair
+            .is_some_and(|last| last.elapsed().as_millis() < u128::from(RECONNECT_DELAY_MS));
+        Self::rotate_fifo(path)?;
+        sessions.close_generation();
+        *last_fifo_repair = Some(Instant::now());
+        Ok(FifoStallAction::RetryEncoder { delay })
     }
 
     /// Enable the EVDI output and place it to the right of every other screen.
@@ -2368,6 +2393,7 @@ impl CaptureManager {
             let mut resume_same_encoder = false;
             let mut replace_encoder = false;
             let mut reconfigure_encoder = false;
+            let mut delay_encoder_retry = false;
             let mut encode_task_joined = false;
             tokio::select! {
                 _ = crate::admission::wait_paused(&mut pause) => {
@@ -2473,28 +2499,31 @@ impl CaptureManager {
                     } else {
                         let stalled = *self.fifo_stall_rx.borrow_and_update();
                         let fifo = fifo_path_for(self.config.instance);
-                        let current = Self::fifo_identity(&fifo);
-                        if stalled.is_none() || stalled != current {
-                            // A planned restart may already have replaced this inode.
-                            resume_same_encoder = true;
-                        } else {
-                            #[cfg(not(feature = "inproc-encoder"))]
-                            let changed_profile = self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire));
-                            #[cfg(feature = "inproc-encoder")]
-                            let changed_profile = false;
-                            if !changed_profile && last_fifo_repair.is_some_and(|last| last.elapsed().as_millis() < u128::from(RECONNECT_DELAY_MS)) {
-                                warn!("Replacement capture FIFO stalled again — restarting the pipeline");
-                            } else {
-                                match Self::rotate_fifo(&fifo) {
-                                    Ok(()) => {
-                                        info!("Capture FIFO stopped draining — restarting encoder on a new FIFO");
-                                        last_fifo_repair = Some(Instant::now());
-                                        sessions.close_generation();
-                                        replace_encoder = true;
-                                    }
-                                    Err(error) => warn!("Could not replace stalled capture FIFO: {error}"),
-                                }
+                        #[cfg(not(feature = "inproc-encoder"))]
+                        let changed_profile = || {
+                            self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire))
+                        };
+                        #[cfg(feature = "inproc-encoder")]
+                        let changed_profile = || false;
+                        match Self::prepare_fifo_stall_retry(
+                            &fifo, stalled, changed_profile, &mut last_fifo_repair, &sessions,
+                        ) {
+                            Ok(FifoStallAction::Stale) => {
+                                // A planned restart may already have replaced this inode.
+                                resume_same_encoder = true;
                             }
+                            Ok(FifoStallAction::RetryEncoder { delay }) => {
+                                if delay {
+                                    warn!(
+                                        "Replacement capture FIFO stalled again — retrying encoder with the existing display"
+                                    );
+                                } else {
+                                    info!("Capture FIFO stopped draining — restarting encoder on a new FIFO");
+                                }
+                                delay_encoder_retry = delay;
+                                replace_encoder = true;
+                            }
+                            Err(error) => warn!("Could not replace stalled capture FIFO: {error}"),
                         }
                     }
                 }
@@ -2648,8 +2677,8 @@ impl CaptureManager {
                     }
                 }
                 recovering_encoder = true;
-                if retry_encoder {
-                    if output_ready.load(Ordering::Acquire) && encoder_started_at.elapsed().as_secs() >= 30 {
+                if retry_encoder || delay_encoder_retry {
+                    if retry_encoder && output_ready.load(Ordering::Acquire) && encoder_started_at.elapsed().as_secs() >= 30 {
                         // A healthy encoder's first failure can recover at
                         // once. Back off when its replacement fails early.
                         backoff_ms = RECONNECT_DELAY_MS;
@@ -2957,7 +2986,83 @@ impl Drop for CaptureManager {
 #[cfg(test)]
 mod helper_snapshot_tests {
     use super::*;
-    use std::os::fd::AsFd;
+    use std::os::{fd::AsFd, unix::ffi::OsStrExt};
+
+    #[test]
+    fn fifo_stall_retry_rotates_only_current_inode_and_closes_generation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let fifo = directory.path().join("capture.fifo").to_string_lossy().into_owned();
+        CaptureManager::ensure_fifo(&fifo)?;
+        let sessions = crate::stream::VideoSessions::default();
+        let initial_generation = sessions.generation();
+        let mut last_repair = None;
+
+        let first = CaptureManager::fifo_identity(&fifo).context("No initial FIFO")?;
+        assert_eq!(CaptureManager::prepare_fifo_stall_retry(
+            &fifo, Some(first), || false, &mut last_repair, &sessions,
+        )?, FifoStallAction::RetryEncoder { delay: false });
+        let after_first = CaptureManager::fifo_identity(&fifo).context("First retry removed the FIFO")?;
+        assert_ne!(after_first, first);
+        assert_eq!(sessions.generation(), initial_generation + 1);
+        assert!(last_repair.is_some());
+
+        assert_eq!(CaptureManager::prepare_fifo_stall_retry(
+            &fifo, Some(after_first), || false, &mut last_repair, &sessions,
+        )?, FifoStallAction::RetryEncoder { delay: true });
+        let after_repeat = CaptureManager::fifo_identity(&fifo).context("Repeated retry removed the FIFO")?;
+        assert_ne!(after_repeat, after_first);
+        assert_eq!(sessions.generation(), initial_generation + 2);
+
+        last_repair = Some(Instant::now() - Duration::from_millis(RECONNECT_DELAY_MS + 1));
+        assert_eq!(CaptureManager::prepare_fifo_stall_retry(
+            &fifo, Some(after_repeat), || false, &mut last_repair, &sessions,
+        )?, FifoStallAction::RetryEncoder { delay: false });
+        let after_cooldown = CaptureManager::fifo_identity(&fifo).context("Cooldown retry removed the FIFO")?;
+        assert_ne!(after_cooldown, after_repeat);
+        assert_eq!(sessions.generation(), initial_generation + 3);
+
+        last_repair = Some(Instant::now());
+        assert_eq!(CaptureManager::prepare_fifo_stall_retry(
+            &fifo, Some(after_cooldown), || true, &mut last_repair, &sessions,
+        )?, FifoStallAction::RetryEncoder { delay: false });
+        let after_profile_change = CaptureManager::fifo_identity(&fifo).context("Profile retry removed the FIFO")?;
+        assert_ne!(after_profile_change, after_cooldown);
+        assert_eq!(sessions.generation(), initial_generation + 4);
+
+        let unchanged = CaptureManager::fifo_identity(&fifo);
+        assert_eq!(CaptureManager::prepare_fifo_stall_retry(
+            &fifo, Some(first), || panic!("a stale event must not change the encoder profile"),
+            &mut last_repair, &sessions,
+        )?, FifoStallAction::Stale);
+        assert_eq!(CaptureManager::fifo_identity(&fifo), unchanged);
+        assert_eq!(sessions.generation(), initial_generation + 4);
+
+        let mut long_parent = directory.path().to_path_buf();
+        while long_parent.as_os_str().as_bytes().len() + 1 + 255 < 4094 {
+            long_parent.push("d".repeat(200));
+            std::fs::create_dir(&long_parent)?;
+        }
+        let name_len = 4094 - long_parent.as_os_str().as_bytes().len() - 1;
+        anyhow::ensure!((1..=255).contains(&name_len), "Could not construct a valid near-limit FIFO path");
+        let long_fifo = long_parent.join("f".repeat(name_len)).to_string_lossy().into_owned();
+        anyhow::ensure!(long_fifo.len() == 4094, "Unexpected test FIFO path length");
+        CaptureManager::ensure_fifo(&long_fifo)?;
+        let long_identity = CaptureManager::fifo_identity(&long_fifo).context("No near-limit FIFO")?;
+        let generation = sessions.generation();
+        let mut no_repair_yet = None;
+        assert!(CaptureManager::prepare_fifo_stall_retry(
+            &long_fifo, Some(long_identity), || false, &mut no_repair_yet, &sessions,
+        ).is_err());
+        assert_eq!(CaptureManager::fifo_identity(&long_fifo), Some(long_identity));
+        assert_eq!(sessions.generation(), generation);
+        assert!(no_repair_yet.is_none());
+        std::fs::remove_file(&long_fifo)?;
+        while long_parent != directory.path() {
+            std::fs::remove_dir(&long_parent)?;
+            long_parent.pop();
+        }
+        Ok(())
+    }
 
     #[cfg(not(feature = "inproc-encoder"))]
     #[test]
