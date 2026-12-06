@@ -1534,6 +1534,62 @@ const RELAUNCH_WAIT_MAX: Duration = Duration::from_secs(600);
 // the other USB port has to enumerate the tablet again.
 const TRANSPORT_GRACE: Duration = Duration::from_secs(15);
 
+const WIFI_DISPLAY_GRACE: Duration = Duration::from_secs(60);
+
+fn within_transport_grace(now: Instant, since: Instant, verified_wifi: bool) -> bool {
+    now.duration_since(since) < if verified_wifi { WIFI_DISPLAY_GRACE } else { TRANSPORT_GRACE }
+}
+
+// Leave a late returning owner out for one reconciliation, so normal detach
+// completes before the tablet is admitted again.
+fn filter_wlan_handoff_candidates(
+    candidates: &mut Vec<String>,
+    owners: &HashMap<String, String>,
+    identities: &HashMap<String, String>,
+    missing: &HashMap<String, Instant>,
+    now: Instant,
+) {
+    if owners.is_empty() {
+        return;
+    }
+    candidates.retain(|serial| {
+        if !is_network_serial(serial) || is_fake_serial(serial) {
+            return true;
+        }
+        identities.get(serial).is_some_and(|identity| !owners.iter().any(|(old, owner)| {
+            owner == identity && missing.get(old).is_some_and(|&since| !within_transport_grace(now, since, true))
+        }))
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn wifi_alias_requires_current_identity_and_respects_first_loss() {
+    let old = "adb-5bd76a8e-random._adb-tls-connect._tcp";
+    let new = "192.168.66.54:50204";
+    let start = Instant::now();
+    let owners = HashMap::from([(old.to_owned(), "5bd76a8e".to_owned())]);
+    let missing = HashMap::from([(old.to_owned(), start)]);
+    let verified = HashMap::from([(new.to_owned(), "5bd76a8e".to_owned())]);
+    for (second, ids, allowed) in [(3, &HashMap::new(), false), (59, &verified, true), (60, &verified, false)] {
+        let mut candidates = vec![new.to_owned()];
+        filter_wlan_handoff_candidates(&mut candidates, &owners, ids, &missing, start + Duration::from_secs(second));
+        assert_eq!(pick_device(&candidates, Some(old), |_| Some(0), |_| true).is_some(), allowed);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wifi_port_change_keeps_display_for_sixty_seconds() {
+    let start = Instant::now();
+    for seconds in [3, 20, 59] {
+        assert!(within_transport_grace(start + Duration::from_secs(seconds), start, true), "{seconds}s");
+    }
+    assert!(!within_transport_grace(start + Duration::from_secs(60), start, true));
+    assert!(!within_transport_grace(start + Duration::from_secs(15), start, false));
+}
+
+
 struct RelaunchBackoff {
     last: Option<Instant>,
     delay: Duration,
@@ -1634,6 +1690,9 @@ async fn adb_monitor(
         save_extra_settings(&session, &extra.cli_rates);
         extras.insert(serial, session);
     }
+    // Persist the verified WLAN owner across incomplete ADB listings. The probe
+    // cache itself must still be invalidated when the ADB transport changes.
+    let mut wlan_owners: HashMap<String, String> = HashMap::new();
     let mut missing_since = std::collections::HashMap::new();
     let mut usb_slots = usb_slot_presence::UsbSlotPresence::default();
     let mut retry_forwarding = std::collections::HashSet::new();
@@ -1918,8 +1977,10 @@ async fn adb_monitor(
         );
         mirror_reconnect.start(&adb_transport, &discovery_hardware);
         let candidates = scanned.then(|| devices.clone()).unwrap_or_default();
-        let (mirrors, normal): (Vec<_>, Vec<_>) = devices.into_iter()
+        let (mirrors, mut normal): (Vec<_>, Vec<_>) = devices.into_iter()
             .partition(|serial| extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids)));
+        let now = Instant::now();
+        filter_wlan_handoff_candidates(&mut normal, &wlan_owners, &hardware_ids, &missing_since, now);
         let primary_hardware = serial_tx.borrow().clone();
         devices = eligible_tablets(normal, &app_states, |serial| {
             let hardware = hardware_id(serial, &hardware_ids);
@@ -1941,7 +2002,8 @@ async fn adb_monitor(
             {
                 return attached.iter().any(|serial| serial == old).then_some(AppLaunch::Restart);
             }
-            (token.is_some() && transport_of(old) != transport_of(new)).then(|| {
+            (token.is_some() && (transport_of(old) != transport_of(new)
+                || (wlan_owners.contains_key(old) && is_network_serial(new)))).then(|| {
                 let id = next_handoff_id;
                 next_handoff_id += 1;
                 AppLaunch::ReconnectTransport(id)
@@ -2005,25 +2067,26 @@ async fn adb_monitor(
         }
         let can_modify_forwarding = |serial: &str| !is_network_serial(serial) || hardware_ids.contains_key(serial);
 
-        let now = Instant::now();
         let usb_sysfs = Path::new("/sys/bus/usb/devices");
         // Even in USB-only mode a partial listing can precede the server-loss event.
         let usb_only_grace = managed_adb && adb_transport == "usb";
         missing_since.retain(|serial, _| current.as_ref() == Some(serial) || extras.contains_key(serial));
-        if adb_transport == "auto" || usb_only_grace {
-            for serial in current.iter().chain(extras.keys()) {
-                if devices.contains(serial) {
-                    if missing_since.remove(serial).is_some() {
-                        retry_forwarding.insert(serial.clone());
-                    }
-                } else if app_states.get(serial) == Some(&Some(false)) || is_fake_serial(serial)
-                    || (usb_only_grace && (attached.contains(serial) || denied_usb.contains(serial)
-                        || !usb_slots.remembered_usb_present(usb_sysfs, serial)))
-                {
-                    missing_since.remove(serial);
-                } else {
-                    missing_since.entry(serial.clone()).or_insert(now);
+        for serial in current.iter().chain(extras.keys()) {
+            if adb_transport != "auto" && !usb_only_grace && !wlan_owners.contains_key(serial) {
+                continue;
+            }
+            if devices.contains(serial) {
+                if missing_since.remove(serial).is_some() {
+                    retry_forwarding.insert(serial.clone());
                 }
+            } else if extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
+                || app_states.get(serial) == Some(&Some(false)) || is_fake_serial(serial)
+                || (usb_only_grace && (attached.contains(serial) || denied_usb.contains(serial)
+                    || !usb_slots.remembered_usb_present(usb_sysfs, serial)))
+            {
+                missing_since.remove(serial);
+            } else {
+                missing_since.entry(serial.clone()).or_insert(if wlan_owners.contains_key(serial) { listing_started } else { now });
             }
         }
         usb_slots.retain_present(usb_sysfs, |serial| {
@@ -2039,7 +2102,7 @@ async fn adb_monitor(
         });
         let awaiting_transport = |serial: &str| {
             usb_slots.holds(serial)
-                || missing_since.get(serial).is_some_and(|&since| now.duration_since(since) < TRANSPORT_GRACE)
+                || missing_since.get(serial).is_some_and(|&since| within_transport_grace(now, since, wlan_owners.contains_key(serial)))
         };
         // Retry the full reverse pair if forwarding was interrupted halfway.
         // Merely listing existing ports cannot tell which transport owns them.
@@ -2068,6 +2131,7 @@ async fn adb_monitor(
         if let Some(old) = current.as_ref() {
             if found.as_ref() != Some(old)
                 && attached.contains(old)
+                && !(wlan_owners.contains_key(old) && !hardware_ids.contains_key(old))
                 && (!can_modify_forwarding(old)
                     || !release_forwarding(old, transport_ids.get(old.as_str()).copied(), video_port, input_port).await)
             {
@@ -2169,6 +2233,17 @@ async fn adb_monitor(
             }
         }
 
+        wlan_owners.retain(|serial, _| current.as_ref() == Some(serial) || extras.contains_key(serial));
+        for serial in current.iter().chain(extras.keys()) {
+            if let Some(owner) = hardware_ids.get(serial) {
+                if !is_fake_serial(serial) && (serial.contains("._adb-tls-connect._tcp")
+                    || matches!(bluetooth_routes.get(serial), Some(bluetooth::AdbLink::NonPan))) {
+                    wlan_owners.insert(serial.clone(), owner.clone());
+                } else {
+                    wlan_owners.remove(serial);
+                }
+            }
+        }
         if managed_adb {
             usb_slots.record_listing(&detected, current.iter().chain(extras.keys())
                 .filter(|&serial| !denied_usb.contains(serial) && app_states.get(serial) != Some(&Some(false)))
@@ -2443,7 +2518,7 @@ async fn adb_monitor(
         // forwards the previous tablet to it. Inspect only canonical devices:
         // both transports of one tablet can share the same reverse listeners.
         let unassigned = candidates.iter().filter(|serial| {
-            current.as_ref() != Some(*serial)
+            can_modify_forwarding(serial) && current.as_ref() != Some(*serial)
                 && !extras.contains_key(*serial)
                 && !extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
                 && !is_fake_serial(serial)
