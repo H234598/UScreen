@@ -1225,7 +1225,6 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
                         1 => {
                             let frame = previous.as_ref().context("preview repeat tag preceded its first full frame")?;
                             frames.send_replace(Some(frame.clone()));
-                            spare = None;
                             continue;
                         }
                         other => anyhow::bail!("unknown preview producer tag: {other}"),
@@ -1241,7 +1240,6 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
                 let picture = match &previous {
                     Some(frame) if *frame.pixels == current => {
                         frames.send_replace(Some(frame.clone()));
-                        spare = None;
                         continue;
                     }
                     old => {
@@ -1255,7 +1253,8 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
                 let displaced = frames.send_replace(Some(picture.clone()));
                 previous = Some(picture);
                 // A rendition may still be writing the displaced image. Keep
-                // at most one such allocation to try again on the next change.
+                // at most one such allocation across repeats to try again
+                // when a changed picture displaces the current one.
                 let reclaimed = displaced.and_then(|frame| match Arc::try_unwrap(frame.pixels) {
                     Ok(buffer) => {
                         spare = None;
@@ -3074,35 +3073,67 @@ printf 'static-resume-v1\n'
     }
 
     #[tokio::test]
-    async fn raw_preview_reclaims_pixels_released_one_picture_late() {
+    async fn raw_preview_reclaims_late_pixels_after_equal_full_picture() {
+        check_late_preview_reuse(false).await;
+    }
+
+    #[tokio::test]
+    async fn raw_preview_reclaims_late_pixels_after_repeat_tag() {
+        check_late_preview_reuse(true).await;
+    }
+
+    async fn check_late_preview_reuse(repeat_v1: bool) {
+        async fn write_full(writer: &mut tokio::net::unix::pipe::Sender, repeat_v1: bool, pixels: &[u8]) {
+            if repeat_v1 {
+                writer.write_u8(0).await.unwrap();
+            }
+            writer.write_all(pixels).await.unwrap();
+        }
+
         tokio::time::timeout(Duration::from_secs(3), async {
             let dir = tempfile::tempdir().unwrap();
             let fifo_base = dir.path().join("preview.fifo");
-            let size = (64, 32);
-            let fifo = sized_fifo(&fifo_base, size);
+            let size = EVDI_PREVIEW_DIMENSIONS;
+            let bytes = size.0 as usize * size.1 as usize * 3 / 2;
+            let source = crate::capture::PreviewFifoProducer { epoch: 1, repeat_v1 };
+            let fifo = preview_fifo(&fifo_base, size, Some(source));
             let (_mode, source_size) = watch::channel(Some(size));
-            let raw = EvdiPreviewSource::new(source_size, fifo_base);
+            let (_owner, producer) = watch::channel(Some(source));
+            let raw = EvdiPreviewSource::with_producer(source_size, fifo_base, producer);
             let lease = raw.subscribe(size, crate::admission::Admission::default()).await.unwrap();
             let mut reader = lease.frames.clone();
             let mut writer = open_preview_fifo(&fifo).await.unwrap();
-            let planes = [0x11, 0x22, 0x33, 0x44].map(|level| vec![level; 64 * 32 * 3 / 2]);
+            let planes = [0x11, 0x22, 0x33, 0x44].map(|level| vec![level; bytes]);
 
-            writer.write_all(&planes[0]).await.unwrap();
+            write_full(&mut writer, repeat_v1, &planes[0]).await;
             reader.changed().await.unwrap();
             let first = reader.borrow_and_update().clone().unwrap();
             let first_buffer = first.pixels.as_ptr();
             let first_allocation = Arc::downgrade(&first.pixels);
-            writer.write_all(&planes[1]).await.unwrap();
+            write_full(&mut writer, repeat_v1, &planes[1]).await;
             reader.changed().await.unwrap();
             let second = reader.borrow_and_update().clone().unwrap();
             assert_eq!(first.pixels.as_slice(), planes[0]);
             drop(first);
-            assert!(first_allocation.upgrade().is_some(), "retain at most one displaced allocation for reuse");
+            assert!(first_allocation.upgrade().is_some());
 
-            writer.write_all(&planes[2]).await.unwrap();
+            if repeat_v1 {
+                writer.write_u8(1).await.unwrap();
+                reader.changed().await.unwrap();
+                assert!(Arc::ptr_eq(&reader.borrow_and_update().as_ref().unwrap().pixels, &second.pixels));
+                assert!(first_allocation.upgrade().is_some(), "spare discarded by repeat tag");
+            }
+            write_full(&mut writer, repeat_v1, &planes[1]).await;
+            reader.changed().await.unwrap();
+            let repeated = reader.borrow_and_update().clone().unwrap();
+            assert_eq!(repeated.revision, second.revision);
+            assert!(Arc::ptr_eq(&repeated.pixels, &second.pixels));
+            assert!(first_allocation.upgrade().is_some(), "spare discarded by equal full picture");
+
+            write_full(&mut writer, repeat_v1, &planes[2]).await;
             reader.changed().await.unwrap();
             assert_eq!(reader.borrow_and_update().as_ref().unwrap().pixels.as_slice(), planes[2]);
-            writer.write_all(&planes[3]).await.unwrap();
+            write_full(&mut writer, repeat_v1, &planes[3]).await;
             reader.changed().await.unwrap();
             let fourth = reader.borrow_and_update().clone().unwrap();
             assert_eq!(fourth.pixels.as_ptr(), first_buffer, "late-released buffer must be reused");
