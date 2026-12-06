@@ -2168,10 +2168,10 @@ static void preview_fractional_scale_keeps_thin_strokes_and_chroma() {
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
-static void preview_three_quarters_matches_area_filter() {
-    unsigned char source[8 * 8 * 3 / 2];
+static void check_preview_three_phase_filter(int size) {
+    unsigned char source[16 * 16 * 3 / 2];
     unsigned char expected[6 * 6 * 3 / 2], actual[sizeof(expected)];
-    unsigned int row_sums[8];
+    unsigned int row_sums[16];
     const unsigned char dirty = 0x02;
     const unsigned char *damage[] = {NULL, &dirty};
     for (size_t i = 0; i < sizeof(source); i++)
@@ -2179,9 +2179,10 @@ static void preview_three_quarters_matches_area_filter() {
     for (size_t i = 0; i < sizeof(damage) / sizeof(*damage); i++) {
         memset(expected, 0x61, sizeof(expected));
         memset(actual, 0x61, sizeof(actual));
-        preview_area_plane(source, 8, 8, expected, 6, 6, 1, row_sums, damage[i]);
-        preview_area_plane(source + 64, 4, 4, expected + 36, 3, 3, 2, row_sums, damage[i]);
-        assert(preview_scale_nv12(source, 8, 8, actual, 6, 6, damage[i]));
+        preview_area_plane(source, size, size, expected, 6, 6, 1, row_sums, damage[i]);
+        preview_area_plane(source + size * size, size / 2, size / 2,
+                           expected + 36, 3, 3, 2, row_sums, damage[i]);
+        assert(preview_scale_nv12(source, size, size, actual, 6, 6, damage[i]));
         assert(memcmp(expected, actual, sizeof(expected)) == 0);
     }
 }
@@ -2744,7 +2745,7 @@ static void check_preview_snapshot(struct preview_snapshot *sample) {
 }
 
 static void preview_scaled_rows_match_full_frames(void) {
-    const int geometries[][2] = {{1920, 1200}, {1280, 720}};
+    const int geometries[][2] = {{1920, 1200}, {1280, 720}, {2560, 1600}};
     struct preview_snapshot sample = {0};
     unsigned char *previous = NULL;
     size_t previous_size = 0;
@@ -2963,7 +2964,8 @@ int main(int argc, char **argv) {
     no_reference_memory();
     preview_half_scale_averages_luma_and_separate_chroma();
     preview_fractional_scale_keeps_thin_strokes_and_chroma();
-    preview_three_quarters_matches_area_filter();
+    check_preview_three_phase_filter(8);
+    check_preview_three_phase_filter(16);
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
     preview_repeats_quantization_equivalent_half_scale();

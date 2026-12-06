@@ -300,6 +300,42 @@ static void preview_three_quarters_plane(const unsigned char *src, int sw,
     }
 }
 
+/* Eight source samples cover three output intervals on each axis.
+   Keep vertical sums unrounded so each pixel is rounded once, after both axes. */
+static void preview_three_eighths_plane(const unsigned char *src, int sw,
+                                        unsigned char *dst, int dw, int dh, int step,
+                                        const unsigned char *dirty) {
+    static const unsigned char weights[3][4] = {{3, 3, 2, 0}, {1, 3, 3, 1}, {0, 2, 3, 3}};
+    const int input_stride = sw * step;
+    uint16_t sums[PREVIEW_MAX_W * 8 / 3];
+    for (int y = 0; y < dh; y++) {
+        if (!row_is_dirty(dirty, step == 1 ? y / 2 : y)) continue;
+        const int phase = y % 3;
+        const unsigned char *weight = weights[phase];
+        const unsigned char *first = src + (size_t)(8 * (y / 3) + 2 * phase) * input_stride;
+        const unsigned char *second = first + input_stride;
+        const unsigned char *third = second + input_stride;
+        const unsigned char *fourth = third + input_stride;
+        for (int x = 0; x < input_stride; x++) {
+            sums[x] = first[x] * weight[0] + second[x] * weight[1]
+                + third[x] * weight[2] + fourth[x] * weight[3];
+        }
+        unsigned char *out = dst + (size_t)y * dw * step;
+        for (int x = 0; x < dw; x += 3) {
+            const uint16_t *group = sums + (8 * (x / 3)) * step;
+            for (int component = 0; component < step; component++) {
+                const uint16_t *s = group + component;
+                int left = 3 * (s[0] + s[step]) + 2 * s[2 * step];
+                int center = s[2 * step] + 3 * (s[3 * step] + s[4 * step]) + s[5 * step];
+                int right = 2 * s[5 * step] + 3 * (s[6 * step] + s[7 * step]);
+                out[x * step + component] = (left + 32) / 64;
+                out[(x + 1) * step + component] = (center + 32) / 64;
+                out[(x + 2) * step + component] = (right + 32) / 64;
+            }
+        }
+    }
+}
+
 struct preview_span {
     int first, last;
     unsigned int head, tail;
@@ -375,6 +411,12 @@ static int preview_scale_nv12(const unsigned char *src, int sw, int sh,
     if (3LL * sw == 4LL * dw && 3LL * sh == 4LL * dh) {
         preview_three_quarters_plane(src, sw, dst, dw, dh, 1, dirty);
         preview_three_quarters_plane(src + (size_t)sw * sh, sw / 2,
+                                    dst + (size_t)dw * dh, dw / 2, dh / 2, 2, dirty);
+        return 1;
+    }
+    if (3LL * sw == 8LL * dw && 3LL * sh == 8LL * dh) {
+        preview_three_eighths_plane(src, sw, dst, dw, dh, 1, dirty);
+        preview_three_eighths_plane(src + (size_t)sw * sh, sw / 2,
                                     dst + (size_t)dw * dh, dw / 2, dh / 2, 2, dirty);
         return 1;
     }
