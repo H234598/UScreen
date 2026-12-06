@@ -59,7 +59,7 @@ static bool open_conversion(AVFilterGraph *graph, AVFilterContext **source, AVFi
     char input[160], filters[144];
     snprintf(input, sizeof(input), "video_size=%dx%d:pix_fmt=bgr0:time_base=%d/%d:pixel_aspect=1/1:frame_rate=30/1",
              geometry->width, geometry->height, clock.num, clock.den);
-    snprintf(filters, sizeof(filters), "format=gbrp,scale=%d:%d:flags=fast_bilinear:out_color_matrix=bt709,format=yuv420p",
+    snprintf(filters, sizeof(filters), "scale=%d:%d:flags=fast_bilinear:out_color_matrix=bt709,format=yuv420p",
              geometry->output_width, geometry->output_height);
     AVFilterInOut *in = avfilter_inout_alloc(), *out = avfilter_inout_alloc();
     bool result = in && out
