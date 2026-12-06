@@ -182,6 +182,11 @@ impl Encoder {
     pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<VideoPacket>> {
         load_packed_nv12(&mut self.frame, nv12)?;
 
+        self.encode_loaded_pixels(force_idr)
+    }
+
+    /// Encode loaded NV12 planes; tagged repeats call this after the first full frame.
+    fn encode_loaded_pixels(&mut self, force_idr: bool) -> Result<Vec<VideoPacket>> {
         self.frame.set_pts(Some(self.pts));
         self.pts += 1;
         if force_idr {
@@ -398,7 +403,7 @@ pub fn run(
     let mut have_complete_frame = false;
     let mut wait_readable = || wait_fifo_readable(fifo_fd, &stop);
     while !stop.load(Ordering::Relaxed) {
-        match if repeat_records {
+        let frame_kind = match if repeat_records {
             read_tagged_nv12_frame(
                 &mut fifo,
                 &mut buf,
@@ -409,20 +414,26 @@ pub fn run(
         } else {
             read_frame(&mut fifo, &mut buf, &stop, &mut wait_readable).map(|ready| {
                 if ready {
-                    TaggedFrameRead::Ready
+                    TaggedFrameRead::Full
                 } else {
                     TaggedFrameRead::Stopped
                 }
             })
         } {
-            Ok(TaggedFrameRead::Ready) => {}
+            Ok(frame @ (TaggedFrameRead::Full | TaggedFrameRead::Repeat)) => frame,
             Ok(TaggedFrameRead::Ended | TaggedFrameRead::Stopped) => break,
             Err(e) => return Err(e).context("read frame from capture FIFO"),
-        }
+        };
+        let repeated = frame_kind == TaggedFrameRead::Repeat;
 
         let force = idr_wanted.swap(false, Ordering::Relaxed);
         let packets = if let Some(encoder) = &mut enc {
-            encoder.encode(&buf, force)?
+            if repeated {
+                // Repeat retains the prior full pixels in the AVFrame; refresh only timing/kind.
+                encoder.encode_loaded_pixels(force)?
+            } else {
+                encoder.encode(&buf, force)?
+            }
         } else {
             // Qualify the exact mode with the first real frame before publishing any output.
             let (encoder, packets) = start_hevc_low_power(|low_power| {
@@ -481,7 +492,8 @@ fn read_frame(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TaggedFrameRead {
-    Ready,
+    Full,
+    Repeat,
     Ended,
     Stopped,
 }
@@ -529,9 +541,9 @@ fn read_tagged_nv12_frame(
                         }
                     }
                     *have_complete_frame = true;
-                    return Ok(TaggedFrameRead::Ready);
+                    return Ok(TaggedFrameRead::Full);
                 }
-                1 if *have_complete_frame => return Ok(TaggedFrameRead::Ready),
+                1 if *have_complete_frame => return Ok(TaggedFrameRead::Repeat),
                 1 => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -586,6 +598,30 @@ mod tests {
 
     fn no_wait() -> impl FnMut() -> std::io::Result<()> {
         || Ok(())
+    }
+
+    fn decode_h264_luma_sequence(
+        packets: &[VideoPacket],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let codec = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::H264)
+            .context("find independent software H.264 decoder")?;
+        let mut context = ffmpeg_next::codec::context::Context::new_with_codec(codec);
+        context.set_threading(ffmpeg_next::codec::threading::Config::count(1));
+        let mut decoder = context.decoder().video()?;
+        let mut decoded_luma = Vec::new();
+        for (pts, packet) in packets.iter().enumerate() {
+            let mut input = ffmpeg_next::Packet::copy(&packet.data);
+            input.set_pts(Some(pts as i64));
+            input.set_dts(input.pts());
+            decoder.send_packet(&input)?;
+            let mut picture = ffmpeg_next::frame::Video::empty();
+            decoder.receive_frame(&mut picture)?;
+            let center = picture.stride(0) * (height as usize / 2) + width as usize / 2;
+            decoded_luma.push(picture.data(0)[center]);
+        }
+        Ok(decoded_luma)
     }
 
     enum FifoStep {
@@ -771,7 +807,7 @@ mod tests {
                 &stop,
                 &mut no_wait(),
             )?,
-            TaggedFrameRead::Ready
+            TaggedFrameRead::Full
         );
         assert!(have_complete_frame);
         assert_eq!(frame, payload);
@@ -783,9 +819,42 @@ mod tests {
                 &stop,
                 &mut no_wait(),
             )?,
-            TaggedFrameRead::Ready
+            TaggedFrameRead::Repeat
         );
         assert_eq!(frame, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_reader_distinguishes_full_from_retained_repeat() -> std::io::Result<()> {
+        use std::{io::Cursor, sync::atomic::AtomicBool};
+
+        let mut fifo = Cursor::new([0x00, 0x11, 0x22, 0x33, 0x44, 0x01]);
+        let stop = AtomicBool::new(false);
+        let mut frame = [0; 4];
+        let mut have_complete_frame = false;
+
+        let full = read_tagged_nv12_frame(
+            &mut fifo,
+            &mut frame,
+            &mut have_complete_frame,
+            &stop,
+            &mut no_wait(),
+        )?;
+        let repeat = read_tagged_nv12_frame(
+            &mut fifo,
+            &mut frame,
+            &mut have_complete_frame,
+            &stop,
+            &mut no_wait(),
+        )?;
+
+        assert_ne!(
+            full, repeat,
+            "reader must distinguish a retained repeat from full pixels"
+        );
+        assert_eq!(full, TaggedFrameRead::Full);
+        assert_eq!(repeat, TaggedFrameRead::Repeat);
         Ok(())
     }
 
@@ -858,7 +927,7 @@ mod tests {
                 &stop,
                 &mut no_wait(),
             )?,
-            TaggedFrameRead::Ready
+            TaggedFrameRead::Full
         );
         assert!(have_complete_frame);
         assert_eq!(frame, [0x33, 0x44, 0x55, 0x66]);
@@ -888,7 +957,7 @@ mod tests {
                 &stop,
                 &mut no_wait(),
             )?,
-            TaggedFrameRead::Ready
+            TaggedFrameRead::Full
         );
         assert!(have_complete_frame);
         assert_eq!(frame, [0x33, 0x44, 0x55, 0x66]);
@@ -988,7 +1057,7 @@ mod tests {
                 &mut wait,
             )?
         };
-        assert_eq!(result, TaggedFrameRead::Ready);
+        assert_eq!(result, TaggedFrameRead::Full);
         tail.join().expect("tagged fragment writer panicked")?;
         assert!(have_complete_frame);
         assert_eq!(frame, [5, 6, 7, 8]);
@@ -1027,6 +1096,87 @@ mod tests {
             TaggedFrameRead::Stopped
         );
         stopper.join().expect("stopper panicked");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_repeat_matches_reload_with_forced_idr_and_changed_successor() -> Result<()> {
+        let (width, height) = (64, 64);
+        let frame_size = (width * height * 3 / 2) as usize;
+        let mut first = vec![128; frame_size];
+        first[..(width * height) as usize].fill(48);
+        let mut changed = first.clone();
+        changed[..(width * height) as usize].fill(208);
+
+        let mut reloaded = Encoder::new("libx264", width, height, 30, 4_000, 23, false)?;
+        let mut retained = Encoder::new("libx264", width, height, 30, 4_000, 23, false)?;
+
+        let reference_first = reloaded.encode(&first, true)?;
+        let retained_first = retained.encode(&first, true)?;
+        let reference_repeat = reloaded.encode(&first, true)?;
+        let retained_repeat = retained.encode_loaded_pixels(true)?;
+        let reference_changed = reloaded.encode(&changed, false)?;
+        let retained_changed = retained.encode(&changed, false)?;
+
+        for (reference, actual) in [
+            (&reference_first, &retained_first),
+            (&reference_repeat, &retained_repeat),
+            (&reference_changed, &retained_changed),
+        ] {
+            assert_eq!(reference.len(), actual.len());
+            for (reference, actual) in reference.iter().zip(actual) {
+                assert_eq!(reference.data, actual.data);
+                assert_eq!(reference.is_idr, actual.is_idr);
+                assert_eq!(reference.codec_config, actual.codec_config);
+            }
+        }
+        assert!(retained_repeat[0].is_idr, "forced IDR on retained pixels");
+        assert_ne!(retained_repeat[0].data, retained_changed[0].data);
+        assert_eq!(retained.pts, 3, "full, repeat, and changed full advance PTS");
+
+        let decoded_luma = decode_h264_luma_sequence(
+            &[
+                retained_first[0].clone(),
+                retained_repeat[0].clone(),
+                retained_changed[0].clone(),
+            ],
+            width,
+            height,
+        )?;
+        assert!(decoded_luma[1].abs_diff(decoded_luma[0]) <= 2);
+        assert!(decoded_luma[2].abs_diff(decoded_luma[1]) >= 80);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a VAAPI AVC render device"]
+    fn vaapi_retained_repeat_forces_idr_and_preserves_changed_successor() -> Result<()> {
+        let (width, height) = (1024, 600);
+        let luma_bytes = (width * height) as usize;
+        let mut first = vec![128; luma_bytes * 3 / 2];
+        first[..luma_bytes].fill(48);
+        let mut changed = first.clone();
+        changed[..luma_bytes].fill(208);
+        let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16, false)?;
+
+        let initial = encoder.encode(&first, false)?;
+        let repeated = encoder.encode_loaded_pixels(true)?;
+        let successor = encoder.encode(&changed, false)?;
+        for packets in [&initial, &repeated, &successor] {
+            assert_eq!(packets.len(), 1, "one AVC access unit per input frame");
+        }
+        assert!(initial[0].is_idr, "initial VAAPI picture is independently decodable");
+        assert!(repeated[0].is_idr, "forced IDR on retained VAAPI pixels");
+        assert!(repeated[0].codec_config.is_some());
+        assert_eq!(encoder.pts, 3, "full, repeat, and changed full advance PTS");
+
+        let decoded = decode_h264_luma_sequence(
+            &[initial[0].clone(), repeated[0].clone(), successor[0].clone()],
+            width,
+            height,
+        )?;
+        assert!(decoded[1].abs_diff(decoded[0]) <= 6);
+        assert!(decoded[2].abs_diff(decoded[1]) >= 80);
         Ok(())
     }
 
