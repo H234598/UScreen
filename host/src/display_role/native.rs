@@ -3,7 +3,8 @@ use super::{Preparation, RoleDestination, RoleTransition};
 use crate::{DirectListeners, ExtraSession, ExtraSessionTemplate, MirrorControl, apply_tablet_profile,
     prepare_extra_session, role_relay::{RoleRelay, RoleTargets}, x11};
 use anyhow::{Context, Result, ensure};
-use tokio::{sync::watch, time::Instant};
+use std::time::Instant;
+use tokio::sync::watch;
 
 pub(super) struct PreparedNativeRole {
     // Drop the tentative RandR CRTC before stopping the EVDI capture owner.
