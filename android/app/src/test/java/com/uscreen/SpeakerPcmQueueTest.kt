@@ -17,8 +17,25 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 
 class SpeakerPcmQueueTest {
+    @Test fun directTrackBufferStagesOnlyTheRequestedSliceAndReusesStorage() {
+        val scratch = ByteBuffer.allocateDirect(SPEAKER_PACKET_BYTES)
+        val pcm = ByteArray(SPEAKER_PACKET_BYTES + 32) { (it * 17 + 3).toByte() }
+
+        assertSame(scratch, prepareSpeakerTrackPcm(scratch, pcm, 12, 1920))
+        assertEquals(1920, scratch.remaining())
+        val slice = ByteArray(1920)
+        scratch.get(slice)
+        assertArrayEquals(pcm.copyOfRange(12, 1932), slice)
+        assertSame(scratch, prepareSpeakerTrackPcm(scratch, pcm, 24, 4))
+        assertEquals(4, scratch.remaining())
+        assertEquals(pcm[24], scratch.get(0))
+        assertNull(prepareSpeakerTrackPcm(scratch, pcm, 0, pcm.size))
+        assertNull(prepareSpeakerTrackPcm(null, pcm, 0, 4))
+    }
+
     @Test fun panRecoveryBurstKeepsTheNativeThresholdAcrossShortQueueGaps() {
         val observed = 2_000_000_000L
         val recovery = SpeakerRebuffer(

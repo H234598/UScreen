@@ -8,6 +8,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import okio.ByteString
+import java.nio.ByteBuffer
 
 internal const val SPEAKER_RATE = 48_000
 internal const val SPEAKER_FRAME_BYTES = 2 * 2
@@ -366,6 +367,19 @@ internal class SpeakerPcmScratch {
 // scratch buffer from Android 11, where the copy gained CPU and allocations.
 internal fun speakerPcmCopy(androidApi: Int): (ByteString) -> ByteArray =
     if (androidApi >= 30) SpeakerPcmScratch()::copy else ByteString::toByteArray
+
+internal fun prepareSpeakerTrackPcm(
+    scratch: ByteBuffer?,
+    pcm: ByteArray,
+    offset: Int,
+    count: Int,
+): ByteBuffer? {
+    if (scratch == null || count !in 1..scratch.capacity()) return null
+    scratch.clear()
+    scratch.put(pcm, offset, count)
+    scratch.flip()
+    return scratch
+}
 
 private const val SPEAKER_WRITE_STALL_NS = 2_000_000_000L
 

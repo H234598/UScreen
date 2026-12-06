@@ -461,11 +461,21 @@ internal class TabletMediaUpload(
             onActive()
             val startFrames = speakerStartFrames(playback)
             val decode = opus?.let { it::decode } ?: speakerPcmCopy(Build.VERSION.SDK_INT)
+            // Staging helped even short writes on the tested Android 9–11
+            // devices. On newer Android, use it for full PCM blocks because
+            // the extra copy can cost more than it saves on short Opus writes.
+            val directPcmSizes = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> SPEAKER_PACKET_BYTES..SPEAKER_PACKET_BYTES
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> SPEAKER_FRAME_BYTES..SPEAKER_PACKET_BYTES
+                else -> IntRange.EMPTY
+            }
+            val directPcm by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect(SPEAKER_PACKET_BYTES) }
             var paddingFrames = 0L
             var pendingPadding: SpeakerPaddingEvent? = null
             var lastTrackWriteCompletedNs = 0L
             suspend fun writeTrack(pcm: ByteArray, offset: Int = 0, count: Int = pcm.size) {
-                writeSpeakerPcm(playback, pcm, offset, count)
+                val scratch = if (count in directPcmSizes) directPcm else null
+                writeSpeakerPcm(playback, scratch, pcm, offset, count)
                 lastTrackWriteCompletedNs = System.nanoTime()
             }
             suspend fun writePadding(bytes: Int, writtenBefore: Int, phase: String) {
@@ -635,12 +645,19 @@ internal class TabletMediaUpload(
 
     private suspend fun writeSpeakerPcm(
         playback: AudioTrack,
+        scratch: ByteBuffer?,
         pcm: ByteArray,
-        offset: Int = 0,
-        count: Int = pcm.size,
+        offset: Int,
+        count: Int,
     ) {
+        val direct = prepareSpeakerTrackPcm(scratch, pcm, offset, count)
         val result = writeSpeakerPcmFully(offset, count, waitForSpace = { delay(5) }) { start, remaining ->
-            playback.write(pcm, start, remaining, AudioTrack.WRITE_NON_BLOCKING)
+            if (direct == null) {
+                playback.write(pcm, start, remaining, AudioTrack.WRITE_NON_BLOCKING)
+            } else {
+                // AudioTrack advances the buffer position by the bytes it accepted.
+                playback.write(direct, remaining, AudioTrack.WRITE_NON_BLOCKING)
+            }
         }
         when (result) {
             null -> throw MediaConnectionLost("Tablet speaker stopped accepting PCM")
