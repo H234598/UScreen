@@ -114,6 +114,10 @@ native encoder reports a failure, the stream restarts with FFmpeg using a new
 raw FIFO without disconnecting the display. Preview and mirroring remain
 available.
 
+The native encoder starts when the first video viewer connects and parks
+eight seconds after the last viewer leaves. The virtual display and its
+independent preview stay active.
+
 Set `USCREEN_CAPTURE_FIFO_REPEAT_V1=1` as well to opt into one-byte repeat
 records with a compatible capture helper. This preserves the frame cadence
 and lets the native encoder reuse the previous pixels. FFmpeg never reads

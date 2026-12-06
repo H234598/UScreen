@@ -2497,13 +2497,13 @@ impl CaptureManager {
             stream_rx.borrow_and_update();
 
             let native_backend = self.native_backend_active();
-            let viewer_gated_encoder = !native_backend
-                && cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some();
+            let viewer_gated_encoder = native_backend
+                || cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some();
             // Start encoder if not running
             if self.encoder_child.is_none() {
                 if viewer_gated_encoder {
-                    // FFmpeg cannot be asked for an IDR on demand. Start it
-                    // once an admitted reader can receive its initial IDR.
+                    // Start only once an admitted reader can receive the
+                    // initial IDR. The display and its preview stay active.
                     let mut pending_settings = settings_rx.clone();
                     tokio::select! {
                         _ = crate::admission::wait_paused(&mut pause) => {
@@ -2518,7 +2518,7 @@ impl CaptureManager {
                             continue 'pipeline;
                         }
                         _ = async { let _ = self.fifo_stall_rx.wait_for(|_| false).await; } => {
-                            // While FFmpeg is parked, only helper EOF matters.
+                            // While the encoder is parked, only helper EOF matters.
                             warn!("Capture helper closed its event stream — restarting capture");
                             x11_layout.shutdown().await;
                             if let Some(mut helper) = self.take_helper() {
