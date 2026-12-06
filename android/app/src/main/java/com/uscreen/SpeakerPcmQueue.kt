@@ -135,7 +135,6 @@ internal class SpeakerPcmQueue {
 
     /** Sample the running track once after an idle wait, on its playback coroutine. */
     suspend fun receiveWithIdleTrackSpace(idleMillis: Long, snapshotTrack: () -> SpeakerTrackSnapshot?): ByteString {
-        if (ready.tryReceive().isSuccess) return dequeue()
         receiveWithin(idleMillis)?.let { return it }
         if (ready.tryReceive().isSuccess) return dequeue()
         currentCoroutineContext().ensureActive()
@@ -188,9 +187,17 @@ internal class SpeakerPcmQueue {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    suspend fun receiveWithin(waitMillis: Long): ByteString? = select {
-        ready.onReceive { dequeue() }
-        onTimeout(waitMillis) { null }
+    suspend fun receiveWithin(waitMillis: Long): ByteString? {
+        currentCoroutineContext().ensureActive()
+        val immediate = ready.tryReceive()
+        if (immediate.isSuccess) return dequeue()
+        // Closing this queue always records a failure or cancellation.
+        immediate.exceptionOrNull()?.let { throw it }
+        if (waitMillis <= 0L) return null
+        return select {
+            ready.onReceive { dequeue() }
+            onTimeout(waitMillis) { null }
+        }
     }
 
     @Synchronized

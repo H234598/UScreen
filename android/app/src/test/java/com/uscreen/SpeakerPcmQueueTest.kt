@@ -228,6 +228,24 @@ class SpeakerPcmQueueTest {
         assertEquals(failure.message, received?.message)
     }
 
+    @Test fun zeroWaitTakesBufferedAudioBeforeReportingTheCloseCause() = runBlocking {
+        val queue = standardQueue()
+        val first = ByteArray(1024) { 1 }.toByteString()
+        val second = ByteArray(1024) { 2 }.toByteString()
+        val failure = IllegalStateException("connection lost")
+
+        assertNull(queue.receiveWithin(0))
+        queue.offer(first)
+        queue.offer(second)
+        queue.close(failure)
+
+        assertEquals(first, queue.receiveWithin(0))
+        assertEquals(second, queue.receiveWithin(40))
+        val received = runCatching { queue.receiveWithin(0) }.exceptionOrNull()
+        assertEquals(failure::class.java, received?.javaClass)
+        assertEquals(failure.message, received?.message)
+    }
+
     @Test fun compressedPacketsAreLimitedByDecodedDuration() = runBlocking {
         for (mode in SpeakerOpusMode.entries) {
             val queue = standardQueue(SpeakerOpusDecoder.PCM_BYTES)
