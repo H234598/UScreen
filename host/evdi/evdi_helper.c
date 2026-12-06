@@ -436,6 +436,21 @@ static void notify_event(int fd) {
     while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
 }
 
+/* Look for the next set or clear row, ignoring padding in the final byte. */
+static inline int preview_next_mask_row(const unsigned char *mask, int row, int rows, bool set) {
+    unsigned int flip = set ? 0u : 0xffu;
+    while (row < rows) {
+        int base = row & ~7;
+        unsigned int bits = (mask[row >> 3] ^ flip) & (0xffu << (row & 7));
+        if (bits) {
+            int next = base + __builtin_ctz(bits);
+            return next < rows ? next : rows;
+        }
+        row = base + 8;
+    }
+    return rows;
+}
+
 /* Copy matching Y/UV runs and report whether any source rows were reused. */
 static bool preview_copy_rows(unsigned char *dst, const unsigned char *src, size_t width,
                               int height, const unsigned char *dirty) {
@@ -449,16 +464,15 @@ static bool preview_copy_rows(unsigned char *dst, const unsigned char *src, size
         return false;
     }
 
-    for (int row = 0; row < rows;) {
-        while (row < rows && !(dirty[row >> 3] & (1u << (row & 7)))) row++;
-        int first = row;
-        while (row < rows && (dirty[row >> 3] & (1u << (row & 7)))) row++;
-        if (row == first) break;
+    int first = preview_next_mask_row(dirty, 0, rows, true);
+    while (first < rows) {
+        int end = preview_next_mask_row(dirty, first, rows, false);
         size_t y = 2 * width * first;
         size_t uv = uv_offset + width * first;
-        size_t bytes = width * (row - first);
+        size_t bytes = width * (end - first);
         memcpy(dst + y, src + y, 2 * bytes);
         memcpy(dst + uv, src + uv, bytes);
+        first = preview_next_mask_row(dirty, end, rows, true);
     }
     return true;
 }
@@ -469,14 +483,20 @@ static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char
                                       int sh, int dh) {
     const int input_rows = sh / 2, output_rows = dh / 2;
     int marked = 0;
-    for (int cy = 0; cy < input_rows; cy++) {
-        if (!row_is_dirty(source, cy)) continue;
-        int first = (int)((long long)cy * output_rows / input_rows);
-        int last = (int)(((long long)(cy + 1) * output_rows - 1) / input_rows);
-        for (int row = first; row <= last; row++) {
+    int output_end = 0;
+    int start = preview_next_mask_row(source, 0, input_rows, true);
+    while (start < input_rows) {
+        int end = preview_next_mask_row(source, start, input_rows, false);
+        int first = (int)((long long)start * output_rows / input_rows);
+        int next_end = (int)(((long long)end * output_rows - 1) / input_rows) + 1;
+        // Separate source runs may touch the same scaled row.
+        if (first < output_end) first = output_end;
+        for (int row = first; row < next_end; row++) {
             if (!row_is_dirty(scaled, row)) marked++;
             scaled[row >> 3] |= (unsigned char)(1u << (row & 7));
         }
+        output_end = next_end;
+        start = preview_next_mask_row(source, end, input_rows, true);
     }
     return marked < output_rows;
 }

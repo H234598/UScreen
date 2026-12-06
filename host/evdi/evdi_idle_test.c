@@ -2846,6 +2846,23 @@ static void paced_preview_coalesces_notifications(void) {
     g_preview_fifo_path = NULL;
 }
 
+static void preview_scaled_rows_ignore_padding_and_merge_overlapping_runs(void) {
+    unsigned char source[] = {0x05, 0xfe};
+    unsigned char scaled = 0;
+    /* Two separate source pairs touch the first output pair. Dirty bits
+       beyond the ninth source pair must not reach the last output pair. */
+    assert(preview_scaled_dirty_rows(&scaled, source, 18, 6));
+    assert(scaled == 0x01);
+    scaled = 0;
+    source[1] |= 1u;
+    assert(preview_scaled_dirty_rows(&scaled, source, 18, 6));
+    assert(scaled == 0x05);
+    scaled = 0;
+    source[0] |= 1u << 4;
+    assert(!preview_scaled_dirty_rows(&scaled, source, 18, 6));
+    assert(scaled == 0x07);
+}
+
 static void preview_scaled_rows_match_full_frames(void) {
     const int geometries[][2] = {{1920, 1200}, {1280, 720}, {2560, 1600}};
     struct preview_snapshot sample = {0};
@@ -3087,6 +3104,7 @@ int main(int argc, char **argv) {
     preview_can_read_an_inflight_primary_frame();
     preview_retries_at_the_pacing_deadline();
     paced_preview_coalesces_notifications();
+    preview_scaled_rows_ignore_padding_and_merge_overlapping_runs();
     preview_scaled_rows_match_full_frames();
     preview_tracks_committed_rows_across_skipped_frames_and_modes();
     pthread_mutex_lock(&g_pool_mtx);
