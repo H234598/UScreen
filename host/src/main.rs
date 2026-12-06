@@ -766,15 +766,31 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
             let (listener, port, speaker_token, input_token) = mirror_listeners.remove(hardware)
                 .expect("each mirror listener was bound before committing startup");
             let mut video_relay = None;
+            let mut role_targets = None;
             // A stable forward is reusable across switches only while the
             // managed ADB watch can invalidate it on a server replacement.
             if cfg!(not(feature = "inproc-encoder")) && adb_server::managed_default()
             {
                 match bind_mirror_listener(video_port, input_port, slot_count).await
-                    .and_then(|listener| mirror_video::MirrorVideoRelay::start(
-                        listener, viewer.token.clone(), shutdown_tx.subscribe()))
+                    .and_then(|video| {
+                        let targets = match file_cfg.tablets[hardware].apk_role_managed {
+                            Some(true) => match role_relay::RoleTargets::from_listeners(&video, &listener) {
+                                Ok(targets) => Some(targets),
+                                Err(error) => {
+                                    warn!(%hardware, "Could not retain display-role mirror listeners: {error:#}");
+                                    None
+                                }
+                            },
+                            _ => None,
+                        };
+                        let relay = mirror_video::MirrorVideoRelay::start(video, viewer.token.clone(), shutdown_tx.subscribe())?;
+                        Ok((relay, targets))
+                    })
                 {
-                    Ok(relay) => video_relay = Some(relay),
+                    Ok((relay, targets)) => {
+                        video_relay = Some(relay);
+                        role_targets = targets;
+                    }
                     Err(error) => warn!(%hardware, "Could not bind a fixed mirror video port: {error:#}"),
                 }
             }
@@ -800,6 +816,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
                 speaker_route,
                 video_switch: video_switch.clone(),
                 video_relay,
+                role_targets,
                 #[cfg(not(feature = "inproc-encoder"))]
                 prefer_preview: file_cfg.tablets[hardware].mirror_preview.unwrap_or(false),
                 restart_pending: std::sync::atomic::AtomicBool::new(false),
@@ -1199,6 +1216,8 @@ struct MirrorControl {
     speaker_route: watch::Sender<SpeakerRoute>,
     video_switch: Arc<input::MirrorVideoSwitch>,
     video_relay: Option<mirror_video::MirrorVideoRelay>,
+    #[allow(dead_code)] // Consumed by the explicitly enrolled role actor.
+    role_targets: Option<role_relay::RoleTargets>,
     #[cfg(not(feature = "inproc-encoder"))]
     prefer_preview: bool,
     // A failed ADB operation after force-stop must not strand a manually opened
@@ -1208,6 +1227,16 @@ struct MirrorControl {
 }
 
 impl MirrorControl {
+    #[allow(dead_code)] // The private role backend is not admitted from ordinary ADB routing.
+    fn role_credentials(&self, hardware: &str) -> RoleBackendCredentials {
+        RoleBackendCredentials {
+            hardware: hardware.to_owned(),
+            video: self.video_token.clone(),
+            input: self.input_token.clone(),
+            media: self.speaker_token.clone(),
+        }
+    }
+
     fn route(&self, source: &MirrorSource<'_>, transport_id: Option<u64>, on_pan: bool) -> MirrorRoute {
         let forward_port = self.video_relay.as_ref()
             .filter(|relay| on_pan && source.on_demand && transport_id.is_some() && relay.available())
@@ -1334,6 +1363,44 @@ struct ExtraSession {
     video_port: u16,
     preview_video_port: Option<EvdiPreviewPorts>,
     input_port: u16,
+    #[allow(dead_code)] // Consumed by the role transaction, not the legacy ADB attach path.
+    role_backend: Option<RoleBackend>,
+}
+
+/// Keep the same device-specific credentials as the authorized mirror across
+/// the stable relay. A staged role must never use the shared direct tokens.
+struct RoleBackendCredentials {
+    hardware: String,
+    video: String,
+    input: String,
+    media: String,
+}
+
+impl RoleBackendCredentials {
+    fn belongs_to(&self, hardware: &str) -> bool {
+        let tokens = [&self.video, &self.input, &self.media];
+        self.hardware == hardware
+            && tokens.iter().all(|token| token.len() == 64 && token.bytes().all(|byte|
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+            && self.video != self.input && self.video != self.media && self.input != self.media
+    }
+}
+
+#[allow(dead_code)] // Consumed by the role transaction, not normal capture.
+struct RoleBackend {
+    credentials: RoleBackendCredentials,
+    targets: role_relay::RoleTargets,
+    packets: broadcast::WeakSender<capture::VideoPacket>,
+    sessions: Arc<stream::VideoSessions>,
+}
+
+impl RoleBackend {
+    #[allow(dead_code)]
+    async fn probe(&self) -> Result<stream::RoleVideoProbe> {
+        let packets = self.packets.upgrade().context("Role capture packet source stopped")?.subscribe();
+        stream::RoleVideoProbe::connect(self.targets.video_port(), &self.credentials.video,
+            packets, self.sessions.clone()).await
+    }
 }
 
 impl ExtraSession {
@@ -1380,6 +1447,7 @@ struct PreparedExtraSession<'a> {
     capture: capture::CaptureManager,
     settings: watch::Sender<capture::EncoderSettings>,
     listeners: Option<DirectListeners>,
+    role_backend: Option<(RoleBackendCredentials, role_relay::RoleTargets)>,
 }
 
 fn prepare_extra_session<'a>(
@@ -1417,7 +1485,8 @@ fn prepare_extra_session<'a>(
     if let Some(prepared) = prepared {
         cap.adopt_prepared(prepared).expect("preflight verified the resumed display and capture card");
     }
-    Some(PreparedExtraSession { template: t, hardware: hardware.to_owned(), config: cfg, capture: cap, settings, listeners })
+    Some(PreparedExtraSession { template: t, hardware: hardware.to_owned(), config: cfg, capture: cap,
+        settings, listeners, role_backend: None })
 }
 
 impl PreparedExtraSession<'_> {
@@ -1425,7 +1494,8 @@ impl PreparedExtraSession<'_> {
     /// publishes or aborts the transaction. This transfers its already
     /// running helper and matched listeners to the ordinary slot owner.
     #[allow(dead_code)]
-    fn start_staged(mut self, listeners: DirectListeners, admission: &tokio::sync::OwnedRwLockReadGuard<()>) -> Result<ExtraSession> {
+    fn start_staged(mut self, listeners: DirectListeners, credentials: RoleBackendCredentials,
+        admission: &tokio::sync::OwnedRwLockReadGuard<()>) -> Result<ExtraSession> {
         let instance = self.config.instance;
         let settings = self.settings.borrow().clone();
         let lease = self.capture.staged_role_capture(&settings)?;
@@ -1442,16 +1512,19 @@ impl PreparedExtraSession<'_> {
         anyhow::ensure!(!*self.template.shutdown_rx.borrow() && !*self.template.mode_tx.borrow()
             && self.template.admission.permits(admission),
             "The role slot was stopped before handoff");
-        anyhow::ensure!(self.template.server_settings.require_token && self.template.token.is_some(),
-            "The staged role requires authenticated slot listeners");
+        anyhow::ensure!(self.template.server_settings.require_token && credentials.belongs_to(&self.hardware),
+            "The staged role requires its own tablet credentials");
+        let targets = role_relay::RoleTargets::from_listeners(&listeners.video, &listeners.input)?;
         capture::CaptureManager::seed_capture_settings(&mut self.config, &settings);
         self.listeners = Some(listeners);
+        self.role_backend = Some((credentials, targets));
         start_prepared_extra_session(self).context("The staged role lost its slot bindings")
     }
 }
 
 fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<ExtraSession> {
-    let PreparedExtraSession { template: t, hardware, config: cfg, capture: mut cap, settings: settings_tx, listeners } = prepared;
+    let PreparedExtraSession { template: t, hardware, config: cfg, capture: mut cap,
+        settings: settings_tx, listeners, role_backend } = prepared;
     let instance = cfg.instance;
     let video_port = t.video_port + 2 * instance as u16;
     let input_port = t.input_port + 2 * instance as u16;
@@ -1463,19 +1536,24 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let preview_size_rx = cap.stream_size_rx();
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
+    let (video_token, input_token, media_token) = match role_backend.as_ref() {
+        Some((credentials, _)) => (Some(credentials.video.clone()), Some(credentials.input.clone()), Some(credentials.media.clone())),
+        None => (t.token.clone(), t.token.clone(), t.media_token.clone()),
+    };
+    let sessions = cap.video_sessions();
     let stream_srv = stream::StreamServer::new(
         stream::StreamConfig {
-            video_port, token: t.token.clone(), mirrors: t.mirrors.clone(), settings: Some(settings_rx.clone()),
+            video_port, token: video_token, mirrors: t.mirrors.clone(), settings: Some(settings_rx.clone()),
         },
-        cap.video_sessions(),
+        sessions.clone(),
         cap.idr_request_flag(),
     );
     let input_srv = input::InputServer::new(
         input::InputConfig {
             port: input_port,
             instance,
-            token: t.token.clone(),
-            media_token: t.media_token.clone(),
+            token: input_token,
+            media_token,
             camera_sync_route: Some(t.camera_sync_routes.get(instance as usize)?.subscribe()),
             codec: t.codec.clone(),
             virtual_width: cfg.width,
@@ -1506,6 +1584,9 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let preview_video_port = None;
     let (video_tx, _) = broadcast::channel(stream::VIDEO_QUEUE_CAPACITY);
     let video_rx = video_tx.subscribe();
+    let role_backend = role_backend.map(|(credentials, targets)| RoleBackend {
+        credentials, targets, packets: video_tx.downgrade(), sessions,
+    });
     // Either the whole daemon stopping or this session being torn down
     // must wind the capture pipeline down cleanly.
     let mut daemon_stop = t.shutdown_rx.clone();
@@ -1559,6 +1640,7 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
         video_port,
         preview_video_port,
         input_port,
+        role_backend,
         settings_tx: settings_tx_keep,
     })
 }
@@ -4984,9 +5066,15 @@ mod tests {
             prepared.settings.send_modify(|settings| settings.width += 16);
             assert!(prepared.capture.staged_role_capture(&prepared.settings.borrow()).is_err());
             prepared.settings.send_modify(|settings| settings.width = width);
-            let session = prepared.start_staged(listeners, &admitted)?;
+            let credentials = RoleBackendCredentials { hardware: "fixture".into(), video: "b".repeat(64),
+                input: "c".repeat(64), media: "d".repeat(64) };
+            let session = prepared.start_staged(listeners, credentials, &admitted)?;
             assert_eq!(lease.current()?, owner);
             assert_eq!((*session.card.borrow(), session.video_port, session.input_port), (Some(109), video, input));
+            let backend = session.role_backend.as_ref().context("No staged role backend")?;
+            assert_ne!(Some(backend.credentials.video.as_str()), template.token.as_deref());
+            assert_ne!(Some(backend.credentials.input.as_str()), template.token.as_deref());
+            assert_eq!(backend.targets.video_port(), video);
 
             drop(admitted);
             // This child runs on the current thread. Pause before yielding to
@@ -5751,6 +5839,7 @@ esac
             target,
             video_switch: Arc::default(),
             video_relay: None,
+            role_targets: None,
             #[cfg(not(feature = "inproc-encoder"))]
             prefer_preview: false,
             restart_pending: std::sync::atomic::AtomicBool::new(false),

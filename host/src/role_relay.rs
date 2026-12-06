@@ -94,6 +94,8 @@ struct TargetListeners {
 pub(super) struct RoleTargets(Arc<TargetListeners>);
 
 impl RoleTargets {
+    pub(super) fn video_port(&self) -> u16 { self.0.ports.video }
+
     pub(super) fn from_listeners(video: &TcpListener, control: &TcpListener) -> Result<Self> {
         let ports = RolePorts::from_listeners(video, control)?;
         let descriptors = [
