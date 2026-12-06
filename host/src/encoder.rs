@@ -385,6 +385,8 @@ pub fn run(
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(fifo_path)
         .with_context(|| format!("open {} for reading", fifo_path))?;
+    use std::os::fd::AsRawFd;
+    let fifo_fd = fifo.as_raw_fd();
     tracing::info!(
         "In-process encoder running: {} at {}x{}",
         encoder_name,
@@ -394,11 +396,18 @@ pub fn run(
 
     let mut buf = vec![0u8; frame_size];
     let mut have_complete_frame = false;
+    let mut wait_readable = || wait_fifo_readable(fifo_fd, &stop);
     while !stop.load(Ordering::Relaxed) {
         match if repeat_records {
-            read_tagged_nv12_frame(&mut fifo, &mut buf, &mut have_complete_frame, &stop)
+            read_tagged_nv12_frame(
+                &mut fifo,
+                &mut buf,
+                &mut have_complete_frame,
+                &stop,
+                &mut wait_readable,
+            )
         } else {
-            read_frame(&mut fifo, &mut buf, &stop).map(|ready| {
+            read_frame(&mut fifo, &mut buf, &stop, &mut wait_readable).map(|ready| {
                 if ready {
                     TaggedFrameRead::Ready
                 } else {
@@ -444,6 +453,7 @@ fn read_frame(
     fifo: &mut impl std::io::Read,
     buf: &mut [u8],
     stop: &std::sync::atomic::AtomicBool,
+    wait_readable: &mut impl FnMut() -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
     use std::sync::atomic::Ordering;
     let mut filled = 0;
@@ -460,7 +470,7 @@ fn read_frame(
             }
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                wait_readable()?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -483,6 +493,7 @@ fn read_tagged_nv12_frame(
     buf: &mut [u8],
     have_complete_frame: &mut bool,
     stop: &std::sync::atomic::AtomicBool,
+    wait_readable: &mut impl FnMut() -> std::io::Result<()>,
 ) -> std::io::Result<TaggedFrameRead> {
     use std::sync::atomic::Ordering;
 
@@ -511,7 +522,7 @@ fn read_tagged_nv12_frame(
                             Ok(0) => return Ok(TaggedFrameRead::Ended),
                             Ok(n) => filled += n,
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                wait_readable()?;
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                             Err(e) => return Err(e),
@@ -537,7 +548,7 @@ fn read_tagged_nv12_frame(
             },
             Ok(_) => unreachable!("one-byte tag buffer cannot read more than one byte"),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+                wait_readable()?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -545,9 +556,37 @@ fn read_tagged_nv12_frame(
     }
 }
 
+fn wait_fifo_readable(
+    fd: std::os::fd::RawFd,
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut descriptor = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let result = unsafe { libc::poll(&mut descriptor, 1, 5) };
+    if result < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // HUP and ERR are intentionally handled by the next read, preserving the
+    // existing EOF and error behavior for a replaced FIFO writer.
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_wait() -> impl FnMut() -> std::io::Result<()> {
+        || Ok(())
+    }
 
     enum FifoStep {
         Bytes(Vec<u8>),
@@ -707,9 +746,9 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         let mut frame = [0; 4];
-        assert!(read_frame(&mut fifo, &mut frame, &stop)?);
+        assert!(read_frame(&mut fifo, &mut frame, &stop, &mut no_wait())?);
         assert_eq!(frame, [3, 4, 5, 6]);
-        assert!(read_frame(&mut fifo, &mut frame, &stop)?);
+        assert!(read_frame(&mut fifo, &mut frame, &stop, &mut no_wait())?);
         assert_eq!(frame, [7, 8, 9, 10]);
         Ok(())
     }
@@ -725,13 +764,25 @@ mod tests {
         let mut have_complete_frame = false;
 
         assert_eq!(
-            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            read_tagged_nv12_frame(
+                &mut fifo,
+                &mut frame,
+                &mut have_complete_frame,
+                &stop,
+                &mut no_wait(),
+            )?,
             TaggedFrameRead::Ready
         );
         assert!(have_complete_frame);
         assert_eq!(frame, payload);
         assert_eq!(
-            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            read_tagged_nv12_frame(
+                &mut fifo,
+                &mut frame,
+                &mut have_complete_frame,
+                &stop,
+                &mut no_wait(),
+            )?,
             TaggedFrameRead::Ready
         );
         assert_eq!(frame, payload);
@@ -751,6 +802,7 @@ mod tests {
             &mut frame,
             &mut have_complete_frame,
             &stop,
+            &mut no_wait(),
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -759,7 +811,13 @@ mod tests {
 
         let mut unknown = Cursor::new([0x02]);
         have_complete_frame = true;
-        let error = read_tagged_nv12_frame(&mut unknown, &mut frame, &mut have_complete_frame, &stop)
+        let error = read_tagged_nv12_frame(
+            &mut unknown,
+            &mut frame,
+            &mut have_complete_frame,
+            &stop,
+            &mut no_wait(),
+        )
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(!have_complete_frame);
@@ -782,12 +840,24 @@ mod tests {
         let mut have_complete_frame = true;
 
         assert_eq!(
-            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            read_tagged_nv12_frame(
+                &mut fifo,
+                &mut frame,
+                &mut have_complete_frame,
+                &stop,
+                &mut no_wait(),
+            )?,
             TaggedFrameRead::Ended
         );
         assert!(!have_complete_frame);
         assert_eq!(
-            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            read_tagged_nv12_frame(
+                &mut fifo,
+                &mut frame,
+                &mut have_complete_frame,
+                &stop,
+                &mut no_wait(),
+            )?,
             TaggedFrameRead::Ready
         );
         assert!(have_complete_frame);
@@ -811,7 +881,13 @@ mod tests {
         let mut have_complete_frame = false;
 
         assert_eq!(
-            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            read_tagged_nv12_frame(
+                &mut fifo,
+                &mut frame,
+                &mut have_complete_frame,
+                &stop,
+                &mut no_wait(),
+            )?,
             TaggedFrameRead::Ready
         );
         assert!(have_complete_frame);
@@ -828,9 +904,129 @@ mod tests {
             let expected = [first, 0x22, 0x33];
             let mut fifo = Cursor::new(expected);
             let mut frame = [0; 3];
-            assert!(read_frame(&mut fifo, &mut frame, &stop)?);
+            assert!(read_frame(&mut fifo, &mut frame, &stop, &mut no_wait())?);
             assert_eq!(frame, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn nonblocking_fifo_wait_handles_fragmented_data_and_stop() -> std::io::Result<()> {
+        use std::{
+            io::Write,
+            os::fd::{AsRawFd, FromRawFd},
+            sync::{atomic::AtomicBool, Arc},
+        };
+
+        fn pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+            let mut fds = [-1; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(unsafe {
+                (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1]))
+            })
+        }
+
+        let (mut reader, mut writer) = pipe()?;
+        writer.write_all(&[1, 2])?;
+        let (release_tail, wait_for_release) = std::sync::mpsc::channel();
+        let tail = std::thread::spawn(move || -> std::io::Result<()> {
+            wait_for_release
+                .recv()
+                .expect("reader did not reach WouldBlock wait");
+            writer.write_all(&[3, 4])
+        });
+        let stop = AtomicBool::new(false);
+        let mut frame = [0; 4];
+        let mut waits = 0;
+        let reader_fd = reader.as_raw_fd();
+        let ready = {
+            let mut release_tail = Some(release_tail);
+            let mut wait = || {
+                waits += 1;
+                if let Some(release) = release_tail.take() {
+                    release.send(()).expect("fragment writer stopped early");
+                }
+                wait_fifo_readable(reader_fd, &stop)
+            };
+            read_frame(&mut reader, &mut frame, &stop, &mut wait)?
+        };
+        assert!(ready);
+        tail.join().expect("fragment writer panicked")?;
+        assert_eq!(frame, [1, 2, 3, 4]);
+        assert!(waits > 0, "fragmented payload must wait for FIFO readiness");
+
+        let (mut reader, mut writer) = pipe()?;
+        writer.write_all(&[0, 5, 6])?;
+        let (release_tail, wait_for_release) = std::sync::mpsc::channel();
+        let tail = std::thread::spawn(move || -> std::io::Result<()> {
+            wait_for_release
+                .recv()
+                .expect("reader did not reach tagged WouldBlock wait");
+            writer.write_all(&[7, 8])
+        });
+        let stop = AtomicBool::new(false);
+        let mut frame = [0; 4];
+        let mut have_complete_frame = false;
+        let mut waits = 0;
+        let reader_fd = reader.as_raw_fd();
+        let result = {
+            let mut release_tail = Some(release_tail);
+            let mut wait = || {
+                waits += 1;
+                if let Some(release) = release_tail.take() {
+                    release.send(()).expect("tagged fragment writer stopped early");
+                }
+                wait_fifo_readable(reader_fd, &stop)
+            };
+            read_tagged_nv12_frame(
+                &mut reader,
+                &mut frame,
+                &mut have_complete_frame,
+                &stop,
+                &mut wait,
+            )?
+        };
+        assert_eq!(result, TaggedFrameRead::Ready);
+        tail.join().expect("tagged fragment writer panicked")?;
+        assert!(have_complete_frame);
+        assert_eq!(frame, [5, 6, 7, 8]);
+        assert!(waits > 0, "fragmented tagged payload must wait for FIFO readiness");
+
+        let (mut reader, _writer) = pipe()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_after_wait = Arc::clone(&stop);
+        let (wait_finished, first_wait_finished) = std::sync::mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            first_wait_finished
+                .recv()
+                .expect("reader did not enter readiness wait");
+            stop_after_wait.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        let mut frame = [0; 1];
+        let reader_fd = reader.as_raw_fd();
+        let mut signalled = false;
+        let mut wait = || {
+            wait_fifo_readable(reader_fd, &stop)?;
+            if !signalled {
+                signalled = true;
+                wait_finished.send(()).expect("stopper exited early");
+            }
+            Ok(())
+        };
+        let mut have_complete_frame = false;
+        assert_eq!(
+            read_tagged_nv12_frame(
+                &mut reader,
+                &mut frame,
+                &mut have_complete_frame,
+                &stop,
+                &mut wait,
+            )?,
+            TaggedFrameRead::Stopped
+        );
+        stopper.join().expect("stopper panicked");
         Ok(())
     }
 
