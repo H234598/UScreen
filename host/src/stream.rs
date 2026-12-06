@@ -562,7 +562,9 @@ impl DirectStillPresentation {
             self.has_keyframe = true;
         }
 
-        let start_holding = packet.is_idr && !self.retaining
+        // Once the tablet has presented this refined revision, a predicted
+        // packet can maintain its decoder references without redrawing it.
+        let start_holding = !self.retaining
             && self.settled_seq.zip(self.last_seq)
                 .is_some_and(|(first, last)| latency.presented_directly_in(first, last));
         self.frames = self.frames.saturating_add(1);
@@ -1371,7 +1373,9 @@ mod tests {
             assert!(settled.borrow().is_none(), "decode alone does not grant quiet capture");
             latency.on_rendered(unconfirmed.seq, -1, None, None);
 
-            for is_idr in [true, false] {
+            // The shown picture already has a validated reference chain. The
+            // next predicted packet must start the hold without awaiting IDR.
+            for is_idr in [false, true] {
                 let held = packet(&latency, Some(1), is_idr);
                 sessions.publish_vaapi_packet(&tx, held.clone());
                 read_frame(&mut wire, &held, codec == Codec::H264).await;
