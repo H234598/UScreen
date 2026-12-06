@@ -5,15 +5,19 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <time.h>
 static int create_test_thread(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static int observe_writer_poll(struct pollfd *, nfds_t, int);
 static int observe_writer_ppoll(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
+static int preview_fixture_clock_gettime(clockid_t, struct timespec *);
 #define pthread_create create_test_thread
 #define poll observe_writer_poll
 #define ppoll observe_writer_ppoll
+#define clock_gettime preview_fixture_clock_gettime
 #define main evdi_helper_main
 #include "evdi_helper.c"
 #undef main
+#undef clock_gettime
 #undef ppoll
 #undef poll
 #undef pthread_create
@@ -30,6 +34,22 @@ static int check_rearm_after_grab = -1;
 static int remaining_worker_starts = -1;
 static atomic_int observed_fifo = -1;
 static atomic_bool observed_full_wait;
+static atomic_llong preview_fixture_now_ms;
+static _Thread_local bool use_preview_fixture_clock;
+
+static int preview_fixture_clock_gettime(clockid_t clock, struct timespec *time) {
+    if (!use_preview_fixture_clock || clock != CLOCK_MONOTONIC)
+        return clock_gettime(clock, time);
+    long long ms = atomic_load(&preview_fixture_now_ms);
+    time->tv_sec = ms / 1000;
+    time->tv_nsec = (ms % 1000) * 1000000;
+    return 0;
+}
+
+static void *preview_writer_with_fixture_clock(void *arg) {
+    use_preview_fixture_clock = true;
+    return preview_writer_thread(arg);
+}
 
 static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
     int observed = atomic_load(&observed_fifo);
@@ -1785,6 +1805,85 @@ static unsigned char read_preview_tag(int fd) {
     return tag;
 }
 
+static void check_quantized_preview_pixels(int fd, unsigned char first) {
+    const size_t luma = 960 * 600, length = luma + luma / 2;
+    for (size_t offset = 0; offset < length;) {
+        struct pollfd ready = { .fd = fd, .events = POLLIN };
+        assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+        unsigned char bytes[4096];
+        size_t left = length - offset;
+        ssize_t got = read(fd, bytes, left < sizeof(bytes) ? left : sizeof(bytes));
+        assert(got > 0);
+        for (ssize_t i = 0; i < got; i++, offset++)
+            assert(bytes[i] == (offset == 0 ? first : offset < luma ? 16 : 128));
+    }
+}
+
+static void preview_repeats_quantization_equivalent_half_scale(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/uscreen-preview-quantized.XXXXXX", tmp ? tmp : "/tmp");
+    assert(mkdtemp(dir));
+    snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    snprintf(path, sizeof(path), "%s.960x600.repeat-v1", base);
+    assert(mkfifo(path, 0600) == 0);
+    int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0);
+
+    g_preview_fifo_path = base;
+    mode(1920, 1200, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    /* Warm both rotating conversion buffers before the preview attaches.
+       The first post-mode fill can still owe every row of the old seed. */
+    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 1;
+    grab_now();
+    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 0;
+    grab_now();
+    g_running = 1;
+    pthread_t writer;
+    long long preview_ms = now_ms();
+    atomic_store(&preview_fixture_now_ms, preview_ms);
+    assert(pthread_create(&writer, NULL, preview_writer_with_fixture_clock, NULL) == 0);
+    assert(read_preview_tag(reader) == 0);
+    check_quantized_preview_pixels(reader, 16);
+    assert(atomic_load(&g_preview_last_ms) == preview_ms);
+
+    /* A real packed-source delta of one rounds back to black at 2:1.
+       Advance just to the sample deadline, below the idle-repeat deadline. */
+    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 1;
+    grab_now();
+    assert(g_latest_valid && g_latest[0] == 17);
+    pthread_mutex_lock(&g_swap_mutex);
+    assert(g_preview_dirty_rows && g_preview_dirty_rows[0] == 1);
+    for (int i = 1; i < g_dirty_bytes; i++) assert(g_preview_dirty_rows[i] == 0);
+    pthread_mutex_unlock(&g_swap_mutex);
+    assert(PREVIEW_PERIOD_MS < IDLE_KEEPALIVE_MS);
+    preview_ms += PREVIEW_PERIOD_MS;
+    atomic_store(&preview_fixture_now_ms, preview_ms);
+    notify_event(g_preview_event);
+    assert(read_preview_tag(reader) == 1 && "quantization-equivalent preview must use one byte");
+    assert(atomic_load(&g_preview_last_ms) == preview_ms);
+
+    /* A +3 luma delta survives the same filter. */
+    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 3;
+    grab_now();
+    assert(g_latest_valid && g_latest[0] == 19);
+    preview_ms += PREVIEW_PERIOD_MS;
+    atomic_store(&preview_fixture_now_ms, preview_ms);
+    notify_event(g_preview_event);
+    assert(read_preview_tag(reader) == 0 && "visible change must emit a full record");
+    check_quantized_preview_pixels(reader, 17);
+
+    g_running = 0;
+    notify_event(g_preview_event);
+    pthread_join(writer, NULL);
+    assert(close(reader) == 0);
+    g_preview_fifo_path = NULL;
+    assert(unlink(path) == 0 && rmdir(dir) == 0);
+    puts("PASS: half-scale quantized change repeats, visible change retains exact NV12");
+}
+
 static void preview_repeat_fifo_protocol(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], raw[PATH_MAX], tagged[PATH_MAX];
@@ -2093,6 +2192,12 @@ int main(int argc, char **argv) {
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
     const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "preview-quantized-repeat") == 0) {
+        preview_repeats_quantization_equivalent_half_scale();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "preview-repeat") == 0) {
         preview_repeat_fifo_protocol();
         preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
@@ -2148,6 +2253,7 @@ int main(int argc, char **argv) {
     preview_fractional_scale_keeps_thin_strokes_and_chroma();
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
+    preview_repeats_quantization_equivalent_half_scale();
     preview_repeat_fifo_protocol();
     preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
     preview_can_read_an_inflight_primary_frame();
