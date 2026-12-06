@@ -1020,18 +1020,31 @@ impl StreamServer {
 
                 let generation = session.sessions.allowed_generation(session.id);
                 pending.retain(|packet| Some(packet.generation) == generation && session.accepts_codec(packet));
-                if pending.len() > MAX_BACKLOG {
-                    if let Some(pos) = pending
-                        .iter()
-                        .rposition(|packet| packet.is_idr)
-                        .filter(|&pos| pos > 0)
-                    {
-                        dropped += pos as u64;
-                        pending.drain(..pos);
-                        session.revoke_settled();
-                        healthy_delivery = None;
-                        still = DirectStillPresentation::default();
-                    }
+                let catch_up = if pending.len() > MAX_BACKLOG {
+                    pending.iter().rposition(|packet| packet.is_idr)
+                } else if first_idr_sent && pending.len() > 1 {
+                    // A low-rate source can leave just two frames queued
+                    // through a long write. Prefer a fresh entry point if one
+                    // is already available, even below the usual depth limit.
+                    let now = tokio::time::Instant::now();
+                    let expired = |packet: &VideoPacket| {
+                        now.duration_since(tokio::time::Instant::from_std(packet.encoded_at)) >= MAX_UNSENT_FRAME_AGE
+                    };
+                    pending.front().filter(|packet| expired(packet)).and_then(|_| {
+                        pending.iter().rposition(|packet| {
+                            packet.is_idr && !expired(packet)
+                                && packet.codec_config.as_ref().is_some_and(|config| !config.is_empty())
+                        })
+                    })
+                } else {
+                    None
+                };
+                if let Some(pos) = catch_up.filter(|&pos| pos > 0) {
+                    dropped += pos as u64;
+                    pending.drain(..pos);
+                    session.revoke_settled();
+                    healthy_delivery = None;
+                    still = DirectStillPresentation::default();
                 }
                 // Keep the private queue as shallow as the broadcast ring. If
                 // pictures must be discarded, wait for an independent entry point.
@@ -2524,6 +2537,40 @@ mod tests {
         sessions.set_native_keyframe_request(1, new_keyframe.clone());
         assert!(direct.request_resync(1, false));
         assert!(new_keyframe.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_short_video_backlog_starts_at_a_fresh_keyframe() {
+        let sessions = VideoSessions::default();
+        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (session, rx) = sessions.join(&rx, Viewer::Tablet);
+        let (mut wire, mut writer) = tokio::io::duplex(23);
+        let publish = |seq| {
+            let mut packet = first_packet(0);
+            packet.seq = seq;
+            packet.encoded_at = tokio::time::Instant::now().into_std();
+            assert!(tx.send(packet).is_ok());
+        };
+        publish(10);
+        let send = StreamServer::send_video(&mut writer, rx, &session);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert_eq!(session.bytes_written.load(Ordering::Relaxed), 23);
+        publish(11);
+        tokio::time::advance(MAX_UNSENT_FRAME_AGE + Duration::from_millis(1)).await;
+        publish(12);
+        drop(tx);
+
+        let receive = async {
+            let mut frames = [0; 35];
+            wire.read_exact(&mut frames).await.unwrap();
+            assert_eq!(&frames, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x0aidr\0\0\0\x08\x01\0\0\0\x0cidr");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(&mut send, receive)
+        }).await.unwrap();
+        result.unwrap();
+        assert_eq!(session.bytes_written.load(Ordering::Relaxed), 35);
     }
 
     #[derive(Debug, PartialEq, Eq)]
