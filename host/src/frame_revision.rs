@@ -9,6 +9,7 @@ const MAX_PENDING_FRAMES: usize = 256;
 pub(crate) const MUX_STATS_FORMAT: &str = "USCREEN_SLOT {n} {ni} {pts} {dts} {tb}";
 pub(crate) const MUX_STATS_DESTINATION: &str = "/proc/self/fd/2";
 static MUX_STATS_SUPPORTED: OnceCell<bool> = OnceCell::const_new();
+const MUX_STATS_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub(crate) fn warm_mux_stats_probe() {
     if MUX_STATS_SUPPORTED.get().is_none() {
@@ -19,8 +20,9 @@ pub(crate) fn warm_mux_stats_probe() {
 /// Older FFmpeg builds can lack either the mux statistics option or the input
 /// frame ordinal. Check the actual sideband before changing any encoder args.
 pub(crate) async fn mux_stats_supported() -> bool {
-    *MUX_STATS_SUPPORTED.get_or_init(|| async {
+    cached_mux_stats_probe(&MUX_STATS_SUPPORTED, || async {
         let run = Command::new("ffmpeg")
+            .env("LC_ALL", "C")
             .args([
                 "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i", "color=size=32x32:rate=30",
                 "-frames:v", "1", "-c:v", "rawvideo", "-fps_mode", "passthrough",
@@ -31,10 +33,48 @@ pub(crate) async fn mux_stats_supported() -> bool {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .output();
-        matches!(tokio::time::timeout(Duration::from_secs(3), run).await,
-            Ok(Ok(output)) if output.status.success()
-                && String::from_utf8_lossy(&output.stderr).lines().any(|line| line == "USCREEN_SLOT 0 0 0 0 1/30"))
+        let output = run.await.map_err(|error| anyhow::anyhow!("could not run FFmpeg mux-stat probe: {}", error))?;
+        parse_mux_stats_probe(output.status.success(), &String::from_utf8_lossy(&output.stderr), output.status)
     }).await
+}
+
+fn parse_mux_stats_probe(success: bool, stderr: &str, status: impl std::fmt::Display) -> anyhow::Result<bool> {
+    if success {
+        return Ok(stderr.lines().any(|line| line == "USCREEN_SLOT 0 0 0 0 1/30"));
+    }
+    let unsupported_option = ["stats_mux_pre", "stats_mux_pre_fmt"].iter().any(|option| {
+        stderr.contains(&format!("Unrecognized option '{}'", option))
+            || stderr.contains(&format!("Option {} not found", option))
+    });
+    let unsupported_format = stderr.lines().any(|line| matches!(
+        line.trim().strip_prefix("Invalid format directive: "),
+        Some("n" | "ni" | "pts" | "dts" | "tb"),
+    ));
+    if unsupported_option || unsupported_format {
+        Ok(false)
+    } else {
+        anyhow::bail!("FFmpeg mux-stat probe exited with {}", status)
+    }
+}
+
+async fn cached_mux_stats_probe<Fut>(
+    supported: &OnceCell<bool>,
+    probe: impl FnOnce() -> Fut,
+) -> bool
+where
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    match tokio::time::timeout(MUX_STATS_QUERY_TIMEOUT, supported.get_or_try_init(probe)).await {
+        Ok(Ok(value)) => *value,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "Could not query FFmpeg mux-stat support; retrying on next generation");
+            false
+        }
+        Err(_) => {
+            tracing::warn!("Timed out waiting for FFmpeg mux-stat probe; retrying on next generation");
+            false
+        }
+    }
 }
 
 type FifoIdentity = (u64, u64);
@@ -132,6 +172,90 @@ impl OutputFrameRevisions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mux_stats_probe_distinguishes_compatibility_from_operational_failure() {
+        assert!(!parse_mux_stats_probe(
+            false,
+            "Unrecognized option 'stats_mux_pre'.\n",
+            "exit status: 1",
+        ).unwrap());
+        assert!(!parse_mux_stats_probe(
+            false,
+            "Invalid format directive: ni\n",
+            "exit status: 1",
+        ).unwrap());
+        assert!(parse_mux_stats_probe(false, "Error opening input device\n", "exit status: 1").is_err());
+        assert!(parse_mux_stats_probe(true, "USCREEN_SLOT 0 0 0 0 1/30\n", "success").unwrap());
+        assert!(!parse_mux_stats_probe(true, "", "success").unwrap());
+    }
+
+    #[tokio::test]
+    async fn mux_stats_probe_retries_transient_error_then_caches_result() {
+        use std::cell::Cell;
+
+        let supported = OnceCell::new();
+        let calls = Cell::new(0);
+        assert!(!cached_mux_stats_probe(&supported, || async {
+            calls.set(calls.get() + 1);
+            anyhow::bail!("temporary ffmpeg spawn failure")
+        }).await);
+        assert!(!supported.initialized());
+        assert!(cached_mux_stats_probe(&supported, || async {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        }).await);
+        assert!(cached_mux_stats_probe(&supported, || async {
+            calls.set(calls.get() + 1);
+            Ok(false)
+        }).await);
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn mux_stats_probe_caches_conclusive_compatibility_absence() {
+        use std::cell::Cell;
+
+        let supported = OnceCell::new();
+        let calls = Cell::new(0);
+        assert!(!cached_mux_stats_probe(&supported, || async {
+            calls.set(calls.get() + 1);
+            parse_mux_stats_probe(false, "Unrecognized option 'stats_mux_pre'.", "exit status: 1")
+        }).await);
+        assert!(!cached_mux_stats_probe(&supported, || async {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        }).await);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_mux_stats_waiters_timeout_and_allow_retry() {
+        let supported = Arc::new(OnceCell::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let owner_cell = Arc::clone(&supported);
+        let owner_started = Arc::clone(&started);
+        let owner = tokio::spawn(async move {
+            cached_mux_stats_probe(&owner_cell, || {
+                owner_started.notify_one();
+                std::future::pending::<anyhow::Result<bool>>()
+            }).await
+        });
+        started.notified().await;
+        let waiter_cell = Arc::clone(&supported);
+        let waiter = tokio::spawn(async move {
+            cached_mux_stats_probe(&waiter_cell, || std::future::pending::<anyhow::Result<bool>>()).await
+        });
+        tokio::task::yield_now().await;
+        let started_at = tokio::time::Instant::now();
+        tokio::time::advance(MUX_STATS_QUERY_TIMEOUT).await;
+        assert!(!owner.await.expect("owner task panicked"));
+        assert!(!waiter.await.expect("waiter task panicked"));
+        assert!(tokio::time::Instant::now() - started_at <= MUX_STATS_QUERY_TIMEOUT);
+        assert!(!supported.initialized());
+        assert!(cached_mux_stats_probe(&supported, || async { Ok(true) }).await);
+        assert!(supported.initialized());
+    }
 
     #[test]
     fn avi_gaps_keep_the_raw_ordinal_aligned_and_seeds_are_untrusted() {
