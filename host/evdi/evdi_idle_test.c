@@ -390,6 +390,36 @@ static void small_conversions_do_not_wake_the_pool(void) {
     free(output);
 }
 
+static void small_scaled_conversions_do_not_wake_the_pool(void) {
+    if (g_nthreads == 1) return;
+    g_scale = 2;
+    mode(2560, 1600, FOURCC('X','R','2','4'));
+    unsigned char *output = malloc((size_t)g_packed_size);
+    assert(output);
+    memset(output, 0xff, (size_t)g_packed_size);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    for (int y = 0; y < 2; y++) {
+        for (int x = 0; x < 2; x++)
+            g_framebuffer[(size_t)y * g_mode_stride + x * 4 + g_off_g] = 255;
+    }
+    unsigned char dirty[g_dirty_bytes];
+    memset(dirty, 0, sizeof(dirty));
+    dirty[0] = 1;
+    dirty[sizeof(dirty) - 1] = 0x80;
+    int generation = g_pool_gen;
+    bgra_to_nv12(g_framebuffer, output, dirty, NULL);
+    assert(g_pool_gen == generation);
+    assert(output[0] == 172);
+    assert(output[2 * g_out_w] == 0xff);
+    assert(output[(g_out_h - 1) * g_out_w] == 16);
+
+    bgra_to_nv12(g_framebuffer, output, NULL, NULL);
+    assert(g_pool_gen == generation + 1);
+    assert(output[0] == 172 && output[2 * g_out_w] == 16);
+    free(output);
+    g_scale = 1;
+}
+
 static void display_updates_do_not_wait_for_stream_rate(void) {
     mode(6, 6, FOURCC('X','R','2','4'));
     black_frame();
@@ -2959,6 +2989,7 @@ int main(int argc, char **argv) {
         static_damage();
         odd_mode_crops_to_even_nv12();
         small_conversions_do_not_wake_the_pool();
+        small_scaled_conversions_do_not_wake_the_pool();
         display_updates_do_not_wait_for_stream_rate();
         synchronous_rearm_requires_damage_and_yields();
         padding_and_unused_channel();

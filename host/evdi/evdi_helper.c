@@ -1244,10 +1244,11 @@ static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
                          const unsigned char *dirty, const unsigned char *reference_dirty) {
     int ch = g_out_h / 2;
     int rows = g_nthreads > 1 ? count_dirty_rows(dirty, ch) : ch;
-    /* Each dirty chroma row converts two luma rows. Small unscaled changes
-       still cost less on the grabber than waking the conversion pool. */
-    int threads = g_scale > 1 || rows > (256 * 1024) / (2 * g_out_w)
-        ? g_nthreads : 1;
+    /* Each dirty chroma row covers two output rows of scale-by-scale
+       source blocks. Use a smaller local budget when averaging those blocks. */
+    const size_t pixels_per_pair = (size_t)2 * g_out_w * g_scale * g_scale;
+    const size_t local_budget = g_scale > 1 ? 64 * 1024 : 256 * 1024;
+    int threads = (size_t)rows > local_budget / pixels_per_pair ? g_nthreads : 1;
     unsigned char *ydst = dst;
     unsigned char *uvdst = dst + (size_t)g_out_w * g_out_h;
     int cy0 = 0;
