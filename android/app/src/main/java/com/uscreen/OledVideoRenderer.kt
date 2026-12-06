@@ -20,9 +20,15 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+internal data class VideoSurfaceSize(val width: Int, val height: Int) {
+    fun matchesViewport(width: Int, height: Int): Boolean =
+        width > 0 && height > 0 && width == this.width && height == this.height
+}
+
 /** Samples only decoded frames posted by MediaCodec. The window belongs to SurfaceView. */
 internal class OledVideoRenderer(
     private val window: Surface,
+    private val windowSize: () -> VideoSurfaceSize?,
     private val onFailure: (Exception) -> Unit,
 ) {
     private val thread = HandlerThread("uscreen-oled").apply { start() }
@@ -112,13 +118,17 @@ internal class OledVideoRenderer(
             frames.updateTexImage()
             val timestamp = frames.timestamp
             if (timestamp == lastTimestamp) return
-            check(eglQuerySurface(display, target, EGL_WIDTH, size, 0) &&
-                eglQuerySurface(display, target, EGL_HEIGHT, size, 1)) { "Could not read OLED surface geometry" }
-            if (size[0] <= 0 || size[1] <= 0) return
-            if (viewportWidth != size[0] || viewportHeight != size[1]) {
-                viewportWidth = size[0]
-                viewportHeight = size[1]
-                glViewport(0, 0, viewportWidth, viewportHeight)
+            // EGL can still expose the old buffer immediately after a resize.
+            // Reuse a viewport only when it agrees with the window callback.
+            if (windowSize()?.matchesViewport(viewportWidth, viewportHeight) != true) {
+                check(eglQuerySurface(display, target, EGL_WIDTH, size, 0) &&
+                    eglQuerySurface(display, target, EGL_HEIGHT, size, 1)) { "Could not read OLED surface geometry" }
+                if (size[0] <= 0 || size[1] <= 0) return
+                if (viewportWidth != size[0] || viewportHeight != size[1]) {
+                    viewportWidth = size[0]
+                    viewportHeight = size[1]
+                    glViewport(0, 0, viewportWidth, viewportHeight)
+                }
             }
             setOutputDataSpace(frames)
             frames.getTransformMatrix(transform)

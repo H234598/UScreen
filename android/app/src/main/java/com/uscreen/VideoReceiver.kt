@@ -206,7 +206,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     @Volatile var currentFps = 0f; private set
     @Volatile var currentMbps = 0f; private set
 
-    private val pendingSurface = MutableStateFlow<Surface?>(null)
+    private data class VideoSurface(val surface: Surface, val size: VideoSurfaceSize)
+
+    private val pendingSurface = MutableStateFlow<VideoSurface?>(null)
     private var oledBlack = false
     private var oledFilterUnavailable = false
     private val needsOledFilter get() = oledBlack && !oledFilterUnavailable
@@ -225,12 +227,15 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
     @Synchronized
     fun setSurface(surfaceView: SurfaceView) {
-        val surface = surfaceView.holder.surface
+        val holder = surfaceView.holder
+        val surface = holder.surface
         if (surface == null || !surface.isValid) {
             Log.w(TAG, "Surface not ready yet")
             return
         }
-        pendingSurface.value = surface
+        // Read the holder's mutable frame on the SurfaceView's callback thread.
+        val frame = holder.surfaceFrame
+        pendingSurface.value = VideoSurface(surface, VideoSurfaceSize(frame.width(), frame.height()))
         Log.i(TAG, "Surface stored, ready for codec setup")
     }
 
@@ -539,7 +544,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     /** Replace only the video owner; the Activity's surface and control channel survive. */
     @Synchronized
     fun restartForMirror(): Long? {
-        if (mirrorPause.isPaused || !isRunning || pendingSurface.value?.isValid != true) return null
+        if (mirrorPause.isPaused || !isRunning || pendingSurface.value?.surface?.isValid != true) return null
         stop()
         start()
         return runEpoch
@@ -561,7 +566,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
     @Synchronized
     fun resumeForMirror(ticket: Long, startVideo: Boolean): Long? {
-        if (startVideo && pendingSurface.value?.isValid != true) return null
+        if (startVideo && pendingSurface.value?.surface?.isValid != true) return null
         if (!mirrorPause.resume(ticket)) return null
         if (startVideo) start()
         return runEpoch
@@ -572,7 +577,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         var openMirrorAhead = true
         while (owner.isActive && isRunning && !mirrorPause.isPaused) {
             awaitLegacyDisplayRole(Build.MODEL, Build.VERSION.SDK_INT, mimeType, decoderTier, hostDisplayRole)
-            val window = pendingSurface.filterNotNull().first()
+            val window = pendingSurface.filterNotNull().first().surface
             val connection = Socket()
             val tierBeforeSetup = decoderTier
             val retryWithoutDelay: Boolean
@@ -585,7 +590,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     needsOledFilter
                 }
                 val output = if (filtered) {
-                    val renderer = OledVideoRenderer(window) { error -> failOledFilter(connection, error) }
+                    val renderer = OledVideoRenderer(
+                        window,
+                        windowSize = { pendingSurface.value?.takeIf { it.surface === window }?.size },
+                    ) { error -> failOledFilter(connection, error) }
                     oled = renderer
                     try {
                         withTimeoutOrNull(2500) { renderer.start() }
@@ -597,7 +605,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                         continue
                     }
                 } else window
-                fun outputIsCurrent() = socket === connection && pendingSurface.value === window &&
+                fun outputIsCurrent() = socket === connection && pendingSurface.value?.surface === window &&
                     window.isValid && filtered == needsOledFilter && output.isValid
 
                 // A mirror can ask the host for its first keyframe while the
@@ -630,7 +638,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     // A rejected configuration can advance the decoder tier.
                     // Trying that different tier is bounded by the fallback ladder.
                     val sameWindow = synchronized(this) {
-                        pendingSurface.value === window && filtered == needsOledFilter && !connection.isClosed
+                        pendingSurface.value?.surface === window && filtered == needsOledFilter && !connection.isClosed
                     }
                     if (filtered && sameWindow && window.isValid && decoderTier == tierBeforeSetup) {
                         failOledFilter(connection, IllegalStateException("Decoder refused the OLED display surface"))
