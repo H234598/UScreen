@@ -1271,21 +1271,16 @@ impl PreviewPresentation {
     }
 }
 
-fn retain_picture_payload(packet: &VideoPacket) -> Option<Vec<u8>> {
-    let split = if packet.is_idr {
+fn retain_picture_offset(packet: &VideoPacket) -> Option<usize> {
+    if packet.is_idr {
         // The packetizer puts the repeated parameter sets before the AU.
         // The supplemental message belongs after them and before the slices.
         let config = packet.codec_config.as_ref()?;
         packet.data.strip_prefix(config.as_ref())?;
-        config.len()
+        Some(config.len())
     } else {
-        0
-    };
-    let mut payload = Vec::with_capacity(packet.data.len() + KEEP_PICTURE_SEI.len());
-    payload.extend_from_slice(&packet.data[..split]);
-    payload.extend_from_slice(KEEP_PICTURE_SEI);
-    payload.extend_from_slice(&packet.data[split..]);
-    Some(payload)
+        Some(0)
+    }
 }
 
 async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: broadcast::Receiver<PreviewFrame>,
@@ -1374,10 +1369,10 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         } else if drain_refinement {
             next.refinement_successors += 1;
         }
-        let retained = (retain || drain_refinement).then(|| retain_picture_payload(&packet)).flatten();
-        let payload = retained.as_deref().unwrap_or(&packet.data);
+        let marker_offset = (retain || drain_refinement).then(|| retain_picture_offset(&packet)).flatten();
         let config = packet.codec_config.take().filter(|_| config_changed);
-        let wire_bytes = payload.len() + crate::stream::FRAME_HEADER_BYTES
+        let wire_bytes = packet.data.len() + crate::stream::FRAME_HEADER_BYTES
+            + marker_offset.map_or(0, |_| KEEP_PICTURE_SEI.len())
             + config.as_ref().map_or(0, |set| set.len() + crate::stream::CONFIG_HEADER_BYTES);
         // ADB can immediately accept local writes while its Bluetooth transport
         // queues them. A packet which expires while waiting must give way to
@@ -1415,7 +1410,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             }
         }
         tokio::time::timeout(Duration::from_secs(3),
-            crate::stream::StreamServer::write_frame(&mut socket, seq, payload, config.as_deref())).await
+            crate::stream::StreamServer::write_frame(&mut socket, seq, &packet.data, config.as_deref(), marker_offset)).await
             .context("preview client held a frame for over 3 seconds")??;
         if seed_source.is_some() {
             joined_at = Some(packet.seq);
@@ -2002,17 +1997,51 @@ printf 'static-resume-v1\n'
 
     #[tokio::test]
     async fn only_a_viewer_with_a_complete_unchanged_group_retains_the_picture() {
+        use std::{io, pin::Pin, sync::atomic::{AtomicU8, Ordering}, task::{Context, Poll}};
+
+        static STORAGE: &[u8] = b"sps-ppsimageimage";
+
+        struct ObserveWrites(tokio::io::DuplexStream, Arc<AtomicU8>);
+        impl AsyncWrite for ObserveWrites {
+            fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.get_mut().0).poll_write(cx, data)
+            }
+            fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, parts: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+                let this = self.get_mut();
+                if let Some(picture) = parts.iter().position(|part| &**part == KEEP_PICTURE_SEI)
+                    .and_then(|index| parts.get(index + 1))
+                {
+                    if picture.as_ptr() == STORAGE[7..].as_ptr() {
+                        this.1.fetch_or(1, Ordering::Relaxed);
+                    }
+                    if picture.as_ptr() == STORAGE[12..].as_ptr() {
+                        this.1.fetch_or(2, Ordering::Relaxed);
+                    }
+                }
+                Pin::new(&mut this.0).poll_write_vectored(cx, parts)
+            }
+            fn is_write_vectored(&self) -> bool { true }
+            fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().0).poll_flush(cx)
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+            }
+        }
+
         tokio::time::timeout(Duration::from_secs(2), async {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(16 * 1024);
+            let borrowed = Arc::new(AtomicU8::new(0));
+            let server = ObserveWrites(server, Arc::clone(&borrowed));
             let latency = crate::latency::LatencyTracker::for_mirror(3);
             let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(), None, None));
             let config = bytes::Bytes::from_static(b"sps-pps");
             let send = |seq, revision, key: bool| {
-                let data = if key { b"sps-ppsimage".as_slice() } else { b"image".as_slice() };
+                let data = if key { &STORAGE[..12] } else { &STORAGE[12..] };
                 let packet = VideoPacket {
                     codec: Codec::H264,
-                    data: bytes::Bytes::copy_from_slice(data),
+                    data: bytes::Bytes::from_static(data),
                     is_idr: key,
                     generation: 0,
                     encoded_at: std::time::Instant::now(),
@@ -2048,6 +2077,7 @@ printf 'static-resume-v1\n'
                 }
             }
             assert_eq!(latency.mirror_sample_values().len(), 9);
+            assert_eq!(borrowed.load(Ordering::Relaxed), 3, "marked IDR and P-frame must borrow their original bytes");
             writer.abort();
         }).await.unwrap();
     }

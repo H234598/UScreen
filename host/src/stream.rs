@@ -1108,8 +1108,9 @@ impl StreamServer {
         seq: u32,
         payload: &[u8],
         config: Option<&[u8]>,
+        marker_offset: Option<usize>,
     ) -> Result<()> {
-        Self::write_frame_parts(socket, seq, payload, config, None, None, None)
+        Self::write_frame_parts(socket, seq, payload, config, marker_offset, None, None)
             .await
             .map(|_| ())
     }
@@ -1916,7 +1917,7 @@ mod tests {
         };
         let (result, ()) = timeout(Duration::from_secs(7), async {
             tokio::join!(
-                StreamServer::write_frame(&mut writer, 10, b"idr", Some(b"config")),
+                StreamServer::write_frame(&mut writer, 10, b"idr", Some(b"config"), None),
                 drain
             )
         })
