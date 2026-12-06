@@ -79,4 +79,19 @@ class FrameTimingsTest {
         assertTrue(timings.releasing(1, 300_000))
         assertTrue(timings.releasing(65, 310_000))
     }
+
+    @Test fun collidingSequencesKeepTheirOwnArrivalAndRepeatedIdsUseNewestArrival() {
+        val timings = FrameTimings()
+        timings.arrived(-1, 100_000)
+        timings.arrived(63, 200_000)
+
+        assertTrue(timings.releasing(-1, 300_000))
+        assertEquals(200L, timings.observed(-1, 10_000, 310_000, 320_000)?.decodeUs)
+        assertTrue(timings.releasing(63, 330_000))
+        assertEquals(130L, timings.observed(63, 20_000, 340_000, 350_000)?.decodeUs)
+
+        timings.arrived(-1, 400_000, holdPresentation = true)
+        assertFalse(timings.releasing(-1, 420_000))
+        assertEquals(FrameTimings.Sample(30), timings.observed(-1, 10_000, 425_000, 430_000))
+    }
 }

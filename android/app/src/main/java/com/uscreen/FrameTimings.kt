@@ -1,11 +1,15 @@
 package com.uscreen
 
+private const val HISTORY_SIZE = 64
+private const val HISTORY_MASK = HISTORY_SIZE - 1
+
 // Valid duration samples are nonnegative, including sub-microsecond intervals.
 internal const val NO_FRAME_TIMING_US = -1L
 
 /** Timing history for one decoder. The receiver, output thread and callback share it. */
 internal class FrameTimings {
-    private val sequences = IntArray(64)
+    private val sequences = IntArray(HISTORY_SIZE)
+    private val sequenceSlots = IntArray(HISTORY_SIZE) { -1 }
     private val arrivals = LongArray(sequences.size)
     private val releases = LongArray(sequences.size)
     private val released = BooleanArray(sequences.size)
@@ -26,16 +30,20 @@ internal class FrameTimings {
     @Synchronized
     fun arrived(seq: Int, nowNanos: Long, holdPresentation: Boolean = false) {
         sequences[next] = seq
+        sequenceSlots[seq and HISTORY_MASK] = next
         arrivals[next] = nowNanos
         released[next] = false
         holdRequests[next] = holdPresentation
-        next = (next + 1) % sequences.size
+        next = (next + 1) and HISTORY_MASK
         count = minOf(count + 1, sequences.size)
     }
 
     private fun find(seq: Int): Int {
+        val slot = sequenceSlots[seq and HISTORY_MASK]
+        if (slot >= 0 && sequences[slot] == seq) return slot
+        // Sparse sequences can share a slot while both are still in history.
         for (offset in 1..count) {
-            val i = (next - offset + sequences.size) % sequences.size
+            val i = (next - offset) and HISTORY_MASK
             if (sequences[i] == seq) return i
         }
         return -1
