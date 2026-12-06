@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::net::TcpListener;
@@ -828,6 +829,7 @@ impl Drop for UInputDevice {
 struct InjectDevices {
     session_generation: u64,
     role_epoch: Option<String>,
+    role_peer: Option<SocketAddr>,
     role_poll_serial: u64,
     external: external::ExternalInput,
     touch: Option<UInputDevice>,
@@ -888,9 +890,9 @@ impl InputSession {
         self.devices.lock().ok().filter(|state| state.session_generation == self.generation)
     }
 
-    fn offer_role_epoch(&self, epoch: Option<String>) {
+    fn offer_role_epoch(&self, epoch: Option<String>, peer: Option<SocketAddr>) {
         if let Some(mut state) = self.lock_current() {
-            state.set_role_epoch(epoch);
+            state.set_role_epoch(epoch, peer);
         }
     }
 }
@@ -904,7 +906,7 @@ impl Drop for InputSession {
 }
 
 impl InjectDevices {
-    fn set_role_epoch(&mut self, epoch: Option<String>) {
+    fn set_role_epoch(&mut self, epoch: Option<String>, peer: Option<SocketAddr>) {
         let epoch = epoch.filter(|value| value.len() == 32 && value.bytes().all(|byte| {
             byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
         }));
@@ -912,12 +914,14 @@ impl InjectDevices {
             self.role_epoch = epoch;
             self.role_poll_serial = 0;
         }
+        self.role_peer = self.role_epoch.as_ref().and(peer);
     }
 
     fn new(ident: &DeviceIdentity) -> Self {
         Self {
             session_generation: 0,
             role_epoch: None,
+            role_peer: None,
             role_poll_serial: 0,
             external: external::ExternalInput::default(),
             touch: None,
@@ -985,7 +989,7 @@ impl InjectDevices {
         self.external.disable();
         self.release_all();
         self.session_generation = self.session_generation.wrapping_add(1);
-        self.set_role_epoch(None);
+        self.set_role_epoch(None, None);
         self.session_generation
     }
 
@@ -1611,14 +1615,14 @@ impl InputDeviceSlot {
     pub(crate) fn role_epoch(&self) -> Option<RoleControlLease> {
         let state = self.0.lock().ok()?;
         Some(RoleControlLease { slot: self.clone(), generation: state.session_generation,
-            nonce: state.role_epoch.clone()? })
+            nonce: state.role_epoch.clone()?, peer: state.role_peer })
     }
 
     #[cfg(test)]
     pub(crate) fn role_fixture(nonce: &str) -> Result<(Self, impl Drop)> {
         let slot = Self::new(0);
         let session = InputSession::claim(slot.0.clone())?;
-        session.offer_role_epoch(Some(nonce.to_owned()));
+        session.offer_role_epoch(Some(nonce.to_owned()), None);
         Ok((slot, session))
     }
 }
@@ -1627,10 +1631,12 @@ pub(crate) struct RoleControlLease {
     slot: InputDeviceSlot,
     generation: u64,
     nonce: String,
+    peer: Option<SocketAddr>,
 }
 
 impl RoleControlLease {
     pub(crate) fn nonce(&self) -> &str { &self.nonce }
+    pub(crate) fn peer(&self) -> Option<SocketAddr> { self.peer }
 
     pub(crate) fn replacement(&self) -> Option<Self> {
         let next = self.slot.role_epoch()?;
@@ -1639,7 +1645,7 @@ impl RoleControlLease {
 
     fn lock_current(&self) -> Option<MutexGuard<'_, InjectDevices>> {
         self.slot.0.lock().ok().filter(|state| state.session_generation == self.generation
-            && state.role_epoch.as_deref() == Some(&self.nonce))
+            && state.role_epoch.as_deref() == Some(&self.nonce) && state.role_peer == self.peer)
     }
 
     pub(crate) fn current(&self) -> bool {
@@ -2155,7 +2161,7 @@ where
     let latency = config.latency;
     let (mut switches, preview_control) = {
         let Some(mut current) = session.lock_current() else { return Ok(()) };
-        current.set_role_epoch(role_epoch);
+        current.set_role_epoch(role_epoch, ws.get_ref().peer_addr().ok());
         let switches = config.video_switch.attach(supports_video_pause, supports_video_restart);
         let preview_control = latency.begin_mirror_control(config.speaker_route.clone(), config.codec.clone(),
             supports_video_restart);
@@ -2622,6 +2628,7 @@ async fn handle_connection(
 ) -> Result<()> {
     let Some(_activity) = admission.enter().await else { return Ok(()) };
     let mut paused = admission.subscribe();
+    let peer = ws_stream.get_ref().peer_addr().ok();
     let (mut ws_sender, mut ws_receiver) = ws_stream.split();
     let mut mode_rx = mode_tx.subscribe();
     // The stream settings as they are now, and a way to hear when they change.
@@ -2683,7 +2690,7 @@ async fn handle_connection(
         .send(Message::Text(serde_json::to_string(&resp)?))
         .await?;
     let input_session = InputSession::claim(uinput)?;
-    input_session.offer_role_epoch(role_epoch);
+    input_session.offer_role_epoch(role_epoch, peer);
     let mut resolution_checks = JoinSet::new();
     let mut pending_resolution: Option<ReportedResolution> = None;
     let mut external_setup = JoinSet::new();

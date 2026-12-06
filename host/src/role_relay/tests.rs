@@ -93,6 +93,15 @@ async fn both_roles_use_the_same_ingress_and_retire_old_sessions_only_after_comm
     let (mut old_video, mut old_control) = open_pair(&relay, &mirror).await?;
     old_video.exchange(b"mirror-video").await?;
     old_control.exchange(b"mirror-input-and-speaker").await?;
+    let old_peer = old_control.destination.peer_addr()?;
+    assert!(relay.owns_control_peer(old_peer));
+    let (_direct, (_, direct_peer)) = tokio::try_join!(
+        TcpStream::connect(mirror.0.input.local_addr()?),
+        mirror.0.input.accept(),
+    )?;
+    // The existing listener can still accept a direct connection during
+    // rollback custody. Only a peer routed by this relay proves the handoff.
+    assert!(!relay.owns_control_peer(direct_peer));
 
     let original = relay.revision();
     let staged = prepare(&relay, &extended).await?;
@@ -107,11 +116,13 @@ async fn both_roles_use_the_same_ingress_and_retire_old_sessions_only_after_comm
     let committed = relay.publish_if_current(staged, || Ok(()))?;
     assert_ne!(committed, original);
     assert_eq!(relay.ports(), ports);
+    assert!(!relay.owns_control_peer(old_peer));
     old_video.closed().await?;
     old_control.closed().await?;
     let (mut video, mut control) = open_pair(&relay, &extended).await?;
     video.exchange(b"extended-video").await?;
     control.exchange(b"extended-input-and-speaker").await?;
+    assert!(relay.owns_control_peer(control.destination.peer_addr()?));
 
     let staged = prepare(&relay, &mirror).await?;
     relay.publish_if_current(staged, || Ok(()))?;

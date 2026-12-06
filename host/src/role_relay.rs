@@ -2,9 +2,10 @@
 use super::DirectListeners;
 use anyhow::{ensure, Context, Result};
 use std::{
+    collections::HashMap,
     net::{Ipv4Addr, SocketAddr},
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
-    sync::{Arc, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -157,7 +158,20 @@ pub(super) struct RoleRelay {
     route: watch::Sender<Route>,
     shutdown: watch::Receiver<bool>,
     task: JoinHandle<()>,
-    control_admissions: Arc<AtomicU64>,
+    control_peers: Arc<ControlPeers>,
+}
+
+type ControlPeers = Mutex<HashMap<SocketAddr, PairRevision>>;
+
+struct LiveControlPeer<'a> {
+    peers: &'a ControlPeers,
+    socket: SocketAddr,
+}
+
+impl Drop for LiveControlPeer<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut peers) = self.peers.lock() { peers.remove(&self.socket); }
+    }
 }
 
 impl RoleRelay {
@@ -176,21 +190,25 @@ impl RoleRelay {
         let (route, routes) = watch::channel(Route { revision: PairRevision(0), targets: initial });
         let listeners = ingress.clone();
         let stop = shutdown.clone();
-        let control_admissions = Arc::new(AtomicU64::new(0));
-        let observed_admissions = control_admissions.clone();
+        let control_peers = Arc::new(ControlPeers::default());
+        let observed_peers = control_peers.clone();
         let task = tokio::spawn(async move {
             if let Err(error) = tokio::try_join!(
                 serve(&listeners.video, routes.clone(), stop.clone(), Lane::Video, None),
-                serve(&listeners.input, routes, stop, Lane::Control, Some(observed_admissions)),
+                serve(&listeners.input, routes, stop, Lane::Control, Some(observed_peers)),
             ) {
                 tracing::warn!(%error, "Role relay stopped");
             }
         });
-        Ok(Self { identity: Arc::new(()), ingress, ports, route, shutdown, task, control_admissions })
+        Ok(Self { identity: Arc::new(()), ingress, ports, route, shutdown, task, control_peers })
     }
 
-    pub(super) fn control_admissions(&self) -> u64 {
-        self.control_admissions.load(Ordering::Acquire)
+    pub(super) fn owns_control_peer(&self, peer: SocketAddr) -> bool {
+        self.control_peers.lock().is_ok_and(|peers| peers.get(&peer) == Some(&self.revision()))
+    }
+
+    pub(super) fn owns_control(&self, lease: &super::input::RoleControlLease) -> bool {
+        lease.current() && lease.peer().is_some_and(|peer| self.owns_control_peer(peer))
     }
 
     /// The caller uses these same two host ports in its normal ADB reverse
@@ -307,7 +325,7 @@ async fn serve(
     route: watch::Receiver<Route>,
     mut shutdown: watch::Receiver<bool>,
     lane: Lane,
-    admissions: Option<Arc<AtomicU64>>,
+    peers: Option<Arc<ControlPeers>>,
 ) -> Result<()> {
     let mut connections = JoinSet::new();
     loop {
@@ -318,13 +336,14 @@ async fn serve(
             connection = listener.accept(), if connections.len() < lane.connection_limit() => connection?.0,
         };
         let current = route.borrow().clone();
+        let revision = current.revision;
         let mut changes = route.clone();
-        let admissions = admissions.clone();
+        let peers = peers.clone();
         connections.spawn(async move {
             tokio::select! {
                 biased;
-                _ = changes.wait_for(|next| next.revision != current.revision) => {},
-                result = forward(client, current.targets, lane, admissions.as_deref()) => {
+                _ = changes.wait_for(|next| next.revision != revision) => {},
+                result = forward(client, current, lane, peers.as_deref()) => {
                     if let Err(error) = result {
                         tracing::debug!(%error, "Role relay connection ended");
                     }
@@ -334,12 +353,19 @@ async fn serve(
     }
 }
 
-async fn forward(mut client: TcpStream, targets: RoleTargets, lane: Lane, admissions: Option<&AtomicU64>) -> Result<()> {
-    let port = lane.port(targets.0.ports);
+async fn forward(mut client: TcpStream, route: Route, lane: Lane, peers: Option<&ControlPeers>) -> Result<()> {
+    let port = lane.port(route.targets.0.ports);
     let mut target = timeout(OPEN_TIMEOUT, TcpStream::connect((Ipv4Addr::LOCALHOST, port))).await??;
     client.set_nodelay(true)?;
     target.set_nodelay(true)?;
-    if let Some(admissions) = admissions { admissions.fetch_add(1, Ordering::Release); }
+    let _peer = if let Some(peers) = peers {
+        let socket = target.local_addr()?;
+        peers.lock().map_err(|_| anyhow::anyhow!("Role relay control peer lock failed"))?
+            .insert(socket, route.revision);
+        Some(LiveControlPeer { peers, socket })
+    } else {
+        None
+    };
     // Existing video/input/media listeners authenticate their own protocols.
     tokio::io::copy_bidirectional(&mut client, &mut target).await?;
     Ok(())
