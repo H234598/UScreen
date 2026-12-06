@@ -1512,6 +1512,15 @@ impl PreparedExtraSession<'_> {
         let lease = self.capture.staged_role_capture(&settings)?;
         anyhow::ensure!(self.listeners.is_none() && lease.instance == instance
             && Some(lease.card) == self.config.card, "The staged capture belongs to another display slot");
+        capture::CaptureManager::seed_capture_settings(&mut self.config, &settings);
+        self.start_with_role_listeners(listeners, credentials, admission)
+    }
+
+    #[allow(dead_code)] // Cold reopen of a durably committed role by the ADB owner.
+    fn start_with_role_listeners(mut self, listeners: DirectListeners, credentials: RoleBackendCredentials,
+        admission: &tokio::sync::OwnedRwLockReadGuard<()>) -> Result<ExtraSession> {
+        let instance = self.config.instance;
+        anyhow::ensure!(self.listeners.is_none(), "This role slot already has a listener pair");
         let expected = [
             self.template.video_port + 2 * instance as u16,
             self.template.input_port + 2 * instance as u16,
@@ -1526,7 +1535,6 @@ impl PreparedExtraSession<'_> {
         anyhow::ensure!(self.template.server_settings.require_token && credentials.belongs_to(&self.hardware),
             "The staged role requires its own tablet credentials");
         let targets = role_relay::RoleTargets::from_listeners(&listeners.video, &listeners.input)?;
-        capture::CaptureManager::seed_capture_settings(&mut self.config, &settings);
         self.listeners = Some(listeners);
         self.role_backend = Some((credentials, targets));
         start_prepared_extra_session(self).context("The staged role lost its slot bindings")

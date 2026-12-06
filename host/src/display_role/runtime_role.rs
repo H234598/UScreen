@@ -1,12 +1,12 @@
 //! Exclusive per-device routing state. The ADB monitor supplies the
 //! selected transport and the host's already authorized mirror source.
 use super::{Owner, PersistedRole, Role, durable, enrollment, native, poll, runtime_ingress};
-use crate::{ExtraSession, ExtraSessionTemplate, MirrorControl, adb_server, config, input,
+use crate::{DirectListeners, ExtraSession, ExtraSessionTemplate, MirrorControl, adb_server, config, input,
     role_relay::{RolePorts, RoleRelay, RoleTargets}, stream::ReadyRoleVideo};
 use anyhow::{Context, Result, ensure};
 use tokio::{sync::watch, time::Instant};
 
-pub(super) struct RuntimeRole {
+pub(crate) struct RuntimeRole {
     record: PersistedRole,
     // Drop the transport ingress before its current backend.
     relay: Option<RoleRelay>,
@@ -14,19 +14,19 @@ pub(super) struct RuntimeRole {
     renderer: Option<ReadyRoleVideo>,
 }
 
-pub(super) struct RouteTick<'a> {
-    pub(super) template: &'a ExtraSessionTemplate,
-    pub(super) mirror: &'a MirrorControl,
-    pub(super) selected: watch::Receiver<Option<Owner>>,
-    pub(super) tracked: adb_server::TrackedDevices,
-    pub(super) alias: &'a str,
-    pub(super) free_slot: Option<u32>,
-    pub(super) mirror_target: Option<&'a RoleTargets>,
-    pub(super) verify_destination: &'a (dyn Fn(Role) -> Result<()> + Sync),
+pub(crate) struct RouteTick<'a> {
+    pub(crate) template: &'a ExtraSessionTemplate,
+    pub(crate) mirror: &'a MirrorControl,
+    pub(crate) selected: watch::Receiver<Option<Owner>>,
+    pub(crate) tracked: adb_server::TrackedDevices,
+    pub(crate) alias: &'a str,
+    pub(crate) free_slot: Option<u32>,
+    pub(crate) mirror_target: Option<&'a RoleTargets>,
+    pub(crate) verify_destination: &'a (dyn Fn(Role) -> Result<()> + Sync),
 }
 
 impl RuntimeRole {
-    pub(super) fn load(hardware: &str, package: &str, cfg: &config::FileConfig) -> Result<Option<Self>> {
+    pub(crate) fn load(hardware: &str, package: &str, cfg: &config::FileConfig) -> Result<Option<Self>> {
         if !super::granted(cfg, hardware) {
             return Ok(None);
         }
@@ -36,22 +36,40 @@ impl RuntimeRole {
         Ok(Some(Self { record, relay: None, extended: None, renderer: None }))
     }
 
-    pub(super) fn committed(&self) -> Result<(Role, Option<u32>)> {
+    pub(crate) fn committed(&self) -> Result<(Role, Option<u32>)> {
         self.record.committed_role()
     }
 
-    pub(super) fn has_ingress(&self) -> bool {
-        self.relay.is_some()
+    pub(crate) fn ingress(&self) -> Option<RolePorts> {
+        self.relay.as_ref().map(RoleRelay::ports)
     }
 
-    pub(super) fn extended(&self) -> Option<&ExtraSession> {
+    pub(crate) fn extended(&self) -> Option<&ExtraSession> {
         self.extended.as_ref()
+    }
+
+    /// Reopen an already committed extended slot without sharing the direct
+    /// daemon token. The monitor must reserve the persisted slot first.
+    pub(crate) async fn reopen_extended(&self, tick: &RouteTick<'_>) -> Result<ExtraSession> {
+        durable::verify_grant(&self.record)?;
+        let (role, Some(slot)) = self.committed()? else { anyhow::bail!("No committed extended role slot") };
+        ensure!(role == Role::Extended && tick.free_slot == Some(slot) && self.extended.is_none()
+            && self.relay.is_none(), "The reserved slot does not match the committed extended role");
+        let template = tick.template;
+        let guard = template.admission.enter().await.context("The role reopen was paused")?;
+        (tick.verify_destination)(Role::Extended)?;
+        let prepared = crate::prepare_extra_session(template, slot, &self.record.authority.hardware, None)
+            .context("The committed extended slot is no longer available")?;
+        crate::apply_tablet_profile(tick.alias, &self.record.authority.hardware, &prepared.settings, &template.cli_rates);
+        let listeners = DirectListeners::bind(template.video_port + 2 * slot as u16,
+            template.input_port + 2 * slot as u16).await?;
+        prepared.start_with_role_listeners(listeners, tick.mirror.role_credentials(&self.record.authority.hardware), &guard)
     }
 
     /// Begin from the durable role, including after daemon reopen. Only
     /// adopt a legacy connection when its route and credentials match the
     /// same role backend. No ADB request is exposed before this succeeds.
-    pub(super) async fn attach(
+    pub(crate) async fn attach(
         &mut self, tick: &RouteTick<'_>, session: Option<ExtraSession>,
         legacy_forward: RolePorts, handoff: u64, deadline: Instant,
     ) -> Result<()> {
@@ -84,7 +102,7 @@ impl RuntimeRole {
 
     /// Advance exactly one authenticated request. Topology changes enter
     /// through the existing tentative native transaction and durable actor.
-    pub(super) async fn step(&mut self, tick: RouteTick<'_>, deadline: Instant) -> Result<()> {
+    pub(crate) async fn step(&mut self, tick: RouteTick<'_>, deadline: Instant) -> Result<()> {
         durable::verify_grant(&self.record)?;
         let (current, _) = self.record.committed_role()?;
         let relay = self.relay.as_mut().context("The role ingress has not been confirmed")?;
@@ -116,7 +134,7 @@ impl RuntimeRole {
 
     /// Call when the grant is revoked or the selected hardware leaves its
     /// transport grace period. This changes neither other slots nor sources.
-    pub(super) async fn withdraw(mut self) {
+    pub(crate) async fn withdraw(mut self) {
         if let Some(relay) = self.relay.take() { relay.stop().await; }
         self.renderer.take();
         if let Some(session) = self.extended.take() { session.stop().await; }
