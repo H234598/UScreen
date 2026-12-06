@@ -524,6 +524,7 @@ pub struct DetectedMode {
 }
 
 const CAPTURE_STATE_QUERY: u8 = 243;
+const CAPTURE_FIFO_REPEAT_ENV: &str = "USCREEN_CAPTURE_FIFO_REPEAT_V1";
 #[cfg(not(feature = "inproc-encoder"))]
 const CAPTURE_EARLY_REPEAT_ENABLE: u8 = 244;
 #[cfg(not(feature = "inproc-encoder"))]
@@ -569,6 +570,7 @@ struct RunningHelper {
     process: HelperProcess,
     control: HelperControl,
     handoff: Option<Arc<CaptureEndpoint>>,
+    capture_repeat_v1: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -766,6 +768,12 @@ fn preview_repeat_card(line: &str) -> Option<u32> {
     line.strip_prefix("PREVIEW_FIFO_REPEAT_V1 card")?.parse().ok()
 }
 
+fn capture_repeat_card(line: &str) -> Option<u32> {
+    let suffix = line.strip_prefix("CAPTURE_FIFO_REPEAT_V1 card")?;
+    let card: u32 = suffix.parse().ok()?;
+    (suffix == card.to_string()).then_some(card)
+}
+
 pub(crate) struct PreparedCapture {
     instance: u32,
     card: u32,
@@ -822,16 +830,20 @@ impl PreparedCapture {
         let mut control = HelperControl::from_owned_fd(entry.control).context("use inherited helper stdin")?;
         let events = HelperEvents::from_owned_fd(entry.events).context("use inherited helper stdout")?;
         let mut events = BufReader::new(events).lines();
-        let ((mode, stream), preview_repeat_v1) = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, async {
+        let ((mode, stream), preview_repeat_v1, capture_repeat_v1) = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, async {
             control.write_u8(CAPTURE_STATE_QUERY).await?;
             let mut preview_repeat_v1 = false;
+            let mut capture_repeat_v1 = false;
             while let Some(line) = events.next_line().await? {
                 if preview_repeat_card(&line) == Some(entry.card) {
                     preview_repeat_v1 = true;
                 }
+                if capture_repeat_card(&line) == Some(entry.card) {
+                    capture_repeat_v1 = true;
+                }
                 if let Some(record) = line.strip_prefix("CAPTURE_STATE ") {
                     if let Some(snapshot) = parse_capture_snapshot(record, entry.card) {
-                        return Ok((snapshot, preview_repeat_v1));
+                        return Ok((snapshot, preview_repeat_v1, capture_repeat_v1));
                     }
                     anyhow::bail!("Incorrect or unready mode from inherited card{}", entry.card);
                 }
@@ -844,7 +856,7 @@ impl PreparedCapture {
         Ok(Self {
             instance: entry.instance,
             card: entry.card,
-            helper: RunningHelper { process, control, handoff: None },
+            helper: RunningHelper { process, control, handoff: None, capture_repeat_v1 },
             events, mode, stream, preview_repeat_v1,
         })
     }
@@ -887,6 +899,7 @@ pub struct CaptureManager {
     #[cfg(not(feature = "inproc-encoder"))]
     hevc_low_power: Option<(VaapiMode, bool)>,
     fifo_size_link: Option<String>,
+    capture_repeat_requested: bool,
     video_sessions: Arc<crate::stream::VideoSessions>,
     /// `None` until the running helper reports a mode.
     ///
@@ -944,6 +957,8 @@ impl CaptureManager {
             #[cfg(not(feature = "inproc-encoder"))]
             hevc_low_power: None,
             fifo_size_link: None,
+            capture_repeat_requested: cfg!(feature = "inproc-encoder")
+                && std::env::var_os(CAPTURE_FIFO_REPEAT_ENV).as_deref() == Some(std::ffi::OsStr::new("1")),
             video_sessions: Arc::new(crate::stream::VideoSessions::with_latency(latency.clone())),
             mode_tx,
             mode_rx,
@@ -1126,17 +1141,26 @@ impl CaptureManager {
         }
     }
 
+    fn capture_repeat_enabled(&self) -> bool {
+        self.capture_repeat_requested
+            && self.helper_child.as_ref().is_some_and(|helper| helper.capture_repeat_v1)
+    }
+
     fn bind_fifo_size(&mut self, (width, height): (u32, u32)) -> Result<()> {
         self.remove_fifo_size_link();
         let fifo = fifo_path_for(self.config.instance);
-        let link = format!("{fifo}.{width}x{height}");
-        // The helper opens the size-specific name, so an old reader and a
-        // new geometry cannot meet even while the old FIFO is still open.
-        if let Err(error) = std::fs::remove_file(&link) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(error).context("remove stale capture FIFO size link");
+        let raw = format!("{fifo}.{width}x{height}");
+        let tagged = format!("{raw}.repeat-v1");
+        // Remove both stale names before binding one protocol for this inode.
+        // On recovery, the old reader has joined before we bind a replacement.
+        for alias in [&raw, &tagged] {
+            if let Err(error) = std::fs::remove_file(alias) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(error).context("remove stale capture FIFO size link");
+                }
             }
         }
+        let link = if self.capture_repeat_enabled() { tagged } else { raw };
         std::fs::hard_link(&fifo, &link).context("bind capture FIFO to frame dimensions")?;
         self.fifo_size_link = Some(link);
         Ok(())
@@ -1538,6 +1562,13 @@ impl CaptureManager {
         #[cfg(not(feature = "inproc-encoder"))]
         cmd.args(["--preview-fifo", &crate::runtime::preview_fifo_path_for(self.config.instance).to_string_lossy()]);
         cmd.env("USCREEN_SIZE_BOUND_FIFO", "1");
+        if self.capture_repeat_requested {
+            cmd.env(CAPTURE_FIFO_REPEAT_ENV, "1");
+        } else {
+            // The default external encoder cannot decode the tagged stream,
+            // even if its parent happened to set the optional feature's flag.
+            cmd.env_remove(CAPTURE_FIFO_REPEAT_ENV);
+        }
         cmd.env("USCREEN_FRAME_RATE_CONTROL", "1");
         #[cfg(not(feature = "inproc-encoder"))]
         if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
@@ -1572,17 +1603,21 @@ impl CaptureManager {
 
         let configured_card = self.config.card;
         let wait_for_card = async {
-            let mut repeat_card = None;
+            let mut preview_card = None;
+            let mut capture_card = None;
             while let Some(line) = lines.next_line().await.context("evdi-helper stdout error")? {
                 if let Some(card) = preview_repeat_card(&line) {
-                    repeat_card = Some(card);
+                    preview_card = Some(card);
+                }
+                if let Some(card) = capture_repeat_card(&line) {
+                    capture_card = Some(card);
                 }
                 if let Some(rest) = line.strip_prefix("EVDI_CONNECTED card") {
                     let card: u32 = rest.trim().parse().context("Invalid card reported by evdi-helper")?;
                     if let Some(expected) = configured_card {
                         anyhow::ensure!(card == expected, "evdi-helper reported card{card}; slot expects card{expected}");
                     }
-                    return Ok((card, repeat_card == Some(card)));
+                    return Ok((card, preview_card == Some(card), capture_card == Some(card)));
                 }
             }
             anyhow::bail!("evdi-helper exited before reporting a connected card")
@@ -1599,7 +1634,7 @@ impl CaptureManager {
                 )).and_then(|result| result).map(Some)
             }
         };
-        let (card, preview_repeat_v1) = match ready {
+        let (card, preview_repeat_v1, capture_repeat_v1) = match ready {
             Ok(Some(endpoint)) => endpoint,
             stopped_or_failed => {
                 Self::terminate_helper(&mut process).await;
@@ -1611,7 +1646,10 @@ impl CaptureManager {
         // A helper can already know its mode when the host takes over its
         // control pipes. Older helpers ignore this advisory command.
         let _ = tokio::time::timeout(Duration::from_millis(250), control.write_u8(CAPTURE_STATE_QUERY)).await;
-        self.install_helper(RunningHelper { process, control, handoff: None }, lines, card, None, preview_repeat_v1);
+        self.install_helper(
+            RunningHelper { process, control, handoff: None, capture_repeat_v1 },
+            lines, card, None, preview_repeat_v1,
+        );
         Ok(())
     }
 
@@ -2050,6 +2088,7 @@ impl CaptureManager {
         }
         let mut last_fifo_repair: Option<Instant> = None;
         let mut last_start_repair: Option<Instant> = None;
+        let mut rotate_after_handover = false;
         let mut pause = admission.subscribe();
 
         'pipeline: loop {
@@ -2224,6 +2263,7 @@ impl CaptureManager {
                     continue 'pipeline;
                 }
                 explained_evdi = false;
+                rotate_after_handover = false; // A new helper already has a fresh FIFO.
                 pipeline_started_at = Instant::now();
             }
 
@@ -2338,7 +2378,14 @@ impl CaptureManager {
                         recovering_encoder = true;
                         continue 'pipeline;
                     }
-                    result = self.start_encoder() => result,
+                    result = async {
+                        if rotate_after_handover {
+                            Self::rotate_fifo(&fifo_path_for(self.config.instance))
+                                .context("replace capture FIFO after handover pause")?;
+                            rotate_after_handover = false;
+                        }
+                        self.start_encoder().await
+                    } => result,
                 };
                 encoder_mode = match started {
                     Ok(size) => Some(size),
@@ -2424,11 +2471,12 @@ impl CaptureManager {
                         stop_encode.clone(),
                         self.latency.clone(),
                     );
-                    let fifo = fifo_path_for(self.config.instance);
+                    let fifo = self.fifo_size_link.clone().context("No size-bound capture FIFO")?;
+                    let repeat_records = self.capture_repeat_enabled();
                     tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
                             &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, stopc,
-                            lat,
+                            lat, repeat_records,
                         )
                     })
                 }
@@ -2459,12 +2507,12 @@ impl CaptureManager {
             let mut encode_task_joined = false;
             tokio::select! {
                 _ = crate::admission::wait_paused(&mut pause) => {
-                    // This is an encoder handoff; EVDI remains connected.
+                    // Release admission with the old reader stopped but the
+                    // helper still connected. The inheriting process rotates
+                    // when it takes over. On rollback, rotate before rebinding.
                     x11_layout.shutdown().await;
                     sessions.close_generation();
-                    if let Err(error) = Self::rotate_fifo(&fifo_path_for(self.config.instance)) {
-                        warn!("Could not rotate capture FIFO for handover: {error:#}");
-                    }
+                    rotate_after_handover = true;
                     replace_encoder = true;
                 }
                 joined = &mut encode_task => {
@@ -3318,16 +3366,43 @@ while IFS= read -n 1 -r; do :; done
         }
     }
 
+    #[test]
+    fn adopt_three_capture_slots_only_after_every_helper_is_verified() -> Result<()> {
+        let private = tempfile::tempdir()?;
+        for request in [Some("1"), None] {
+            let runtime = tempfile::tempdir_in(private.path())?;
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child.args(["--exact", "capture::helper_snapshot_tests::capture_fifo_handover_child",
+                        "--ignored", "--nocapture"])
+                .env("XDG_RUNTIME_DIR", runtime.path())
+                .env("USCREEN_PRIVATE_FIFO_HANDOVER", runtime.path())
+                .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
+                .env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XAUTHORITY");
+            if let Some(request) = request {
+                child.env("USCREEN_CAPTURE_FIFO_REPEAT_V1", request);
+            } else {
+                child.env_remove("USCREEN_CAPTURE_FIFO_REPEAT_V1");
+            }
+            anyhow::ensure!(child.status()?.success(), "Private capture FIFO handover failed: {request:?}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn adopt_three_capture_slots_only_after_every_helper_is_verified() -> Result<()> {
+    #[ignore = "only run through the isolated FIFO handover fixture"]
+    async fn capture_fifo_handover_child() -> Result<()> {
+        let runtime = std::env::var_os("USCREEN_PRIVATE_FIFO_HANDOVER").context("No private FIFO fixture")?;
+        anyhow::ensure!(Path::new(&runtime).is_dir() && std::env::var_os("XDG_RUNTIME_DIR") == Some(runtime),
+            "The FIFO fixture requires a private runtime directory");
+        let requested = std::env::var("USCREEN_CAPTURE_FIFO_REPEAT_V1").as_deref() == Ok("1");
         let bash = std::path::Path::new("/bin/bash");
-        let slots = [(1021, 421), (1022, 422), (1023, 423)];
+        let slots = [(1022, 422), (1021, 421), (1023, 423)];
         let fixture = r#"
             while IFS= read -n 1 -r command; do
                 if [[ $command == $'\xf3' ]]; then
                     case "$1" in
-                        422) printf 'PREVIEW_FIFO_REPEAT_V1 card422\n' ;;
-                        423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\n' ;;
+                        422) printf 'PREVIEW_FIFO_REPEAT_V1 card422\nCAPTURE_FIFO_REPEAT_V1 card422\n' ;;
+                        423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card423 trailing\n' ;;
                     esac
                     printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\n' "$1"
                 fi
@@ -3368,6 +3443,43 @@ while IFS= read -n 1 -r; do :; done
             assert_eq!(manager.helper_child.as_ref().unwrap().process.identity()?, origin);
             assert_eq!(*manager.card_rx().borrow(), Some(card));
             assert_eq!(manager.active_mode(), (960, 600));
+            let base = fifo_path_for(instance);
+            CaptureManager::ensure_fifo(&base)?;
+            let raw = format!("{base}.960x600");
+            let tagged = format!("{raw}.repeat-v1");
+            let repeats = cfg!(feature = "inproc-encoder") && requested && card == 422;
+            let (selected, rejected) = if repeats { (&tagged, &raw) } else { (&raw, &tagged) };
+            manager.bind_fifo_size((960, 600))?;
+            let old = CaptureManager::fifo_identity(&base).context("No old base FIFO")?;
+            assert_eq!(CaptureManager::fifo_identity(selected), Some(old),
+                "card{card} does not have the selected FIFO protocol");
+            assert!(std::fs::symlink_metadata(rejected).is_err());
+            // A stale alias from a previous daemon must not become an active one.
+            CaptureManager::ensure_fifo(rejected)?;
+            use std::os::unix::fs::OpenOptionsExt;
+            let old_reader = std::fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(selected)?;
+            CaptureManager::rotate_fifo(&base)?;
+            assert_eq!(CaptureManager::fifo_identity(selected), Some(old));
+            let replacement = CaptureManager::fifo_identity(&base).context("No replacement FIFO")?;
+            assert_ne!(replacement, old);
+            let held = old_reader.metadata()?;
+            assert_eq!((held.dev(), held.ino()), old);
+            drop(old_reader);
+            manager.bind_fifo_size((960, 600))?;
+            assert_eq!(CaptureManager::fifo_identity(selected), Some(replacement));
+            assert!(std::fs::symlink_metadata(rejected).is_err());
+            // Geometry already comes from the same adopted helper, but the
+            // old size alias must never remain attached to its new stream.
+            CaptureManager::rotate_fifo(&base)?;
+            manager.bind_fifo_size((800, 480))?;
+            let next_raw = format!("{base}.800x480");
+            let next_tagged = format!("{next_raw}.repeat-v1");
+            let (next_selected, next_rejected) =
+                if repeats { (&next_tagged, &next_raw) } else { (&next_raw, &next_tagged) };
+            assert_eq!(CaptureManager::fifo_identity(next_selected), CaptureManager::fifo_identity(&base));
+            assert!(std::fs::symlink_metadata(selected).is_err());
+            assert!(std::fs::symlink_metadata(next_rejected).is_err());
             #[cfg(not(feature = "inproc-encoder"))]
             assert_eq!(*producer.borrow(), Some(PreviewFifoProducer { epoch: 1, repeat_v1: card == 422 }));
             managers.push(manager);

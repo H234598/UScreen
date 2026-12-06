@@ -365,6 +365,7 @@ pub fn run(
     idr_wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     latency: crate::latency::LatencyTracker,
+    repeat_records: bool,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
 
@@ -392,10 +393,21 @@ pub fn run(
     );
 
     let mut buf = vec![0u8; frame_size];
+    let mut have_complete_frame = false;
     while !stop.load(Ordering::Relaxed) {
-        match read_frame(&mut fifo, &mut buf, &stop) {
-            Ok(true) => {}
-            Ok(false) => break, // asked to stop mid-frame
+        match if repeat_records {
+            read_tagged_nv12_frame(&mut fifo, &mut buf, &mut have_complete_frame, &stop)
+        } else {
+            read_frame(&mut fifo, &mut buf, &stop).map(|ready| {
+                if ready {
+                    TaggedFrameRead::Ready
+                } else {
+                    TaggedFrameRead::Stopped
+                }
+            })
+        } {
+            Ok(TaggedFrameRead::Ready) => {}
+            Ok(TaggedFrameRead::Ended | TaggedFrameRead::Stopped) => break,
             Err(e) => return Err(e).context("read frame from capture FIFO"),
         }
 
@@ -457,9 +469,116 @@ fn read_frame(
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TaggedFrameRead {
+    Ready,
+    Ended,
+    Stopped,
+}
+
+/// Read one repeat-v1 NV12 record. Repeats retain the existing payload in `buf`;
+/// the cache is valid only after one complete full record in this reader epoch.
+fn read_tagged_nv12_frame(
+    fifo: &mut impl std::io::Read,
+    buf: &mut [u8],
+    have_complete_frame: &mut bool,
+    stop: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<TaggedFrameRead> {
+    use std::sync::atomic::Ordering;
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            *have_complete_frame = false;
+            return Ok(TaggedFrameRead::Stopped);
+        }
+
+        let mut tag = [0u8; 1];
+        match fifo.read(&mut tag) {
+            Ok(0) if *have_complete_frame => {
+                *have_complete_frame = false;
+                return Ok(TaggedFrameRead::Ended);
+            }
+            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Ok(1) => match tag[0] {
+                0 => {
+                    *have_complete_frame = false;
+                    let mut filled = 0;
+                    while filled < buf.len() {
+                        if stop.load(Ordering::Relaxed) {
+                            return Ok(TaggedFrameRead::Stopped);
+                        }
+                        match fifo.read(&mut buf[filled..]) {
+                            Ok(0) => return Ok(TaggedFrameRead::Ended),
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    *have_complete_frame = true;
+                    return Ok(TaggedFrameRead::Ready);
+                }
+                1 if *have_complete_frame => return Ok(TaggedFrameRead::Ready),
+                1 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "repeat-v1 frame arrived before a complete full frame",
+                    ));
+                }
+                _ => {
+                    *have_complete_frame = false;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "unknown repeat-v1 frame tag",
+                    ));
+                }
+            },
+            Ok(_) => unreachable!("one-byte tag buffer cannot read more than one byte"),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    enum FifoStep {
+        Bytes(Vec<u8>),
+        Eof,
+    }
+
+    struct ScriptedFifo {
+        steps: std::collections::VecDeque<FifoStep>,
+        current: Option<std::io::Cursor<Vec<u8>>>,
+    }
+
+    impl std::io::Read for ScriptedFifo {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            loop {
+                if let Some(current) = &mut self.current {
+                    let count = current.read(buf)?;
+                    if count > 0 {
+                        return Ok(count);
+                    }
+                    self.current = None;
+                }
+                match self.steps.pop_front() {
+                    Some(FifoStep::Bytes(bytes)) => {
+                        self.current = Some(std::io::Cursor::new(bytes));
+                    }
+                    Some(FifoStep::Eof) => return Ok(0),
+                    None => return Err(std::io::ErrorKind::WouldBlock.into()),
+                }
+            }
+        }
+    }
 
     #[test]
     fn hevc_start_publishes_only_the_selected_encoder_output() -> Result<()> {
@@ -592,6 +711,126 @@ mod tests {
         assert_eq!(frame, [3, 4, 5, 6]);
         assert!(read_frame(&mut fifo, &mut frame, &stop)?);
         assert_eq!(frame, [7, 8, 9, 10]);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_full_then_repeat_reuses_same_payload_without_copying() -> std::io::Result<()> {
+        use std::{io::Cursor, sync::atomic::AtomicBool};
+
+        let payload = [0x11, 0x22, 0x33, 0x44];
+        let mut fifo = Cursor::new([0x00, 0x11, 0x22, 0x33, 0x44, 0x01]);
+        let stop = AtomicBool::new(false);
+        let mut frame = [0; 4];
+        let mut have_complete_frame = false;
+
+        assert_eq!(
+            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            TaggedFrameRead::Ready
+        );
+        assert!(have_complete_frame);
+        assert_eq!(frame, payload);
+        assert_eq!(
+            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            TaggedFrameRead::Ready
+        );
+        assert_eq!(frame, payload);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_repeat_requires_a_full_seed_and_unknown_tag_invalidates_it() {
+        use std::{io::Cursor, sync::atomic::AtomicBool};
+
+        let stop = AtomicBool::new(false);
+        let mut frame = [0x11; 4];
+        let mut have_complete_frame = false;
+        let mut repeat_first = Cursor::new([0x01]);
+        let error = read_tagged_nv12_frame(
+            &mut repeat_first,
+            &mut frame,
+            &mut have_complete_frame,
+            &stop,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!have_complete_frame);
+        assert_eq!(frame, [0x11; 4]);
+
+        let mut unknown = Cursor::new([0x02]);
+        have_complete_frame = true;
+        let error = read_tagged_nv12_frame(&mut unknown, &mut frame, &mut have_complete_frame, &stop)
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!have_complete_frame);
+    }
+
+    #[test]
+    fn tagged_partial_full_ends_epoch_and_next_full_reseeds() -> std::io::Result<()> {
+        use std::{collections::VecDeque, sync::atomic::AtomicBool};
+
+        let mut fifo = ScriptedFifo {
+            steps: VecDeque::from([
+                FifoStep::Bytes(vec![0x00, 0x11, 0x22]),
+                FifoStep::Eof,
+                FifoStep::Bytes(vec![0x00, 0x33, 0x44, 0x55, 0x66]),
+            ]),
+            current: None,
+        };
+        let stop = AtomicBool::new(false);
+        let mut frame = [0; 4];
+        let mut have_complete_frame = true;
+
+        assert_eq!(
+            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            TaggedFrameRead::Ended
+        );
+        assert!(!have_complete_frame);
+        assert_eq!(
+            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            TaggedFrameRead::Ready
+        );
+        assert!(have_complete_frame);
+        assert_eq!(frame, [0x33, 0x44, 0x55, 0x66]);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_initial_empty_fifo_waits_for_first_full() -> std::io::Result<()> {
+        use std::{collections::VecDeque, sync::atomic::AtomicBool};
+
+        let mut fifo = ScriptedFifo {
+            steps: VecDeque::from([
+                FifoStep::Eof,
+                FifoStep::Bytes(vec![0x00, 0x33, 0x44, 0x55, 0x66]),
+            ]),
+            current: None,
+        };
+        let stop = AtomicBool::new(false);
+        let mut frame = [0; 4];
+        let mut have_complete_frame = false;
+
+        assert_eq!(
+            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut have_complete_frame, &stop)?,
+            TaggedFrameRead::Ready
+        );
+        assert!(have_complete_frame);
+        assert_eq!(frame, [0x33, 0x44, 0x55, 0x66]);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_fifo_keeps_tag_like_first_bytes_unchanged() -> std::io::Result<()> {
+        use std::{io::Cursor, sync::atomic::AtomicBool};
+
+        let stop = AtomicBool::new(false);
+        for first in [0x00, 0x01] {
+            let expected = [first, 0x22, 0x33];
+            let mut fifo = Cursor::new(expected);
+            let mut frame = [0; 3];
+            assert!(read_frame(&mut fifo, &mut frame, &stop)?);
+            assert_eq!(frame, expected);
+        }
         Ok(())
     }
 

@@ -105,9 +105,15 @@ static int g_packed_size = 0;          /* NV12 frame: out_w*out_h*3/2 */
 #define PREVIEW_PERIOD_MS 111       /* ~9 Hz when the preview pixels change */
 #define PREVIEW_WRITE_STALL_MS 100
 #define PREVIEW_OPEN_RETRY_MS 50
-#define PREVIEW_REPEAT_SUFFIX ".repeat-v1"
+#define FIFO_REPEAT_SUFFIX ".repeat-v1"
 #define PREVIEW_FIFO_CAPACITY_LIMIT (1 << 17)
 #define CAPTURE_FIFO_CAPACITY_LIMIT (1 << 20)
+
+static bool capture_fifo_repeat_requested(void) {
+    const char *opt_in = getenv("USCREEN_CAPTURE_FIFO_REPEAT_V1");
+    return getenv("USCREEN_SIZE_BOUND_FIFO") != NULL && opt_in && strcmp(opt_in, "1") == 0;
+}
+
 static const char *g_preview_fifo_path = NULL;
 static int g_preview_fifo_fd = -1;
 static int g_preview_event = -1;
@@ -675,7 +681,7 @@ static void *preview_writer_thread(void *arg) {
             char path[PATH_MAX], tagged_path[PATH_MAX];
             if (snprintf(path, sizeof(path), "%s.%dx%d", g_preview_fifo_path, w, h)
                     >= (int)sizeof(path)) break;
-            int tagged_len = snprintf(tagged_path, sizeof(tagged_path), "%s%s", path, PREVIEW_REPEAT_SUFFIX);
+            int tagged_len = snprintf(tagged_path, sizeof(tagged_path), "%s%s", path, FIFO_REPEAT_SUFFIX);
             const char *tagged_fifo = tagged_len >= 0 && tagged_len < (int)sizeof(tagged_path) ? tagged_path : NULL;
             bool retry;
             int fd = try_open_preview_output(path, tagged_fifo, stalled, &tagged, &retry);
@@ -1593,20 +1599,89 @@ static void on_cursor_move(struct evdi_cursor_move cursor_move, void *user_data)
 
 /* (Re)open the capture FIFO without blocking forever: O_NONBLOCK open fails
    with ENXIO while no reader (ffmpeg) has the other end open. */
-static int try_open_fifo(int width, int height, const struct stat *stalled, struct stat *identity) {
-    char sized_path[PATH_MAX];
+static bool same_fifo_inode(const struct stat *left, const struct stat *right) {
+    return left->st_dev == right->st_dev && left->st_ino == right->st_ino;
+}
+
+static bool path_is_fifo_inode(const char *path, const struct stat *identity) {
+    struct stat info;
+    return lstat(path, &info) == 0 && S_ISFIFO(info.st_mode) && same_fifo_inode(&info, identity);
+}
+
+/* A reader and writer must agree on protocol before their first byte. The
+   host binds exactly one size alias to the current base inode. Opted-in
+   helpers prefer the tagged alias but can follow a handover to a raw host. */
+static int try_open_fifo(int width, int height, bool repeat_requested,
+                         const struct stat *stalled, struct stat *identity,
+                         bool *repeat_v1) {
+    char raw_path[PATH_MAX], tagged_path[PATH_MAX];
     const char *path = g_fifo_path;
+    *repeat_v1 = false;
     if (width) {
-        int len = snprintf(sized_path, sizeof(sized_path), "%s.%dx%d", path, width, height);
-        if (len < 0 || (size_t)len >= sizeof(sized_path))
+        int len = snprintf(raw_path, sizeof(raw_path), "%s.%dx%d", path, width, height);
+        if (len < 0 || (size_t)len >= sizeof(raw_path))
             return -1;
-        path = sized_path;
+        path = raw_path;
+        if (repeat_requested) {
+            len = snprintf(tagged_path, sizeof(tagged_path), "%s%s", raw_path, FIFO_REPEAT_SUFFIX);
+            if (len < 0 || (size_t)len >= sizeof(tagged_path))
+                return -1;
+
+            /* Re-evaluate once if an alias or the base rotates between the
+               initial check and open. A valid tagged FIFO with no reader
+               returns ENXIO and must not fall through to raw. */
+            for (int attempt = 0; attempt < 2; attempt++) {
+                struct stat base_info;
+                if (lstat(g_fifo_path, &base_info) < 0 || !S_ISFIFO(base_info.st_mode))
+                    return -1;
+                bool raw_current = path_is_fifo_inode(raw_path, &base_info);
+                bool tagged_current = path_is_fifo_inode(tagged_path, &base_info);
+                if (raw_current && tagged_current)
+                    return -1; /* ambiguous names reach the same FIFO */
+                bool use_tagged = tagged_current;
+                if (!use_tagged && !raw_current)
+                    return -1;
+                path = use_tagged ? tagged_path : raw_path;
+                struct stat candidate;
+                if (lstat(path, &candidate) < 0 || !S_ISFIFO(candidate.st_mode) ||
+                        !same_fifo_inode(&candidate, &base_info))
+                    continue;
+                /* An interrupted encoder must never be attached to again. */
+                if (stalled && same_fifo_inode(&candidate, stalled))
+                    return -1;
+                int fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
+                if (fd < 0) {
+                    if (errno == ENOENT)
+                        continue;
+                    return -1;
+                }
+                struct stat opened, current_base, current_path;
+                const char *other_path = use_tagged ? raw_path : tagged_path;
+                if (fstat(fd, &opened) < 0 || !S_ISFIFO(opened.st_mode) ||
+                        (stalled && same_fifo_inode(&opened, stalled)) ||
+                        lstat(g_fifo_path, &current_base) < 0 ||
+                        !S_ISFIFO(current_base.st_mode) || !same_fifo_inode(&opened, &current_base) ||
+                        lstat(path, &current_path) < 0 || !same_fifo_inode(&opened, &current_path) ||
+                        path_is_fifo_inode(other_path, &current_base)) {
+                    close(fd);
+                    continue;
+                }
+                *identity = opened;
+                *repeat_v1 = use_tagged;
+                if (use_tagged)
+                    fprintf(stderr, "[evdi-helper] Capture FIFO opened (repeat-v1)\n");
+                else
+                    fprintf(stderr, "[evdi-helper] Capture FIFO opened\n");
+                return fd;
+            }
+            return -1;
+        }
     }
+
     struct stat info;
     /* The old encoder may still have the partial frame open for reading.
        Wait for the capture manager to replace that inode. */
-    if (stalled && lstat(path, &info) == 0 &&
-        info.st_dev == stalled->st_dev && info.st_ino == stalled->st_ino)
+    if (stalled && lstat(path, &info) == 0 && same_fifo_inode(&info, stalled))
         return -1;
     /* O_NOFOLLOW: the path is in a private directory now, but a symlink
        planted there must still never redirect the screen into a file. */
@@ -1614,15 +1689,14 @@ static int try_open_fifo(int width, int height, const struct stat *stalled, stru
     if (fd < 0)
         return -1;
     if (fstat(fd, &info) < 0 || !S_ISFIFO(info.st_mode) ||
-        (stalled && info.st_dev == stalled->st_dev && info.st_ino == stalled->st_ino)) {
+        (stalled && same_fifo_inode(&info, stalled))) {
         close(fd);
         return -1;
     }
     if (width) {
         struct stat current;
         /* A link left by an interrupted host must not reach an obsolete pipe. */
-        if (lstat(g_fifo_path, &current) < 0 ||
-                info.st_dev != current.st_dev || info.st_ino != current.st_ino) {
+        if (lstat(g_fifo_path, &current) < 0 || !same_fifo_inode(&info, &current)) {
             close(fd);
             return -1;
         }
@@ -1744,6 +1818,9 @@ static void *writer_thread(void *arg) {
     bool stall_report_pending = false;
     struct writer_stdout output = open_writer_stdout();
     const int size_bound = getenv("USCREEN_SIZE_BOUND_FIFO") != NULL;
+    const bool repeat_requested = capture_fifo_repeat_requested();
+    bool repeat_v1 = false;
+    bool have_repeat_frame = false;
     int fifo_w = 0, fifo_h = 0;
 
     while (g_running) {
@@ -1764,6 +1841,7 @@ static void *writer_thread(void *arg) {
             if (frame_generation != g_mode_generation) {
                 frame_generation = g_mode_generation;
                 have_frame = 0;
+                have_repeat_frame = false;
                 early_repeat_from_ns = 0;
                 early_repeats_left = 0;
                 previous_regular_repeat = false;
@@ -1786,7 +1864,9 @@ static void *writer_thread(void *arg) {
                 pthread_mutex_unlock(&g_swap_mutex);
                 if (awaiting_replacement && stall_report_pending)
                     stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo);
-                int fd = try_open_fifo(width, height, awaiting_replacement ? &stalled_fifo : NULL, &fifo_identity);
+                bool opened_repeat_v1 = false;
+                int fd = try_open_fifo(width, height, repeat_requested,
+                        awaiting_replacement ? &stalled_fifo : NULL, &fifo_identity, &opened_repeat_v1);
                 if (fd < 0) {
                     /* The matching reader may not have started yet. */
                     struct timespec idle = { .tv_sec = 0, .tv_nsec = 50000000L };
@@ -1797,6 +1877,8 @@ static void *writer_thread(void *arg) {
                     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
                     g_capture_fifo_fd = fd;
                     have_fifo_identity = true;
+                    repeat_v1 = opened_repeat_v1;
+                    have_repeat_frame = false;
                     retry_fifo_resize_ms = grow_capture_fifo(fd, CAPTURE_FIFO_CAPACITY_LIMIT) ? 0 : now_ms() + SMALL_FIFO_RESIZE_RETRY_MS;
                     ordinal = 0;
                     fifo_w = width;
@@ -1927,7 +2009,10 @@ static void *writer_thread(void *arg) {
             have_frame = 1;
             frame_revision = ++revision;
         }
-        size_t remaining = (size_t)g_packed_size;
+        const bool repeat_record = repeat_v1 && have_repeat_frame && !fresh && !opened_fifo;
+        size_t remaining = repeat_record ? 0 : (size_t)g_packed_size;
+        bool tag_pending = repeat_v1;
+        const unsigned char tag = repeat_record ? 1 : 0;
         unsigned char *frame = g_write;
         g_write = NULL;
         g_preview_in_flight = frame;
@@ -1947,7 +2032,7 @@ static void *writer_thread(void *arg) {
            some bytes, so keep the descriptor nonblocking for a whole frame. */
         long long write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         bool first_write = true;
-        while (remaining > 0 && g_running) {
+        while ((tag_pending || remaining > 0) && g_running) {
             long long wait_ms = first_write ? 0 : write_deadline - now_ms();
             /* The reader may free space while this thread is descheduled past its deadline. */
             bool expired_write_attempt = !first_write && wait_ms <= 0;
@@ -1972,7 +2057,12 @@ static void *writer_thread(void *arg) {
                 if (output.fd >= 0 && have_fifo_identity && atomic_load(&g_capture_frame_metadata))
                     report_raw_frame(output.fd, &fifo_identity, ordinal, frame_revision);
             }
-            ssize_t written = write(g_capture_fifo_fd, ptr, remaining);
+            ssize_t written;
+            if (tag_pending) {
+                written = write(g_capture_fifo_fd, &tag, 1);
+            } else {
+                written = write(g_capture_fifo_fd, ptr, remaining);
+            }
             if (written <= 0) {
                 const bool transient = written < 0 && (errno == EINTR || errno == EAGAIN);
                 if (transient && !expired_write_attempt) continue;
@@ -1990,10 +2080,16 @@ static void *writer_thread(void *arg) {
                 g_capture_fifo_fd = -1;
                 break;
             }
+            if (tag_pending) {
+                tag_pending = false;
+                written--;
+            }
             ptr += written;
             remaining -= (size_t)written;
             write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         }
+        if (repeat_v1 && !repeat_record && !tag_pending && remaining == 0 && g_capture_fifo_fd >= 0)
+            have_repeat_frame = true;
         /* Keepalive replays don't contribute to capture latency. */
         long long latency_us = fresh && remaining == 0 && grab_us > 0 ? now_us() - grab_us : -1;
         pthread_mutex_lock(&g_swap_mutex);
@@ -2011,7 +2107,7 @@ static void *writer_thread(void *arg) {
 
         if (awaiting_replacement && stall_report_pending)
             stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo);
-        if (remaining == 0 && g_capture_fifo_fd >= 0) {
+        if (!tag_pending && remaining == 0 && g_capture_fifo_fd >= 0) {
             /* Arm after real damage breaks a regular idle cadence. Schedule
                each successor after completion so a slow FIFO cannot cause catch-up. */
             if (fresh)
@@ -2129,6 +2225,8 @@ static void apply_capture_controls(const unsigned char *controls, size_t count, 
            change together. A controller reopening its event reader can learn
            both sizes without requesting a new DRM mode or touching scanout. */
         bool ready = g_have_mode && g_buffer_registered;
+        if (g_fifo_path && capture_fifo_repeat_requested())
+            printf("CAPTURE_FIFO_REPEAT_V1 card%d\n", card);
         if (g_preview_fifo_path)
             printf("PREVIEW_FIFO_REPEAT_V1 card%d\n", card);
         printf("CAPTURE_STATE %d %d %d %u %d %d %u\n", card,
@@ -2460,6 +2558,8 @@ int main(int argc, char *argv[]) {
     evdi_connect(handle, edid, (unsigned int)edid_size, 0);
     free(edid);
 
+    if (fifo_path && capture_fifo_repeat_requested())
+        printf("CAPTURE_FIFO_REPEAT_V1 card%d\n", dev_idx);
     if (fifo_path && preview_fifo_path)
         printf("PREVIEW_FIFO_REPEAT_V1 card%d\n", dev_idx);
     printf("EVDI_CONNECTED card%d\n", dev_idx);

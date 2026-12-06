@@ -703,6 +703,121 @@ static void fifo_keepalive(void) {
     g_capture_fifo_fd = -1;
 }
 
+static unsigned char read_preview_tag(int fd);
+
+static void main_fifo_repeat_requires_exact_opt_in(void) {
+    assert(unsetenv("USCREEN_CAPTURE_FIFO_REPEAT_V1") == 0);
+    assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
+    assert(!capture_fifo_repeat_requested());
+    assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
+    assert(!capture_fifo_repeat_requested());
+    assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", "true", 1) == 0);
+    assert(!capture_fifo_repeat_requested());
+    assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", "1", 1) == 0);
+    assert(capture_fifo_repeat_requested());
+    assert(unsetenv("USCREEN_CAPTURE_FIFO_REPEAT_V1") == 0);
+    assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
+}
+
+static void main_fifo_repeat_protocol(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], tagged[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-main-repeat.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(base, sizeof(base), "%s/capture.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(base) && mkfifo(base, 0600) == 0);
+    len = snprintf(tagged, sizeof(tagged), "%s.4x4.repeat-v1", base);
+    assert(len > 0 && (size_t)len < sizeof(tagged) && link(base, tagged) == 0);
+    assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
+    assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", "1", 1) == 0);
+
+    int reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0);
+    g_fifo_path = base;
+    mode(4, 4, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+
+    unsigned char frame[24];
+    assert(read_preview_tag(reader) == 0 && "first main-FIFO repeat record must be full");
+    assert(read(reader, frame, sizeof(frame)) == (ssize_t)sizeof(frame));
+    for (size_t i = 0; i < sizeof(frame); i++) assert(frame[i] == (i < 16 ? 235 : 128));
+    assert(read_preview_tag(reader) == 1 && "idle main-FIFO record must be one-byte repeat");
+
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    long long deadline = now_ms() + 1000;
+    for (;;) {
+        assert(now_ms() < deadline && "changed pixels must produce a full tagged record");
+        unsigned char tag = read_preview_tag(reader);
+        if (tag == 1) continue;
+        assert(tag == 0);
+        assert(read(reader, frame, sizeof(frame)) == (ssize_t)sizeof(frame));
+        for (size_t i = 0; i < sizeof(frame); i++) assert(frame[i] == (i < 16 ? 16 : 128));
+        break;
+    }
+
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    notify_writer();
+    pthread_mutex_unlock(&g_swap_mutex);
+    pthread_join(writer, NULL);
+    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    close(reader);
+    g_fifo_path = NULL;
+    assert(unsetenv("USCREEN_CAPTURE_FIFO_REPEAT_V1") == 0);
+    assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
+    assert(unlink(tagged) == 0 && unlink(base) == 0 && rmdir(dir) == 0);
+}
+
+static void main_fifo_repeat_open_selection(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], raw[PATH_MAX], tagged[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-main-repeat-open.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(base, sizeof(base), "%s/capture.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(base) && mkfifo(base, 0600) == 0);
+    len = snprintf(raw, sizeof(raw), "%s.4x4", base);
+    assert(len > 0 && (size_t)len < sizeof(raw) && link(base, raw) == 0);
+    len = snprintf(tagged, sizeof(tagged), "%s%s", raw, FIFO_REPEAT_SUFFIX);
+    assert(len > 0 && (size_t)len < sizeof(tagged) && mkfifo(tagged, 0600) == 0);
+    g_fifo_path = base;
+
+    int raw_reader = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int stale_tagged_reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(raw_reader >= 0 && stale_tagged_reader >= 0);
+    struct stat identity;
+    bool selected_tagged = true;
+    int fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged);
+    struct stat base_identity, opened_identity;
+    assert(fd >= 0 && !selected_tagged && "stale tagged alias must fall back to current raw alias");
+    assert(lstat(base, &base_identity) == 0 && fstat(fd, &opened_identity) == 0);
+    assert(same_fifo_inode(&base_identity, &opened_identity));
+    close(fd);
+
+    assert(unlink(tagged) == 0 && link(base, tagged) == 0);
+    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged);
+    assert(fd < 0 && "two current aliases make protocol ambiguous");
+
+    assert(close(raw_reader) == 0 && close(stale_tagged_reader) == 0);
+    assert(unlink(raw) == 0 && mkfifo(raw, 0600) == 0);
+    int stale_raw_reader = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(stale_raw_reader >= 0);
+    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged);
+    assert(fd < 0 && "valid tagged FIFO without reader must not fall through to stale raw FIFO");
+    unsigned char byte;
+    ssize_t n = read(stale_raw_reader, &byte, 1);
+    assert(n == 0 || (n < 0 && errno == EAGAIN));
+
+    close(stale_raw_reader);
+    assert(unlink(raw) == 0 && unlink(tagged) == 0 && unlink(base) == 0 && rmdir(dir) == 0);
+    g_fifo_path = NULL;
+}
+
 static void fifo_reopen_replays_static_frame(void) {
     apply_capture_controls((const unsigned char[]){244}, 1, 0);
     const char *tmp = getenv("TMPDIR");
@@ -2612,6 +2727,14 @@ int main(int argc, char **argv) {
     if (strcmp(test_mode, "preview-repeat") == 0) {
         preview_repeat_fifo_protocol();
         preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "main-fifo-repeat") == 0) {
+        main_fifo_repeat_requires_exact_opt_in();
+        main_fifo_repeat_open_selection();
+        main_fifo_repeat_protocol();
         close(g_writer_event);
         close(g_preview_event);
         return 0;
