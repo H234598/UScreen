@@ -95,16 +95,6 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         /** type byte + 4-byte big-endian sequence number */
         const val FRAME_HEADER_SIZE = 5
 
-        /**
-         * Acknowledge every Nth rendered frame.
-         *
-         * Every frame: an idle screen only sends ~5fps, so sampling one in four
-         * left 6-12 measurements per report window and percentiles that moved
-         * several milliseconds run to run — enough noise to read a regression
-         * into pure variance. One small websocket message per frame is
-         * negligible next to the pen event rate.
-         */
-        const val ACK_EVERY = 1
         /** Presentation timestamp step per frame, see ptsFor(). */
         const val PTS_STEP_US = 10_000L
 
@@ -145,7 +135,12 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     @Volatile var token: String? = null
 
     private var frameCallbackThread: HandlerThread? = null
-    private val renderedCount = AtomicLong(0)
+
+    // Only the coroutine holding receiverOwner uses these arrays, including
+    // across stop/start during a mirror switch. Oversized packets use an
+    // attempt-local array so they cannot grow the retained scratch space.
+    private val sizeHeader = ByteArray(4)
+    private val receivePacketBuffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(512 * 1024) }
 
     /**
      * Output watchdog. The input-side check below catches a decoder that
@@ -375,11 +370,11 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                         onFirstFrameRendered?.invoke(callbackRun)
                     }
                 }
-                if (renderedCount.incrementAndGet() % ACK_EVERY == 0L) {
-                    val sample = timings.observed(seq, presentationTimeUs, renderNanos, callbackNanos)
-                    if (sample != null) timings.report(sample, callbackNanos)?.let { Log.i(TAG, it) }
-                    onFrameRendered?.invoke(seq, sample)
-                }
+                // Sample every presented frame, including idle streams that
+                // produce too few frames for subsampling to be reliable.
+                val sample = timings.observed(seq, presentationTimeUs, renderNanos, callbackNanos)
+                if (sample != null) timings.report(sample, callbackNanos)?.let { Log.i(TAG, it) }
+                onFrameRendered?.invoke(seq, sample)
             }
             if (oled == null) {
                 val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
@@ -656,15 +651,13 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 val inputStream = connection.getInputStream()
                 val startupDeadline = System.nanoTime() + startupTimeoutMs * 1_000_000L
 
-                val sizeHeader = ByteArray(4)
-                // Reused across frames to avoid 60 allocations/s of multi-MB arrays
-                var packetBuf = ByteArray(512 * 1024)
+                var packetBuf = receivePacketBuffer
                 var firstFrame = true
                 var parameters = 0
 
                 receiveLoop@ while (owner.isActive && isRunning && codecAlive) {
                     val deadline = if (firstFrame) startupDeadline else null
-                    readExact(connection, inputStream, sizeHeader, 4, deadline)
+                    readExact(connection, inputStream, sizeHeader, sizeHeader.size, deadline)
 
                     val frameSize = ((sizeHeader[0].toInt() and 0xFF) shl 24) or
                             ((sizeHeader[1].toInt() and 0xFF) shl 16) or
