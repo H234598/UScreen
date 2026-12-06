@@ -1614,6 +1614,27 @@ static bool path_is_fifo_inode(const char *path, const struct stat *identity) {
     return lstat(path, &info) == 0 && S_ISFIFO(info.st_mode) && same_fifo_inode(&info, identity);
 }
 
+/* Retain the inode even after dropping the writer. O_PATH does not keep the
+   writing end of a FIFO alive, so the interrupted reader still sees EOF. */
+static int pin_capture_fifo(const struct stat *identity) {
+    int fd = open(g_fifo_path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    struct stat pin;
+    if (fstat(fd, &pin) < 0 || !S_ISFIFO(pin.st_mode) || !same_fifo_inode(&pin, identity)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static uint64_t capture_fifo_opened_ns(void) {
+    struct timespec opened;
+    if (clock_gettime(CLOCK_MONOTONIC, &opened) != 0)
+        return 0;
+    return (uint64_t)opened.tv_sec * 1000000000 + opened.tv_nsec;
+}
+
 /* A reader and writer must agree on protocol before their first byte. The
    host binds exactly one size alias to the current base inode. Opted-in
    helpers prefer the tagged alias but can follow a handover to a raw host. */
@@ -1765,10 +1786,14 @@ static struct writer_stdout open_writer_stdout(void) {
     return output;
 }
 
-static bool report_fifo_status(struct writer_stdout output, const char *status, const struct stat *identity) {
+static bool report_fifo_status(struct writer_stdout output, const char *status,
+                               const struct stat *identity, uint64_t opened_ns) {
     char line[128];
-    int length = snprintf(line, sizeof(line), "%s %ju %ju\n", status,
-                          (uintmax_t)identity->st_dev, (uintmax_t)identity->st_ino);
+    int length = opened_ns
+        ? snprintf(line, sizeof(line), "%s_V2 %ju %ju %ju\n", status,
+                   (uintmax_t)identity->st_dev, (uintmax_t)identity->st_ino, (uintmax_t)opened_ns)
+        : snprintf(line, sizeof(line), "%s %ju %ju\n", status,
+                   (uintmax_t)identity->st_dev, (uintmax_t)identity->st_ino);
     if (length <= 0 || (size_t)length >= sizeof(line))
         return false;
     if (output.fd >= 0)
@@ -1820,10 +1845,14 @@ static void *writer_thread(void *arg) {
     struct stat stalled_fifo;
     struct stat fifo_identity;
     bool have_fifo_identity = g_capture_fifo_fd >= 0 && fstat(g_capture_fifo_fd, &fifo_identity) == 0;
+    int fifo_pin = -1;
+    uint64_t opened_ns = 0;
     int awaiting_replacement = 0;
     bool stall_report_pending = false;
     struct writer_stdout output = open_writer_stdout();
     const int size_bound = getenv("USCREEN_SIZE_BOUND_FIFO") != NULL;
+    const char *status_opt_in = getenv("USCREEN_CAPTURE_FIFO_STATUS_V2");
+    const bool status_v2 = size_bound && status_opt_in && strcmp(status_opt_in, "1") == 0;
     const bool repeat_requested = capture_fifo_repeat_requested();
     bool repeat_v1 = false;
     bool have_repeat_frame = false;
@@ -1869,10 +1898,22 @@ static void *writer_thread(void *arg) {
             if (g_capture_fifo_fd < 0 || width != fifo_w || height != fifo_h) {
                 pthread_mutex_unlock(&g_swap_mutex);
                 if (awaiting_replacement && stall_report_pending)
-                    stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo);
+                    stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo, opened_ns);
                 bool opened_repeat_v1 = false;
+                struct stat next_identity;
                 int fd = try_open_fifo(width, height, repeat_requested,
-                        awaiting_replacement ? &stalled_fifo : NULL, &fifo_identity, &opened_repeat_v1);
+                        awaiting_replacement ? &stalled_fifo : NULL, &next_identity, &opened_repeat_v1);
+                int next_pin = -1;
+                uint64_t next_opened_ns = 0;
+                if (fd >= 0 && status_v2) {
+                    next_pin = pin_capture_fifo(&next_identity);
+                    next_opened_ns = capture_fifo_opened_ns();
+                    if (next_pin < 0 || next_opened_ns == 0) {
+                        if (next_pin >= 0) close(next_pin);
+                        close(fd);
+                        fd = -1;
+                    }
+                }
                 if (fd < 0) {
                     /* The matching reader may not have started yet. */
                     struct timespec idle = { .tv_sec = 0, .tv_nsec = 50000000L };
@@ -1881,7 +1922,11 @@ static void *writer_thread(void *arg) {
                     /* Keep a previous reader open until the replacement is
                        ready. A switch back may have coalesced at the host. */
                     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+                    if (fifo_pin >= 0) close(fifo_pin);
                     g_capture_fifo_fd = fd;
+                    fifo_pin = next_pin;
+                    fifo_identity = next_identity;
+                    opened_ns = next_opened_ns;
                     have_fifo_identity = true;
                     repeat_v1 = opened_repeat_v1;
                     have_repeat_frame = false;
@@ -2118,7 +2163,7 @@ static void *writer_thread(void *arg) {
         if (frame) free(frame);
 
         if (awaiting_replacement && stall_report_pending)
-            stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo);
+            stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo, opened_ns);
         if (!tag_pending && remaining == 0 && g_capture_fifo_fd >= 0) {
             /* Arm after real damage breaks a regular idle cadence. Schedule
                each successor after completion so a slow FIFO cannot cause catch-up. */
@@ -2134,7 +2179,7 @@ static void *writer_thread(void *arg) {
             ordinal++;
             long long now = now_ms();
             if (now >= next_progress_ms && have_fifo_identity) {
-                (void)report_fifo_status(output, "CAPTURE_FIFO_PROGRESS", &fifo_identity);
+                (void)report_fifo_status(output, "CAPTURE_FIFO_PROGRESS", &fifo_identity, opened_ns);
                 next_progress_ms = now + 1000;
             }
             /* A transient per-user pipe limit can leave a stream with just
@@ -2144,6 +2189,7 @@ static void *writer_thread(void *arg) {
             }
         }
     }
+    if (fifo_pin >= 0) close(fifo_pin);
     if (output.fd >= 0) close(output.fd);
     return NULL;
 }

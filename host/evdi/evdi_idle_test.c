@@ -1035,9 +1035,9 @@ static void restore_metadata_stdout(FILE *lines, int saved_stdout);
 static size_t fill_stdout_pipe(void);
 static void drain_stdout_filler(FILE *lines, size_t remaining);
 
-static void stalled_fifo_releases_the_writer(void) {
+static void stalled_fifo_releases_the_writer(bool dated, bool tagged) {
     const char *tmp = getenv("TMPDIR");
-    char dir[PATH_MAX], path[PATH_MAX], next[PATH_MAX];
+    char dir[PATH_MAX], path[PATH_MAX], next[PATH_MAX], sized[PATH_MAX];
     int len = snprintf(dir, sizeof(dir), "%s/uscreen-stall.XXXXXX", tmp ? tmp : "/tmp");
     assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
     len = snprintf(path, sizeof(path), "%s/capture.fifo", dir);
@@ -1048,7 +1048,18 @@ static void stalled_fifo_releases_the_writer(void) {
     int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     int closed = inotify_init1(IN_CLOEXEC);
     assert(reader >= 0 && closed >= 0 && inotify_add_watch(closed, path, IN_CLOSE_WRITE) >= 0);
+    /* Both status formats run in the same process. Start with fresh pixels. */
+    mode(4, 4, FOURCC('X','R','2','4'));
     mode(1920, 1200, FOURCC('X','R','2','4'));
+    if (dated) {
+        len = snprintf(sized, sizeof(sized), "%s.%dx%d%s", path, g_out_w, g_out_h,
+                       tagged ? FIFO_REPEAT_SUFFIX : "");
+        assert(len > 0 && (size_t)len < sizeof(sized) && link(path, sized) == 0);
+        assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
+        assert(setenv("USCREEN_CAPTURE_FIFO_STATUS_V2", "1", 1) == 0);
+    }
+    if (tagged)
+        assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", "1", 1) == 0);
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
     int saved_stdout;
@@ -1085,24 +1096,49 @@ static void stalled_fifo_releases_the_writer(void) {
     ready.fd = fileno(lines);
     assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
     char line[128];
-    uintmax_t dev, ino;
+    uintmax_t dev, ino, old_opened;
     assert(fgets(line, sizeof(line), lines));
-    assert(sscanf(line, "CAPTURE_FIFO_STALLED %ju %ju", &dev, &ino) == 2);
+    if (dated) {
+        assert(sscanf(line, "CAPTURE_FIFO_STALLED_V2 %ju %ju %ju", &dev, &ino, &old_opened) == 3);
+        assert(old_opened > 0);
+    } else {
+        assert(sscanf(line, "CAPTURE_FIFO_STALLED %ju %ju", &dev, &ino) == 2);
+    }
     assert(dev == (uintmax_t)identity.st_dev && ino == (uintmax_t)identity.st_ino);
 
     int replacement = open(next, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(replacement >= 0 && rename(next, path) == 0);
+    if (dated) {
+        assert(unlink(sized) == 0 && link(path, sized) == 0);
+    }
     total = 0;
+    size_t record_size = (size_t)g_packed_size + (tagged ? 1 : 0);
     long long deadline = now_ms() + 1500;
     ready.fd = replacement;
-    while (total < (size_t)g_packed_size && now_ms() < deadline) {
+    while (total < record_size && now_ms() < deadline) {
         if (poll(&ready, 1, 100) != 1 || !(ready.revents & POLLIN)) continue;
         n = read(replacement, bytes, sizeof(bytes));
         if (n <= 0) continue;
-        for (ssize_t i = 0; i < n; i++, total++)
-            assert(bytes[i] == (total < 1920 * 1200 ? 235 : 128));
+        for (ssize_t i = 0; i < n; i++, total++) {
+            if (tagged && total == 0) {
+                assert(bytes[i] == 0); /* A fresh writer begins with a full record. */
+            } else {
+                size_t pixel = total - (tagged ? 1 : 0);
+                assert(bytes[i] == (pixel < 1920 * 1200 ? 235 : 128));
+            }
+        }
     }
-    assert(total == (size_t)g_packed_size);
+    assert(total == record_size);
+    if (dated) {
+        ready.fd = fileno(lines);
+        assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN));
+        uintmax_t new_opened;
+        assert(fgets(line, sizeof(line), lines));
+        assert(sscanf(line, "CAPTURE_FIFO_PROGRESS_V2 %ju %ju %ju", &dev, &ino, &new_opened) == 3);
+        assert(fstat(replacement, &identity) == 0);
+        assert(dev == (uintmax_t)identity.st_dev && ino == (uintmax_t)identity.st_ino);
+        assert(new_opened > old_opened);
+    }
     g_running = 0;
     pthread_mutex_lock(&g_swap_mutex);
     notify_writer();
@@ -1115,6 +1151,13 @@ static void stalled_fifo_releases_the_writer(void) {
     close(reader);
     close(replacement);
     restore_metadata_stdout(lines, saved_stdout);
+    if (dated) {
+        assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
+        assert(unsetenv("USCREEN_CAPTURE_FIFO_STATUS_V2") == 0);
+        assert(unlink(sized) == 0);
+    }
+    if (tagged)
+        assert(unsetenv("USCREEN_CAPTURE_FIFO_REPEAT_V1") == 0);
     assert(unlink(path) == 0 && rmdir(dir) == 0);
 }
 
@@ -2803,8 +2846,10 @@ int main(int argc, char **argv) {
         close(g_preview_event);
         return 0;
     }
-    if (strcmp(test_mode, "writer-stall") == 0) {
-        stalled_fifo_releases_the_writer();
+    if (strcmp(test_mode, "writer-stall") == 0 || strcmp(test_mode, "writer-stall-v2") == 0
+            || strcmp(test_mode, "writer-stall-tagged-v2") == 0) {
+        stalled_fifo_releases_the_writer(strcmp(test_mode, "writer-stall") != 0,
+                                        strcmp(test_mode, "writer-stall-tagged-v2") == 0);
         close(g_writer_event);
         close(g_preview_event);
         return 0;
@@ -2884,7 +2929,9 @@ int main(int argc, char **argv) {
     full_fifo_keeps_new_damage_ahead_of_early_repeat(246, 24, 96);
     fifo_reopen_replays_static_frame();
     main_fifo_repeat_partial_writev_preserves_records();
-    stalled_fifo_releases_the_writer();
+    stalled_fifo_releases_the_writer(false, false);
+    stalled_fifo_releases_the_writer(true, false);
+    stalled_fifo_releases_the_writer(true, true);
     late_writer_rechecks_for_progress_after_deadline();
     expired_final_write_quarantines_partial_fifo();
     fifo_uses_latest_frame_at_pacing_deadline();
