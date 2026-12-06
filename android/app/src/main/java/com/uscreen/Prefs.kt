@@ -22,6 +22,10 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("show_media_indicator", true)
         set(value) = sp.edit().putBoolean("show_media_indicator", value).apply()
 
+    var showUpdateNotices: Boolean
+        get() = sp.getBoolean("show_update_notices", false)
+        set(value) = sp.edit().putBoolean("show_update_notices", value).apply()
+
     var shareExternalInput: Boolean
         get() = sp.getBoolean("share_external_input", false)
         set(value) = sp.edit().putBoolean("share_external_input", value).apply()

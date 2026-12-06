@@ -40,6 +40,8 @@
     <string name="settings_video_summary">Picture quality and live stream statistics</string>
     <string name="settings_update">UScreen %1$s is available</string>
     <string name="settings_update_detail">Open release notes and downloads.</string>
+    <string name="settings_update_notices">Show update notices</string>
+    <string name="settings_update_notices_detail">Check for new UScreen releases and show a notice when one is available.</string>
     <string name="settings_display_mode">Display mode</string>
     <string name="settings_display_role_unmanaged">The computer sets the display mode for this tablet.</string>
     <string name="settings_display_role_pending">Waiting to switch to %1$s.</string>

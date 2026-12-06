@@ -71,8 +71,9 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
     /// Mirrors the host's mode so the UI can say what is going on.
     private var penOnlyMode by mutableStateOf(false)
+    private var showUpdateNotices by mutableStateOf(false)
     private var updateAvailable by mutableStateOf<String?>(null)
-    private var updateChecked = false
+    private var updateCheckStarted = false
     private var showThanks by mutableStateOf(false)
     private var videoReceiver: VideoReceiver? = null
     private var touchCapture: TouchCapture? = null
@@ -126,6 +127,7 @@ class MainActivity : ComponentActivity() {
         requestHighestRefreshRate()
 
         prefs = Prefs(this)
+        showUpdateNotices = prefs.showUpdateNotices
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 val authority = withContext(Dispatchers.IO) {
@@ -293,6 +295,12 @@ class MainActivity : ComponentActivity() {
                 UScreenMain(
                     penOnly = penOnlyMode,
                     updateAvailable = updateAvailable,
+                    showUpdateNotices = showUpdateNotices,
+                    onShowUpdateNotices = { enabled ->
+                        showUpdateNotices = enabled
+                        prefs.showUpdateNotices = enabled
+                        checkForUpdate()
+                    },
                     showThanks = showThanks,
                     onDismissThanks = { showThanks = false },
                     videoReceiver = videoReceiver,
@@ -781,20 +789,26 @@ class MainActivity : ComponentActivity() {
         externalInput.start()
         mediaSecret = prefs.mediaSecret
         prefs.addMediaSecretListener(mediaSecretListener)
-        // One check per process, when the app comes to the front. It is a
-        // single small request and the answer changes about once a month.
-        if (!updateChecked) {
-            updateChecked = true
-            val cur = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "0" } catch (_: Exception) { "0" }
-            Thread {
-                val found = UpdateCheck.newerThan(cur)
-                if (found != null) runOnUiThread { updateAvailable = found }
-            }.start()
-        }
+        checkForUpdate()
         // The video receiver is started only once the host says it is actually
         // sending a display. In pen-only mode there is nothing to receive and
         // spinning up a decoder would waste power for no picture.
         touchCapture?.connect()
+    }
+
+    private fun checkForUpdate() {
+        if (!showUpdateNotices || updateCheckStarted) return
+        updateCheckStarted = true
+        lifecycleScope.launch {
+            updateAvailable = withContext(Dispatchers.IO) {
+                val current = try {
+                    packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
+                } catch (_: Exception) {
+                    "0"
+                }
+                UpdateCheck.newerThan(current)
+            }
+        }
     }
 
     override fun onResume() {
@@ -872,6 +886,8 @@ internal fun UScreenMain(
     onSurfaceReady: (SurfaceView) -> Unit,
     penOnly: Boolean = false,
     updateAvailable: String? = null,
+    showUpdateNotices: Boolean = false,
+    onShowUpdateNotices: (Boolean) -> Unit = {},
     showThanks: Boolean = false,
     onDismissThanks: () -> Unit = {},
     onSurfaceDestroyed: () -> Unit = {},
@@ -903,6 +919,7 @@ internal fun UScreenMain(
     onTextDraft: (String?) -> Unit = {},
     onSubmitText: (String) -> Unit = {},
 ) {
+    val visibleUpdate = updateAvailable.takeIf { showUpdateNotices }
     var isConnected by remember { mutableStateOf(false) }
     var fps by remember { mutableStateOf(0f) }
     var mbps by remember { mutableStateOf(0f) }
@@ -1189,7 +1206,7 @@ internal fun UScreenMain(
 
         // "Update available" pill under the settings handle. Small, and gone
         // the moment there is nothing to say.
-        if (updateAvailable != null) {
+        if (visibleUpdate != null) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -1206,7 +1223,7 @@ internal fun UScreenMain(
                     }
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
-                Text("Update $updateAvailable available", fontSize = 12.sp, color = Color.White)
+                Text(stringResource(R.string.settings_update, visibleUpdate), fontSize = 12.sp, color = Color.White)
             }
         }
 
@@ -1219,7 +1236,7 @@ internal fun UScreenMain(
                     HostDisplayRole.GRAPHICS -> R.string.settings_mode_graphics
                     HostDisplayRole.EXTENDED -> R.string.settings_mode_extended
                 },
-                updateAvailable = updateAvailable,
+                updateAvailable = visibleUpdate,
                 onOpenUpdate = {
                     context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(UpdateCheck.RELEASES_PAGE)))
                 },
@@ -1317,6 +1334,14 @@ internal fun UScreenMain(
                         }
                     }
                     WirelessDebuggingSettings()
+                    SettingsGroup {
+                        SettingSwitch(
+                            title = stringResource(R.string.settings_update_notices),
+                            detail = stringResource(R.string.settings_update_notices_detail),
+                            checked = showUpdateNotices,
+                            onChange = onShowUpdateNotices,
+                        )
+                    }
                 },
                 video = {
                     StreamSettings(

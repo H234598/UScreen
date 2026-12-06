@@ -39,6 +39,8 @@
     <string name="settings_video_summary">Bildqualität und Live-Statistik</string>
     <string name="settings_update">UScreen %1$s ist verfügbar</string>
     <string name="settings_update_detail">Versionshinweise und Downloads öffnen.</string>
+    <string name="settings_update_notices">Update-Hinweise anzeigen</string>
+    <string name="settings_update_notices_detail">Prüft auf neue UScreen-Versionen und zeigt verfügbare Updates an.</string>
     <string name="settings_display_mode">Anzeigemodus</string>
     <string name="settings_display_role_unmanaged">Der Computer legt den Anzeigemodus für dieses Tablet fest.</string>
     <string name="settings_display_role_pending">Wechsel zu „%1$s“ angefragt.</string>
