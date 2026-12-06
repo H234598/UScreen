@@ -10,6 +10,7 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceView
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -79,6 +80,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     role.first { it != HostDisplayRole.UNKNOWN }
                 }
             }
+        }
+
+        internal suspend fun <T> waitForSurfaceRetry(surfaces: Flow<T>, attempted: T) {
+            withTimeoutOrNull(RETRY_DELAY_MS) { surfaces.first { it !== attempted } }
         }
 
         /** Leading SPS/PPS and first VCL in an Annex B access unit. */
@@ -203,7 +208,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     @Volatile var currentFps = 0f; private set
     @Volatile var currentMbps = 0f; private set
 
-    private data class VideoSurface(val surface: Surface, val size: VideoSurfaceSize)
+    // SurfaceHolder may reuse its Surface object after destruction. A new
+    // publication must stay distinct even if the native handle and size match.
+    private class VideoSurface(val surface: Surface, val size: VideoSurfaceSize)
 
     private val pendingSurface = MutableStateFlow<VideoSurface?>(null)
     private var oledBlack = false
@@ -232,7 +239,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         }
         // Read the holder's mutable frame on the SurfaceView's callback thread.
         val frame = holder.surfaceFrame
-        pendingSurface.value = VideoSurface(surface, VideoSurfaceSize(frame.width(), frame.height()))
+        val size = VideoSurfaceSize(frame.width(), frame.height())
+        val previous = pendingSurface.value
+        if (previous != null && previous.surface === surface && previous.size == size) return
+        pendingSurface.value = VideoSurface(surface, size)
         Log.i(TAG, "Surface stored, ready for codec setup")
     }
 
@@ -574,10 +584,12 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         var openMirrorAhead = true
         while (owner.isActive && isRunning && !mirrorPause.isPaused) {
             awaitLegacyDisplayRole(Build.MODEL, Build.VERSION.SDK_INT, mimeType, decoderTier, hostDisplayRole)
-            val window = pendingSurface.filterNotNull().first().surface
+            val attemptedSurface = pendingSurface.filterNotNull().first()
+            val window = attemptedSurface.surface
             val connection = Socket()
             val tierBeforeSetup = decoderTier
             val retryWithoutDelay: Boolean
+            var retrySetup = false
             var oled: OledVideoRenderer? = null
             try {
                 val timings = FrameTimings()
@@ -639,8 +651,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     }
                     if (filtered && sameWindow && window.isValid && decoderTier == tierBeforeSetup) {
                         failOledFilter(connection, IllegalStateException("Decoder refused the OLED display surface"))
-                    } else if (pendingSurface.value != null && decoderTier == tierBeforeSetup && !connection.isClosed) {
-                        delay(RETRY_DELAY_MS)
+                    } else {
+                        retrySetup = decoderTier == tierBeforeSetup && !connection.isClosed
                     }
                     continue
                 }
@@ -747,10 +759,13 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 connection.close()
                 releaseCodec()
                 oled?.close()
+                if (retrySetup && !retryWithoutDelay && owner.isActive) {
+                    waitForSurfaceRetry(pendingSurface, attemptedSurface)
+                }
             }
             if (owner.isActive && isRunning) {
                 onDisconnected?.invoke()
-                if (!retryWithoutDelay) delay(RETRY_DELAY_MS)
+                if (!retryWithoutDelay) waitForSurfaceRetry(pendingSurface, attemptedSurface)
             }
         }
     }
