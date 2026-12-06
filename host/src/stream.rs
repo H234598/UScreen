@@ -72,7 +72,6 @@ impl MirrorViewers {
         self.0.is_empty()
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -118,7 +117,6 @@ pub struct VideoSessions {
     restart: Notify,
     startup_restart_skipped: Notify,
     direct_latency: Option<LatencyTracker>,
-    #[cfg(not(feature = "inproc-encoder"))]
     viewers_changed: Notify,
 }
 
@@ -215,9 +213,7 @@ struct VideoSessionState {
     next_peer: u64,
     reader_epoch: u64,
     readers_changed_at: Option<Instant>,
-    #[cfg(not(feature = "inproc-encoder"))]
     last_viewer_left_at: Option<tokio::time::Instant>,
-    #[cfg(not(feature = "inproc-encoder"))]
     settled: watch::Sender<Option<SettledPicture>>,
     requested: Option<u64>,
     generation: u64,
@@ -225,7 +221,6 @@ struct VideoSessionState {
     gop: JoinReplay,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 #[derive(Clone, Copy)]
 pub(crate) struct SettledPicture {
     pub(crate) generation: u64,
@@ -233,7 +228,6 @@ pub(crate) struct SettledPicture {
     pub(crate) expires_ms: u64,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 impl SettledPicture {
     fn new(generation: u64, revision: u64) -> Option<Self> {
         // Share Linux's clock with the helper. Measure when the picture is
@@ -316,7 +310,6 @@ impl VideoSession<'_> {
         self.sessions.state.lock().unwrap().sole_reader_epoch(self.id, packet)
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     fn renew_settled(&self, packet: &VideoPacket, reader_epoch: u64) {
         let Some(revision) = packet.raw_revision else { return };
         let state = self.sessions.state.lock().unwrap();
@@ -328,7 +321,6 @@ impl VideoSession<'_> {
     }
 
     fn revoke_settled(&self) {
-        #[cfg(not(feature = "inproc-encoder"))]
         self.sessions.state.lock().unwrap().revoke_settled();
     }
 
@@ -376,7 +368,6 @@ impl Drop for VideoSession<'_> {
     fn drop(&mut self) {
         let mut state = self.sessions.state.lock().unwrap();
         state.peers.remove(&self.id);
-        #[cfg(not(feature = "inproc-encoder"))]
         if state.peers.is_empty() {
             state.last_viewer_left_at = Some(tokio::time::Instant::now());
             self.sessions.viewers_changed.notify_one();
@@ -401,21 +392,18 @@ impl VideoSessionState {
             .then_some(self.reader_epoch)
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     fn has_settled_replay(&self, picture: SettledPicture) -> bool {
         self.gop.packets.front().is_some_and(|keyframe| {
             keyframe.generation == picture.generation && keyframe.raw_revision == Some(picture.revision)
         }) && self.gop.packets.back().is_some_and(|last| last.raw_revision == Some(picture.revision))
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     fn revoke_settled(&self) {
         self.settled.send_if_modified(|picture| picture.take().is_some());
     }
 
     fn remember_packet(&mut self, packet: &VideoPacket) {
         self.gop.push(packet);
-        #[cfg(not(feature = "inproc-encoder"))]
         {
             let settled = *self.settled.borrow();
             if settled.is_some_and(|picture| !self.has_settled_replay(picture)) {
@@ -427,7 +415,6 @@ impl VideoSessionState {
     fn readers_changed(&mut self) {
         self.reader_epoch = self.reader_epoch.wrapping_add(1);
         self.readers_changed_at = Some(Instant::now());
-        #[cfg(not(feature = "inproc-encoder"))]
         self.revoke_settled();
     }
 
@@ -436,7 +423,6 @@ impl VideoSessionState {
         self.vaapi_ready = false;
         self.requested = None;
         self.gop.clear();
-        #[cfg(not(feature = "inproc-encoder"))]
         self.revoke_settled();
     }
 }
@@ -446,7 +432,6 @@ impl VideoSessions {
         Self { direct_latency: Some(latency), ..Self::default() }
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub(crate) fn settled_pictures(&self) -> watch::Receiver<Option<SettledPicture>> {
         self.state.lock().unwrap().settled.subscribe()
     }
@@ -471,7 +456,6 @@ impl VideoSessions {
         let restart_generation = (can_restart && state.vaapi_ready).then_some(state.generation);
         state.peers.insert(id, restart_generation);
         state.readers_changed();
-        #[cfg(not(feature = "inproc-encoder"))]
         {
             state.last_viewer_left_at = None;
             self.viewers_changed.notify_one();
@@ -509,14 +493,12 @@ impl VideoSessions {
         self.restart.notified().await;
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub(crate) async fn wait_for_viewer(&self) {
         while self.state.lock().unwrap().peers.is_empty() {
             self.viewers_changed.notified().await;
         }
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub(crate) async fn wait_for_idle(&self, grace: Duration) {
         loop {
             let changed = self.viewers_changed.notified();
@@ -532,7 +514,6 @@ impl VideoSessions {
         }
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub(crate) fn park_idle_encoder(&self, grace: Duration, rotate_fifo: impl FnOnce() -> Result<()>) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         // A new reader can have arrived between the deadline and this check.
@@ -1117,7 +1098,6 @@ impl StreamServer {
                 continue;
             }
             last_written = Some((packet.generation, packet.seq));
-            #[cfg(not(feature = "inproc-encoder"))]
             if let (Some(_), Some(epoch)) = (retained_picture_offset, reader_epoch) {
                 session.renew_settled(&packet, epoch);
             }
@@ -1187,7 +1167,6 @@ impl StreamServer {
     /// byte. The tablet hands it to the decoder as the presentation timestamp
     /// and echoes it back once the frame is on screen, which is what makes
     /// end-to-end latency measurable on a single clock.
-    #[cfg(any(not(feature = "inproc-encoder"), test))]
     pub(crate) async fn write_frame(
         socket: &mut (impl AsyncWrite + Unpin),
         seq: u32,
@@ -1304,7 +1283,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[tokio::test]
     async fn staged_role_requires_a_fresh_complete_frame_from_its_authenticated_listener() -> Result<()> {
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1394,7 +1372,6 @@ mod tests {
         assert!(latency.presented_directly_in(seq, seq));
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[tokio::test(start_paused = true)]
     async fn idle_encoder_parks_only_after_the_last_reader_and_a_fresh_grace_period() {
         let sessions = VideoSessions::default();
@@ -1479,7 +1456,6 @@ mod tests {
         let sessions = VideoSessions::with_latency(latency.clone());
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
         let (session, reader) = sessions.join(&rx, Viewer::Tablet);
-        #[cfg(not(feature = "inproc-encoder"))]
         let mut settled = sessions.settled_pictures();
         let (mut wire, mut writer) = tokio::io::duplex(16);
         let send = StreamServer::send_video(&mut writer, reader, &session);
@@ -1497,7 +1473,6 @@ mod tests {
             let unconfirmed = packet(&latency, Some(1), true);
             sessions.publish_vaapi_packet(&tx, unconfirmed.clone());
             read_frame(&mut wire, &unconfirmed, false).await;
-            #[cfg(not(feature = "inproc-encoder"))]
             assert!(settled.borrow().is_none(), "decode alone does not grant quiet capture");
             latency.on_rendered(unconfirmed.seq, -1, None, None);
 
@@ -1507,7 +1482,6 @@ mod tests {
                 let held = packet(&latency, Some(1), is_idr);
                 sessions.publish_vaapi_packet(&tx, held.clone());
                 read_frame(&mut wire, &held, codec == Codec::H264).await;
-                #[cfg(not(feature = "inproc-encoder"))]
                 {
                     settled.changed().await.unwrap();
                     assert_eq!(settled.borrow_and_update().as_ref().map(|still| still.revision), Some(1));
@@ -1521,7 +1495,6 @@ mod tests {
             let catchup = packet(&latency, Some(1), true);
             assert!(tx.send(catchup.clone()).is_ok());
             read_frame(&mut wire, &catchup, false).await;
-            #[cfg(not(feature = "inproc-encoder"))]
             assert!(settled.borrow().is_none(), "skipping the reference chain must end quiet capture");
             for revision in [None, Some(2)] {
                 let fresh = packet(&latency, revision, false);
@@ -1536,7 +1509,6 @@ mod tests {
         result.unwrap();
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[test]
     fn late_reader_restores_normal_cadence_with_or_without_replay() {
         for overflow in [false, true] {

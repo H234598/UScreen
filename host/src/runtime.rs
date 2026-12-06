@@ -50,7 +50,6 @@ pub fn fifo_path_for(instance: u32) -> PathBuf {
 }
 
 /// Optional raw preview branch; never shared with the main encoder reader.
-#[cfg(not(feature = "inproc-encoder"))]
 pub fn preview_fifo_path_for(instance: u32) -> PathBuf {
     if instance == 0 {
         runtime_dir().join("preview.fifo")

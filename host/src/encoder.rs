@@ -156,7 +156,7 @@ impl Encoder {
             inner,
             frame,
             repeat_surface: None,
-            packetizer: H264AnnexBPacketizer::new(packetizer_codec),
+            packetizer: H264AnnexBPacketizer::new_native(packetizer_codec),
             pts: 0,
             #[cfg(test)]
             vaapi_uploads: std::cell::Cell::new(0),

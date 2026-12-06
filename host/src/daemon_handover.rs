@@ -268,6 +268,7 @@ mod tests {
             Command::new(helper).env("LC_ALL", "C").args(["-c", r#"
                 while IFS= read -n 1 -r byte; do
                     if [[ $byte == $'\xf3' ]]; then
+                        printf 'PREVIEW_FIFO_REPEAT_V1 card%s\n' "$1"
                         printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\n' "$1"
                     fi
                 done

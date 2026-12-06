@@ -1,4 +1,3 @@
-#[cfg(not(feature = "inproc-encoder"))]
 mod avi;
 #[path = "../../shared/adb_endpoint.rs"]
 mod adb_endpoint;
@@ -12,7 +11,6 @@ mod config;
 mod config_store;
 mod cosmic;
 mod daemon_handover;
-#[cfg(not(feature = "inproc-encoder"))]
 mod desktop_mirror;
 // Production may provision a device. The route actor is not yet admitted.
 #[allow(dead_code)]
@@ -24,7 +22,6 @@ mod edid;
 #[cfg(feature = "inproc-encoder")]
 mod encoder;
 mod encoders;
-#[cfg(not(feature = "inproc-encoder"))]
 mod frame_revision;
 mod gnome;
 mod helper_process;
@@ -35,7 +32,6 @@ mod latency;
 mod live_rates;
 mod mirror_video;
 mod osk;
-#[cfg(not(feature = "inproc-encoder"))]
 mod preview;
 mod reexec;
 // The ADB role transaction will own this pair when it is enabled.
@@ -344,14 +340,13 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         },
     };
     // The encoder's FFmpeg option list does not depend on its render node.
-    #[cfg(not(feature = "inproc-encoder"))]
     capture::warm_vaapi_async_depth(&encoder);
     // Settle the VAAPI render node now, also for an encoder given on the
     // command line, which skips the probe that would otherwise do it.
     if encoder.contains("vaapi") {
         encoders::ensure_vaapi_device(&file_cfg.vaapi_device, &encoder).await;
     }
-    let use_tablet_encoders = !cfg!(feature = "inproc-encoder") && cli.encoder.is_none();
+    let use_tablet_encoders = cli.encoder.is_none();
     let check_tablet_software_avc = use_tablet_encoders
         && capture::Codec::from_encoder(&encoder) == capture::Codec::H264
         && file_cfg.tablets.values().any(|profile| profile.low_bitrate_software_avc == Some(true));
@@ -567,9 +562,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         tokio::spawn(x11::restore_after_tablet_removals(layout_assignments))
     });
     let card_rx = capture_mgr.card_rx();
-    #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = capture_mgr.stream_size_rx();
-    #[cfg(not(feature = "inproc-encoder"))]
     let preview_producer_rx = capture_mgr.preview_producer_rx();
     let latency = capture_mgr.latency_tracker();
     let stream_srv = stream::StreamServer::new(
@@ -665,18 +658,13 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         }
     });
 
-    #[cfg(not(feature = "inproc-encoder"))]
     let high_quality_preview = mirror_sources.keys().any(|hardware| {
         file_cfg.tablets.get(hardware).is_some_and(|profile| profile.mirror_preview == Some(true))
     });
-    #[cfg(not(feature = "inproc-encoder"))]
     let preview = preview::PreviewServer::start(
         0, &mirrors, preview_size_rx, preview_producer_rx, shutdown_tx.subscribe(), admission.clone(), high_quality_preview,
     );
-    #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview.as_ref().map(|(port, _)| *port);
-    #[cfg(feature = "inproc-encoder")]
-    let preview_video_port = None;
 
     // Fields the user overrode on the command line for this run only. They
     // must not be written back: a flag is not a settings change, and
@@ -786,8 +774,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
             let mut role_targets = None;
             // A stable forward is reusable across switches only while the
             // managed ADB watch can invalidate it on a server replacement.
-            if cfg!(not(feature = "inproc-encoder")) && adb_server::managed_default()
-            {
+            if adb_server::managed_default() {
                 match bind_mirror_listener(video_port, input_port, slot_count).await
                     .and_then(|video| {
                         let targets = match file_cfg.tablets[hardware].apk_role_managed {
@@ -834,7 +821,6 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
                 video_switch: video_switch.clone(),
                 video_relay,
                 role_targets,
-                #[cfg(not(feature = "inproc-encoder"))]
                 prefer_preview: file_cfg.tablets[hardware].mirror_preview.unwrap_or(false),
                 restart_pending: std::sync::atomic::AtomicBool::new(false),
                 device_slot: retained_inputs.remove(&input::handover::Owner::Mirror {
@@ -877,7 +863,6 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         primary_card: card_rx,
         mirrors,
         preview_video_port,
-        #[cfg(not(feature = "inproc-encoder"))]
         high_quality_preview,
         cli_rates: CliRates {
             fps: cli.fps,
@@ -980,7 +965,6 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     osk::restore().await;
 
     stream_handle.abort();
-    #[cfg(not(feature = "inproc-encoder"))]
     if let Some((_, handle)) = preview { handle.abort(); }
     input_handle.abort();
     adb_handle.abort();
@@ -1207,7 +1191,6 @@ struct ExtraSessionTemplate {
     primary_card: watch::Receiver<Option<u32>>,
     mirrors: stream::MirrorViewers,
     preview_video_port: Option<EvdiPreviewPorts>,
-    #[cfg(not(feature = "inproc-encoder"))]
     high_quality_preview: bool,
     cli_rates: CliRates,
     cap_template: capture::CaptureConfig,
@@ -1234,7 +1217,6 @@ struct MirrorControl {
     video_switch: Arc<input::MirrorVideoSwitch>,
     video_relay: Option<mirror_video::MirrorVideoRelay>,
     role_targets: Option<role_relay::RoleTargets>,
-    #[cfg(not(feature = "inproc-encoder"))]
     prefer_preview: bool,
     // A failed ADB operation after force-stop must not strand a manually opened
     // mirror. MirrorControl is keyed by hardware, including across handoffs.
@@ -1555,9 +1537,7 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let settings_rx = settings_tx.subscribe();
     let settings_tx_keep = settings_tx.clone();
     let card_rx = cap.card_rx();
-    #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = cap.stream_size_rx();
-    #[cfg(not(feature = "inproc-encoder"))]
     let preview_producer_rx = cap.preview_producer_rx();
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
@@ -1598,15 +1578,12 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let (gate_rx, gate_task) = display_gate(tablet_rx, t.mode_tx.subscribe());
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = vec![gate_task];
-    #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview::PreviewServer::start(
         instance, &t.mirrors, preview_size_rx, preview_producer_rx, stop_rx.clone(), t.admission.clone(), t.high_quality_preview,
     ).map(|(port, task)| {
         tasks.push(task);
         port
     });
-    #[cfg(feature = "inproc-encoder")]
-    let preview_video_port = None;
     let (video_tx, _) = broadcast::channel(stream::VIDEO_QUEUE_CAPACITY);
     let video_rx = video_tx.subscribe();
     let role_backend = role_backend.map(|(credentials, targets, _)| RoleBackend {
@@ -1940,7 +1917,6 @@ async fn adb_monitor(
     for session in extras.values() {
         display_slots.insert(session.hardware.clone(), session.instance);
     }
-    #[cfg(not(feature = "inproc-encoder"))]
     let (mut preview_available, mut desktop_mirrors) = {
         let (result, available) = watch::channel((false, false));
         let (dedup_result, deduplicate) = watch::channel(preview::DesktopDeduplication::default());
@@ -2636,9 +2612,7 @@ async fn adb_monitor(
                     control.set_codec(None);
                 }
             }
-            #[cfg(not(feature = "inproc-encoder"))]
             let (can_preview, can_capture_desktop) = *preview_available.borrow_and_update();
-            #[cfg(not(feature = "inproc-encoder"))]
             if can_capture_desktop {
                 desktop_mirrors.refresh(&extra.mirrors, extra.mirror_controls.len(), refresh).await;
             }
@@ -2650,7 +2624,6 @@ async fn adb_monitor(
                 })).chain(role_owners.values().filter_map(|owner| owner.extended().map(|session| {
                     (MirrorSourceId::Tablet(session.hardware.clone()), mirror_monitor_number(video_port, session.video_port))
                 }))).filter(|_| display_mode).collect();
-            #[cfg(not(feature = "inproc-encoder"))]
             sources.extend(desktop_mirrors.active.iter().map(|(name, mirror)| {
                 (MirrorSourceId::X11Output(name.clone()), mirror.number)
             }));
@@ -2695,12 +2668,8 @@ async fn adb_monitor(
                 let speaker_route = speaker_route_for(serial, link, local_adb, transport_id);
                 let on_pan = speaker_route.is_pan();
                 let high_quality_link = preview_link_has_headroom(serial, link, local_adb);
-                #[cfg(not(feature = "inproc-encoder"))]
                 let use_preview = can_preview && (on_pan || control.prefer_preview);
-                #[cfg(feature = "inproc-encoder")]
-                let use_preview = false;
                 let source = chosen.and_then(|(source, number)| {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     if let MirrorSourceId::X11Output(output) = source {
                         return desktop_mirrors.active.get(output).map(|desktop| MirrorSource {
                             name: output,
@@ -2834,12 +2803,8 @@ async fn adb_monitor(
                     let chosen = select_mirror_source(preferred, &available, &mut selection, last.as_ref(), command);
                     let link = bluetooth_routes.get(alias);
                     let speaker_route = speaker_route_for(alias, link, local_adb, Some(id));
-                    #[cfg(not(feature = "inproc-encoder"))]
                     let use_preview = can_preview && (speaker_route.is_pan() || control.prefer_preview);
-                    #[cfg(feature = "inproc-encoder")]
-                    let use_preview = false;
                     let mut source = chosen.and_then(|(source, number)| {
-                        #[cfg(not(feature = "inproc-encoder"))]
                         if let MirrorSourceId::X11Output(output) = source {
                             return desktop_mirrors.active.get(output).map(|desktop| (
                                 desktop.port(use_preview), capture::Codec::H264, Some(input::MirrorTarget::X11Output(output.clone())),
@@ -2988,7 +2953,6 @@ async fn adb_monitor(
             }));
             futures_util::future::select_all(requests).await.0
         };
-        #[cfg(not(feature = "inproc-encoder"))]
         let desktop_changed = async {
             let encoder_probe_completed = async {
                 if preview_available.changed().await.is_err() {
@@ -3000,8 +2964,6 @@ async fn adb_monitor(
                 _ = encoder_probe_completed => {},
             }
         };
-        #[cfg(feature = "inproc-encoder")]
-        let desktop_changed = std::future::pending::<()>();
         tokio::select! {
             request = live_rates::accept(&rate_listener) => {
                 if let Some(socket) = request {
@@ -5407,7 +5369,6 @@ async fn list_displays() -> Result<()> {
 mod tests {
     use super::*;
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub(super) async fn exercise_extra_session_custody(config: capture::CaptureConfig) -> Result<()> {
         enum Exit { Detach, CancelDrain, DropOwner }
 
@@ -6219,7 +6180,6 @@ esac
             video_switch: Arc::default(),
             video_relay: None,
             role_targets: None,
-            #[cfg(not(feature = "inproc-encoder"))]
             prefer_preview: false,
             restart_pending: std::sync::atomic::AtomicBool::new(false),
             device_slot: input::InputDeviceSlot::new(0),
@@ -6539,14 +6499,11 @@ esac
         assert_eq!(settings.requested_fps.value, None);
         assert_eq!(settings.requested_bitrate.value, None);
         assert_eq!(settings.encoder, "h264_vaapi");
-        #[cfg(not(feature = "inproc-encoder"))]
-        {
-            assert_eq!(settings.effective_encoder(), "libx264");
-            settings.bitrate = 5_000;
-            assert_eq!(settings.effective_encoder(), "libx264");
-            settings.bitrate = 5_001;
-            assert_eq!(settings.effective_encoder(), "h264_vaapi");
-        }
+        assert_eq!(settings.effective_encoder(), "libx264");
+        settings.bitrate = 5_000;
+        assert_eq!(settings.effective_encoder(), "libx264");
+        settings.bitrate = 5_001;
+        assert_eq!(settings.effective_encoder(), "h264_vaapi");
 
         cli.apply(&mut settings, &cfg, None);
         settings.refresh_fps();

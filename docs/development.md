@@ -106,12 +106,23 @@ bursts. On a static desktop the stream sits far below it.
 cargo build --release --manifest-path host/Cargo.toml --features inproc-encoder
 ```
 
-Encodes through libavcodec in-process instead of an `ffmpeg` child: same
-latency, about one CPU core less, and keyframes on demand. Needs the ffmpeg
-development headers (`ffmpeg-devel` from RPM Fusion on Fedora,
-`libavcodec-dev libavformat-dev libavutil-dev libswscale-dev` on Debian). On
-atomic distributions build inside a container (`distrobox`); the binary links
-against the host's ffmpeg at runtime. `ten_bit` is not available on this path.
+The feature adds an optional libavcodec backend and keeps the FFmpeg child as
+the default. Set `USCREEN_ENCODER_BACKEND=native` in the daemon's environment
+to try in-process encoding for eligible 8-bit VAAPI or NVENC streams. Main10
+and profiles such as the low-bitrate `libx264` path still use FFmpeg. If the
+native encoder reports a failure, the stream restarts with FFmpeg using a new
+raw FIFO without disconnecting the display. Preview and mirroring remain
+available.
+
+Set `USCREEN_CAPTURE_FIFO_REPEAT_V1=1` as well to opt into one-byte repeat
+records with a compatible capture helper. This preserves the frame cadence
+and lets the native encoder reuse the previous pixels. FFmpeg never reads
+this tagged format.
+
+The feature needs FFmpeg development headers (`ffmpeg-devel` from RPM Fusion
+on Fedora, or `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev` on
+Debian) and compatible shared libraries at runtime. The portable build does
+not enable this feature by default.
 
 ## Release APK
 

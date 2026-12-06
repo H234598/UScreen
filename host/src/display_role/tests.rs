@@ -787,7 +787,6 @@ async fn authenticated_actor_prepares_and_publishes_the_same_stable_pair() -> Re
     Ok(())
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 #[tokio::test]
 #[ignore = "requires an explicitly bound private Dummy Xorg server"]
 async fn authenticated_actor_commits_and_rolls_back_randr_route_and_profile() -> Result<()> {

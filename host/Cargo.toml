@@ -5,11 +5,9 @@ edition = "2021"
 description = "Low-latency USB display server - turns your Android tablet into a second monitor"
 
 [features]
-# In-process encoding through libavcodec instead of piping raw frames into an
-# ffmpeg child process. Off by default on purpose: it needs the ffmpeg
-# development headers at build time, which not every distribution installs by
-# default and which atomic distributions make awkward. The CLI path stays the
-# supported default so the project builds anywhere.
+# Adds the optional libavcodec backend alongside the standard FFmpeg child.
+# Off by default because it needs libavcodec development headers at build time
+# and compatible shared libraries at runtime. Building it does not select it.
 inproc-encoder = ["ffmpeg-next"]
 
 [dependencies]

@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use crate::helper_process::{HelperIdentity, HelperProcess};
-#[cfg(not(feature = "inproc-encoder"))]
 use crate::frame_revision::{OutputFrameRevisions, SharedRawRevisions, MUX_STATS_DESTINATION, MUX_STATS_FORMAT};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::collections::BTreeMap;
@@ -11,7 +10,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-#[cfg(not(feature = "inproc-encoder"))]
 use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::pipe::{Receiver as HelperEvents, Sender as HelperControl};
@@ -21,9 +19,7 @@ use tokio::task::JoinSet;
 use tracing::{error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
-#[cfg(not(feature = "inproc-encoder"))]
 const ENCODER_IDLE_GRACE: Duration = Duration::from_secs(8);
-#[cfg(not(feature = "inproc-encoder"))]
 const VAAPI_OPTION_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 // libevdi can scan /proc while waiting for the DRM master, then retry open.
 // Allow for both waits and the helper's device discovery.
@@ -33,26 +29,20 @@ const RAW_PROGRESS_MAX_GAP: Duration = Duration::from_secs(2);
 const START_REPAIR_BACKOFF: Duration = Duration::from_secs(10);
 
 pub(crate) const LOW_BITRATE_AVC_KBPS: u32 = 4_000;
-#[cfg(not(feature = "inproc-encoder"))]
 const LOW_RATE_X264_KBPS: u32 = 5_000;
 
-#[cfg(not(feature = "inproc-encoder"))]
 static ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
 
-#[cfg(not(feature = "inproc-encoder"))]
 static HEVC_ASYNC_DEPTH_SUPPORTED: tokio::sync::OnceCell<bool> = tokio::sync::OnceCell::const_new();
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn is_vaapi(encoder: &str) -> bool {
     matches!(encoder, "h264_vaapi" | "vaapih264enc" | "hevc_vaapi")
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn low_rate_x264(encoder: &str, fps: u32, bitrate: u32) -> bool {
     encoder == "libx264" && fps <= 30 && bitrate <= LOW_RATE_X264_KBPS
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn early_still_repeats(encoder: &str, fps: u32, bitrate: u32, (width, height): (u32, u32)) -> u8 {
     // Both the 4 Mbit/s veryfast and 5 Mbit/s superfast profiles benefit.
     if low_rate_x264(encoder, fps, bitrate) && bitrate >= LOW_BITRATE_AVC_KBPS {
@@ -68,12 +58,30 @@ fn early_still_repeats(encoder: &str, fps: u32, bitrate: u32, (width, height): (
     0
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn track_raw_revision(encoder: &str, fps: u32, bitrate: u32) -> bool {
     is_vaapi(encoder) || low_rate_x264(encoder, fps, bitrate)
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
+fn capture_helper_controls(
+    native_backend: bool,
+    encoder: &str,
+    fps: u32,
+    bitrate: u32,
+    size: (u32, u32),
+) -> [u8; 2] {
+    let metadata = if !native_backend && track_raw_revision(encoder, fps, bitrate) {
+        241
+    } else {
+        242
+    };
+    let repeat = match early_still_repeats(encoder, fps, bitrate, size) {
+        1 => CAPTURE_EARLY_REPEAT_ENABLE,
+        2 => CAPTURE_EARLY_REPEAT_TWO,
+        _ => CAPTURE_EARLY_REPEAT_DISABLE,
+    };
+    [metadata, repeat]
+}
+
 fn cached_keyframe_encoder(encoder: &str, fps: u32, bitrate: u32) -> Option<&'static str> {
     if is_vaapi(encoder) {
         Some("VAAPI")
@@ -84,7 +92,6 @@ fn cached_keyframe_encoder(encoder: &str, fps: u32, bitrate: u32) -> Option<&'st
     }
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn vaapi_async_depth_probe(codec: Codec) -> (&'static str, &'static tokio::sync::OnceCell<bool>) {
     match codec {
         Codec::H264 => ("h264_vaapi", &ASYNC_DEPTH_SUPPORTED),
@@ -92,7 +99,6 @@ fn vaapi_async_depth_probe(codec: Codec) -> (&'static str, &'static tokio::sync:
     }
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 async fn cached_async_depth_probe<Fut>(
     encoder: &str,
     supported: &tokio::sync::OnceCell<bool>,
@@ -114,7 +120,6 @@ where
     }
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 async fn vaapi_async_depth_supported(codec: Codec) -> bool {
     let (encoder, supported) = vaapi_async_depth_probe(codec);
     cached_async_depth_probe(
@@ -125,7 +130,6 @@ async fn vaapi_async_depth_supported(codec: Codec) -> bool {
     .await
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 pub(crate) fn warm_vaapi_async_depth(encoder: &str) {
     if is_vaapi(encoder) {
         let codec = Codec::from_encoder(encoder);
@@ -150,7 +154,6 @@ pub(crate) fn vaapi_buffer_kbits(bitrate_kbps: u32, fps: u32) -> u32 {
     two_frames.max(standard_window).max(text_window).max(200)
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn vaapi_output_args(
     codec: Codec, fps: u32, bitrate: u32, quality: u32,
     async_depth: bool, ten_bit: bool, low_power: bool,
@@ -189,7 +192,6 @@ fn vaapi_output_args(
     args
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn x264_output_args(fps: u32, bitrate: u32, quality: u32, size: (u32, u32)) -> Vec<String> {
     let gop = fps.max(1);
     let low_rate = low_rate_x264("libx264", fps, bitrate);
@@ -225,7 +227,6 @@ fn x264_output_args(fps: u32, bitrate: u32, quality: u32, size: (u32, u32)) -> V
     args
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VaapiMode {
     size: (u32, u32),
@@ -234,7 +235,6 @@ struct VaapiMode {
     quality: u32,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 impl VaapiMode {
     fn for_capture(size: (u32, u32), config: &CaptureConfig) -> Self {
         Self { size, fps: config.fps, bitrate: config.bitrate, quality: config.quality }
@@ -386,7 +386,6 @@ impl EncoderSettings {
         if self.tablet_hevc_vaapi {
             return "hevc_vaapi";
         }
-        #[cfg(not(feature = "inproc-encoder"))]
         if self.tablet_software_avc && low_rate_x264("libx264", self.fps, self.bitrate)
             && Codec::from_encoder(&self.encoder) == Codec::H264
         {
@@ -541,6 +540,48 @@ impl Default for CaptureConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EncoderBackend {
+    External,
+    Native,
+}
+
+fn select_encoder_backend(
+    requested: bool,
+    feature_available: bool,
+    config: &CaptureConfig,
+) -> EncoderBackend {
+    let encoder = match config.encoder.as_str() {
+        "vaapih264enc" => "h264_vaapi",
+        name => name,
+    };
+    let native_codec_supported = matches!(
+        encoder,
+        "h264_nvenc" | "hevc_nvenc" | "h264_vaapi" | "hevc_vaapi"
+    );
+    if requested && feature_available && native_codec_supported && !config.ten_bit {
+        EncoderBackend::Native
+    } else {
+        EncoderBackend::External
+    }
+}
+
+fn capture_repeat_requested(backend_requested: bool, feature_available: bool, repeat_opt_in: bool) -> bool {
+    backend_requested && feature_available && repeat_opt_in
+}
+
+fn capture_repeat_enabled(requested: bool, native_backend: bool, helper_supported: bool) -> bool {
+    requested && native_backend && helper_supported
+}
+
+fn native_task_failed(result: &std::result::Result<Result<()>, tokio::task::JoinError>) -> bool {
+    match result {
+        Ok(Err(_)) => true,
+        Err(error) => error.is_panic(),
+        Ok(Ok(())) => false,
+    }
+}
+
 /// The display mode KWin actually negotiated on the virtual output, as
 /// reported by the helper's `MODE_CHANGED` line.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -552,14 +593,11 @@ pub struct DetectedMode {
 
 const CAPTURE_STATE_QUERY: u8 = 243;
 const CAPTURE_FIFO_REPEAT_ENV: &str = "USCREEN_CAPTURE_FIFO_REPEAT_V1";
-#[cfg(not(feature = "inproc-encoder"))]
+const ENCODER_BACKEND_ENV: &str = "USCREEN_ENCODER_BACKEND";
 const CAPTURE_EARLY_REPEAT_ENABLE: u8 = 244;
-#[cfg(not(feature = "inproc-encoder"))]
 const CAPTURE_EARLY_REPEAT_DISABLE: u8 = 245;
-#[cfg(not(feature = "inproc-encoder"))]
 const CAPTURE_EARLY_REPEAT_TWO: u8 = 246;
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn settled_capture_control((device, inode): (u64, u64), picture: crate::stream::SettledPicture) -> [u8; 89] {
     // Older helpers ignore all these bytes. Neither a grant nor its explicit
     // zero-byte revoke can be mistaken for a frame rate or another control.
@@ -572,7 +610,6 @@ fn settled_capture_control((device, inode): (u64, u64), picture: crate::stream::
     control
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 fn try_write_settled_control(
     control: &HelperControl,
     settled: &mut watch::Receiver<Option<crate::stream::SettledPicture>>,
@@ -784,7 +821,6 @@ pub(crate) struct InheritedCapture {
     pub(crate) events: OwnedFd,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PreviewFifoProducer {
     pub(crate) epoch: u64,
@@ -877,6 +913,8 @@ impl PreparedCapture {
             }
             anyhow::bail!("Inherited helper closed its event pipe");
         }).await.context("inherited capture helper did not report its mode")??;
+        #[cfg(feature = "inproc-encoder")]
+        anyhow::ensure!(preview_repeat_v1, "Inherited helper cannot provide the required preview FIFO");
         anyhow::ensure!(
             process.identity()? == entry.identity, "Capture helper changed during handover"
         );
@@ -919,11 +957,12 @@ fn parse_capture_snapshot(record: &str, card: u32) -> Option<(DetectedMode, (u32
 
 pub struct CaptureManager {
     config: CaptureConfig,
+    native_backend_requested: bool,
+    native_backend_disabled: bool,
     assigned_tablets: watch::Receiver<Vec<u32>>,
     helper_child: Option<RunningHelper>,
     role_capture: Option<RoleCaptureLease>,
     encoder_child: Option<Child>,
-    #[cfg(not(feature = "inproc-encoder"))]
     hevc_low_power: Option<(VaapiMode, bool)>,
     fifo_size_link: Option<String>,
     capture_repeat_requested: bool,
@@ -942,14 +981,11 @@ pub struct CaptureManager {
     /// the encoder must be configured for.
     stream_tx: watch::Sender<Option<(u32, u32)>>,
     stream_rx: watch::Receiver<Option<(u32, u32)>>,
-    #[cfg(not(feature = "inproc-encoder"))]
     preview_producer_tx: watch::Sender<Option<PreviewFifoProducer>>,
-    #[cfg(not(feature = "inproc-encoder"))]
     preview_epoch: u64,
     /// Identity of the FIFO the current helper stopped writing.
     fifo_stall_rx: watch::Receiver<Option<(u64, u64)>>,
     fifo_progress_rx: watch::Receiver<Option<(u64, u64)>>,
-    #[cfg(not(feature = "inproc-encoder"))]
     raw_revisions: SharedRawRevisions,
     helper_stdout_task: Option<tokio::task::JoinHandle<()>>,
     /// DRM card index the running helper attached to, used to address the
@@ -963,7 +999,6 @@ pub struct CaptureManager {
     /// turns the next frame into a keyframe, so a client joining an idle screen
     /// gets a picture immediately instead of waiting for the scheduled one.
     /// The external VAAPI encoder uses the shared session state instead.
-    #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     idr_wanted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -975,35 +1010,81 @@ impl CaptureManager {
         let (mode_tx, mode_rx) = watch::channel(None);
         let (stream_tx, stream_rx) = watch::channel(None);
         let latency = crate::latency::LatencyTracker::new(config.instance);
+        let native_backend_requested = std::env::var_os(ENCODER_BACKEND_ENV).as_deref()
+            == Some(std::ffi::OsStr::new("native"));
+        let native_selected = select_encoder_backend(
+            native_backend_requested,
+            cfg!(feature = "inproc-encoder"),
+            &config,
+        ) == EncoderBackend::Native;
+        if native_backend_requested && !native_selected {
+            warn!("Native encoder request is unsupported for this build or profile; using external FFmpeg");
+        }
         Self {
             config,
+            native_backend_requested,
+            native_backend_disabled: false,
             assigned_tablets,
             helper_child: None,
             role_capture: None,
             encoder_child: None,
-            #[cfg(not(feature = "inproc-encoder"))]
             hevc_low_power: None,
             fifo_size_link: None,
-            capture_repeat_requested: cfg!(feature = "inproc-encoder")
-                && std::env::var_os(CAPTURE_FIFO_REPEAT_ENV).as_deref() == Some(std::ffi::OsStr::new("1")),
+            capture_repeat_requested: capture_repeat_requested(
+                native_backend_requested,
+                cfg!(feature = "inproc-encoder"),
+                std::env::var_os(CAPTURE_FIFO_REPEAT_ENV).as_deref() == Some(std::ffi::OsStr::new("1")),
+            ),
             video_sessions: Arc::new(crate::stream::VideoSessions::with_latency(latency.clone())),
             mode_tx,
             mode_rx,
             stream_tx,
             stream_rx,
-            #[cfg(not(feature = "inproc-encoder"))]
             preview_producer_tx: watch::channel(None).0,
-            #[cfg(not(feature = "inproc-encoder"))]
             preview_epoch: 0,
             fifo_stall_rx: watch::channel(None).1,
             fifo_progress_rx: watch::channel(None).1,
-            #[cfg(not(feature = "inproc-encoder"))]
             raw_revisions: SharedRawRevisions::default(),
             helper_stdout_task: None,
             helper_card: None,
             card_tx: watch::channel(None).0,
             latency,
             idr_wanted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn native_backend_active(&self) -> bool {
+        !self.native_backend_disabled
+            && select_encoder_backend(
+                self.native_backend_requested,
+                cfg!(feature = "inproc-encoder"),
+                &self.config,
+            ) == EncoderBackend::Native
+    }
+
+    fn disable_native_backend(&mut self) {
+        self.native_backend_disabled = true;
+        self.capture_repeat_requested = false;
+    }
+
+    async fn enable_external_helper_controls(&mut self) {
+        let Some(helper) = &mut self.helper_child else { return };
+        let controls = capture_helper_controls(
+            false,
+            &self.config.encoder,
+            self.config.fps,
+            self.config.bitrate,
+            (self.config.width, self.config.height),
+        );
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                helper.control.write_all(&controls),
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            warn!("Could not enable external-encoder capture controls");
         }
     }
 
@@ -1104,7 +1185,6 @@ impl CaptureManager {
 
     /// Shared with the stream server so a connecting client can ask for a
     /// keyframe rather than waiting for one.
-    #[cfg_attr(not(feature = "inproc-encoder"), allow(dead_code))]
     pub fn idr_request_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
         self.idr_wanted.clone()
     }
@@ -1113,12 +1193,10 @@ impl CaptureManager {
         self.video_sessions.clone()
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub fn stream_size_rx(&self) -> watch::Receiver<Option<(u32, u32)>> {
         self.stream_rx.clone()
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     pub(crate) fn preview_producer_rx(&self) -> watch::Receiver<Option<PreviewFifoProducer>> {
         self.preview_producer_tx.subscribe()
     }
@@ -1169,8 +1247,11 @@ impl CaptureManager {
     }
 
     fn capture_repeat_enabled(&self) -> bool {
-        self.capture_repeat_requested
-            && self.helper_child.as_ref().is_some_and(|helper| helper.capture_repeat_v1)
+        capture_repeat_enabled(
+            self.capture_repeat_requested,
+            self.native_backend_active(),
+            self.helper_child.as_ref().is_some_and(|helper| helper.capture_repeat_v1),
+        )
     }
 
     fn bind_fifo_size(&mut self, (width, height): (u32, u32)) -> Result<()> {
@@ -1586,7 +1667,6 @@ impl CaptureManager {
         cmd.args(["--capture-fifo", &fifo]);
         // The helper opens this independent, size-bound FIFO only while a
         // preview reader exists; it does not change the EVDI mode or main FIFO.
-        #[cfg(not(feature = "inproc-encoder"))]
         cmd.args(["--preview-fifo", &crate::runtime::preview_fifo_path_for(self.config.instance).to_string_lossy()]);
         cmd.env("USCREEN_SIZE_BOUND_FIFO", "1");
         if self.capture_repeat_requested {
@@ -1597,11 +1677,10 @@ impl CaptureManager {
             cmd.env_remove(CAPTURE_FIFO_REPEAT_ENV);
         }
         cmd.env("USCREEN_FRAME_RATE_CONTROL", "1");
-        #[cfg(not(feature = "inproc-encoder"))]
-        if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
+        let native_backend = self.native_backend_active();
+        if !native_backend && track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
             cmd.env("USCREEN_CAPTURE_FRAME_METADATA", "1");
         }
-        #[cfg(not(feature = "inproc-encoder"))]
         cmd.env("USCREEN_CAPTURE_EARLY_STILL_REPEAT", early_still_repeats(
             &self.config.encoder, self.config.fps, self.config.bitrate,
             (self.config.width, self.config.height),
@@ -1701,7 +1780,6 @@ impl CaptureManager {
             task.abort();
         }
         // Never pair the previous helper's format with newly published geometry.
-        #[cfg(not(feature = "inproc-encoder"))]
         self.preview_producer_tx.send_if_modified(|active| active.take().is_some());
         self.helper_card = Some(card);
         self.card_tx.send_replace(Some(card));
@@ -1714,12 +1792,10 @@ impl CaptureManager {
         let (fifo_progress_tx, fifo_progress_rx) = watch::channel(None);
         self.fifo_stall_rx = fifo_stall_rx;
         self.fifo_progress_rx = fifo_progress_rx;
-        #[cfg(not(feature = "inproc-encoder"))]
         let raw_revisions = {
             self.raw_revisions = SharedRawRevisions::default();
             self.raw_revisions.clone()
         };
-        #[cfg(not(feature = "inproc-encoder"))]
         let (preview_producer_tx, preview_producer) = {
             self.preview_epoch = self.preview_epoch.wrapping_add(1);
             let producer = PreviewFifoProducer { epoch: self.preview_epoch, repeat_v1: preview_repeat_v1 };
@@ -1735,7 +1811,6 @@ impl CaptureManager {
                     }
                     continue;
                 }
-                #[cfg(not(feature = "inproc-encoder"))]
                 if let Some(record) = line.strip_prefix("CAPTURE_RAW_FRAME ") {
                     raw_revisions.lock().unwrap().record(record);
                     continue;
@@ -1789,7 +1864,6 @@ impl CaptureManager {
                 );
                 let _ = mode_tx.send(Some(mode));
             }
-            #[cfg(not(feature = "inproc-encoder"))]
             preview_producer_tx.send_if_modified(|active| {
                 if *active != Some(preview_producer) { return false; }
                 *active = None;
@@ -1807,23 +1881,12 @@ impl CaptureManager {
 
     fn take_helper(&mut self) -> Option<RunningHelper> {
         let helper = self.helper_child.take();
-        #[cfg(not(feature = "inproc-encoder"))]
         if helper.is_some() {
             self.preview_producer_tx.send_replace(None);
         }
         helper
     }
 
-    /// With the in-process encoder there is no child to spawn; the encode loop
-    /// is started per session with the selected dimensions instead.
-    #[cfg(feature = "inproc-encoder")]
-    async fn start_encoder(&mut self) -> Result<(u32, u32)> {
-        let size = self.active_mode();
-        self.bind_fifo_size(size)?;
-        Ok(size)
-    }
-
-    #[cfg(not(feature = "inproc-encoder"))]
     async fn start_encoder(&mut self) -> Result<(u32, u32)> {
         // Always the size the helper really emits, never the one we asked for:
         // a mismatch here shows up as a permanently skewed picture.
@@ -1844,6 +1907,9 @@ impl CaptureManager {
             info!("Encoding at {}x{} (desktop {}x{}, stream scale {})",
                   w, h, self.config.width, self.config.height, n);
         }
+        if self.native_backend_active() {
+            return Ok((w, h));
+        }
         let fifo = fifo_path_for(self.config.instance);
         let track_frames = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate)
             && crate::frame_revision::mux_stats_supported().await;
@@ -1853,7 +1919,6 @@ impl CaptureManager {
         Ok((w, h))
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     async fn spawn_external_encoder(
         config: &CaptureConfig, (w, h): (u32, u32), source: String,
         hevc_low_power: &mut Option<(VaapiMode, bool)>, track_frames: bool,
@@ -2070,7 +2135,6 @@ impl CaptureManager {
         cmd.spawn().context("Failed to spawn ffmpeg encoder")
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     fn reject_failed_hevc_start(&mut self, size: Option<(u32, u32)>, output_ready: bool) -> bool {
         if output_ready || self.config.encoder != "hevc_vaapi" || self.config.ten_bit {
             return false;
@@ -2175,6 +2239,15 @@ impl CaptureManager {
                         continue 'pipeline;
                     }
                 } else {
+                    let before_native = self.native_backend_active();
+                    let mut next_config = self.config.clone();
+                    Self::seed_capture_settings(&mut next_config, &s);
+                    let after_native = !self.native_backend_disabled
+                        && select_encoder_backend(
+                            self.native_backend_requested,
+                            cfg!(feature = "inproc-encoder"),
+                            &next_config,
+                        ) == EncoderBackend::Native;
                     if let Some(stdin) = self.helper_child.as_mut().map(|helper| &mut helper.control) {
                         let mut command = [0; 3];
                         let mut count = 0;
@@ -2182,18 +2255,39 @@ impl CaptureManager {
                             command[count] = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
                             count += 1;
                         }
-                        #[cfg(not(feature = "inproc-encoder"))]
-                        {
-                            let before = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate);
-                            let after = track_raw_revision(s.effective_encoder(), s.fps, s.bitrate);
-                            if before != after {
-                                command[count] = if after { 241 } else { 242 };
-                                count += 1;
+                        if before_native != after_native {
+                            let controls = capture_helper_controls(
+                                after_native,
+                                s.effective_encoder(),
+                                s.fps,
+                                s.bitrate,
+                                (s.width, s.height),
+                            );
+                            command[count..count + controls.len()].copy_from_slice(&controls);
+                            count += controls.len();
+                        } else {
+                            if !after_native {
+                                let before = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate);
+                                let after = track_raw_revision(s.effective_encoder(), s.fps, s.bitrate);
+                                if before != after {
+                                    command[count] = if after { 241 } else { 242 };
+                                    count += 1;
+                                }
                             }
                             let before = early_still_repeats(&self.config.encoder, self.config.fps,
                                 self.config.bitrate, (self.config.width, self.config.height));
-                            let after = early_still_repeats(s.effective_encoder(), s.fps, s.bitrate,
-                                (s.width, s.height));
+                            let after = capture_helper_controls(
+                                after_native,
+                                s.effective_encoder(),
+                                s.fps,
+                                s.bitrate,
+                                (s.width, s.height),
+                            )[1];
+                            let after = match after {
+                                CAPTURE_EARLY_REPEAT_ENABLE => 1,
+                                CAPTURE_EARLY_REPEAT_TWO => 2,
+                                _ => 0,
+                            };
                             if before != after {
                                 command[count] = match after {
                                     1 => CAPTURE_EARLY_REPEAT_ENABLE,
@@ -2247,7 +2341,6 @@ impl CaptureManager {
 
             // An adopted helper skips creation. Warm HEVC for the effective
             // slot profile here, while it can still be waiting for a reader.
-            #[cfg(not(feature = "inproc-encoder"))]
             if self.helper_child.is_none()
                 || (self.encoder_child.is_none() && self.config.encoder == "hevc_vaapi")
             {
@@ -2257,7 +2350,6 @@ impl CaptureManager {
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
                 anyhow::ensure!(!self.abandon_role_preparation(), "The role capture cannot replace its staged helper");
-                #[cfg(not(feature = "inproc-encoder"))]
                 if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
                     crate::frame_revision::warm_mux_stats_probe();
                 }
@@ -2346,11 +2438,11 @@ impl CaptureManager {
             mode_rx.borrow_and_update();
             stream_rx.borrow_and_update();
 
-            #[cfg(not(feature = "inproc-encoder"))]
-            let viewer_gated_encoder = cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some();
+            let native_backend = self.native_backend_active();
+            let viewer_gated_encoder = !native_backend
+                && cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some();
             // Start encoder if not running
             if self.encoder_child.is_none() {
-                #[cfg(not(feature = "inproc-encoder"))]
                 if viewer_gated_encoder {
                     // FFmpeg cannot be asked for an IDR on demand. Start it
                     // once an admitted reader can receive its initial IDR.
@@ -2438,7 +2530,6 @@ impl CaptureManager {
             // The blocking encode loop cannot be aborted, so it is asked to
             // stop through a flag; the helper's keepalive guarantees it wakes
             // from the FIFO read a few times a second to notice.
-            #[cfg(feature = "inproc-encoder")]
             let stop_encode = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
             // Both encoder paths are driven as one task returning the same
@@ -2446,13 +2537,41 @@ impl CaptureManager {
             // and duplicating every arm to satisfy that would be worse.
             let generation = self.video_sessions.generation();
             // A stuck libavcodec call cannot be cancelled like an FFmpeg child.
-            let output_ready = Arc::new(AtomicBool::new(cfg!(feature = "inproc-encoder")));
+            let output_ready = Arc::new(AtomicBool::new(native_backend));
             let mut raw_progress = None;
+            let encoder_fifo = (!native_backend).then(|| Self::fifo_identity(&fifo_path_for(self.config.instance))).flatten();
+            #[cfg(feature = "inproc-encoder")]
+            let native_task = if native_backend {
+                    let (w, h) = encoder_mode.expect("encoder dimensions selected before encoding");
+                    let (name, fps, bitrate, quality, ten_bit) = (
+                        self.config.encoder.clone(),
+                        self.config.fps,
+                        self.config.bitrate,
+                        self.config.quality,
+                        self.config.ten_bit,
+                    );
+                    let (tx2, idr, stopc, lat) = (
+                        tx.clone(),
+                        self.idr_wanted.clone(),
+                        stop_encode.clone(),
+                        self.latency.clone(),
+                    );
+                    let fifo = self.fifo_size_link.clone().context("No size-bound capture FIFO")?;
+                    let repeat_records = self.capture_repeat_enabled();
+                    Some(tokio::task::spawn_blocking(move || {
+                        crate::encoder::run(
+                            &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, stopc,
+                            lat, repeat_records,
+                        )
+                    }))
+                } else {
+                    None
+                };
             #[cfg(not(feature = "inproc-encoder"))]
-            let encoder_fifo = Self::fifo_identity(&fifo_path_for(self.config.instance));
-            let mut encode_task: tokio::task::JoinHandle<Result<()>> = {
-                #[cfg(not(feature = "inproc-encoder"))]
-                {
+            let native_task: Option<tokio::task::JoinHandle<Result<()>>> = None;
+            let mut encode_task: tokio::task::JoinHandle<Result<()>> = if let Some(task) = native_task {
+                task
+            } else {
                     let child = self.encoder_child.as_mut().unwrap();
                     let stdout = child.stdout.take().context("Encoder has no stdout")?;
                     let tracked = child.stderr.take().map(|stderr| {
@@ -2470,43 +2589,6 @@ impl CaptureManager {
                     tokio::spawn(async move {
                         Self::read_loop(stdout, tx2, sessions, lat, codec, generation, cached_keyframe, output_ready, tracked).await
                     })
-                }
-                #[cfg(feature = "inproc-encoder")]
-                {
-                    let (w, h) = encoder_mode.expect("encoder dimensions selected before encoding");
-                    let (name, fps, bitrate, quality, ten_bit) = (
-                        self.config.encoder.clone(),
-                        self.config.fps,
-                        self.config.bitrate,
-                        self.config.quality,
-                        self.config.ten_bit,
-                    );
-                    // The in-process encoder feeds libavcodec NV12 straight
-                    // from the FIFO, with no conversion step to hang 10-bit
-                    // on. Say so rather than letting the setting quietly do
-                    // nothing: a setting that is ignored in silence is worse
-                    // than one that is refused out loud.
-                    if ten_bit {
-                        warn!(
-                            "10-bit is not supported by the in-process encoder — \
-                             encoding 8-bit. Build without --features inproc-encoder for 10-bit."
-                        );
-                    }
-                    let (tx2, idr, stopc, lat) = (
-                        tx.clone(),
-                        self.idr_wanted.clone(),
-                        stop_encode.clone(),
-                        self.latency.clone(),
-                    );
-                    let fifo = self.fifo_size_link.clone().context("No size-bound capture FIFO")?;
-                    let repeat_records = self.capture_repeat_enabled();
-                    tokio::task::spawn_blocking(move || {
-                        crate::encoder::run(
-                            &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, stopc,
-                            lat, repeat_records,
-                        )
-                    })
-                }
             };
 
             // The tablet stopped being a screen: a clean stop, not a crash,
@@ -2514,11 +2596,8 @@ impl CaptureManager {
             let mut display_dropped = false;
             let card = self.helper_card;
             let sessions = self.video_sessions.clone();
-            #[cfg(not(feature = "inproc-encoder"))]
             let quiet_fifo = encoder_fifo.filter(|_| track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate));
-            #[cfg(not(feature = "inproc-encoder"))]
             let mut settled = quiet_fifo.map(|_| sessions.settled_pictures());
-            #[cfg(not(feature = "inproc-encoder"))]
             let mut settled_pending = false;
             let encoder_started_at = Instant::now();
 
@@ -2544,22 +2623,25 @@ impl CaptureManager {
                 }
                 joined = &mut encode_task => {
                     encode_task_joined = true;
+                    let native_failed = native_backend && native_task_failed(&joined);
                     match joined {
                         Ok(Ok(_)) => info!("Encoder finished"),
                         Ok(Err(e)) => warn!("Encoder error: {}. Restarting...", e),
                         Err(e) => warn!("Encoder task failed: {}. Restarting...", e),
                     }
-                    #[cfg(not(feature = "inproc-encoder"))]
+                    if native_failed {
+                        warn!("Native encoder stopped; switching this capture to external FFmpeg");
+                        self.disable_native_backend();
+                        self.enable_external_helper_controls().await;
+                        reconfigure_encoder = true;
+                    }
                     if self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire)) {
                         reconfigure_encoder = true;
                     }
                 }
                 _ = sessions.restart_requested() => {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     let encoder = cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate)
                         .unwrap_or("external");
-                    #[cfg(feature = "inproc-encoder")]
-                    let encoder = "external";
                     match sessions.restart_if_alone(|| Self::rotate_fifo(&fifo_path_for(self.config.instance))) {
                         Ok(true) => {
                             info!("Sole video receiver requested a fresh {encoder} IDR — restarting ffmpeg");
@@ -2573,19 +2655,16 @@ impl CaptureManager {
                     }
                 }
                 _ = async {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     if let Some(settled) = &mut settled {
                         let _ = settled.changed().await;
                         return;
                     }
                     std::future::pending::<()>().await
                 } => {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     { settled_pending = true; }
                     resume_same_encoder = true;
                 }
                 ready = async {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     if settled_pending {
                         if let Some(helper) = &self.helper_child {
                             return helper.control.writable().await;
@@ -2593,7 +2672,6 @@ impl CaptureManager {
                     }
                     std::future::pending::<std::io::Result<()>>().await
                 } => {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     if let (Some(fifo), Some(settled_rx), Some(helper)) = (quiet_fifo, &mut settled, &self.helper_child) {
                         let written = ready.and_then(|()| try_write_settled_control(&helper.control, settled_rx, fifo, generation));
                         settled_pending = match written {
@@ -2606,18 +2684,15 @@ impl CaptureManager {
                             }
                         };
                     }
-                    #[cfg(feature = "inproc-encoder")]
                     let _ = ready;
                     resume_same_encoder = true;
                 }
                 _ = async {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     if viewer_gated_encoder {
                         return sessions.wait_for_idle(ENCODER_IDLE_GRACE).await;
                     }
                     std::future::pending::<()>().await
                 } => {
-                    #[cfg(not(feature = "inproc-encoder"))]
                     match sessions.park_idle_encoder(ENCODER_IDLE_GRACE, || Self::rotate_fifo(&fifo_path_for(self.config.instance))) {
                         Ok(true) => {
                             info!(slot = self.config.instance + 1, "No video viewers — parking encoder");
@@ -2636,12 +2711,9 @@ impl CaptureManager {
                     } else {
                         let stalled = *self.fifo_stall_rx.borrow_and_update();
                         let fifo = fifo_path_for(self.config.instance);
-                        #[cfg(not(feature = "inproc-encoder"))]
                         let changed_profile = || {
                             self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire))
                         };
-                        #[cfg(feature = "inproc-encoder")]
-                        let changed_profile = || false;
                         match Self::prepare_fifo_stall_retry(
                             &fifo, stalled, changed_profile, &mut last_fifo_repair, &sessions,
                         ) {
@@ -2682,7 +2754,6 @@ impl CaptureManager {
                             *previous = now;
                             if now.duration_since(*since) >= ENCODER_START_STALL {
                                 resume_same_encoder = false;
-                                #[cfg(not(feature = "inproc-encoder"))]
                                 if self.reject_failed_hevc_start(encoder_mode, false) {
                                     reconfigure_encoder = true;
                                 }
@@ -2763,7 +2834,6 @@ impl CaptureManager {
                     // otherwise block writing into a full pipe and never reach
                     // its signal handling — a wasted 1.5s SIGTERM timeout on
                     // every stop. Closed, it gets EPIPE and exits at once.
-                    #[cfg(feature = "inproc-encoder")]
                     stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
                     sessions.close_generation();
                     encode_task.abort();
@@ -2802,7 +2872,6 @@ impl CaptureManager {
 
             if replace_encoder {
                 // Finish the old reader and child before opening the new FIFO.
-                #[cfg(feature = "inproc-encoder")]
                 stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
                 if !encode_task_joined {
                     encode_task.abort();
@@ -2842,15 +2911,14 @@ impl CaptureManager {
 
             self.abandon_role_preparation();
             sessions.close_generation();
-            // Wind the encoder down before rebuilding it.
-            #[cfg(feature = "inproc-encoder")]
-            {
-                stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
-                if !encode_task.is_finished() {
-                    let _ = (&mut encode_task).await;
-                }
+            // Close the FFmpeg stdout reader before waiting for it. The helper
+            // can keep feeding the child until the pipeline tears down below.
+            // A running blocking native task instead polls the stop flag.
+            stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
+            if !encode_task_joined {
+                encode_task.abort();
+                let _ = (&mut encode_task).await;
             }
-            encode_task.abort();
 
             break;
             }
@@ -2922,7 +2990,6 @@ impl CaptureManager {
         }
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     async fn read_loop(
         mut stdout: impl tokio::io::AsyncRead + Unpin,
         tx: broadcast::Sender<VideoPacket>,
@@ -3125,7 +3192,6 @@ mod helper_snapshot_tests {
     use super::*;
     use std::os::{fd::AsFd, unix::ffi::OsStrExt};
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[tokio::test]
     async fn vaapi_async_depth_probe_retries_transient_failure_then_caches_support() {
         use std::cell::Cell;
@@ -3149,7 +3215,6 @@ mod helper_snapshot_tests {
         assert_eq!(calls.get(), 2, "successful capability result must be cached");
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[tokio::test]
     async fn vaapi_async_depth_probe_caches_conclusive_absence() {
         use std::cell::Cell;
@@ -3167,7 +3232,6 @@ mod helper_snapshot_tests {
         assert_eq!(calls.get(), 1, "conclusive absence must be cached");
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[tokio::test(start_paused = true)]
     async fn concurrent_vaapi_async_depth_waiters_timeout_and_allow_retry() {
         let supported = Arc::new(tokio::sync::OnceCell::new());
@@ -3285,7 +3349,6 @@ mod helper_snapshot_tests {
         Ok(())
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[test]
     fn role_capture_reuses_the_staged_helper_then_resumes_ordinary_capture() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -3301,7 +3364,6 @@ mod helper_snapshot_tests {
         Ok(())
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[tokio::test]
     #[ignore = "only run through the private runtime and synthetic helper fixture"]
     async fn role_capture_stage_child() -> Result<()> {
@@ -3490,9 +3552,11 @@ while IFS= read -n 1 -r; do :; done
                 .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XAUTHORITY");
             if let Some(request) = request {
-                child.env("USCREEN_CAPTURE_FIFO_REPEAT_V1", request);
+                child.env("USCREEN_CAPTURE_FIFO_REPEAT_V1", request)
+                    .env("USCREEN_ENCODER_BACKEND", "native");
             } else {
-                child.env_remove("USCREEN_CAPTURE_FIFO_REPEAT_V1");
+                child.env_remove("USCREEN_CAPTURE_FIFO_REPEAT_V1")
+                    .env_remove("USCREEN_ENCODER_BACKEND");
             }
             anyhow::ensure!(child.status()?.success(), "Private capture FIFO handover failed: {request:?}");
         }
@@ -3512,16 +3576,18 @@ while IFS= read -n 1 -r; do :; done
             while IFS= read -n 1 -r command; do
                 if [[ $command == $'\xf3' ]]; then
                     case "$1" in
+                        421) if [[ $2 == preview ]]; then printf 'PREVIEW_FIFO_REPEAT_V1 card421\n'; fi ;;
                         422) printf 'PREVIEW_FIFO_REPEAT_V1 card422\nCAPTURE_FIFO_REPEAT_V1 card422\n' ;;
-                        423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card423 trailing\n' ;;
+                        423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\n'; if [[ $2 == preview ]]; then printf 'PREVIEW_FIFO_REPEAT_V1 card423\n'; fi; printf 'CAPTURE_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card423 trailing\n' ;;
                     esac
                     printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\n' "$1"
                 fi
             done
         "#;
         let children: Vec<_> = slots.iter().map(|(_, card)| {
+            let preview_mode = if cfg!(feature = "inproc-encoder") { "preview" } else { "" };
             std::process::Command::new(bash).env("LC_ALL", "C")
-                .args(["-c", fixture, "fixture", &card.to_string()])
+                .args(["-c", fixture, "fixture", &card.to_string(), preview_mode])
                 .stdin(Stdio::piped()).stdout(Stdio::piped())
                 .spawn().map(FixtureHelper)
         }).collect::<std::io::Result<_>>()?;
@@ -3546,9 +3612,7 @@ while IFS= read -n 1 -r; do :; done
         for (resumed, ((instance, card), origin)) in prepared.into_iter().zip(slots.into_iter().zip(origins)) {
             let cap = CaptureConfig { instance, card: Some(card), ..Default::default() };
             let mut manager = CaptureManager::new(cap, watch::channel(Vec::new()).1);
-            #[cfg(not(feature = "inproc-encoder"))]
             let producer = manager.preview_producer_rx();
-            #[cfg(not(feature = "inproc-encoder"))]
             assert_eq!(*producer.borrow(), None);
             manager.adopt_prepared(resumed)?;
             assert_eq!(manager.helper_child.as_ref().unwrap().process.identity()?, origin);
@@ -3591,8 +3655,41 @@ while IFS= read -n 1 -r; do :; done
             assert_eq!(CaptureManager::fifo_identity(next_selected), CaptureManager::fifo_identity(&base));
             assert!(std::fs::symlink_metadata(selected).is_err());
             assert!(std::fs::symlink_metadata(next_rejected).is_err());
-            #[cfg(not(feature = "inproc-encoder"))]
-            assert_eq!(*producer.borrow(), Some(PreviewFifoProducer { epoch: 1, repeat_v1: card == 422 }));
+            assert_eq!(*producer.borrow(), Some(PreviewFifoProducer {
+                epoch: 1, repeat_v1: cfg!(feature = "inproc-encoder") || card == 422,
+            }));
+            if repeats {
+                let old_tagged = std::fs::OpenOptions::new().read(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(&next_tagged)?;
+                let old_metadata = old_tagged.metadata()?;
+                let old_tagged_inode = (old_metadata.dev(), old_metadata.ino());
+                let mut old_writer = std::fs::OpenOptions::new().write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(&next_tagged)?;
+                CaptureManager::rotate_fifo(&base)?;
+                manager.disable_native_backend();
+                manager.bind_fifo_size((800, 480))?;
+                let fallback_raw = format!("{base}.800x480");
+                let fallback_tagged = format!("{fallback_raw}.repeat-v1");
+                let fallback_inode = CaptureManager::fifo_identity(&base).context("No fallback FIFO")?;
+                assert_ne!(fallback_inode, old_tagged_inode);
+                assert_eq!(CaptureManager::fifo_identity(&fallback_raw), Some(fallback_inode));
+                assert!(std::fs::symlink_metadata(&fallback_tagged).is_err());
+                assert_eq!(manager.helper_child.as_ref().unwrap().process.identity()?, origin);
+
+                let mut raw_reader = std::fs::OpenOptions::new().read(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(&fallback_raw)?;
+                let mut raw_writer = std::fs::OpenOptions::new().write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(&fallback_raw)?;
+                use std::io::{Read, Write};
+                old_writer.write_all(&[0xA5])?;
+                let mut byte = [0];
+                assert_eq!(raw_reader.read(&mut byte).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+                raw_writer.write_all(&[0x5a])?;
+                raw_reader.read_exact(&mut byte)?;
+                assert_eq!(byte, [0x5a]);
+                drop(old_tagged);
+                drop(old_writer);
+            }
             managers.push(manager);
         }
         assert!(CaptureExport::for_slots(&slots[..2]).is_err());
@@ -3606,10 +3703,25 @@ while IFS= read -n 1 -r; do :; done
         }
         for manager in &mut managers {
             manager.shutdown().await;
-            #[cfg(not(feature = "inproc-encoder"))]
             assert_eq!(*manager.preview_producer_rx().borrow(), None);
         }
         assert!(CaptureExport::for_slots(&slots).is_err());
+        #[cfg(feature = "inproc-encoder")]
+        {
+            let child = std::process::Command::new(bash).env("LC_ALL", "C")
+                .args(["-c", fixture, "fixture", "424"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+            let _child = FixtureHelper(child);
+            let child = &_child.0;
+            let missing_preview = InheritedCapture {
+                instance: 1024,
+                card: 424,
+                identity: HelperIdentity::for_parent(child.id(), std::process::id())?,
+                control: child.stdin.as_ref().unwrap().as_fd().try_clone_to_owned()?,
+                events: child.stdout.as_ref().unwrap().as_fd().try_clone_to_owned()?,
+            };
+            assert!(PreparedCapture::prepare_batch(&[(1024, 424)], vec![missing_preview], bash).await.is_err());
+        }
         Ok(())
     }
 }
@@ -3622,10 +3734,20 @@ pub(crate) struct H264AnnexBPacketizer {
     sps: Vec<u8>,
     pps: Vec<u8>,
     codec: Codec,
+    require_vps: bool,
 }
 
 impl H264AnnexBPacketizer {
     pub(crate) fn new(codec: Codec) -> Self {
+        Self::with_vps_requirement(codec, false)
+    }
+
+    #[cfg(feature = "inproc-encoder")]
+    pub(crate) fn new_native(codec: Codec) -> Self {
+        Self::with_vps_requirement(codec, true)
+    }
+
+    fn with_vps_requirement(codec: Codec, require_vps: bool) -> Self {
         Self {
             pending_access_unit: Vec::new(),
             pending_has_vcl: false,
@@ -3634,6 +3756,7 @@ impl H264AnnexBPacketizer {
             sps: Vec::new(),
             pps: Vec::new(),
             codec,
+            require_vps,
         }
     }
 
@@ -3643,7 +3766,6 @@ impl H264AnnexBPacketizer {
         self.push_frame_with_capacity(frame, None)
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     fn push_direct_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
         // Direct AVC encoders can put several slices of one picture in the AVI chunk.
         self.push_frame_with_capacity(frame, (self.codec == Codec::H264).then_some(frame.len()))
@@ -3661,8 +3783,7 @@ impl H264AnnexBPacketizer {
     }
 
     fn codec_config(&self) -> Option<Bytes> {
-        #[cfg(feature = "inproc-encoder")]
-        if self.codec == Codec::Hevc && self.vps.is_empty() {
+        if self.require_vps && self.codec == Codec::Hevc && self.vps.is_empty() {
             return None;
         }
         if !self.sps.is_empty() && !self.pps.is_empty() {
@@ -3884,7 +4005,7 @@ fn annex_b_packetizer_distinguishes_a_non_idr_i_slice_from_an_idr() {
 #[cfg(all(test, feature = "inproc-encoder"))]
 #[test]
 fn native_hevc_irap_needs_all_parameter_sets_for_a_new_reader() {
-    let mut packetizer = H264AnnexBPacketizer::new(Codec::Hevc);
+    let mut packetizer = H264AnnexBPacketizer::new_native(Codec::Hevc);
     let vps = b"\0\0\0\x01\x40\x01\x80";
     let sps_pps = b"\0\0\0\x01\x42\x01\x80\0\0\0\x01\x44\x01\x80";
     let irap = b"\0\0\0\x01\x26\x01\x80";
@@ -3900,8 +4021,77 @@ fn native_hevc_irap_needs_all_parameter_sets_for_a_new_reader() {
     assert_eq!(complete[0].codec_config.as_deref(), Some([vps.as_slice(), sps_pps].concat().as_slice()));
 }
 
-#[cfg(all(test, not(feature = "inproc-encoder")))]
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn native_backend_selection_is_explicit_and_rejects_main10() {
+        use super::{select_encoder_backend, CaptureConfig, EncoderBackend};
+
+        let nvenc = CaptureConfig { encoder: "h264_nvenc".into(), ..CaptureConfig::default() };
+        assert_eq!(select_encoder_backend(false, true, &nvenc), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(true, false, &nvenc), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(true, true, &nvenc), EncoderBackend::Native);
+
+        let hevc = CaptureConfig { encoder: "hevc_vaapi".into(), ..CaptureConfig::default() };
+        assert_eq!(select_encoder_backend(true, true, &hevc), EncoderBackend::Native);
+        let alias = CaptureConfig { encoder: "vaapih264enc".into(), ..CaptureConfig::default() };
+        assert_eq!(select_encoder_backend(true, true, &alias), EncoderBackend::Native);
+
+        let main10 = CaptureConfig { ten_bit: true, ..hevc.clone() };
+        assert_eq!(select_encoder_backend(true, true, &main10), EncoderBackend::External);
+        let software = CaptureConfig { encoder: "libx264".into(), ..nvenc.clone() };
+        assert_eq!(select_encoder_backend(true, true, &software), EncoderBackend::External);
+    }
+
+    #[test]
+    fn repeat_opt_in_alone_does_not_select_native_or_tagged_input() {
+        use super::capture_repeat_requested;
+        assert!(!capture_repeat_requested(false, true, true));
+        assert!(!capture_repeat_requested(true, false, true));
+        assert!(capture_repeat_requested(true, true, true));
+        assert!(!super::capture_repeat_enabled(true, false, true));
+        assert!(!super::capture_repeat_enabled(true, true, false));
+        assert!(super::capture_repeat_enabled(true, true, true));
+    }
+
+    #[test]
+    fn native_and_external_profiles_keep_same_early_still_cadence() {
+        let native = super::capture_helper_controls(true, "h264_vaapi", 30, 4_000, (1280, 720));
+        let external = super::capture_helper_controls(false, "h264_vaapi", 30, 4_000, (1280, 720));
+        assert_eq!(native[1], super::CAPTURE_EARLY_REPEAT_TWO);
+        assert_eq!(external[1], native[1]);
+        assert_eq!(native[0], 242, "raw-frame metadata remains disabled for native input");
+        assert_eq!(external[0], 241, "external tracked path keeps raw-frame metadata");
+    }
+
+    #[tokio::test]
+    async fn clean_native_task_exit_retries_and_cancellation_does_not_force_fallback() {
+        use super::native_task_failed;
+
+        let clean = tokio::spawn(async { Ok::<(), anyhow::Error>(()) }).await;
+        assert!(!native_task_failed(&clean));
+
+        let failed = tokio::spawn(async { Err::<(), anyhow::Error>(anyhow::anyhow!("encoder failed")) }).await;
+        assert!(native_task_failed(&failed));
+
+        let cancelled = tokio::spawn(std::future::pending::<anyhow::Result<()>>());
+        cancelled.abort();
+        assert!(!native_task_failed(&cancelled.await));
+    }
+
+    #[test]
+    fn external_hevc_packetizer_keeps_legacy_parameter_set_requirement() {
+        use super::{Codec, H264AnnexBPacketizer};
+        let mut external = H264AnnexBPacketizer::new(Codec::Hevc);
+        let sps_pps = b"\0\0\0\x01\x42\x01\x80\0\0\0\x01\x44\x01\x80";
+        let irap = b"\0\0\0\x01\x26\x01\x80";
+        assert!(external.push_frame(sps_pps).is_empty());
+        let packets = external.push_frame(irap);
+        assert_eq!(packets.len(), 1);
+        assert!(packets[0].is_idr);
+        assert_eq!(packets[0].codec_config.as_deref(), Some(sps_pps.as_slice()));
+    }
+
     #[tokio::test]
     async fn pending_settled_control_reads_the_revoked_state_after_backpressure() {
         use tokio::io::AsyncReadExt;
@@ -3925,7 +4115,6 @@ mod tests {
         assert_eq!(helper.try_read(&mut [0]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[test]
     fn vaapi_buffer_gives_text_room_and_preserves_fast_profiles() {
         assert_eq!(super::vaapi_buffer_kbits(4_000, 30), 800);
@@ -4340,7 +4529,6 @@ mod tests {
         assert!(!second[0].is_idr);
     }
 
-    #[cfg(not(feature = "inproc-encoder"))]
     #[test]
     fn direct_avc_packetizer_keeps_config_and_slice_boundaries() {
         let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);

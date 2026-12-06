@@ -143,7 +143,6 @@ async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>) -> Resul
     probe_sample(encoder, vaapi_device_override, "color=size=256x144:rate=1", &[]).await
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 pub(crate) async fn probe_hevc_mode(
     (width, height): (u32, u32), fps: u32, options: &[String],
 ) -> Result<(), String> {

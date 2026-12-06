@@ -1052,7 +1052,6 @@ pub async fn primary_output(ours: &[String]) -> Option<String> {
     real.iter().find(|o| o.primary).or_else(|| real.first()).map(|o| o.name.clone())
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DesktopRegion {
     pub x: u32,
@@ -1061,7 +1060,6 @@ pub struct DesktopRegion {
     pub height: u32,
 }
 
-#[cfg(not(feature = "inproc-encoder"))]
 pub async fn desktop_regions() -> Option<Vec<(String, DesktopRegion)>> {
     let targets: Vec<_> = crate::vdisplay::evdi_connectors().into_iter()
         .map(|connector| Target { name: connector.name, edid: connector.edid }).collect();
