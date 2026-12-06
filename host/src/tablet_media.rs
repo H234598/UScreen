@@ -126,7 +126,7 @@ mod camera;
 mod speaker_opus;
 mod speaker_queue;
 use speaker_opus::{SpeakerOpusEncoder, SpeakerOpusMode};
-use speaker_queue::{Packet as SpeakerPacket, SpeakerQueue, PCM_FRAME_BYTES, PCM_PACKET_BYTES};
+use speaker_queue::{Packet as SpeakerPacket, SpeakerQueue, PCM_FRAME_BYTES, PCM_PACKET_BYTES, PCM_RATE};
 
 enum SpeakerFormat {
     Pcm { chunks: bool },
@@ -409,12 +409,35 @@ async fn play_on_tablet(
 const SPEAKER_CAPTURE_IDLE: Duration = Duration::from_millis(40);
 const PAN_OPUS_BATCH_PACKETS: usize = 4;
 
+#[derive(Default)]
+struct SpeakerCaptureIdle {
+    audio_until: Option<Instant>,
+}
+
+impl SpeakerCaptureIdle {
+    fn observe(&mut self, bytes: usize) {
+        let now = Instant::now();
+        let start = self.audio_until.unwrap_or(now).max(now);
+        let duration = Duration::from_nanos(bytes as u64 * 1_000_000_000 / (PCM_FRAME_BYTES * PCM_RATE) as u64);
+        // Cover a 4096-frame graph block without indefinitely deferring the
+        // final samples when the pipe delivers a backlog all at once.
+        let max_lead = Duration::from_nanos(4096 * 1_000_000_000 / PCM_RATE as u64);
+        self.audio_until = Some((start + duration).min(now + max_lead));
+    }
+
+    fn deadline(&self) -> Instant {
+        let minimum = Instant::now() + SPEAKER_CAPTURE_IDLE;
+        // Allow one Opus frame of scheduling slack after the captured samples.
+        self.audio_until.map_or(minimum, |end| minimum.max(end + Duration::from_millis(10)))
+    }
+}
+
 async fn read_speaker_input(
-    source: &mut (impl AsyncRead + Unpin), output: &mut [u8], flush_on_idle: bool,
+    source: &mut (impl AsyncRead + Unpin), output: &mut [u8], idle_deadline: Option<Instant>,
 ) -> Result<Option<usize>> {
     let read = source.read(output);
-    let count = if flush_on_idle {
-        match tokio::time::timeout(SPEAKER_CAPTURE_IDLE, read).await {
+    let count = if let Some(deadline) = idle_deadline {
+        match tokio::time::timeout_at(deadline, read).await {
             Ok(result) => result,
             Err(_) => return Ok(None),
         }
@@ -446,19 +469,22 @@ async fn capture_speaker_opus(
 ) -> Result<()> {
     let mut pcm = [0; speaker_opus::PCM_BYTES];
     let mode = encoder.mode();
-    // PipeWire delivers PCM in graph quanta, which can arrive more than one
-    // Opus frame apart. Only pad after a gap in input, restarting the timeout
-    // on every successful read so normal quanta form a continuous sample stream.
+    // Keep samples from consecutive PipeWire graph blocks contiguous even
+    // when a block spans more than the minimum idle interval.
+    let mut idle = SpeakerCaptureIdle::default();
     let mut buffered = 0;
     let mut flush_lookahead = false;
     let mut packets_since_yield = 0;
     loop {
-        let flush_on_idle = buffered >= PCM_FRAME_BYTES || flush_lookahead;
-        if let Some(count) = read_speaker_input(&mut stdout, &mut pcm[buffered..], flush_on_idle).await? {
+        let deadline = (buffered >= PCM_FRAME_BYTES || flush_lookahead).then(|| idle.deadline());
+        if let Some(count) = read_speaker_input(&mut stdout, &mut pcm[buffered..], deadline).await? {
+            idle.observe(count);
             buffered += count;
             if buffered < pcm.len() {
                 continue;
             }
+        } else {
+            idle = SpeakerCaptureIdle::default();
         }
         // The encoder retains some of the last samples even after an exact
         // 10 ms input packet. Send one silent packet when capture goes idle.
@@ -486,10 +512,14 @@ async fn capture_speaker_pcm(
     // 20 ms of 48 kHz stereo signed 16-bit PCM.
     let mut pcm = [0; PCM_PACKET_BYTES];
     let mut buffered = 0;
+    let mut idle = SpeakerCaptureIdle::default();
     loop {
-        let flush_on_idle = !speaker_chunks && buffered >= PCM_FRAME_BYTES;
-        match read_speaker_input(&mut stdout, &mut pcm[buffered..], flush_on_idle).await? {
+        let deadline = (!speaker_chunks && buffered >= PCM_FRAME_BYTES).then(|| idle.deadline());
+        match read_speaker_input(&mut stdout, &mut pcm[buffered..], deadline).await? {
             Some(count) => {
+                if !speaker_chunks {
+                    idle.observe(count);
+                }
                 buffered += count;
                 if !speaker_chunks && buffered < pcm.len() {
                     continue;
@@ -504,6 +534,7 @@ async fn capture_speaker_pcm(
             }
             None => {
                 // A legacy receiver accepts only full 20 ms packets.
+                idle = SpeakerCaptureIdle::default();
                 let (tail, remainder) = pad_speaker_packet(&mut pcm, buffered);
                 audio.push_pcm(&pcm);
                 pcm[..remainder].copy_from_slice(&tail[..remainder]);
@@ -1102,7 +1133,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn opus_preserves_pipewire_sample_count_across_normal_capture_quanta() {
         use SpeakerOpusMode::{Legacy, Pan72};
-        for (mode, quantum_frames) in [(Legacy, 512usize), (Legacy, 1024), (Pan72, 512), (Pan72, 1024)] {
+        let quanta = [
+            (Legacy, 512usize), (Legacy, 1024), (Legacy, 2048), (Legacy, 4096),
+            (Pan72, 512), (Pan72, 1024), (Pan72, 2048), (Pan72, 4096),
+        ];
+        for (mode, quantum_frames) in quanta {
             let block = vec![27; quantum_frames * PCM_FRAME_BYTES];
             let (mut writer, reader) = tokio::io::duplex(block.len() * 2);
             let packets = Arc::new(SpeakerQueue::new(0));
@@ -1114,7 +1149,7 @@ mod tests {
             // Both inputs contain a whole number of 480-sample Opus frames.
             let blocks = 15;
             let source_packets = blocks * block.len() / speaker_opus::PCM_BYTES;
-            let period = Duration::from_secs_f64(quantum_frames as f64 / 48_000.0);
+            let period = Duration::from_secs_f64(quantum_frames as f64 / PCM_RATE as f64);
             let source = tokio::spawn(async move {
                 let start = Instant::now();
                 for index in 0..blocks {
@@ -1278,6 +1313,33 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(80), packets.recv()).await.is_err());
         drop(writer);
         assert!(capture.await.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn legacy_pcm_does_not_pad_between_large_capture_quanta() {
+        let quantum_frames = 2048;
+        let quantum_bytes = quantum_frames as usize * PCM_FRAME_BYTES;
+        let quantum_period = Duration::from_secs_f64(f64::from(quantum_frames) / PCM_RATE as f64);
+        let input: Vec<_> = (1..=15 * quantum_frames).flat_map(i32::to_le_bytes).collect();
+        let (mut writer, reader) = tokio::io::duplex(quantum_bytes);
+        let packets = SpeakerQueue::new(0);
+        let source = async {
+            let start = Instant::now();
+            for (index, quantum) in input.chunks_exact(quantum_bytes).enumerate() {
+                tokio::time::sleep_until(start + quantum_period * index as u32).await;
+                writer.write_all(quantum).await.unwrap();
+            }
+            drop(writer);
+        };
+        let verify = async {
+            for expected in input.chunks_exact(PCM_PACKET_BYTES) {
+                let packet = tokio::time::timeout(Duration::from_millis(100), packets.recv()).await.unwrap();
+                assert!(packet.bytes == expected, "PCM was padded between PipeWire blocks");
+            }
+            assert!(packets.try_recv().is_none());
+        };
+        let (_, capture, ()) = tokio::join!(source, capture_speaker_pcm(reader, &packets, false), verify);
+        assert_eq!(capture.unwrap_err().to_string(), "Linux speaker sink closed");
     }
 
     #[tokio::test]

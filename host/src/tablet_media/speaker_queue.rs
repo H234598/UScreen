@@ -8,7 +8,7 @@ use tokio::time::Instant;
 
 pub(super) const PCM_FRAME_BYTES: usize = 4;
 pub(super) const PCM_PACKET_BYTES: usize = 3840;
-const PCM_RATE: usize = 48_000;
+pub(super) const PCM_RATE: usize = 48_000;
 const BACKLOG_MS: usize = 240;
 const BACKLOG_FRAMES: usize = PCM_RATE * BACKLOG_MS / 1000;
 const BACKLOG_AGE: Duration = Duration::from_millis(BACKLOG_MS as u64);
