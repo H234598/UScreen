@@ -6,6 +6,7 @@
 #include <libavfilter/buffersrc.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/time.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -135,13 +136,13 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
     AVFilterContext *source = NULL, *sink = NULL;
     AVPacket *sample = av_packet_alloc(), *previous = av_packet_alloc(), *encoded = av_packet_alloc();
     AVFrame *input = av_frame_alloc(), *output = av_frame_alloc();
-    AVRational clock = capture->streams[0]->time_base;
+    const AVRational clock = AV_TIME_BASE_Q;
     bool result = false;
     if (!graph || !sample || !previous || !encoded || !input || !output
             || !open_conversion(graph, &source, &sink, geometry, clock)) goto done;
 
     int dropped = 0;
-    int64_t first_pts = AV_NOPTS_VALUE, last_picture = -1, last_keyframe = -DESKTOP_FPS;
+    int64_t first_arrival = AV_NOPTS_VALUE, last_picture = -1, last_keyframe = -DESKTOP_FPS;
     while (true) {
         int status = av_read_frame(capture, sample);
         if (status == AVERROR_EOF) {
@@ -153,7 +154,9 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
             fputs("preview encoder: invalid packed X11 picture\n", stderr);
             break;
         }
-        if (first_pts == AV_NOPTS_VALUE) first_pts = sample->pts;
+        /* x11grab paces monotonically, but its packet PTS uses the wall clock. */
+        const int64_t arrival = av_gettime_relative();
+        if (first_arrival == AV_NOPTS_VALUE) first_arrival = arrival;
         /* Match VFR behavior when adjacent capture timestamps round to the same tick. */
         bool duplicate = previous->buf && same_pixels(sample->data, previous->data, bytes);
         if (duplicate && dropped < MAX_DUPLICATE_DROPS) {
@@ -164,7 +167,7 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
         dropped = 0;
         av_packet_unref(previous);
         av_packet_move_ref(previous, sample);
-        const int64_t elapsed = av_sat_sub64(previous->pts, first_pts);
+        const int64_t elapsed = av_sat_sub64(arrival, first_arrival);
         const int64_t tick = av_rescale_q(elapsed, clock, codec->time_base);
         /* Invalidate the conversion even when the changed sample shares a tick. */
         if (!duplicate) av_frame_unref(output);
