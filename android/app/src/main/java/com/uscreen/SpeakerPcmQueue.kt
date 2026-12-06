@@ -368,13 +368,15 @@ internal suspend inline fun writeSpeakerPcmFully(
     var stalledAt: Long? = null
     while (written < end) {
         context.ensureActive()
-        // The track can briefly fill during valid playback. Only consecutive
-        // writes without progress count against the recovery deadline.
-        if (stalledAt != null && nowNanos() - stalledAt >= SPEAKER_WRITE_STALL_NS) return null
         val size = write(written, end - written)
         if (size < 0) return size
         if (size == 0) {
-            if (stalledAt == null) stalledAt = nowNanos()
+            val now = nowNanos()
+            val previousStall = stalledAt
+            // A late coroutine wake can outlast the timer while the native
+            // track drains normally. Recover only if it still makes no progress.
+            if (previousStall == null) stalledAt = now
+            else if (now - previousStall >= SPEAKER_WRITE_STALL_NS) return null
             waitForSpace()
         } else {
             written += size

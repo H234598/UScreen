@@ -66,7 +66,25 @@ class SpeakerPcmQueueTest {
         }
         assertNull(result)
         assertEquals(2_000_000_000L, now)
-        assertEquals(400, writes)
+        assertEquals(401, writes)
+    }
+
+    @Test fun pcmWriteProbesTheTrackAfterAnOverdueWakeup() = runBlocking {
+        for (outcome in listOf(8, -6)) {
+            var now = 0L
+            val replies = listOf(0, outcome).iterator()
+            val result = writeSpeakerPcmFully(
+                offset = 4, count = 8, nowNanos = { now },
+                waitForSpace = { now += 2_200_000_000L },
+            ) { offset, count ->
+                assertEquals(4, offset)
+                assertEquals(8, count)
+                replies.next()
+            }
+            assertEquals(if (outcome > 0) 0 else outcome, result)
+            assertEquals(2_200_000_000L, now)
+            assertTrue(!replies.hasNext())
+        }
     }
 
     @Test fun partialPcmWritesRenewTheStallLimitAndPreserveTheByteRange() = runBlocking {
