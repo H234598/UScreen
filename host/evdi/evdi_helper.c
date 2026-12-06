@@ -1317,15 +1317,25 @@ static void mark_damage(const struct evdi_rect *rects, int n) {
 /* Compare RGB exactly, ignoring stride padding and the channel the converter
    does not read. Keep grabbing/acknowledging EVDI updates even when this says
    nothing changed: delaying those grabs can stall compositor progress. */
+static inline uint32_t rgb_block_difference(const u32a *src, const u32a *ref) {
+    uint32_t difference = 0;
+    for (int i = 0; i < 16; i++)
+        difference |= src[i] ^ ref[i];
+    return difference;
+}
+
 static inline int rgb_row_changed(const u32a *src, const u32a *ref,
                                    int width, uint32_t mask) {
     if (width > 0 && ((src[0] ^ ref[0]) & mask)) return 1;
-    int x = 0;
-    for (; x + 16 <= width; x += 16) {
-        uint32_t difference = 0;
-        for (int i = 0; i < 16; i++) difference |= src[x + i] ^ ref[x + i];
-        if (difference & mask) return 1;
+    /* A byte comparison has already found a difference. Probe the end of
+       the row before scanning so right-edge changes don't make us reread it. */
+    if (width >= 16) {
+        width -= 16;
+        if (rgb_block_difference(src + width, ref + width) & mask) return 1;
     }
+    int x = 0;
+    for (; x + 16 <= width; x += 16)
+        if (rgb_block_difference(src + x, ref + x) & mask) return 1;
     for (; x < width; x++)
         if ((src[x] ^ ref[x]) & mask) return 1;
     return 0;
