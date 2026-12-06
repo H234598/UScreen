@@ -765,9 +765,13 @@ static void *preview_writer_thread(void *arg) {
             }
             struct pollfd pfd = { .fd = g_preview_fifo_fd, .events = POLLOUT };
             long long wait = deadline - now_ms();
-            int ready = wait > 0 ? poll(&pfd, 1, (int)wait) : 0;
-            if (ready < 0 && errno == EINTR) continue;
-            if (ready <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+            /* A descheduled writer gets one progress attempt after the reader drains. */
+            bool expired_write_attempt = wait <= 0;
+            if (wait > 0) {
+                int ready = poll(&pfd, 1, (int)wait);
+                if (ready < 0 && errno == EINTR) continue;
+                if (ready <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+            }
             ssize_t n;
             if (repeat) {
                 /* Poll may have slept through a mode change. Serialize the
@@ -782,7 +786,7 @@ static void *preview_writer_thread(void *arg) {
             } else {
                 n = write(g_preview_fifo_fd, ptr, remaining);
             }
-            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EINTR && !expired_write_attempt) continue;
             if (n <= 0) break;
             if (tag_pending) {
                 tag_pending = false;

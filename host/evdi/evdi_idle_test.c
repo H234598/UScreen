@@ -6,12 +6,15 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 static int create_test_thread(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static int observe_writer_poll(struct pollfd *, nfds_t, int);
 static int observe_writer_ppoll(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
 static int preview_fixture_clock_gettime(clockid_t, struct timespec *);
 static ssize_t capture_fixture_write(int, const void *, size_t);
+static ssize_t preview_deadline_fixture_writev(int, const struct iovec *, int);
+#define writev preview_deadline_fixture_writev
 #define pthread_create create_test_thread
 #define poll observe_writer_poll
 #define ppoll observe_writer_ppoll
@@ -21,6 +24,7 @@ static ssize_t capture_fixture_write(int, const void *, size_t);
 #include "evdi_helper.c"
 #undef main
 #undef write
+#undef writev
 #undef clock_gettime
 #undef ppoll
 #undef poll
@@ -49,8 +53,46 @@ static unsigned char *capture_fixture_rescued;
 static size_t capture_fixture_rescued_size;
 static _Thread_local bool use_capture_fixture_clock;
 static _Thread_local bool capture_fixture_after_first_write;
+static atomic_llong preview_deadline_fixture_now_ms;
+static atomic_int preview_deadline_fixture_writes;
+static atomic_int preview_deadline_fixture_expired_attempts;
+static atomic_llong preview_deadline_fixture_first_write;
+static atomic_llong preview_deadline_fixture_captured;
+static atomic_bool preview_deadline_fixture_drain;
+static atomic_bool preview_deadline_fixture_rebase;
+static atomic_bool preview_deadline_fixture_expired;
+static atomic_bool preview_deadline_fixture_expiry_fired;
+static int preview_deadline_fixture_reader = -1;
+static unsigned char *preview_deadline_fixture_bytes;
+static size_t preview_deadline_fixture_capacity;
+static _Thread_local bool use_preview_deadline_fixture_clock;
 
 static int preview_fixture_clock_gettime(clockid_t clock, struct timespec *time) {
+    if (use_preview_deadline_fixture_clock && clock == CLOCK_MONOTONIC) {
+        long long ms = atomic_load(&preview_deadline_fixture_now_ms);
+        bool rebasing = atomic_exchange(&preview_deadline_fixture_rebase, false);
+        if (!rebasing && atomic_load(&preview_deadline_fixture_writes) > 0
+                && !atomic_load(&preview_deadline_fixture_expiry_fired)) {
+            ms += PREVIEW_WRITE_STALL_MS + 1;
+            atomic_store(&preview_deadline_fixture_expiry_fired, true);
+            atomic_store(&preview_deadline_fixture_expired, true);
+            if (atomic_load(&preview_deadline_fixture_drain)) {
+                long long captured = atomic_load(&preview_deadline_fixture_captured);
+                while ((size_t)captured < preview_deadline_fixture_capacity) {
+                    ssize_t n = read(preview_deadline_fixture_reader,
+                            preview_deadline_fixture_bytes + (size_t)captured,
+                            preview_deadline_fixture_capacity - (size_t)captured);
+                    if (n <= 0) break;
+                    captured += n;
+                }
+                atomic_store(&preview_deadline_fixture_captured, captured);
+            }
+        }
+        atomic_store(&preview_deadline_fixture_now_ms, ms);
+        time->tv_sec = ms / 1000;
+        time->tv_nsec = (ms % 1000) * 1000000;
+        return 0;
+    }
     if (use_capture_fixture_clock && clock == CLOCK_MONOTONIC) {
         long long ms = atomic_load(&capture_fixture_now_ms);
         if (atomic_load(&capture_fixture_write_count) > 0) {
@@ -89,6 +131,11 @@ static void *preview_writer_with_fixture_clock(void *arg) {
     return preview_writer_thread(arg);
 }
 
+static void *preview_writer_with_deadline_fixture_clock(void *arg) {
+    use_preview_deadline_fixture_clock = true;
+    return preview_writer_thread(arg);
+}
+
 static void *capture_writer_with_fixture_clock(void *arg) {
     use_capture_fixture_clock = true;
     return writer_thread(arg);
@@ -98,6 +145,31 @@ static ssize_t capture_fixture_write(int fd, const void *buffer, size_t count) {
     ssize_t written = write(fd, buffer, count);
     if (written > 0 && use_capture_fixture_clock && fd == g_capture_fifo_fd)
         atomic_fetch_add(&capture_fixture_write_count, 1);
+    if (fd == g_preview_fifo_fd && use_preview_deadline_fixture_clock) {
+        if (atomic_exchange(&preview_deadline_fixture_expired, false))
+            atomic_fetch_add(&preview_deadline_fixture_expired_attempts, 1);
+        if (written > 0) {
+            if (atomic_load(&preview_deadline_fixture_writes) == 0)
+                atomic_store(&preview_deadline_fixture_first_write, written);
+            atomic_fetch_add(&preview_deadline_fixture_writes, 1);
+            atomic_store(&preview_deadline_fixture_rebase, true);
+        }
+    }
+    return written;
+}
+
+static ssize_t preview_deadline_fixture_writev(int fd, const struct iovec *iov, int count) {
+    ssize_t written = writev(fd, iov, count);
+    if (fd == g_preview_fifo_fd && use_preview_deadline_fixture_clock) {
+        if (atomic_exchange(&preview_deadline_fixture_expired, false))
+            atomic_fetch_add(&preview_deadline_fixture_expired_attempts, 1);
+        if (written > 0) {
+            if (atomic_load(&preview_deadline_fixture_writes) == 0)
+                atomic_store(&preview_deadline_fixture_first_write, written);
+            atomic_fetch_add(&preview_deadline_fixture_writes, 1);
+            atomic_store(&preview_deadline_fixture_rebase, true);
+        }
+    }
     return written;
 }
 
@@ -2120,6 +2192,146 @@ static void preview_repeat_fifo_protocol(void) {
     puts("PASS: tagged preview emits one-byte stills and full pictures on FIFO and mode changes");
 }
 
+static void run_preview_late_writer_deadline_case(bool drain_after_expiry) {
+    const int width = 960, height = 600;
+    const size_t frame_size = (size_t)width * height * 3 / 2;
+    const size_t record_size = frame_size + 1;
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], raw[PATH_MAX], tagged[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-preview-late.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(base));
+    len = snprintf(raw, sizeof(raw), "%s.%dx%d", base, width, height);
+    assert(len > 0 && (size_t)len < sizeof(raw));
+    len = snprintf(tagged, sizeof(tagged), "%s.repeat-v1", raw);
+    assert(len > 0 && (size_t)len < sizeof(tagged));
+    assert(mkfifo(raw, 0600) == 0 && mkfifo(tagged, 0600) == 0);
+
+    int reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0 && fcntl(reader, F_SETPIPE_SZ, 4096) > 0);
+    struct stat identity;
+    assert(fstat(reader, &identity) == 0);
+    assert(g_preview_fifo_fd < 0);
+    mode(width, height, FOURCC('X','R','2','4'));
+    if (g_latest_valid) consume();
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    unsigned char expected_y = 235;
+    if (!g_latest_valid) {
+        memset(g_framebuffer, 0, (size_t)g_fb_size);
+        grab_now();
+        expected_y = 16;
+    }
+    assert(g_latest_valid);
+
+    preview_deadline_fixture_bytes = malloc(record_size);
+    assert(preview_deadline_fixture_bytes);
+    memset(preview_deadline_fixture_bytes, 0, record_size);
+    preview_deadline_fixture_reader = reader;
+    preview_deadline_fixture_capacity = record_size;
+    atomic_store(&preview_deadline_fixture_now_ms, 10000);
+    atomic_store(&preview_deadline_fixture_writes, 0);
+    atomic_store(&preview_deadline_fixture_expired_attempts, 0);
+    atomic_store(&preview_deadline_fixture_first_write, 0);
+    atomic_store(&preview_deadline_fixture_captured, 0);
+    atomic_store(&preview_deadline_fixture_drain, drain_after_expiry);
+    atomic_store(&preview_deadline_fixture_rebase, false);
+    atomic_store(&preview_deadline_fixture_expired, false);
+    atomic_store(&preview_deadline_fixture_expiry_fired, false);
+    atomic_store(&g_preview_last_ms, 0);
+    long long stalls_before = atomic_load(&g_preview_stalls);
+    g_preview_fifo_path = base;
+    g_running = 1;
+
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, preview_writer_with_deadline_fixture_clock, NULL) == 0);
+    long long wait_until = now_ms() + 3000;
+    if (drain_after_expiry) {
+        while (atomic_load(&preview_deadline_fixture_expired_attempts) == 0
+                && atomic_load(&g_preview_stalls) == stalls_before && now_ms() < wait_until)
+            usleep(1000);
+        long long captured = atomic_load(&preview_deadline_fixture_captured);
+        while ((size_t)captured < record_size && atomic_load(&g_preview_stalls) == stalls_before
+                && now_ms() < wait_until) {
+            struct pollfd ready = { .fd = reader, .events = POLLIN };
+            if (poll(&ready, 1, 10) != 1 || !(ready.revents & POLLIN)) continue;
+            ssize_t n = read(reader, preview_deadline_fixture_bytes + (size_t)captured,
+                    record_size - (size_t)captured);
+            if (n > 0) captured += n;
+        }
+        atomic_store(&preview_deadline_fixture_captured, captured);
+    } else {
+        while (atomic_load(&g_preview_stalls) == stalls_before && now_ms() < wait_until)
+            usleep(1000);
+    }
+
+    if (drain_after_expiry) {
+        assert((size_t)atomic_load(&preview_deadline_fixture_captured) == record_size);
+        assert(atomic_load(&g_preview_stalls) == stalls_before);
+        assert(atomic_load(&preview_deadline_fixture_expired_attempts) > 0);
+        assert(atomic_load(&preview_deadline_fixture_first_write) > 0
+                && (size_t)atomic_load(&preview_deadline_fixture_first_write) < record_size);
+        assert(preview_deadline_fixture_bytes[0] == 0);
+        for (size_t i = 1; i < record_size; i++) {
+            unsigned char expected = i <= (size_t)width * height ? expected_y : 128;
+            assert(preview_deadline_fixture_bytes[i] == expected);
+        }
+        struct stat still_open;
+        assert(g_preview_fifo_fd >= 0 && fstat(g_preview_fifo_fd, &still_open) == 0);
+        assert(still_open.st_dev == identity.st_dev && still_open.st_ino == identity.st_ino);
+    } else {
+        assert(atomic_load(&g_preview_stalls) == stalls_before + 1);
+        assert(atomic_load(&preview_deadline_fixture_expired_attempts) == 1);
+        assert(atomic_load(&preview_deadline_fixture_first_write) > 0
+                && (size_t)atomic_load(&preview_deadline_fixture_first_write) < record_size);
+        assert(atomic_load(&preview_deadline_fixture_captured) == 0);
+        wait_until = now_ms() + 1000;
+        while (atomic_load(&g_preview_reader) && now_ms() < wait_until) usleep(1000);
+        assert(!atomic_load(&g_preview_reader));
+        assert(g_preview_fifo_fd < 0 && !atomic_load(&g_preview_reader));
+        usleep((PREVIEW_WRITE_STALL_MS + PREVIEW_OPEN_RETRY_MS + 50) * 1000);
+        assert(atomic_load(&g_preview_stalls) == stalls_before + 1
+                && "the incomplete tagged FIFO must stay quarantined after one expired EAGAIN");
+        assert(lstat(tagged, &identity) == 0 && S_ISFIFO(identity.st_mode));
+    }
+
+    g_running = 0;
+    notify_event(g_preview_event);
+    pthread_join(writer, NULL);
+    if (!drain_after_expiry) {
+        size_t partial = 0;
+        ssize_t n;
+        do {
+            n = read(reader, preview_deadline_fixture_bytes + partial, record_size - partial);
+            if (n > 0) partial += (size_t)n;
+        } while (n > 0 && partial < record_size);
+        assert(n == 0 && partial > 0 && partial < record_size);
+        assert(preview_deadline_fixture_bytes[0] == 0);
+        assert(preview_deadline_fixture_bytes[1] == expected_y);
+        struct stat still_named;
+        assert(fstat(reader, &still_named) == 0 && lstat(tagged, &identity) == 0);
+        assert(still_named.st_dev == identity.st_dev && still_named.st_ino == identity.st_ino);
+    }
+    if (g_preview_fifo_fd >= 0) close(g_preview_fifo_fd);
+    g_preview_fifo_fd = -1;
+    g_preview_fifo_path = NULL;
+    preview_deadline_fixture_reader = -1;
+    free(preview_deadline_fixture_bytes);
+    preview_deadline_fixture_bytes = NULL;
+    preview_deadline_fixture_capacity = 0;
+    close(reader);
+    assert(unlink(tagged) == 0 && unlink(raw) == 0 && rmdir(dir) == 0);
+}
+
+static void preview_writer_rechecks_for_progress_after_deadline(void) {
+    run_preview_late_writer_deadline_case(true);
+}
+
+static void preview_expired_write_quarantines_partial_tagged_fifo(void) {
+    run_preview_late_writer_deadline_case(false);
+}
+
 static void preview_quarantines_partial_tagged_fifo_across_legacy_fallback(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], raw[PATH_MAX], tagged[PATH_MAX];
@@ -2379,6 +2591,18 @@ int main(int argc, char **argv) {
         close(g_preview_event);
         return 0;
     }
+    if (strcmp(test_mode, "preview-late-writer") == 0) {
+        preview_writer_rechecks_for_progress_after_deadline();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "preview-expired-eagain") == 0) {
+        preview_expired_write_quarantines_partial_tagged_fifo();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "preview-quantized-repeat") == 0) {
         preview_repeats_quantization_equivalent_half_scale();
         close(g_writer_event);
@@ -2444,6 +2668,8 @@ int main(int argc, char **argv) {
     preview_only_reader_gets_static_frame();
     preview_repeats_quantization_equivalent_half_scale();
     preview_repeat_fifo_protocol();
+    preview_writer_rechecks_for_progress_after_deadline();
+    preview_expired_write_quarantines_partial_tagged_fifo();
     preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
     preview_can_read_an_inflight_primary_frame();
     preview_retries_at_the_pacing_deadline();
