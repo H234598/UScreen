@@ -104,25 +104,34 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
 {
     uint8_t damage[BLOCK_ROWS][BLOCK_COLUMNS] = {0};
     unsigned changed = 0;
-    for (int y = 0; y < HEIGHT; ++y) {
-        int row = y * WIDTH;
-        if (memcmp(previous + row, pixels + row, WIDTH) == 0)
+    for (int band = 0; band < BLOCK_ROWS; ++band) {
+        int first = band * BLOCK;
+        int end = first + BLOCK < HEIGHT ? first + BLOCK : HEIGHT;
+        int start = first * WIDTH;
+        if (memcmp(previous + start, pixels + start, (size_t)(end - first) * WIDTH) == 0)
             continue;
-        for (int block_x = 0; block_x < BLOCK_COLUMNS; ++block_x) {
-            int start = row + block_x * BLOCK;
-            if (memcmp(previous + start, pixels + start, BLOCK) == 0)
+        for (int y = first; y < end; ++y) {
+            int row = y * WIDTH;
+            if (memcmp(previous + row, pixels + row, WIDTH) == 0)
                 continue;
-            unsigned block_damage = 0;
-            for (int x = 0; x < BLOCK; ++x)
-                block_damage += abs((int)pixels[start + x] - previous[start + x]) >= MIN_LUMA_CHANGE;
-            changed += block_damage;
-            if (changed > MAX_LUMA_DAMAGE)
-                return 0;
-            uint8_t *count = &damage[y / BLOCK][block_x];
-            unsigned total = *count + block_damage;
-            *count = total < MIN_BLOCK_DAMAGE ? total : MIN_BLOCK_DAMAGE;
+            for (int block_x = 0; block_x < BLOCK_COLUMNS; ++block_x) {
+                int left = row + block_x * BLOCK;
+                if (memcmp(previous + left, pixels + left, BLOCK) == 0)
+                    continue;
+                unsigned block_damage = 0;
+                for (int x = 0; x < BLOCK; ++x)
+                    block_damage += abs((int)pixels[left + x] - previous[left + x]) >= MIN_LUMA_CHANGE;
+                changed += block_damage;
+                if (changed > MAX_LUMA_DAMAGE)
+                    return 0;
+                uint8_t *count = &damage[band][block_x];
+                unsigned total = *count + block_damage;
+                *count = total < MIN_BLOCK_DAMAGE ? total : MIN_BLOCK_DAMAGE;
+            }
         }
     }
+    if (changed < MIN_BLOCK_DAMAGE)
+        return 0;
 
     unsigned count = 0;
     for (int y = 0; y < BLOCK_ROWS; ++y) {
@@ -189,7 +198,7 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
     copy_preview_plane(frame->data[1], frame->linesize[1], frame->height / 2,
                        pixels + LUMA_BYTES, HEIGHT / 2);
 
-    if (!previous || memcmp(previous, pixels, LUMA_BYTES) == 0)
+    if (!previous)
         return true;
     AVRegionOfInterest regions[MAX_REGIONS];
     unsigned count = new_regions(previous, pixels, regions);
