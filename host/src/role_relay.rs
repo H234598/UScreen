@@ -1,5 +1,5 @@
 //! Stable per-tablet loopback ingress for the ADB owner's role transaction.
-use super::DirectListeners;
+use super::{DirectListeners, input::RoleControlPeer};
 use anyhow::{ensure, Context, Result};
 use std::{
     collections::HashMap,
@@ -161,11 +161,11 @@ pub(super) struct RoleRelay {
     control_peers: Arc<ControlPeers>,
 }
 
-type ControlPeers = Mutex<HashMap<SocketAddr, PairRevision>>;
+type ControlPeers = Mutex<HashMap<RoleControlPeer, PairRevision>>;
 
 struct LiveControlPeer<'a> {
     peers: &'a ControlPeers,
-    socket: SocketAddr,
+    socket: RoleControlPeer,
 }
 
 impl Drop for LiveControlPeer<'_> {
@@ -203,7 +203,7 @@ impl RoleRelay {
         Ok(Self { identity: Arc::new(()), ingress, ports, route, shutdown, task, control_peers })
     }
 
-    pub(super) fn owns_control_peer(&self, peer: SocketAddr) -> bool {
+    pub(super) fn owns_control_peer(&self, peer: RoleControlPeer) -> bool {
         self.control_peers.lock().is_ok_and(|peers| peers.get(&peer) == Some(&self.revision()))
     }
 
@@ -359,7 +359,7 @@ async fn forward(mut client: TcpStream, route: Route, lane: Lane, peers: Option<
     client.set_nodelay(true)?;
     target.set_nodelay(true)?;
     let _peer = if let Some(peers) = peers {
-        let socket = target.local_addr()?;
+        let socket = RoleControlPeer::at_relay(&target)?;
         peers.lock().map_err(|_| anyhow::anyhow!("Role relay control peer lock failed"))?
             .insert(socket, route.revision);
         Some(LiveControlPeer { peers, socket })
