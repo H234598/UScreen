@@ -21,8 +21,18 @@ use std::{ffi::CString, ptr};
 pub struct Encoder {
     inner: ffmpeg_next::encoder::Video,
     frame: ffmpeg_next::frame::Video,
+    repeat_surface: Option<ffmpeg_next::frame::Video>,
     packetizer: H264AnnexBPacketizer,
     pts: i64,
+    #[cfg(test)]
+    vaapi_uploads: std::cell::Cell<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum InputFrameMode {
+    Raw,
+    TaggedFull,
+    TaggedRepeat,
 }
 
 impl Encoder {
@@ -136,8 +146,11 @@ impl Encoder {
         Ok(Self {
             inner,
             frame,
+            repeat_surface: None,
             packetizer: H264AnnexBPacketizer::new(if hevc { Codec::Hevc } else { Codec::H264 }),
             pts: 0,
+            #[cfg(test)]
+            vaapi_uploads: std::cell::Cell::new(0),
         })
     }
 
@@ -182,11 +195,23 @@ impl Encoder {
     pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<VideoPacket>> {
         load_packed_nv12(&mut self.frame, nv12)?;
 
-        self.encode_loaded_pixels(force_idr)
+        self.encode_loaded_pixels(force_idr, InputFrameMode::Raw)
     }
 
-    /// Encode loaded NV12 planes; tagged repeats call this after the first full frame.
-    fn encode_loaded_pixels(&mut self, force_idr: bool) -> Result<Vec<VideoPacket>> {
+    fn encode_tagged_full(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<VideoPacket>> {
+        load_packed_nv12(&mut self.frame, nv12)?;
+        self.encode_loaded_pixels(force_idr, InputFrameMode::TaggedFull)
+    }
+
+    fn encode_tagged_repeat(&mut self, force_idr: bool) -> Result<Vec<VideoPacket>> {
+        self.encode_loaded_pixels(force_idr, InputFrameMode::TaggedRepeat)
+    }
+
+    fn encode_loaded_pixels(
+        &mut self,
+        force_idr: bool,
+        frame_mode: InputFrameMode,
+    ) -> Result<Vec<VideoPacket>> {
         self.frame.set_pts(Some(self.pts));
         self.pts += 1;
         if force_idr {
@@ -195,13 +220,32 @@ impl Encoder {
             self.frame.set_kind(ffmpeg_next::picture::Type::None);
         }
 
-        let surface = if self.inner.format() == ffmpeg_next::format::Pixel::VAAPI {
-            Some(self.upload_vaapi()?)
-        } else {
-            None
+        let is_vaapi = self.inner.format() == ffmpeg_next::format::Pixel::VAAPI;
+        let raw_surface;
+        let surface = match (is_vaapi, frame_mode) {
+            (false, _) => None,
+            (true, InputFrameMode::Raw) => {
+                raw_surface = self.upload_vaapi()?;
+                Some(&raw_surface)
+            }
+            (true, InputFrameMode::TaggedFull) => {
+                // Release our prior slot before acquiring; libavcodec refs keep any in-flight use alive.
+                self.repeat_surface = None;
+                self.repeat_surface = Some(self.upload_vaapi()?);
+                self.repeat_surface.as_ref()
+            }
+            (true, InputFrameMode::TaggedRepeat) => {
+                let surface = self
+                    .repeat_surface
+                    .as_mut()
+                    .context("tagged VAAPI repeat has no retained surface")?;
+                surface.set_pts(self.frame.pts());
+                surface.set_kind(self.frame.kind());
+                Some(&*surface)
+            }
         };
         self.inner
-            .send_frame(surface.as_ref().unwrap_or(&self.frame))
+            .send_frame(surface.unwrap_or(&self.frame))
             .context("send frame")?;
         self.drain()
     }
@@ -222,6 +266,8 @@ impl Encoder {
                 .context("copy NV12 frame properties to VAAPI surface")?;
         }
         surface.set_kind(self.frame.kind());
+        #[cfg(test)]
+        self.vaapi_uploads.set(self.vaapi_uploads.get() + 1);
         Ok(surface)
     }
 
@@ -430,7 +476,9 @@ pub fn run(
         let packets = if let Some(encoder) = &mut enc {
             if repeated {
                 // Repeat retains the prior full pixels in the AVFrame; refresh only timing/kind.
-                encoder.encode_loaded_pixels(force)?
+                encoder.encode_tagged_repeat(force)?
+            } else if repeat_records {
+                encoder.encode_tagged_full(&buf, force)?
             } else {
                 encoder.encode(&buf, force)?
             }
@@ -438,7 +486,11 @@ pub fn run(
             // Qualify the exact mode with the first real frame before publishing any output.
             let (encoder, packets) = start_hevc_low_power(|low_power| {
                 let mut encoder = open(low_power)?;
-                let packets = encoder.encode(&buf, true)?;
+                let packets = if repeat_records {
+                    encoder.encode_tagged_full(&buf, true)?
+                } else {
+                    encoder.encode(&buf, true)?
+                };
                 Ok((encoder, packets))
             })?;
             enc = Some(encoder);
@@ -622,6 +674,15 @@ mod tests {
             decoded_luma.push(picture.data(0)[center]);
         }
         Ok(decoded_luma)
+    }
+
+    fn vaapi_surface_address(encoder: &Encoder) -> *const ffmpeg_next::ffi::AVFrame {
+        let surface = encoder
+            .repeat_surface
+            .as_ref()
+            .expect("tagged full retains uploaded surface");
+        // SAFETY: upload_vaapi initializes this frame and the encoder owns it; pointer is compared only.
+        unsafe { surface.as_ptr() }
     }
 
     enum FifoStep {
@@ -1112,11 +1173,11 @@ mod tests {
         let mut retained = Encoder::new("libx264", width, height, 30, 4_000, 23, false)?;
 
         let reference_first = reloaded.encode(&first, true)?;
-        let retained_first = retained.encode(&first, true)?;
+        let retained_first = retained.encode_tagged_full(&first, true)?;
         let reference_repeat = reloaded.encode(&first, true)?;
-        let retained_repeat = retained.encode_loaded_pixels(true)?;
+        let retained_repeat = retained.encode_tagged_repeat(true)?;
         let reference_changed = reloaded.encode(&changed, false)?;
-        let retained_changed = retained.encode(&changed, false)?;
+        let retained_changed = retained.encode_tagged_full(&changed, false)?;
 
         for (reference, actual) in [
             (&reference_first, &retained_first),
@@ -1159,9 +1220,9 @@ mod tests {
         changed[..luma_bytes].fill(208);
         let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16, false)?;
 
-        let initial = encoder.encode(&first, false)?;
-        let repeated = encoder.encode_loaded_pixels(true)?;
-        let successor = encoder.encode(&changed, false)?;
+        let initial = encoder.encode_tagged_full(&first, false)?;
+        let repeated = encoder.encode_tagged_repeat(true)?;
+        let successor = encoder.encode_tagged_full(&changed, false)?;
         for packets in [&initial, &repeated, &successor] {
             assert_eq!(packets.len(), 1, "one AVC access unit per input frame");
         }
@@ -1169,6 +1230,7 @@ mod tests {
         assert!(repeated[0].is_idr, "forced IDR on retained VAAPI pixels");
         assert!(repeated[0].codec_config.is_some());
         assert_eq!(encoder.pts, 3, "full, repeat, and changed full advance PTS");
+        assert_eq!(encoder.vaapi_uploads.get(), 2, "repeat does not upload VAAPI pixels");
 
         let decoded = decode_h264_luma_sequence(
             &[initial[0].clone(), repeated[0].clone(), successor[0].clone()],
@@ -1177,6 +1239,58 @@ mod tests {
         )?;
         assert!(decoded[1].abs_diff(decoded[0]) <= 6);
         assert!(decoded[2].abs_diff(decoded[1]) >= 80);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a VAAPI AVC render device"]
+    fn vaapi_tagged_repeats_reuse_surface_until_next_full() -> Result<()> {
+        let (width, height) = (1024, 600);
+        let luma_bytes = (width * height) as usize;
+        let mut pixels = vec![128; luma_bytes * 3 / 2];
+        pixels[..luma_bytes].fill(48);
+        let mut changed = pixels.clone();
+        changed[..luma_bytes].fill(208);
+        let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16, false)?;
+
+        let initial = encoder.encode_tagged_full(&pixels, false)?;
+        let first_surface = vaapi_surface_address(&encoder);
+        let repeat = encoder.encode_tagged_repeat(false)?;
+        assert_eq!(
+            vaapi_surface_address(&encoder),
+            first_surface,
+            "first repeat must submit the retained surface"
+        );
+        assert_eq!(
+            encoder.repeat_surface.as_ref().unwrap().pts(),
+            Some(1)
+        );
+        assert_eq!(
+            encoder.repeat_surface.as_ref().unwrap().kind(),
+            ffmpeg_next::picture::Type::None
+        );
+        let forced_repeat = encoder.encode_tagged_repeat(true)?;
+        assert_eq!(
+            vaapi_surface_address(&encoder),
+            first_surface,
+            "forced-IDR repeat must keep the same surface"
+        );
+        assert_eq!(
+            encoder.repeat_surface.as_ref().unwrap().pts(),
+            Some(2)
+        );
+        assert_eq!(
+            encoder.repeat_surface.as_ref().unwrap().kind(),
+            ffmpeg_next::picture::Type::I
+        );
+        let successor = encoder.encode_tagged_full(&changed, false)?;
+
+        for packets in [&initial, &repeat, &forced_repeat, &successor] {
+            assert_eq!(packets.len(), 1, "one AVC access unit per input frame");
+        }
+        assert!(forced_repeat[0].is_idr, "forced IDR on retained surface");
+        assert_eq!(encoder.vaapi_uploads.get(), 2, "full frames upload; repeats do not");
+        assert_eq!(encoder.pts, 4, "each full and repeat advances PTS");
         Ok(())
     }
 
@@ -1213,12 +1327,27 @@ mod tests {
             let decoder_codec = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::HEVC)
                 .context("find independent software HEVC decoder")?;
             let mut decoder = None;
-            for index in 0..5 {
-                let expected_luma = 32 + index * 24;
-                nv12[..luma_bytes].fill(expected_luma);
-                let force_idr = index == 3;
+            for index in 0..8 {
+                let expected_luma = match index {
+                    0 => 32,
+                    1 => 56,
+                    2 => 80,
+                    3 => 104,
+                    4 => 128,
+                    5 | 6 => 152,
+                    _ => 208,
+                };
+                let repeat = index == 6;
+                let force_idr = index == 3 || index == 6;
+                if !repeat {
+                    nv12[..luma_bytes].fill(expected_luma);
+                }
                 // Require the packet before submitting another frame or EOS.
-                let packets = encoder.encode(&nv12, force_idr)?;
+                let packets = match index {
+                    5 | 7 => encoder.encode_tagged_full(&nv12, force_idr)?,
+                    6 => encoder.encode_tagged_repeat(force_idr)?,
+                    _ => encoder.encode(&nv12, force_idr)?,
+                };
                 assert_eq!(packets.len(), 1, "access units at picture {index}, {bitrate} kbps");
                 let packet = &packets[0];
                 let entry = index == 0 || force_idr;
@@ -1244,6 +1373,7 @@ mod tests {
                 let center = picture.stride(0) * (height as usize / 2) + width as usize / 2;
                 assert!(picture.data(0)[center].abs_diff(expected_luma) <= 6);
             }
+            assert_eq!(encoder.vaapi_uploads.get(), 7, "one upload per full frame");
         }
         Ok(())
     }
