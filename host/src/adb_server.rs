@@ -231,7 +231,7 @@ pub async fn reverse_listing(serial: &str, transport_id: u64) -> Result<Option<S
 
 async fn query_reverse_listing(address: SocketAddr, serial: &str, transport_id: u64) -> Result<Option<Vec<u8>>> {
     tokio::time::timeout(REVERSE_TIMEOUT, async {
-        let Some(mut socket) = select_reverse_transport(address, serial, transport_id).await? else {
+        let Some(mut socket) = select_transport(address, serial, transport_id).await? else {
             return Ok(None);
         };
         send_request(&mut socket, b"0014reverse:list-forward").await?;
@@ -247,16 +247,26 @@ pub async fn rebind_reverse_pair(serial: &str, transport_id: u64, ports: [(u16, 
 
 async fn rebind_reverse_pair_on(address: SocketAddr, serial: &str, transport_id: u64,
     ports: [(u16, u16); 2]) -> Result<bool> {
+    rebind_reverse_pair_fenced(address, serial, transport_id, ports, || Ok(())).await
+}
+
+/// Check retained device/route authority after opening both exact sockets
+/// and before allowing either socket to mutate a reverse mapping.
+pub(crate) async fn rebind_reverse_pair_fenced(
+    address: SocketAddr, serial: &str, transport_id: u64, ports: [(u16, u16); 2],
+    current: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     tokio::time::timeout(REVERSE_TIMEOUT, async {
         let (video, control) = tokio::join!(
-            select_reverse_transport(address, serial, transport_id),
-            select_reverse_transport(address, serial, transport_id),
+            select_transport(address, serial, transport_id),
+            select_transport(address, serial, transport_id),
         );
         let (mut video, mut control) = match (video?, control?) {
             (Some(video), Some(control)) => (video, control),
             (None, None) => return Ok(false),
             _ => anyhow::bail!("ADB transport selection changed while opening reverse routes"),
         };
+        current()?;
         // A failure on one port must not cancel the other command halfway
         // through. The caller treats either failure as an unconfirmed pair.
         let (video, control) = tokio::join!(set_reverse(&mut video, ports[0]), set_reverse(&mut control, ports[1]));
@@ -282,7 +292,7 @@ async fn set_reverse(socket: &mut TcpStream, (device, host): (u16, u16)) -> Resu
     Ok(())
 }
 
-async fn select_reverse_transport(address: SocketAddr, serial: &str, transport_id: u64) -> Result<Option<TcpStream>> {
+pub(crate) async fn select_transport(address: SocketAddr, serial: &str, transport_id: u64) -> Result<Option<TcpStream>> {
     let selector = format!("host:tport:serial:{serial}");
     let size = u16::try_from(selector.len()).context("ADB transport selector is too long")?;
     let request = format!("{size:04X}{selector}");
@@ -304,6 +314,18 @@ async fn select_reverse_transport(address: SocketAddr, serial: &str, transport_i
     Ok(Some(socket))
 }
 
+pub(crate) async fn selected_shell(mut socket: TcpStream, command: &str, max_reply: usize) -> Result<Vec<u8>> {
+    // Explicit, noninteractive shell works with older adbd. The caller does
+    // not put a private command into the host process arguments or logs.
+    let service = format!("shell:{command}");
+    let length = u16::try_from(service.len()).context("ADB shell request is too long")?;
+    send_request(&mut socket, format!("{length:04X}{service}").as_bytes()).await?;
+    let mut reply = Vec::new();
+    socket.take(max_reply as u64 + 1).read_to_end(&mut reply).await?;
+    anyhow::ensure!(reply.len() <= max_reply, "Oversize display role broadcast result");
+    Ok(reply)
+}
+
 /// Wake device reconciliation when the managed ADB server publishes a change.
 /// The main watcher still gets a fresh listing before making routing decisions.
 pub struct DeviceEvents {
@@ -317,6 +339,7 @@ pub struct DeviceEvents {
 struct DeviceSnapshot {
     rows: Option<Vec<u8>>,
     generation: u64,
+    track_socket: Option<std::sync::Arc<TrackSocket>>,
 }
 
 #[derive(Clone)]
@@ -331,10 +354,53 @@ impl TrackedDevices {
 
     #[cfg(test)]
     pub(crate) fn fixture(rows: &[u8]) -> (Self, impl Fn(u64, &[u8])) {
-        let (tx, rx) = watch::channel(DeviceSnapshot { rows: Some(rows.to_vec()), generation: 0 });
+        let (tx, rx) = watch::channel(DeviceSnapshot { rows: Some(rows.to_vec()), ..Default::default() });
         (Self(rx), move |generation, rows| {
-            tx.send_replace(DeviceSnapshot { rows: Some(rows.to_vec()), generation });
+            tx.send_replace(DeviceSnapshot { rows: Some(rows.to_vec()), generation, ..Default::default() });
         })
+    }
+
+    pub(crate) fn lease(&self, generation: u64, check: impl FnOnce(&[u8]) -> bool) -> Option<TrackLease> {
+        let mut receiver = self.0.clone();
+        let socket = {
+            let snapshot = receiver.borrow_and_update();
+            if snapshot.generation != generation || !snapshot.rows.as_deref().is_some_and(check) {
+                return None;
+            }
+            snapshot.track_socket.clone()?
+        };
+        let lease = TrackLease { receiver, socket };
+        lease.current().then_some(lease)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn track_fixture(address: SocketAddr) -> (Self, JoinHandle<Result<()>>) {
+        let (tx, rx) = watch::channel(DeviceSnapshot::default());
+        (Self(rx), tokio::spawn(async move { track_devices(address, &tx).await }))
+    }
+}
+
+struct TrackSocket {
+    address: SocketAddr,
+    fd: std::os::fd::OwnedFd,
+}
+
+pub(crate) struct TrackLease {
+    receiver: watch::Receiver<DeviceSnapshot>,
+    socket: std::sync::Arc<TrackSocket>,
+}
+
+impl TrackLease {
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.socket.address
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        // Check the existing subscription itself as well as published rows.
+        // A dead local server or queued frame may precede the watch update.
+        let mut fd = libc::pollfd { fd: self.socket.fd.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+        let idle = unsafe { libc::poll(&mut fd, 1, 0) } == 0;
+        idle && self.receiver.has_changed().ok() == Some(false)
     }
 }
 
@@ -396,7 +462,14 @@ async fn track_devices(address: SocketAddr, wake: &watch::Sender<DeviceSnapshot>
     }).await.context("opening the ADB device subscription timed out")??;
 
     // The first frame may include a change that happened before subscribing.
-    wake.send_modify(|snapshot| snapshot.rows = Some(initial));
+    let socket_witness = {
+        use std::os::fd::AsFd;
+        std::sync::Arc::new(TrackSocket { address: socket.peer_addr()?, fd: socket.as_fd().try_clone_to_owned()? })
+    };
+    wake.send_modify(|snapshot| {
+        snapshot.rows = Some(initial);
+        snapshot.track_socket = Some(socket_witness);
+    });
     loop {
         match read_frame(&mut socket, PROBE_TIMEOUT).await {
             Ok(frame) => {
@@ -414,6 +487,7 @@ async fn track_devices(address: SocketAddr, wake: &watch::Sender<DeviceSnapshot>
                 wake.send_modify(|snapshot| {
                     snapshot.rows = None;
                     snapshot.generation = snapshot.generation.wrapping_add(1);
+                    snapshot.track_socket = None;
                 });
                 return Err(error);
             }
@@ -473,10 +547,67 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn role_track_rejects_pending_bytes_or_eof_before_watch_publication() -> Result<()> {
+        use std::{os::fd::AsFd, sync::Arc};
+
+        for eof in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+            let client = client?;
+            let (mut peer, _) = accepted?;
+            let (_publisher, receiver) = watch::channel(DeviceSnapshot {
+                rows: Some(b"fixture".to_vec()),
+                track_socket: Some(Arc::new(TrackSocket { address, fd: client.as_fd().try_clone_to_owned()? })),
+                ..Default::default()
+            });
+            let tracked = TrackedDevices(receiver);
+            let lease = tracked.lease(0, |row| row == b"fixture").unwrap();
+            assert!(lease.current());
+            if eof {
+                peer.shutdown().await?;
+            } else {
+                peer.write_all(b"0000").await?;
+            }
+            let available = tokio::time::timeout(PROBE_TIMEOUT, client.peek(&mut [0])).await??;
+            assert_eq!(available, usize::from(!eof));
+            assert_eq!(lease.receiver.has_changed().ok(), Some(false));
+            assert!(!lease.current());
+        }
+        Ok(())
+    }
     use tokio::sync::mpsc;
 
     const REVERSE_TEST_SERIAL: &str = "192.0.2.1:1234";
     const REVERSE_TEST_SELECTOR: &[u8; 36] = b"0020host:tport:serial:192.0.2.1:1234";
+
+    #[tokio::test]
+    async fn fenced_role_reverse_does_not_mutate_either_selected_socket_after_owner_loss() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mock = tokio::spawn(async move {
+            let (mut video, _) = listener.accept().await?;
+            let (mut control, _) = listener.accept().await?;
+            for socket in [&mut video, &mut control] {
+                let mut selection = [0; REVERSE_TEST_SELECTOR.len()];
+                socket.read_exact(&mut selection).await?;
+                assert_eq!(&selection, REVERSE_TEST_SELECTOR);
+                socket.write_all(b"OKAY").await?;
+                socket.write_all(&19_u64.to_ne_bytes()).await?;
+            }
+            for socket in [&mut video, &mut control] {
+                assert_eq!(socket.read(&mut [0]).await?, 0, "an unauthorized reverse command was sent");
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        let result = rebind_reverse_pair_fenced(address, REVERSE_TEST_SERIAL, 19, [(8890, 31890), (8891, 31891)],
+            || anyhow::bail!("selected role owner retired")).await;
+        assert_eq!(result.unwrap_err().root_cause().to_string(), "selected role owner retired");
+        mock.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reverse_listing_reads_only_after_selecting_the_expected_transport() {

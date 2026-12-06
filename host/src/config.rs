@@ -76,6 +76,9 @@ pub struct TabletProfile {
     /// display if the preferred source is absent. The mirror uses no slot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror_source: Option<String>,
+    /// Permit authenticated role requests from this tablet's app in either role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apk_role_managed: Option<bool>,
     /// Prefer the reduced H.264 rendition for devices with a limited decoder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mirror_preview: Option<bool>,

@@ -51,6 +51,10 @@ impl Admission {
         }
     }
 
+    pub(crate) fn permits(&self, permit: &OwnedRwLockReadGuard<()>) -> bool {
+        Arc::ptr_eq(&self.0.active, OwnedRwLockReadGuard::rwlock(permit)) && !*self.0.paused.borrow()
+    }
+
     pub(crate) async fn pause(&self) -> Paused<'_> {
         let transaction = self.0.transaction.lock().await;
         // Own the resume before awaiting the drain. A timeout or caller
@@ -88,8 +92,11 @@ mod tests {
     async fn pause_drains_clients_and_cancelled_drain_reopens_admission() {
         let admission = Admission::default();
         let active = admission.enter().await.unwrap();
+        assert!(admission.permits(&active));
+        assert!(!Admission::default().permits(&active));
         let mut waiting = Box::pin(admission.pause());
         assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(!admission.permits(&active));
         assert!(admission.enter().await.is_none());
         drop(waiting);
         assert!(admission.enter().await.is_some());

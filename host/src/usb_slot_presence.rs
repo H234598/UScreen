@@ -88,6 +88,10 @@ pub(super) fn denied_usb_serial(row: &str) -> Option<&str> {
     (denied && !is_network_serial(serial)).then_some(serial)
 }
 
+pub(super) fn role_usb_present(sysfs: &Path, path: &str, serial: &str) -> bool {
+    valid_usb_path(path) && usb_device_present(sysfs, path, serial)
+}
+
 fn usb_device_present(sysfs: &Path, path: &str, serial: &str) -> bool {
     let device = sysfs.join(path);
     let matches_attr = |path: &Path, name: &str, expected: &str| {
