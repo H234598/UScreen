@@ -8,7 +8,8 @@ use std::{collections::BTreeMap, fmt, sync::atomic::Ordering, time::Duration};
 use x11rb::{
     connection::Connection,
     protocol::{
-        randr::{self, ConnectionExt as _, Rotation},
+        Event,
+        randr::{self, ConnectionExt as _, NotifyMask, Rotation},
         xproto::{AtomEnum, ConnectionExt as _, Window},
     },
     rust_connection::RustConnection,
@@ -109,8 +110,24 @@ fn disable_owned_target(
 }
 
 pub(crate) struct PreparedRoleOutput {
-    owner: CaptureOwner,
+    owner: OutputOwner,
     change: Prepared,
+}
+
+enum OutputOwner {
+    Capture(CaptureOwner),
+    #[cfg(test)]
+    PrivateFixture(Box<dyn Fn() -> Result<()> + Send>),
+}
+
+impl OutputOwner {
+    fn verify(&self) -> Result<()> {
+        match self {
+            Self::Capture(owner) => owner.verify(),
+            #[cfg(test)]
+            Self::PrivateFixture(verify) => verify(),
+        }
+    }
 }
 
 /// At least one RandR setting could not be restored. The actor can identify
@@ -140,11 +157,15 @@ pub(crate) async fn prepare_role_output(
         let target = Target { name: owner.connector.clone(), edid: owner.edid.clone() };
         let change = Prepared::new(&conn, screen, &target, output, change)?;
         owner.verify()?;
-        Ok(PreparedRoleOutput { owner, change })
+        Ok(PreparedRoleOutput { owner: OutputOwner::Capture(owner), change })
     }).await?
 }
 
 impl PreparedRoleOutput {
+    pub(crate) fn disables_output(&self) -> bool {
+        self.change.wanted.mode == x11rb::NONE
+    }
+
     /// The actor retains admission, the exact capture lease and its pending
     /// route. Finalize synchronously after RandR checks and before releasing
     /// the grab. The closure must not make requests on another X connection.
@@ -157,6 +178,90 @@ impl PreparedRoleOutput {
             self.owner.verify()
         }, finalize)
     }
+
+    /// Activate only the staged CRTC so its encoder can produce a real frame.
+    /// The actor retains admission. X itself must remain available while the
+    /// actor waits for the selected renderer and rechecks its ADB owner.
+    pub(crate) fn prime(self) -> Result<PrimedRoleOutput> {
+        ensure!(!self.disables_output(), "Only the extended role needs a tentative CRTC");
+        let layout = LAYOUT_CHANGE.try_lock().context("An X11 layout change is in progress")?;
+        let (conn, screen) = x11rb::connect(None)?;
+        let (root, mut density) = self.change.frame_watch(&conn, screen)?;
+        conn.grab_server()?.check()?;
+        let stage = self.change.apply(&conn, root, &mut density, &mut || self.verify_owner(), Ok);
+        let release = release_grab(&conn);
+        let primed = PrimedRoleOutput { output: Some(self), conn, root, density, stage: stage?, _layout: layout };
+        release.context("Release the role's X11 grab before waiting for the encoder")?;
+        Ok(primed)
+    }
+
+    fn verify_owner(&self) -> Result<()> {
+        ensure!(!LAYOUT_CLOSING.load(Ordering::Acquire), "X11 layout is closing");
+        self.owner.verify()
+    }
+}
+
+pub(crate) struct PrimedRoleOutput {
+    output: Option<PreparedRoleOutput>,
+    conn: RustConnection,
+    root: Window,
+    density: Option<FrameWatch>,
+    stage: Scene,
+    _layout: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl PrimedRoleOutput {
+    pub(crate) fn commit<T>(mut self, finalize: impl FnOnce() -> Result<T>) -> Result<T> {
+        with_grab(&self.conn, || {
+            let output = self.output.take().context("The staged role output was already resolved")?;
+            let result = (|| {
+                ensure!(Scene::read(&self.conn, self.root, Some(output.change.crtc))? == self.stage,
+                    "The RandR layout changed while waiting for the role renderer");
+                if let Some(watch) = &mut self.density {
+                    ensure!(watch.current(&self.conn, self.root)? == output.change.frame,
+                        "The RandR framebuffer density changed while waiting for the role renderer");
+                }
+                output.verify_owner()?;
+                finalize()
+            })();
+            result.map_err(|error| match output.change.rollback(&self.conn, self.root, &mut self.density, true) {
+                Ok(()) => error,
+                Err(rollback) => error.context(rollback),
+            })
+        })
+    }
+
+    pub(crate) fn rollback(mut self) -> Result<()> {
+        self.discard()
+    }
+
+    fn discard(&mut self) -> Result<()> {
+        let Some(output) = self.output.take() else { return Ok(()) };
+        with_grab(&self.conn, || {
+            Ok(output.change.rollback(&self.conn, self.root, &mut self.density, true)?)
+        })
+    }
+}
+
+impl Drop for PrimedRoleOutput {
+    fn drop(&mut self) {
+        if let Err(error) = self.discard() {
+            tracing::error!(%error, "Could not roll back the cancelled role's RandR output");
+        }
+    }
+}
+
+fn release_grab(conn: &RustConnection) -> Result<()> {
+    Ok(conn.ungrab_server()?.check()?)
+}
+
+fn with_grab<T>(conn: &RustConnection, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.grab_server()?.check()?;
+    let result = operation();
+    if let Err(error) = release_grab(conn) {
+        tracing::warn!(%error, "Could not explicitly release the role's X11 grab");
+    }
+    result
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -218,6 +323,42 @@ fn setup_frame(screen: &x11rb::protocol::xproto::Screen) -> Frame {
         height: screen.height_in_pixels,
         mm_width: screen.width_in_millimeters.into(),
         mm_height: screen.height_in_millimeters.into(),
+    }
+}
+
+struct FrameWatch(Frame);
+
+impl FrameWatch {
+    fn subscribe(conn: &RustConnection, root: Window, server: &XServer) -> Result<Self> {
+        conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE)?.check()?;
+        // RandR GetScreenInfo can describe the primary output's mode and
+        // panel size. The connection setup has the actual root dimensions.
+        // Subscribe first so changes after this witness cannot go unnoticed.
+        let (witness, screen) = x11rb::connect(None)?;
+        ensure!(current_server(&witness, screen)? == *server, "The X11 framebuffer witness changed servers");
+        Ok(Self(setup_frame(&witness.setup().roots[screen])))
+    }
+
+    fn current(&mut self, conn: &RustConnection, root: Window) -> Result<Frame> {
+        // Once the server is grabbed, this reply orders earlier notifications.
+        let geometry = conn.get_geometry(root)?.reply()?;
+        while let Some(event) = conn.poll_for_event()? {
+            let Event::RandrScreenChangeNotify(change) = event else { continue };
+            if change.root != root || change.request_window != root || change.response_type & 0x80 != 0 {
+                continue;
+            }
+            let mut frame = Frame { width: change.width, height: change.height,
+                mm_width: change.mwidth.into(), mm_height: change.mheight.into() };
+            let quarter_turn = Rotation::ROTATE90 | Rotation::ROTATE270;
+            if u16::from(change.rotation & quarter_turn) != 0 {
+                std::mem::swap(&mut frame.width, &mut frame.height);
+                std::mem::swap(&mut frame.mm_width, &mut frame.mm_height);
+            }
+            self.0 = frame;
+        }
+        ensure!((geometry.width, geometry.height) == (self.0.width, self.0.height)
+            && self.0.mm_width > 0 && self.0.mm_height > 0, "Could not verify the current RandR framebuffer density");
+        Ok(self.0)
     }
 }
 
@@ -408,35 +549,46 @@ impl Prepared {
 
     fn commit<T>(
         self, conn: &RustConnection, screen: usize,
-        mut verify_owner: impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
+        verify_owner: impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
+        let (root, density) = self.frame_watch(conn, screen)?;
+        self.commit_grabbed(conn, root, density, verify_owner, finalize)
+    }
+
+    fn frame_watch(&self, conn: &RustConnection, screen: usize) -> Result<(Window, Option<FrameWatch>)> {
         ensure!(current_server(conn, screen)? == self.server, "The X11 server changed");
         let screen = &conn.setup().roots[screen];
         let root = screen.root;
         ensure!(setup_frame(screen) == self.original, "The X11 framebuffer changed after role preparation");
-        conn.grab_server()?.check()?;
-        let result = self.apply(conn, root, &mut verify_owner, finalize);
-        // The fresh connection's drop also releases the grab. A failure to
-        // ungrab cannot undo an already published actor checkpoint.
-        let release = || -> Result<()> { Ok(conn.ungrab_server()?.check()?) };
-        if let Err(error) = release() {
-            tracing::warn!(%error, "Could not explicitly release the role's X11 grab");
-        }
-        result
+        let density = (self.original != self.frame)
+            .then(|| FrameWatch::subscribe(conn, root, &self.server)).transpose()?;
+        Ok((root, density))
+    }
+
+    fn commit_grabbed<T>(
+        self, conn: &RustConnection, root: Window, mut density: Option<FrameWatch>,
+        mut verify_owner: impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        with_grab(conn, || self.apply(conn, root, &mut density, &mut verify_owner, |_| finalize()))
     }
 
     fn apply<T>(
-        self, conn: &RustConnection, root: Window,
-        verify_owner: &mut impl FnMut() -> Result<()>, finalize: impl FnOnce() -> Result<T>,
+        &self, conn: &RustConnection, root: Window, density: &mut Option<FrameWatch>,
+        verify_owner: &mut impl FnMut() -> Result<()>, finalize: impl FnOnce(Scene) -> Result<T>,
     ) -> Result<T> {
         ensure!(Scene::read(conn, root, Some(self.crtc))? == self.scene,
             "The RandR layout changed after role preparation");
         verify_owner()?;
-        let resized = self.original != self.frame;
+        if let Some(watch) = density.as_mut() {
+            ensure!(watch.current(conn, root)? == self.original,
+                "The RandR framebuffer density changed before role growth");
+        }
         let mut crtc_attempted = false;
         let result = (|| {
-            let stamp = if resized {
+            let stamp = if let Some(watch) = density.as_mut() {
                 resize(conn, root, self.frame)?;
+                ensure!(watch.current(conn, root)? == self.frame,
+                    "Could not verify the grown RandR framebuffer density");
                 let grown = Scene::read(conn, root, Some(self.crtc))?;
                 self.scene.verify_applied(
                     &grown, self.output, self.crtc, &self.scene.crtcs[&self.crtc].config, self.frame,
@@ -451,27 +603,33 @@ impl Prepared {
             let after = Scene::read(conn, root, Some(self.crtc))?;
             self.scene.verify_applied(&after, self.output, self.crtc, &self.wanted, self.frame)?;
             verify_owner()?;
-            finalize()
+            if let Some(watch) = density.as_mut() {
+                ensure!(watch.current(conn, root)? == self.frame,
+                    "The RandR framebuffer density changed during role growth");
+            }
+            finalize(after)
         })();
-        if let Err(error) = result {
-            let mut failures = Vec::new();
-            if crtc_attempted {
-                if let Err(rollback) = self.restore_crtc(conn, root) {
-                    failures.push(format!("CRTC: {rollback:#}"));
-                }
+        result.map_err(|error| match self.rollback(conn, root, density, crtc_attempted) {
+            Ok(()) => error,
+            Err(rollback) => error.context(rollback),
+        })
+    }
+
+    fn rollback(
+        &self, conn: &RustConnection, root: Window, density: &mut Option<FrameWatch>, crtc_attempted: bool,
+    ) -> std::result::Result<(), RoleOutputRollbackError> {
+        let mut failures = Vec::new();
+        if crtc_attempted {
+            if let Err(rollback) = self.restore_crtc(conn, root) {
+                failures.push(format!("CRTC: {rollback:#}"));
             }
-            if resized {
-                if let Err(rollback) = self.restore_frame(conn, root) {
-                    failures.push(format!("framebuffer: {rollback:#}"));
-                }
-            }
-            return Err(if failures.is_empty() {
-                error
-            } else {
-                error.context(RoleOutputRollbackError(failures))
-            });
         }
-        result
+        if let Some(watch) = density.as_mut() {
+            if let Err(rollback) = self.restore_frame(conn, root, watch) {
+                failures.push(format!("framebuffer: {rollback:#}"));
+            }
+        }
+        if failures.is_empty() { Ok(()) } else { Err(RoleOutputRollbackError(failures)) }
     }
 
     fn restore_crtc(&self, conn: &RustConnection, root: Window) -> Result<()> {
@@ -492,19 +650,21 @@ impl Prepared {
         Ok(())
     }
 
-    fn restore_frame(&self, conn: &RustConnection, root: Window) -> Result<()> {
-        let geometry = conn.get_geometry(root)?.reply()?;
-        if (geometry.width, geometry.height) != (self.original.width, self.original.height) {
-            ensure!((geometry.width, geometry.height) == (self.frame.width, self.frame.height),
+    fn restore_frame(&self, conn: &RustConnection, root: Window, watch: &mut FrameWatch) -> Result<()> {
+        let current = watch.current(conn, root)?;
+        if current != self.original {
+            ensure!(current == self.frame,
                 "The framebuffer changed outside the role transaction");
+            let now = Scene::read(conn, root, Some(self.crtc))?;
+            self.scene.verify_applied(&now, self.output, self.crtc, &self.scene.crtcs[&self.crtc].config, self.frame)
+                .context("The RandR layout changed during framebuffer rollback")?;
             resize(conn, root, self.original)?;
-            let restored = conn.get_geometry(root)?.reply()?;
-            ensure!((restored.width, restored.height) == (self.original.width, self.original.height),
-                "The framebuffer did not regain its previous size");
+            ensure!(watch.current(conn, root)? == self.original,
+                "The framebuffer did not regain its previous size and density");
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

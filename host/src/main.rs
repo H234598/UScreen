@@ -14,6 +14,9 @@ mod cosmic;
 mod daemon_handover;
 #[cfg(not(feature = "inproc-encoder"))]
 mod desktop_mirror;
+// The role transaction must be integrated and tested before enabling v2.
+#[cfg(test)]
+mod display_role;
 #[path = "../../shared/daemon_process.rs"]
 mod daemon_process;
 mod doctor;
@@ -35,6 +38,9 @@ mod osk;
 #[cfg(not(feature = "inproc-encoder"))]
 mod preview;
 mod reexec;
+// The ADB role transaction will own this pair when it is enabled.
+#[allow(dead_code)]
+mod role_relay;
 mod runtime;
 mod stream;
 mod tablet_media;
@@ -1331,17 +1337,28 @@ struct ExtraSession {
 }
 
 impl ExtraSession {
-    async fn stop(self) {
-        let _ = self.stop_tx.send(true);
+    async fn stop(mut self) {
+        self.stop_tx.send_replace(true);
         // Wait for the capture teardown and for the old listeners and their
         // clients to go away before this slot can be assigned again.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        for mut task in self.tasks {
-            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+        for task in &mut self.tasks {
+            if tokio::time::timeout_at(deadline, &mut *task).await.is_err() {
                 warn!("Tablet slot {} did not shut down within 5s; cancelling task", self.instance + 1);
                 task.abort();
                 let _ = task.await;
             }
+        }
+    }
+}
+
+impl Drop for ExtraSession {
+    fn drop(&mut self) {
+        // The stopped session normally reaps its own tasks. If the owner
+        // cancels while draining, dropping a JoinHandle would detach it.
+        self.stop_tx.send_replace(true);
+        for task in &self.tasks {
+            task.abort();
         }
     }
 }
@@ -1353,13 +1370,26 @@ fn spawn_extra_session(
     t: &ExtraSessionTemplate, instance: u32, hardware: &str,
     resumed: Option<(daemon_handover::ActiveDisplay, DirectListeners)>,
 ) -> Option<ExtraSession> {
+    start_prepared_extra_session(prepare_extra_session(t, instance, hardware, resumed)?)
+}
+
+struct PreparedExtraSession<'a> {
+    template: &'a ExtraSessionTemplate,
+    hardware: String,
+    config: capture::CaptureConfig,
+    capture: capture::CaptureManager,
+    settings: watch::Sender<capture::EncoderSettings>,
+    listeners: Option<DirectListeners>,
+}
+
+fn prepare_extra_session<'a>(
+    t: &'a ExtraSessionTemplate, instance: u32, hardware: &str,
+    resumed: Option<(daemon_handover::ActiveDisplay, DirectListeners)>,
+) -> Option<PreparedExtraSession<'a>> {
     let mut cfg = t.cap_template.clone();
     cfg.instance = instance;
     // The slot-to-card mapping stays the same for the lifetime of the daemon.
     cfg.card = Some(*t.evdi_cards.get(instance as usize)?);
-    let video_port = t.video_port + 2 * instance as u16;
-    let input_port = t.input_port + 2 * instance as u16;
-
     let defaults = capture::EncoderSettings {
         encoder: cfg.encoder.clone(),
         tablet_software_avc: false,
@@ -1378,17 +1408,56 @@ fn spawn_extra_session(
         requested_fps: Default::default(),
         requested_bitrate: Default::default(),
     };
-    let attached = resumed.is_some();
     let (settings, prepared, listeners) = resumed.map_or((defaults, None, None), |(active, listeners)| {
         capture::CaptureManager::seed_capture_settings(&mut cfg, &active.display.settings);
         (active.display.settings, Some(active.capture), Some(listeners))
     });
-    let (settings_tx, settings_rx) = watch::channel(settings);
-    let settings_tx_keep = settings_tx.clone();
+    let (settings, _) = watch::channel(settings);
     let mut cap = capture::CaptureManager::new(cfg.clone(), t.assigned_tablets.subscribe());
     if let Some(prepared) = prepared {
         cap.adopt_prepared(prepared).expect("preflight verified the resumed display and capture card");
     }
+    Some(PreparedExtraSession { template: t, hardware: hardware.to_owned(), config: cfg, capture: cap, settings, listeners })
+}
+
+impl PreparedExtraSession<'_> {
+    /// The role actor holds the selected slot and admission until it
+    /// publishes or aborts the transaction. This transfers its already
+    /// running helper and matched listeners to the ordinary slot owner.
+    #[allow(dead_code)]
+    fn start_staged(mut self, listeners: DirectListeners, admission: &tokio::sync::OwnedRwLockReadGuard<()>) -> Result<ExtraSession> {
+        let instance = self.config.instance;
+        let settings = self.settings.borrow().clone();
+        let lease = self.capture.staged_role_capture(&settings)?;
+        anyhow::ensure!(self.listeners.is_none() && lease.instance == instance
+            && Some(lease.card) == self.config.card, "The staged capture belongs to another display slot");
+        let expected = [
+            self.template.video_port + 2 * instance as u16,
+            self.template.input_port + 2 * instance as u16,
+        ];
+        let bound = [listeners.video.local_addr()?, listeners.input.local_addr()?];
+        anyhow::ensure!(bound[0] != bound[1] && bound.iter().zip(expected).all(|(address, port)|
+            *address == (std::net::Ipv4Addr::LOCALHOST, port).into()),
+            "The staged listeners belong to another display slot");
+        anyhow::ensure!(!*self.template.shutdown_rx.borrow() && !*self.template.mode_tx.borrow()
+            && self.template.admission.permits(admission),
+            "The role slot was stopped before handoff");
+        anyhow::ensure!(self.template.server_settings.require_token && self.template.token.is_some(),
+            "The staged role requires authenticated slot listeners");
+        capture::CaptureManager::seed_capture_settings(&mut self.config, &settings);
+        self.listeners = Some(listeners);
+        start_prepared_extra_session(self).context("The staged role lost its slot bindings")
+    }
+}
+
+fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<ExtraSession> {
+    let PreparedExtraSession { template: t, hardware, config: cfg, capture: mut cap, settings: settings_tx, listeners } = prepared;
+    let instance = cfg.instance;
+    let video_port = t.video_port + 2 * instance as u16;
+    let input_port = t.input_port + 2 * instance as u16;
+    let attached = listeners.is_some();
+    let settings_rx = settings_tx.subscribe();
+    let settings_tx_keep = settings_tx.clone();
     let card_rx = cap.card_rx();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = cap.stream_size_rx();
@@ -1481,7 +1550,7 @@ fn spawn_extra_session(
     Some(ExtraSession {
         card: card_rx,
         instance,
-        hardware: hardware.to_owned(),
+        hardware,
         tablet_tx,
         relaunch_rx,
         relaunch_backoff: RelaunchBackoff::default(),
@@ -4876,6 +4945,79 @@ async fn list_displays() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub(super) async fn exercise_extra_session_custody(config: capture::CaptureConfig) -> Result<()> {
+        enum Exit { Detach, CancelDrain, DropOwner }
+
+        for exit in [Exit::Detach, Exit::CancelDrain, Exit::DropOwner] {
+            let listeners = DirectListeners::bind(0, 0).await?;
+            let video = listeners.video.local_addr()?.port();
+            let input = listeners.input.local_addr()?.port();
+            let options = daemon_handover::ServerOptions {
+                video_port: Some(video - 2), input_port: Some(input - 2), pen_only: false,
+            };
+            let settings = options.resolve(&config::FileConfig::default(), 2);
+            let (_daemon_stop, shutdown_rx) = watch::channel(false);
+            let template = ExtraSessionTemplate {
+                slot_count: 2, server_options: options, server_settings: settings,
+                assigned_tablets: watch::channel(vec![1]).0, evdi_cards: vec![108, 109],
+                input_slots: (0..2).map(input::InputDeviceSlot::new).collect(),
+                camera_sync_routes: (0..2).map(|_| watch::channel(None).0).collect(),
+                admission: admission::Admission::default(), pointer_handoff: false,
+                mirror_sources: HashMap::new(), mirror_controls: HashMap::new(), mirror_wake: Arc::default(),
+                primary_card: watch::channel(None).1, mirrors: stream::MirrorViewers::default(),
+                preview_video_port: None, high_quality_preview: false, cli_rates: CliRates::default(),
+                cap_template: config.clone(), video_port: video - 2, input_port: input - 2,
+                codec: "h264".to_owned(), token: Some("a".repeat(64)), media_token: None,
+                app_package: "com.uscreen".to_owned(), mode_tx: watch::channel(false).0, shutdown_rx,
+            };
+            let admitted = template.admission.enter().await.context("The fixture slot was not admitted")?;
+            let mut prepared = prepare_extra_session(&template, 1, "fixture", None)
+                .context("The fixture slot could not be prepared")?;
+            let (_present, display) = watch::channel(true);
+            let lease = prepared.capture.stage_role_capture(
+                template.shutdown_rx.clone(), display, prepared.settings.subscribe(),
+            ).await?;
+            let owner = lease.current()?;
+            let width = prepared.settings.borrow().width;
+            prepared.settings.send_modify(|settings| settings.width += 16);
+            assert!(prepared.capture.staged_role_capture(&prepared.settings.borrow()).is_err());
+            prepared.settings.send_modify(|settings| settings.width = width);
+            let session = prepared.start_staged(listeners, &admitted)?;
+            assert_eq!(lease.current()?, owner);
+            assert_eq!((*session.card.borrow(), session.video_port, session.input_port), (Some(109), video, input));
+
+            drop(admitted);
+            // This child runs on the current thread. Pause before yielding to
+            // the new input task so the real server never touches uinput.
+            let mut pausing = std::pin::pin!(template.admission.pause());
+            let std::task::Poll::Ready(_paused) = futures_util::poll!(&mut pausing) else {
+                drop(session);
+                anyhow::bail!("Could not pause the slot before input startup");
+            };
+            assert!(DirectListeners::bind(video, input).await.is_err());
+            match exit {
+                Exit::Detach => tokio::time::timeout(Duration::from_secs(2), session.stop()).await
+                    .context("Slot detach waited for permission to initialize input")?,
+                Exit::CancelDrain => {
+                    let mut stopping = Box::pin(session.stop());
+                    assert!(futures_util::poll!(&mut stopping).is_pending());
+                    drop(stopping);
+                }
+                Exit::DropOwner => drop(session),
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if lease.current().is_err() && DirectListeners::bind(video, input).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("The slot still owned its helper or paired listeners after stopping")?;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn pending_mirror_selection_interrupts_a_slow_app_scan() {

@@ -595,6 +595,21 @@ struct CaptureGeometry {
 
 static CAPTURE_ENDPOINTS: Mutex<BTreeMap<u32, Weak<CaptureEndpoint>>> = Mutex::new(BTreeMap::new());
 
+#[derive(Clone)]
+pub(crate) struct RoleCaptureLease(Weak<CaptureEndpoint>);
+
+impl RoleCaptureLease {
+    pub(crate) fn current(&self) -> Result<CaptureEndpointIdentity> {
+        let endpoint = self.0.upgrade().context("The staged role capture ended")?;
+        let registered = CAPTURE_ENDPOINTS.lock().unwrap().get(&endpoint.info.instance).and_then(Weak::upgrade)
+            .context("The staged role capture is no longer registered")?;
+        anyhow::ensure!(Arc::ptr_eq(&endpoint, &registered)
+            && HelperIdentity::for_parent(endpoint.info.helper.pid, std::process::id())? == endpoint.info.helper,
+            "The staged role capture owner changed");
+        Ok(endpoint.info)
+    }
+}
+
 pub(crate) struct CaptureExport {
     pub(crate) records: Vec<CaptureEndpointIdentity>,
     pub(crate) descriptors: Vec<OwnedFd>,
@@ -810,6 +825,7 @@ pub struct CaptureManager {
     config: CaptureConfig,
     assigned_tablets: watch::Receiver<Vec<u32>>,
     helper_child: Option<RunningHelper>,
+    role_capture: Option<RoleCaptureLease>,
     encoder_child: Option<Child>,
     #[cfg(not(feature = "inproc-encoder"))]
     hevc_low_power: Option<(VaapiMode, bool)>,
@@ -862,6 +878,7 @@ impl CaptureManager {
             config,
             assigned_tablets,
             helper_child: None,
+            role_capture: None,
             encoder_child: None,
             #[cfg(not(feature = "inproc-encoder"))]
             hevc_low_power: None,
@@ -893,6 +910,48 @@ impl CaptureManager {
             capture.helper, capture.events, capture.card, Some((capture.mode, capture.stream)),
         );
         Ok(())
+    }
+
+    /// Start the exact reserved capture helper and FIFO. The caller still
+    /// owns the slot and is responsible for temporarily priming the CRTC
+    /// before running the normal encoder with this same helper.
+    pub(crate) async fn stage_role_capture(
+        &mut self,
+        mut shutdown: watch::Receiver<bool>,
+        mut display: watch::Receiver<bool>,
+        settings: watch::Receiver<EncoderSettings>,
+    ) -> Result<RoleCaptureLease> {
+        let card = self.config.card.context("A role capture requires an exact reserved card")?;
+        anyhow::ensure!(self.helper_child.is_none() && self.encoder_child.is_none() && self.role_capture.is_none(),
+            "A role capture requires an idle reserved card");
+        let instance = self.config.instance;
+        let occupied = CAPTURE_ENDPOINTS.lock().unwrap().values().filter_map(Weak::upgrade)
+            .any(|active| active.info.instance == instance || active.info.card == card);
+        anyhow::ensure!(!occupied, "The role capture slot or card already has a registered helper");
+        anyhow::ensure!(!*shutdown.borrow() && *display.borrow(), "The reserved role capture lost its owner");
+        Self::seed_capture_settings(&mut self.config, &settings.borrow());
+        let lease = self.start_helper(&mut shutdown, &mut display, settings).await.and_then(|()| {
+            anyhow::ensure!(!*shutdown.borrow() && *display.borrow(), "The reserved role capture lost its owner");
+            let registered = self.helper_child.as_ref().and_then(|helper| helper.handoff.as_ref())
+                .context("The staged role capture did not register its helper and pipes")?;
+            let lease = RoleCaptureLease(Arc::downgrade(registered));
+            lease.current()?;
+            Ok(lease)
+        });
+        let lease = match lease {
+            Ok(lease) => lease,
+            Err(error) => {
+                self.shutdown().await;
+                return Err(error);
+            }
+        };
+        self.role_capture = Some(lease.clone());
+        Ok(lease)
+    }
+
+    pub(crate) fn staged_role_capture(&self, settings: &EncoderSettings) -> Result<CaptureEndpointIdentity> {
+        anyhow::ensure!(!settings.changes_capture_mode(&self.config), "The staged role capture mode changed");
+        self.role_capture.as_ref().context("The capture helper was not staged for a role")?.current()
     }
 
     pub(crate) fn seed_capture_settings(config: &mut CaptureConfig, settings: &EncoderSettings) {
@@ -1845,6 +1904,7 @@ impl CaptureManager {
         let mut mode_rx = self.mode_rx.clone();
         let mut stream_rx = self.stream_rx.clone();
         let mut x11_layout = JoinSet::new();
+        let actor_layout = self.role_capture.is_some();
         // Frame size the running encoder was configured for, so a later mode
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
@@ -1859,7 +1919,7 @@ impl CaptureManager {
         'pipeline: loop {
             if *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err() {
                 x11_layout.shutdown().await;
-                if self.helper_child.is_some() {
+                if self.helper_child.is_some() && !actor_layout {
                     Self::disable_evdi_display(self.helper_card).await;
                 }
                 self.shutdown().await;
@@ -1871,6 +1931,16 @@ impl CaptureManager {
                 activity = admission.enter_when_open() => activity,
             };
             let mut recovering = std::mem::take(&mut recovering_encoder);
+            if let Some(role) = &self.role_capture {
+                if !*display_rx.borrow() {
+                    self.shutdown().await;
+                    return Ok(());
+                }
+                if let Err(error) = role.current() {
+                    self.shutdown().await;
+                    return Err(error);
+                }
+            }
             // Apply the latest runtime settings before (re)starting anything
             {
                 let s = settings_rx.borrow_and_update().clone();
@@ -1879,6 +1949,10 @@ impl CaptureManager {
                 let needs_helper_restart = self.helper_child.is_some()
                     && s.changes_capture_mode(&self.config);
                 if needs_helper_restart {
+                    if actor_layout {
+                        self.shutdown().await;
+                        anyhow::bail!("The role capture requires a new RandR transaction for the changed mode");
+                    }
                     // Resolution and physical size are baked into the EDID.
                     info!(
                         "Display mode change: {}x{}@{} ({}x{}mm) → {}x{}@{} ({}x{}mm)",
@@ -1977,6 +2051,7 @@ impl CaptureManager {
 
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
+                anyhow::ensure!(!actor_layout, "The role capture cannot replace its staged helper");
                 #[cfg(not(feature = "inproc-encoder"))]
                 if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
                     crate::frame_revision::warm_mux_stats_probe();
@@ -2020,7 +2095,7 @@ impl CaptureManager {
             // enabling it unconditionally puts a monitor on the desktop that
             // nobody can see, and KDE happily moves windows onto it. The
             // display_rx branch below enables it the moment that changes.
-            if !recovering && *display_rx.borrow() {
+            if !actor_layout && !recovering && *display_rx.borrow() {
                 Self::enable_evdi_display(self.helper_card, self.config.position, &mut x11_layout, &self.assigned_tablets).await;
             }
 
@@ -2444,7 +2519,9 @@ impl CaptureManager {
                     let wanted = *display_rx.borrow();
                     if wanted {
                         info!("Tablet is a screen — enabling the virtual display");
-                        Self::enable_evdi_display(card, self.config.position, &mut x11_layout, &self.assigned_tablets).await;
+                        if !actor_layout {
+                            Self::enable_evdi_display(card, self.config.position, &mut x11_layout, &self.assigned_tablets).await;
+                        }
                         resume_same_encoder = true;
                     } else {
                         // Disable first so KWin moves the windows off it, then
@@ -2453,7 +2530,9 @@ impl CaptureManager {
                         // waits for a tablet before bringing anything back.
                         info!("Tablet is not a screen — disabling the virtual display");
                         x11_layout.shutdown().await;
-                        Self::disable_evdi_display(card).await;
+                        if !actor_layout {
+                            Self::disable_evdi_display(card).await;
+                        }
                         display_dropped = true;
                     }
                 }
@@ -2469,7 +2548,9 @@ impl CaptureManager {
                     sessions.close_generation();
                     encode_task.abort();
                     x11_layout.shutdown().await;
-                    Self::disable_evdi_display(card).await;
+                    if !actor_layout {
+                        Self::disable_evdi_display(card).await;
+                    }
                     self.shutdown().await;
                     let _ = encode_task.await;
                     return Ok(());
@@ -2817,6 +2898,125 @@ impl Drop for CaptureManager {
 mod helper_snapshot_tests {
     use super::*;
     use std::os::fd::AsFd;
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[test]
+    fn role_capture_hands_the_exact_started_helper_to_the_encoder() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "capture::helper_snapshot_tests::role_capture_stage_child", "--ignored", "--nocapture"])
+            .env("XDG_RUNTIME_DIR", directory.path())
+            .env("USCREEN_PRIVATE_ROLE_CAPTURE", directory.path())
+            .env("LC_ALL", "C")
+            .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XAUTHORITY")
+            .status()?;
+        anyhow::ensure!(status.success(), "The private role capture test failed");
+        Ok(())
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    #[tokio::test]
+    #[ignore = "only run through the private runtime and synthetic helper fixture"]
+    async fn role_capture_stage_child() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::path::PathBuf::from(std::env::var_os("USCREEN_PRIVATE_ROLE_CAPTURE")
+            .context("No private role capture fixture")?);
+        anyhow::ensure!(std::env::var_os("XDG_RUNTIME_DIR").as_deref() == Some(root.as_os_str())
+            && std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none(),
+            "The staged helper fixture must not run in the user's display session");
+        if !crate::preview::x264_available().await {
+            eprintln!("Skipping the private capture fixture without x264 support");
+            return Ok(());
+        }
+        let helper = root.join("fixture-helper");
+        std::fs::write(&helper, r#"#!/bin/bash
+set -e
+while (($#)); do
+    case "$1" in
+        --card) card="$2"; shift ;;
+        --capture-fifo) fifo="$2"; shift ;;
+    esac
+    shift
+done
+printf 'EVDI_CONNECTED card%s\n' "$card"
+IFS= read -n 1 -r byte
+while [[ ! -e "$USCREEN_PRIVATE_ROLE_CAPTURE/primed" ]]; do sleep 0.02; done
+printf 'MODE_CHANGED 320 240 90\nSTREAM_SIZE 320 240\n'
+cat "$USCREEN_PRIVATE_ROLE_CAPTURE/synthetic.nv12" > "$fifo"
+while IFS= read -n 1 -r byte; do :; done
+"#)?;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
+        let edid = root.join("fixture-edid");
+        std::fs::write(&edid, [])?;
+        std::fs::write(root.join("synthetic.nv12"), vec![128u8; 3 * 320 * 240 * 3 / 2])?;
+        let config = CaptureConfig {
+            helper_path: helper, instance: 1, card: Some(109), edid_path: Some(edid),
+            encoder: "libx264".into(), fps: 90, bitrate: 60_000, quality: 22,
+            width: 320, height: 240, ..CaptureConfig::default()
+        };
+        let (_assign, assigned) = watch::channel(vec![1]);
+        let mut capture = CaptureManager::new(config.clone(), assigned);
+        let (_settings, settings) = watch::channel(EncoderSettings {
+            encoder: config.encoder.clone(), tablet_software_avc: false, tablet_hevc_vaapi: false, fps: 90,
+            fps_choice: 90, fps_global_auto: false, panel_fps: None, bitrate: config.bitrate,
+            width: config.width, height: config.height, quality: config.quality, width_mm: config.width_mm,
+            height_mm: config.height_mm, stream_scale: config.stream_scale, requested_fps: Default::default(),
+            requested_bitrate: Default::default(),
+        });
+        let (stop, shutdown) = watch::channel(false);
+        let (_tablet, display) = watch::channel(true);
+        let lease = capture.stage_role_capture(shutdown.clone(), display.clone(), settings.clone()).await?;
+        let original = lease.current()?;
+        assert_eq!((original.instance, original.card), (1, 109));
+        assert!(capture.stream_rx.borrow().is_none() && capture.encoder_child.is_none());
+        assert!(capture.stage_role_capture(shutdown.clone(), display.clone(), settings.clone()).await.is_err());
+        assert_eq!(lease.current()?, original);
+
+        let occupied = CaptureConfig { instance: 2, card: Some(109), ..CaptureConfig::default() };
+        let mut conflicting = CaptureManager::new(occupied, watch::channel(vec![2]).1);
+        let conflict = conflicting.stage_role_capture(shutdown.clone(), display.clone(), settings.clone()).await
+            .err().context("The staged role took a second slot on the same card")?;
+        assert!(conflict.to_string().contains("slot or card already has"));
+
+        let invalid = CaptureConfig {
+            instance: 3, card: Some(110), helper_path: root.join("missing-helper"),
+            edid_path: Some(root.join("fixture-edid")), ..CaptureConfig::default()
+        };
+        let mut failed = CaptureManager::new(invalid, watch::channel(vec![3]).1);
+        assert!(failed.stage_role_capture(shutdown.clone(), display.clone(), settings.clone()).await.is_err());
+        assert!(CaptureManager::fifo_identity(&fifo_path_for(3)).is_none());
+
+        let fifo = fifo_path_for(original.instance);
+        let original_fifo = CaptureManager::fifo_identity(&fifo).context("No staged FIFO")?;
+        let (sender, mut packets) = broadcast::channel(8);
+        let task = tokio::spawn(async move {
+            capture.stream_frames(sender, settings, display, shutdown, crate::admission::Admission::default()).await
+        });
+        let probe = tokio::time::timeout(Duration::from_secs(5), async {
+            // The normal encoder takes over with a replacement FIFO inode.
+            loop {
+                if CaptureManager::fifo_identity(&fifo).is_some_and(|identity| identity != original_fifo) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            std::fs::write(root.join("primed"), [])?;
+            let first = packets.recv().await?;
+            anyhow::ensure!(first.is_idr && first.codec_config.is_some(), "The staged FIFO returned no startup IDR");
+            assert_eq!(lease.current()?, original);
+            Ok::<_, anyhow::Error>(())
+        }).await;
+        stop.send_replace(true);
+        task.await??;
+        assert!(lease.current().is_err());
+        assert!(CaptureManager::fifo_identity(&fifo).is_none());
+        probe.context("The staged role capture did not deliver a fresh access unit")??;
+        std::fs::remove_file(root.join("primed"))?;
+        crate::tests::exercise_extra_session_custody(config).await?;
+        Ok(())
+    }
 
     #[test]
     fn a_snapshot_certifies_the_requested_card_and_the_exact_stream_size() {
