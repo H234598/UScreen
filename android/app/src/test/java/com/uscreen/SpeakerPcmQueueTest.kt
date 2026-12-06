@@ -572,6 +572,27 @@ class SpeakerPcmQueueTest {
         }
     }
 
+    @Test fun modernPcmCopyKeepsBothSizesOfAnAlternatingCaptureBlock() {
+        val copyPcm = speakerPcmCopy(30)
+        val full = ByteArray(SPEAKER_PACKET_BYTES) { 1 }
+        val tail = ByteArray(64 * SPEAKER_FRAME_BYTES) { 2 }
+        val firstFull = copyPcm(full.toByteString())
+        val firstTail = copyPcm(tail.toByteString())
+        repeat(8) { index ->
+            full.fill((index + 3).toByte())
+            tail.fill((index + 11).toByte())
+            assertSame(firstFull, copyPcm(full.toByteString()))
+            assertArrayEquals(full, firstFull)
+            assertSame(firstTail, copyPcm(tail.toByteString()))
+            assertArrayEquals(tail, firstTail)
+        }
+
+        val thirdSize = ByteArray(480 * SPEAKER_FRAME_BYTES) { 21 }
+        assertArrayEquals(thirdSize, copyPcm(thirdSize.toByteString()))
+        assertSame(firstTail, copyPcm(tail.toByteString()))
+        assertNotSame(firstFull, copyPcm(full.toByteString()))
+    }
+
     @Test fun shortSoundStartsAfterPaddingOnlyItsTail() = runBlocking {
         val queue = standardQueue()
         val short = ByteArray(320) { 7 }

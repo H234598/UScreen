@@ -343,14 +343,22 @@ internal class SpeakerShortClipThreshold(
 /** Playback owns the returned bytes until it copies the next packet. */
 internal class SpeakerPcmScratch {
     private var pcm: ByteArray? = null
+    // A PipeWire block can arrive as a full packet followed by a short tail.
+    private var spare: ByteArray? = null
 
     fun copy(packet: ByteString): ByteArray {
-        val current = pcm
-        if (current == null || current.size != packet.size) {
-            return packet.toByteArray().also { pcm = it }
+        var target = pcm
+        if (target == null || target.size != packet.size) {
+            val cached = spare
+            spare = target
+            if (cached == null || cached.size != packet.size) {
+                return packet.toByteArray().also { pcm = it }
+            }
+            pcm = cached
+            target = cached
         }
-        packet.copyInto(target = current, byteCount = current.size)
-        return current
+        packet.copyInto(target = target, byteCount = target.size)
+        return target
     }
 }
 
