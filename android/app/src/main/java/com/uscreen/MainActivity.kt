@@ -55,11 +55,17 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import java.security.MessageDigest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -77,7 +83,10 @@ class MainActivity : ComponentActivity() {
     private var externalInputState by mutableStateOf(ExternalInputState.DISCONNECTED)
     private lateinit var prefs: Prefs
     private var hostControls by mutableStateOf(HostControls())
-    private var mirrorScreen by mutableStateOf(true)
+    private val displayRoleOwner = Any()
+    private var displayRole by mutableStateOf(DisplayRoleAuthority.Presentation())
+    private var displayRoleGrant by mutableStateOf<DisplayRoleEpoch.Grant?>(null)
+    private var savingDisplayRole by mutableStateOf(false)
     private var mirrorInput by mutableStateOf(false)
     private var mirrorMonitors by mutableStateOf<MirrorMonitors?>(null)
     private var textMonitors by mutableStateOf<TextMonitors?>(null)
@@ -117,7 +126,23 @@ class MainActivity : ComponentActivity() {
         requestHighestRefreshRate()
 
         prefs = Prefs(this)
-        mirrorScreen = prefs.mirrorScreen
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                val authority = withContext(Dispatchers.IO) {
+                    PrivateDisplayRoles.forContext(applicationContext).also { it.refreshPresentation() }
+                }
+                authority.presentation.combine(authority.epoch.grant, ::Pair).collectLatest { (state, grant) ->
+                    displayRole = state
+                    val remaining = grant?.takeIf { it.owner === displayRoleOwner }
+                        ?.let(authority.epoch::remainingMillis) ?: 0L
+                    displayRoleGrant = grant.takeIf { remaining > 0 }
+                    if (remaining > 0) {
+                        delay(remaining)
+                        displayRoleGrant = null
+                    }
+                }
+            }
+        }
         mirrorInput = prefs.mirrorInput
         oledCare = prefs.oledCare
         applyOledCare()
@@ -134,7 +159,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        touchCapture = TouchCapture().also {
+        touchCapture = TouchCapture(PrivateDisplayRoles.epoch, displayRoleOwner).also {
             externalInput = ExternalInputCapture(this, it).apply { allow(prefs.shareExternalInput) }
             it.onExternalInputStateChanged = { state ->
                 runOnUiThread {
@@ -167,7 +192,7 @@ class MainActivity : ComponentActivity() {
             it.onMirrorVideoRestart = { ticket, resume ->
                 runOnUiThread { restartMirrorVideo(ticket, resume) }
             }
-            it.setMirrorInput(mirrorScreen && mirrorInput)
+            it.setMirrorInput(mirrorInput)
             it.setTouchEnabled(prefs.touchEnabled)
             it.setTouchpadMode(prefs.touchpadMode)
             it.setTouchpadSpeed(prefs.touchpadSpeed)
@@ -283,19 +308,15 @@ class MainActivity : ComponentActivity() {
                     externalInput = externalInput,
                     externalInputState = externalInputState,
                     hostControls = hostControls,
-                    mirrorScreen = mirrorScreen,
+                    displayRole = displayRole,
+                    displayRoleGrant = displayRoleGrant,
+                    savingDisplayRole = savingDisplayRole,
+                    onDisplayRoleRequest = ::requestDisplayRole,
                     mirrorInput = mirrorInput,
                     mirrorMonitors = mirrorMonitors,
                     textMonitors = textMonitors,
                     oledCare = oledCare,
                     textDraft = textDraft,
-                    onMirrorScreen = { enabled ->
-                        mirrorScreen = enabled
-                        prefs.mirrorScreen = enabled
-                        if (!enabled) textDraft = null
-                        updateMirrorInput()
-                        updateVideo()
-                    },
                     onMirrorInput = { enabled ->
                         mirrorInput = enabled
                         prefs.mirrorInput = enabled
@@ -526,6 +547,8 @@ class MainActivity : ComponentActivity() {
         }
         val recreateSockets = changed || transportChanged
         if (recreateSockets) {
+            control?.invalidateRoleEpoch()
+            displayRoleGrant = null
             mirrorVideoSwitch.cancel()
             control?.failPendingMirrorVideoRestart()
             control?.cancelMirrorVideoRestart()
@@ -546,7 +569,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun wantsVideo() = !penOnlyMode && (!hostControls.mirror || mirrorScreen)
+    private fun wantsVideo() = !penOnlyMode
 
     private fun pauseMirrorVideo(ticket: Long) {
         val control = touchCapture ?: return
@@ -568,16 +591,9 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (resume) {
-            val run = receiver.resumeForMirror(ticket, mirrorScreen)
-            if (run == null || !mirrorScreen) control.sendMirrorVideoReady(ticket, run != null)
+            val run = receiver.resumeForMirror(ticket, startVideo = true)
+            if (run == null) control.sendMirrorVideoReady(ticket, false)
             else mirrorVideoSwitch.arm(ticket, run)
-            return
-        }
-        if (!mirrorScreen) {
-            // Compose may not have removed the SurfaceView yet. A hidden
-            // mirror is ready immediately only after its surface is gone.
-            receiver.stop()
-            control.sendMirrorVideoReady(ticket, !receiver.hasSurface())
             return
         }
         val run = receiver.restartForMirror()
@@ -594,10 +610,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestDisplayRole(role: DisplayRoleRequest.Role) {
+        val grant = displayRoleGrant ?: return
+        val current = displayRole.currentSelection(hostControls.displayRole.managedRole(), grant) ?: return
+        if (savingDisplayRole || role == (displayRole.pending?.role ?: current)) return
+        savingDisplayRole = true
+        lifecycleScope.launch {
+            try {
+                val request = withContext(Dispatchers.IO) {
+                    PrivateDisplayRoles.forContext(applicationContext).recordChoice(role, grant, displayRoleOwner)
+                }
+                if (request == null) {
+                    Toast.makeText(this@MainActivity, R.string.settings_display_role_save_failed, Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                savingDisplayRole = false
+            }
+        }
+    }
+
     private fun updateMirrorInput() {
-        val enabled = mirrorScreen && mirrorInput
-        touchCapture?.setMirrorInput(enabled)
-        externalInput.allow(prefs.shareExternalInput && (!hostControls.mirror || (hostControls.switchMirror && enabled)))
+        touchCapture?.setMirrorInput(mirrorInput)
+        externalInput.allow(prefs.shareExternalInput && (!hostControls.mirror || (hostControls.switchMirror && mirrorInput)))
     }
 
     private fun applyOledCare() {
@@ -741,6 +775,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        PrivateDisplayRoles.epoch.start(displayRoleOwner)
         StreamingService.setViewing(this, true)
         activityStarted = true
         externalInput.start()
@@ -764,6 +799,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (displayRoleGrant?.let(PrivateDisplayRoles.epoch::remainingMillis) == 0L) displayRoleGrant = null
         mediaForeground = true
         externalInput.focus(hasWindowFocus())
         refreshMedia()
@@ -778,6 +814,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        PrivateDisplayRoles.epoch.stop(displayRoleOwner)
+        displayRoleGrant = null
         super.onStop()
         activityStarted = false
         mirrorVideoSwitch.cancel()
@@ -848,13 +886,15 @@ internal fun UScreenMain(
     externalInput: ExternalInputCapture? = null,
     externalInputState: ExternalInputState = ExternalInputState.DISCONNECTED,
     hostControls: HostControls = HostControls(),
-    mirrorScreen: Boolean = true,
+    displayRole: DisplayRoleAuthority.Presentation = DisplayRoleAuthority.Presentation(),
+    displayRoleGrant: DisplayRoleEpoch.Grant? = null,
+    savingDisplayRole: Boolean = false,
+    onDisplayRoleRequest: (DisplayRoleRequest.Role) -> Unit = {},
     mirrorInput: Boolean = false,
     mirrorMonitors: MirrorMonitors? = null,
     textMonitors: TextMonitors? = null,
     oledCare: Boolean = false,
     textDraft: String? = null,
-    onMirrorScreen: (Boolean) -> Unit = {},
     onMirrorInput: (Boolean) -> Unit = {},
     onLoadMirrorMonitors: () -> Boolean = { false },
     onLoadTextMonitors: () -> Boolean = { false },
@@ -883,9 +923,8 @@ internal fun UScreenMain(
     var videoTouchActive by remember { mutableStateOf(false) }
     val osdOffset = if (oledCare && oledPhase % 2 == 0) 8.dp else 0.dp
     val videoMargin = with(LocalDensity.current) { OLED_SHIFT_PX.toDp() }
-    val showMirror = !hostControls.mirror || mirrorScreen
-    val mirrorCanInput = !hostControls.mirror || (hostControls.switchMirror && mirrorScreen && mirrorInput)
-    val canChooseMirror = hostControls.mirrorPicker && hostControls.switchMirror && mirrorScreen
+    val mirrorCanInput = !hostControls.mirror || (hostControls.switchMirror && mirrorInput)
+    val canChooseMirror = hostControls.mirrorPicker && hostControls.switchMirror
     val canChooseText = hostControls.textMonitorPicker && hostControls.text && mirrorCanInput
 
     val context = LocalContext.current
@@ -955,7 +994,7 @@ internal fun UScreenMain(
     ) {
         // Move the existing SurfaceView, including its input coordinates.
         // The fixed margin keeps the whole frame visible at every offset.
-        if (showMirror) AndroidView(
+        AndroidView(
             factory = { ctx ->
                 object : SurfaceView(ctx) {
                     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -1014,7 +1053,7 @@ internal fun UScreenMain(
 
         // Connection screen
         AnimatedVisibility(
-            visible = showMirror && !isConnected && !penOnly,
+            visible = !isConnected && !penOnly,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -1023,7 +1062,7 @@ internal fun UScreenMain(
         }
 
         // Stats chip (top-left, only while streaming)
-        if (showMirror && isConnected && showStats) {
+        if (isConnected && showStats) {
             Surface(
                 color = Color(0x99000000),
                 shape = RoundedCornerShape(8.dp),
@@ -1074,7 +1113,7 @@ internal fun UScreenMain(
                 .alpha(if (oledCare) 1f else osdAlpha),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (hostControls.switchMirror && mirrorScreen) {
+            if (hostControls.switchMirror) {
                 OsdButton("⇄", "Next monitor", oledCare, osdAlpha, openMirrorPicker, "Select mirror monitor") {
                     if (touchCapture?.advanceMirror() != true) {
                         Toast.makeText(context, "Mirror controls are disconnected", Toast.LENGTH_SHORT).show()
@@ -1188,8 +1227,10 @@ internal fun UScreenMain(
                 display = {
                     DisplaySettings(
                         role = hostControls.displayRole,
-                        mirrorScreen = mirrorScreen,
-                        onMirrorScreen = onMirrorScreen,
+                        displayRole = displayRole,
+                        displayRoleGrant = displayRoleGrant,
+                        savingDisplayRole = savingDisplayRole,
+                        onDisplayRoleRequest = onDisplayRoleRequest,
                         onPenOnlyChange = { wantPenOnly ->
                             // The host's reply determines which mode the UI shows.
                             touchCapture?.sendMode(wantPenOnly)
@@ -1213,7 +1254,7 @@ internal fun UScreenMain(
                     InputSettings(
                         mirror = hostControls.mirror,
                         mirrorInput = mirrorInput,
-                        mirrorInputAvailable = hostControls.switchMirror && mirrorScreen,
+                        mirrorInputAvailable = hostControls.switchMirror,
                         onMirrorInput = onMirrorInput,
                         touchEnabled = touchOn,
                         onTouchEnabled = {

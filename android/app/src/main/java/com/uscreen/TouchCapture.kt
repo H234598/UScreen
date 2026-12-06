@@ -21,6 +21,12 @@ internal enum class ExternalInputState { DISCONNECTED, UNSUPPORTED, IDLE, STARTI
 internal enum class HostDisplayRole {
     UNKNOWN, MIRROR, EXTENDED, GRAPHICS;
 
+    fun managedRole(): DisplayRoleRequest.Role? = when (this) {
+        UNKNOWN -> null
+        MIRROR -> DisplayRoleRequest.Role.MIRROR
+        EXTENDED, GRAPHICS -> DisplayRoleRequest.Role.EXTENDED
+    }
+
     companion object {
         fun fromHost(mirror: Boolean, penOnly: Boolean?) = when {
             mirror -> MIRROR
@@ -61,7 +67,10 @@ internal fun renderedAcknowledgement(seq: Int, timing: FrameTimings.Sample?, pre
         append('}')
     }
 
-class TouchCapture {
+class TouchCapture internal constructor(
+    private val roleEpoch: DisplayRoleEpoch? = null,
+    private val roleOwner: Any = Any(),
+) {
     companion object {
         const val TAG = "UScreenTouch"
         const val WS_URL = "ws://127.0.0.1:8891"
@@ -188,6 +197,7 @@ class TouchCapture {
                         put("token", t)
                         put("mirror_video_restart", true)
                         put("mirror_video_pause", true)
+                        roleEpoch?.offer(roleOwner, webSocket)?.let { put("role_epoch", it) }
                     }
                     if (!sendControlMessage(webSocket, auth)) return
                 } ?: Log.w(TAG, "No session token yet — the host will send one")
@@ -239,6 +249,7 @@ class TouchCapture {
                             )
                             if (hostControls.switchMirror) sendMirrorInput(webSocket)
                             if (this@TouchCapture.webSocket !== webSocket) return
+                            roleEpoch?.accept(roleOwner, webSocket, hostControls.displayRole.managedRole())
                             onHostControlsChanged?.invoke(hostControls)
                             externalInputSupported = o.optBoolean("external_input")
                             updateExternalInput(webSocket)
@@ -332,7 +343,9 @@ class TouchCapture {
                             isPenOnly = pen
                             Log.i(TAG, "Host mode: ${if (pen) "pen-only" else "display"}")
                         }
-                        updateDisplayRole(HostDisplayRole.fromHost(hostControls.mirror, pen))
+                        val displayRole = HostDisplayRole.fromHost(hostControls.mirror, pen)
+                        roleEpoch?.accept(roleOwner, webSocket, displayRole.managedRole())
+                        updateDisplayRole(displayRole)
                         onModeKnown?.invoke(pen)
                     }
                 }
@@ -340,6 +353,7 @@ class TouchCapture {
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            roleEpoch?.disconnect(roleOwner, webSocket)
             webSocket.close(1000, null)
         }
 
@@ -402,6 +416,7 @@ class TouchCapture {
         // A reconnect already scheduled by onClosed would open a second
         // socket next to this one; this call supersedes it.
         reconnectJob?.cancel()
+        invalidateRoleEpoch()
         webSocket?.cancel()
         webSocket = null
         connectWebSocket()
@@ -411,6 +426,7 @@ class TouchCapture {
     private fun connectWebSocket() {
         if (!wantConnection || isConnected) return
         pendingMirrorVideo = null
+        invalidateRoleEpoch()
         webSocket?.cancel()
         val request = Request.Builder()
             .url(WS_URL)
@@ -431,6 +447,7 @@ class TouchCapture {
     @Synchronized
     private fun connectionLost(socket: WebSocket) {
         if (webSocket !== socket) return
+        invalidateRoleEpoch()
         pendingMirrorVideo = null
         webSocket = null
         isConnected = false
@@ -1141,8 +1158,14 @@ class TouchCapture {
     fun wantsControlConnection(): Boolean = wantConnection
 
     @Synchronized
+    internal fun invalidateRoleEpoch() {
+        roleEpoch?.disconnect(roleOwner, webSocket)
+    }
+
+    @Synchronized
     fun disconnect() {
         wantConnection = false
+        invalidateRoleEpoch()
         pendingMirrorVideo = null
         reconnectJob?.cancel()
         webSocket?.close(1000, "Client closing")

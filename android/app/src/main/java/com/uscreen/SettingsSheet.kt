@@ -214,8 +214,10 @@ internal fun <T> SettingChoices(
 @Composable
 internal fun DisplaySettings(
     role: HostDisplayRole,
-    mirrorScreen: Boolean,
-    onMirrorScreen: (Boolean) -> Unit,
+    displayRole: DisplayRoleAuthority.Presentation,
+    displayRoleGrant: DisplayRoleEpoch.Grant?,
+    savingDisplayRole: Boolean,
+    onDisplayRoleRequest: (DisplayRoleRequest.Role) -> Unit,
     onPenOnlyChange: (Boolean) -> Unit,
     orientation: Int,
     onOrientationChange: (Int) -> Unit,
@@ -224,22 +226,24 @@ internal fun DisplaySettings(
     blankPenOnly: Boolean,
     onBlankPenOnlyChange: (Boolean) -> Unit,
 ) {
+    val managedRole = displayRole.effective
     val canChooseGraphicsMode = role == HostDisplayRole.EXTENDED || role == HostDisplayRole.GRAPHICS
     SettingsGroup(stringResource(R.string.settings_display_mode)) {
-        when {
-            role == HostDisplayRole.MIRROR -> SettingSwitch(
-                stringResource(R.string.settings_mirror_screen),
-                stringResource(R.string.settings_mirror_screen_detail),
-                mirrorScreen,
-                onChange = onMirrorScreen,
-            )
-            canChooseGraphicsMode -> SettingSwitch(
+        if (managedRole != null) {
+            ManagedDisplayRoleSetting(role, managedRole, displayRole, displayRoleGrant, savingDisplayRole, onDisplayRoleRequest)
+        } else {
+            val description = if (role == HostDisplayRole.UNKNOWN) R.string.settings_mode_unknown
+                else R.string.settings_display_role_unmanaged
+            SettingDetail(stringResource(description), Modifier.padding(vertical = 10.dp))
+        }
+        if (canChooseGraphicsMode) {
+            SettingSwitch(
                 stringResource(R.string.settings_graphics_tablet),
                 stringResource(R.string.settings_graphics_tablet_detail),
                 role == HostDisplayRole.GRAPHICS,
+                enabled = !savingDisplayRole && displayRole.pending == null,
                 onChange = onPenOnlyChange,
             )
-            else -> SettingDetail(stringResource(R.string.settings_mode_unknown), Modifier.padding(vertical = 10.dp))
         }
     }
     SettingsGroup(stringResource(R.string.settings_orientation)) {
@@ -269,6 +273,52 @@ internal fun DisplaySettings(
                 onChange = onBlankPenOnlyChange,
             )
         }
+    }
+}
+
+@Composable
+private fun ManagedDisplayRoleSetting(
+    liveRole: HostDisplayRole,
+    effective: DisplayRoleRequest.Role,
+    state: DisplayRoleAuthority.Presentation,
+    grant: DisplayRoleEpoch.Grant?,
+    saving: Boolean,
+    onRequest: (DisplayRoleRequest.Role) -> Unit,
+) {
+    val mirror = stringResource(R.string.settings_mode_mirror)
+    val extended = stringResource(R.string.settings_mode_extended)
+    val selected = state.currentSelection(liveRole.managedRole(), grant)
+    if (selected != null) {
+        SettingChoices(
+            selected = selected,
+            options = listOf(DisplayRoleRequest.Role.MIRROR to mirror, DisplayRoleRequest.Role.EXTENDED to extended),
+            enabled = !saving,
+            onChange = onRequest,
+        )
+    } else {
+        val active = when (liveRole) {
+            HostDisplayRole.UNKNOWN -> null
+            HostDisplayRole.MIRROR -> mirror
+            HostDisplayRole.EXTENDED -> extended
+            HostDisplayRole.GRAPHICS -> stringResource(R.string.settings_mode_graphics)
+        }
+        SettingDetail(if (active == null) stringResource(R.string.settings_mode_unknown)
+            else stringResource(R.string.settings_display_role_active, active))
+        val last = if (effective == DisplayRoleRequest.Role.MIRROR) mirror else extended
+        SettingDetail(stringResource(R.string.settings_display_role_last_confirmed, last))
+    }
+    val pending = state.pending
+    if (pending != null) {
+        val requested = if (pending.role == DisplayRoleRequest.Role.MIRROR) mirror else extended
+        SettingDetail(stringResource(R.string.settings_display_role_pending, requested))
+    } else {
+        val status = when (state.resolution?.outcome) {
+            DisplayRoleAuthority.Outcome.NO_SLOT -> R.string.settings_display_role_no_slot
+            DisplayRoleAuthority.Outcome.CHANGED -> R.string.settings_display_role_changed
+            DisplayRoleAuthority.Outcome.UNAVAILABLE -> R.string.settings_display_role_unavailable
+            else -> if (selected == null) R.string.settings_display_role_waiting else null
+        }
+        if (status != null) SettingDetail(stringResource(status))
     }
 }
 
