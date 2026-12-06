@@ -37,6 +37,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         private const val STABLE_OUTPUT_FRAMES = 30
         private const val OUTPUT_STALL_MIN_FRAMES = 4
         private const val DECODER_STALL_NANOS = 1_500_000_000L
+        private const val OUTPUT_IDLE_WAIT_US = 20_000L
+        private const val OUTPUT_ACTIVE_WAIT_US = 10_000L
         const val PACKET_TYPE_CONFIG = 0
         const val PACKET_TYPE_FRAME = 1
         private const val AVC_PARAMETERS = (1 shl 7) or (1 shl 8)
@@ -54,6 +56,15 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             // Start the native desktop on Google's decoder and retain hardware at tier 1.
             val tb3Extended = stockTb3(model, sdk) && tier == 0 && role == HostDisplayRole.EXTENDED
             return "OMX.google.h264.decoder".takeIf { galaxyS3 || tb3Extended }
+        }
+
+        internal fun decoderOutputWaitUs(queued: Int, firstQueuedNanos: Long, now: Long): Long {
+            if (queued == 0) return OUTPUT_IDLE_WAIT_US
+            // The first queued frame is the earliest possible watchdog start.
+            // Some software decoders get extra time from the fourth frame.
+            val beforeDeadline = firstQueuedNanos != 0L &&
+                now - firstQueuedNanos <= DECODER_STALL_NANOS - OUTPUT_IDLE_WAIT_US * 1_000
+            return if (beforeDeadline) OUTPUT_IDLE_WAIT_US else OUTPUT_ACTIVE_WAIT_US
         }
 
         internal suspend fun awaitLegacyDisplayRole(
@@ -426,9 +437,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             val info = MediaCodec.BufferInfo()
             while (codecAlive && mediaCodec === codec) {
                 try {
-                    // A ready buffer ends the wait immediately. Reduce idle
-                    // wakeups while keeping the watchdog's active cadence.
-                    val timeoutUs = if (queuedSinceOutput.get() == 0) 20_000L else 10_000L
+                    // A ready buffer ends the wait immediately. Keep the
+                    // shorter wait only when the watchdog could become due.
+                    val timeoutUs = decoderOutputWaitUs(queuedSinceOutput.get(), firstQueuedNanos, System.nanoTime())
                     val index = codec.dequeueOutputBuffer(info, timeoutUs)
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)

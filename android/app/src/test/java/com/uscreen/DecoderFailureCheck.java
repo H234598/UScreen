@@ -1,8 +1,11 @@
 package com.uscreen;
 
-import android.graphics.SurfaceTexture;
+import android.graphics.ImageFormat;
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
+import android.media.ImageReader;
 import android.view.Surface;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -38,6 +41,36 @@ public final class DecoderFailureCheck {
 
     private static Surface testSurface;
 
+    /** Use only Android's software AVC decoders; hardware fallback varies by device. */
+    private static MediaCodec softwareAvcDecoder() throws Exception {
+        String[] preferred = {"c2.android.avc.decoder", "OMX.google.h264.decoder"};
+        MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
+        Exception firstFailure = null;
+        for (String name : preferred) {
+            for (MediaCodecInfo info : codecs) {
+                if (info.isEncoder() || !name.equals(info.getName())) continue;
+                boolean supportsAvc = false;
+                for (String type : info.getSupportedTypes()) {
+                    if ("video/avc".equalsIgnoreCase(type)) {
+                        supportsAvc = true;
+                        break;
+                    }
+                }
+                if (!supportsAvc) continue;
+                try {
+                    System.out.println("software_avc_decoder=" + name);
+                    return MediaCodec.createByCodecName(name);
+                } catch (Exception e) {
+                    if (firstFailure == null) firstFailure = e;
+                }
+            }
+        }
+        IllegalStateException unavailable = new IllegalStateException(
+                "No available C2/OMX Google software AVC decoder");
+        if (firstFailure != null) unavailable.initCause(firstFailure);
+        throw unavailable;
+    }
+
     private static final class CountingSocket extends Socket {
         volatile int closes;
         @Override public synchronized void close() throws java.io.IOException {
@@ -59,14 +92,14 @@ public final class DecoderFailureCheck {
 
     private static void fatal(boolean stale, boolean stopping) throws Exception {
         VideoReceiver r = new VideoReceiver();
-        MediaCodec old = MediaCodec.createDecoderByType("video/avc");
-        MediaCodec current = stale ? MediaCodec.createDecoderByType("video/avc") : old;
+        MediaCodec old = softwareAvcDecoder();
+        MediaCodec current = stale ? softwareAvcDecoder() : old;
         try (CountingSocket socket = bind(r, current)) {
             if (stopping) r.stop();
             int before = socket.closes;
             // Dequeuing from a codec which was never started raises a real error.
-            method("startOutputThread", MediaCodec.class, FrameTimings.class)
-                    .invoke(r, old, new FrameTimings());
+            method("startOutputThread", MediaCodec.class, FrameTimings.class, boolean.class)
+                    .invoke(r, old, new FrameTimings(), false);
             Thread thread = (Thread) field("outputThread").get(r);
             thread.join(3000);
             check(!thread.isAlive(), "render thread did not terminate");
@@ -80,13 +113,15 @@ public final class DecoderFailureCheck {
     }
 
     private static void stalls() throws Exception {
+        // Use the advertised platform software decoder for reproducible input
+        // exhaustion; the queued counters below model receiver watchdog state.
         VideoReceiver r = new VideoReceiver();
         Method feed = method("feedDecoder", MediaCodec.class, byte[].class, int.class,
                 int.class, boolean.class, long.class);
         Method queued = method("frameQueued", MediaCodec.class);
         Method fail = method("failCodec", MediaCodec.class, String.class, Exception.class);
-        MediaCodec old = MediaCodec.createByCodecName("c2.android.avc.decoder");
-        MediaCodec next = MediaCodec.createByCodecName("c2.android.avc.decoder");
+        MediaCodec old = softwareAvcDecoder();
+        MediaCodec next = softwareAvcDecoder();
         try (CountingSocket first = bind(r, old)) {
             old.configure(MediaFormat.createVideoFormat("video/avc", 320, 240), null, null, 0);
             old.start();
@@ -108,7 +143,7 @@ public final class DecoderFailureCheck {
                 field("firstQueuedNanos").setLong(r, System.nanoTime() - 2_000_000_000L);
                 field("softwareStartupWatchNanos").set(r, 0L);
                 queued.invoke(r, next);
-                check(second.closes == 0, "network delay before the fourth C2 picture counted as a stall");
+                check(second.closes == 0, "network delay before the fourth queued picture counted as a stall");
                 field("softwareStartupWatchNanos").set(r, System.nanoTime() - 2_000_000_000L);
                 queued.invoke(r, next);
                 check(second.closes == 1 && field("decoderTier").getInt(r) == 1, "second soft stall");
@@ -127,8 +162,9 @@ public final class DecoderFailureCheck {
             }
             try (CountingSocket destroyed = bind(r, next)) {
                 r.onSurfaceDestroyed();
-                check(!(Boolean)method("renderOutput", MediaCodec.class, int.class, int.class, FrameTimings.class)
-                                .invoke(r, next, 0, 1, new FrameTimings()),
+                check(!(Boolean)method("renderOutput", MediaCodec.class, int.class, int.class, int.class,
+                        FrameTimings.class, boolean.class)
+                                .invoke(r, next, 0, 1, 0, new FrameTimings(), false),
                         "late output touched the destroyed Surface");
                 fail.invoke(r, next, "surface teardown", new IllegalStateException());
                 check(destroyed.closes == 1 && field("decoderTier").getInt(r) == 1, "destroyed surface");
@@ -139,9 +175,9 @@ public final class DecoderFailureCheck {
         }
     }
 
-    private static void outputStallInterruptsQuietRead() throws Exception {
+    private static void outputStallInterruptsQuietRead(boolean ageFirstQueued) throws Exception {
         VideoReceiver r = new VideoReceiver();
-        MediaCodec codec = MediaCodec.createByCodecName("c2.android.avc.decoder");
+        MediaCodec codec = softwareAvcDecoder();
         Method queued = method("frameQueued", MediaCodec.class);
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
                 CountingSocket socket = bind(r, codec)) {
@@ -150,13 +186,15 @@ public final class DecoderFailureCheck {
             try (Socket peer = server.accept()) {
                 codec.configure(MediaFormat.createVideoFormat("video/avc", 320, 240), null, null, 0);
                 codec.start();
-                // Model frames accepted by a wedged decoder. Drive the real
-                // output thread with a started codec that produces no buffers.
+                // Seed watchdog state directly; no input is fed, so this
+                // exercises receiver policy, not hardware-decoder behavior.
                 field("softwareStartupWatchNanos").set(r, 0L);
                 for (int i = 0; i < 3; i++) queued.invoke(r, codec);
-                field("firstQueuedNanos").setLong(r, System.nanoTime() - 2_000_000_000L);
-                method("startOutputThread", MediaCodec.class, FrameTimings.class)
-                        .invoke(r, codec, new FrameTimings());
+                if (ageFirstQueued) {
+                    field("firstQueuedNanos").setLong(r, System.nanoTime() - 2_000_000_000L);
+                }
+                method("startOutputThread", MediaCodec.class, FrameTimings.class, boolean.class)
+                        .invoke(r, codec, new FrameTimings(), false);
                 Thread.sleep(80);
                 check(socket.closes == 0, "watchdog fired before the fourth C2 picture");
 
@@ -190,7 +228,7 @@ public final class DecoderFailureCheck {
         VideoReceiver r = new VideoReceiver();
         Method finish = method("finishAttempt");
         Method fail = method("failCodec", MediaCodec.class, String.class, Exception.class);
-        MediaCodec codec = MediaCodec.createByCodecName("c2.android.avc.decoder");
+        MediaCodec codec = softwareAvcDecoder();
         try {
             for (int frames : new int[]{0, 29, 30}) {
                 try (CountingSocket socket = bind(r, codec)) {
@@ -281,23 +319,27 @@ public final class DecoderFailureCheck {
                 System.out.println("PASS: startup read deadline");
                 return;
             }
-            SurfaceTexture texture = new SurfaceTexture(false);
-            testSurface = new Surface(texture);
+            ImageReader reader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 1);
+            testSurface = reader.getSurface();
             try {
                 if (args.length > 0 && args[0].equals("quiet-output")) {
-                    outputStallInterruptsQuietRead();
+                    outputStallInterruptsQuietRead(true);
                     System.out.println("PASS: output watchdog interrupts a quiet socket");
+                    return;
+                }
+                if (args.length > 0 && args[0].equals("quiet-output-fresh")) {
+                    outputStallInterruptsQuietRead(false);
+                    System.out.println("PASS: output watchdog interrupts a quiet socket with a fresh queue age");
                     return;
                 }
                 fatal(false, false);
                 fatal(true, false);
                 fatal(false, true);
                 stalls();
-                outputStallInterruptsQuietRead();
+                outputStallInterruptsQuietRead(true);
                 retryAfterHealthyOutput();
             } finally {
-                testSurface.release();
-                texture.release();
+                reader.close();
             }
             System.out.println("PASS: input/output stalls, concurrent, fatal, stale, stop and surface teardown");
         } catch (Throwable failure) {
