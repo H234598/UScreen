@@ -1058,9 +1058,8 @@ static inline void convert_strip_scaled(const conv_job_t *j) {
     }
 }
 
-static inline void convert_strip(const conv_job_t *j) {
+static inline void convert_strip_layout(const conv_job_t *j, int or_, int og, int ob) {
     const int ow = j->ow, stride = j->stride;
-    const int or_ = g_off_r, og = g_off_g, ob = g_off_b;
     for (int cy = j->cy0; cy < j->cy1; cy++) {
         if (!row_is_dirty(j->dirty, cy))
             continue;
@@ -1075,6 +1074,13 @@ static inline void convert_strip(const conv_job_t *j) {
         unsigned char *ref1 = ref0 ? ref0 + stride : NULL;
         convert_rows(row0, row1, yo0, yo1, uv, ow, or_, og, ob, ref0, ref1);
     }
+}
+
+static inline void convert_strip(const conv_job_t *j) {
+    if (g_off_r == 2 && g_off_g == 1 && g_off_b == 0)
+        convert_strip_layout(j, 2, 1, 0);
+    else
+        convert_strip_layout(j, g_off_r, g_off_g, g_off_b);
 }
 
 #define MAX_CONV_THREADS 8
