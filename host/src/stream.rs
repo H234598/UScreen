@@ -31,8 +31,17 @@ pub(crate) struct PreviewWrite<'a> {
 }
 
 enum FirstWrite<'a> {
-    Before(tokio::time::Instant),
+    Video {
+        expires_at: Option<tokio::time::Instant>,
+        timing: Option<VideoWriteTiming<'a>>,
+        encoded_at: Instant,
+    },
     Preview(PreviewWrite<'a>),
+}
+
+enum VideoWriteTiming<'a> {
+    Direct(&'a LatencyTracker),
+    Mirror(&'a MirrorVideoTiming),
 }
 
 const STILL_SETTLED_FRAMES: u8 = 16;
@@ -122,8 +131,9 @@ const RESYNC_REARM_DELAY: Duration = Duration::from_secs(1);
 // This also covers a tablet reconnect while ADB still holds its old socket.
 const JOIN_REPLAY_BYTES: usize = 1024 * 1024;
 const JOIN_REPLAY_FRAMES: usize = 256;
-// Match the maximum age of pending preview frames for midstream recovery.
-const RECOVERY_REPLAY_MAX_AGE: Duration = Duration::from_millis(500);
+// Match the maximum age of pending preview frames. Use it for a recovery
+// replay and for live P-frames that have not started writing.
+const MAX_UNSENT_FRAME_AGE: Duration = Duration::from_millis(500);
 
 /// Authentication, restart decisions and first-IDR publication are serialized
 /// per display. A session registered during startup can use the initial IDR.
@@ -370,7 +380,7 @@ impl VideoSession<'_> {
         if !start.is_idr || start.generation != generation || !self.accepts_codec(start)
             || !start.codec_config.as_ref().is_some_and(|config| !config.is_empty())
             || !(1..(1 << 31)).contains(&start.seq.wrapping_sub(last_written))
-            || tokio::time::Instant::from_std(start.encoded_at).elapsed() >= RECOVERY_REPLAY_MAX_AGE
+            || tokio::time::Instant::from_std(start.encoded_at).elapsed() >= MAX_UNSENT_FRAME_AGE
         {
             return None;
         }
@@ -1070,11 +1080,7 @@ impl StreamServer {
             }
             // Once a config write starts, finish its paired IDR even if the
             // encoder changes generation before the write resumes.
-            // Cached frames retain their place in the mirror's wire sequence,
-            // but only live packets measure current encoder-to-render latency.
-            let seq = session.mirror.as_ref().map_or(packet.seq, |mirror| {
-                mirror.frame_sequence((!replayed).then_some(packet.encoded_at))
-            });
+            let seq = session.mirror.as_ref().map_or(packet.seq, MirrorVideoTiming::reserve_sequence);
             let was_retaining = still.retaining;
             let reader_epoch = session.sessions.direct_latency.as_ref()
                 .and_then(|_| (!replayed).then(|| session.sole_reader_epoch(&packet)).flatten());
@@ -1087,15 +1093,19 @@ impl StreamServer {
             // HEVC can share the quiet capture lease. The hold-picture wire
             // marker is an AVC SEI and must never be written to HEVC.
             let marker_offset = retained_picture_offset.filter(|_| packet.codec == Codec::H264);
-            if session.direct && !replayed {
-                if let Some(latency) = &session.sessions.direct_latency {
-                    // The ACK may arrive on the control socket before this
-                    // video task resumes, so register before writing.
-                    latency.on_direct_frame_write(seq, packet.encoded_at);
-                }
-            }
-            let first_write = recovery_replay.then(|| {
-                FirstWrite::Before(tokio::time::Instant::from_std(packet.encoded_at) + RECOVERY_REPLAY_MAX_AGE)
+            // A cached packet has no useful live latency sample. For a live
+            // packet, start accounting only if the socket takes its first byte.
+            let timing = if replayed {
+                None
+            } else if let Some(mirror) = &session.mirror {
+                Some(VideoWriteTiming::Mirror(mirror))
+            } else if session.direct {
+                session.sessions.direct_latency.as_ref().map(VideoWriteTiming::Direct)
+            } else {
+                None
+            };
+            let expires_at = (recovery_replay || (!replayed && !packet.is_idr)).then(|| {
+                tokio::time::Instant::from_std(packet.encoded_at) + MAX_UNSENT_FRAME_AGE
             });
             if !Self::write_frame_parts(
                 socket,
@@ -1104,12 +1114,15 @@ impl StreamServer {
                 config.map(Bytes::as_ref),
                 marker_offset,
                 Some(&session.bytes_written),
-                first_write,
+                Some(FirstWrite::Video { expires_at, timing, encoded_at: packet.encoded_at }),
             )
             .await? {
                 // No config or frame bytes were committed. Later cached and
                 // live P-frames would depend on the skipped picture.
                 replay.clear();
+                session.revoke_settled();
+                still = DirectStillPresentation::default();
+                dropped += 1;
                 wait_for_idr = true;
                 continue;
             }
@@ -1248,9 +1261,9 @@ impl StreamServer {
         let mut wire = &mut parts[..count];
         while !wire.is_empty() {
             let first = first_write.take();
-            let deadline = first.as_ref().map(|start| match start {
-                FirstWrite::Before(deadline) => *deadline,
-                FirstWrite::Preview(preview) => preview.expires_at,
+            let deadline = first.as_ref().and_then(|start| match start {
+                FirstWrite::Video { expires_at, .. } => *expires_at,
+                FirstWrite::Preview(preview) => Some(preview.expires_at),
             });
             let write = std::future::poll_fn(|cx| {
                 let mut write = || {
@@ -1261,14 +1274,23 @@ impl StreamServer {
                         socket.poll_write(cx, &wire[0])
                     }
                 };
-                if let Some(FirstWrite::Preview(preview)) = &first {
-                    if !(preview.still_current)() {
-                        return Poll::Ready(Ok(None));
+                match &first {
+                    Some(FirstWrite::Preview(preview)) => {
+                        if !(preview.still_current)() {
+                            return Poll::Ready(Ok(None));
+                        }
+                        preview.timing.poll_preview_write(seq, preview.encoded_at, preview.wire_bytes,
+                            preview.refinement, preview.expires_at, write)
                     }
-                    preview.timing.poll_preview_write(seq, preview.encoded_at, preview.wire_bytes,
-                        preview.refinement, preview.expires_at, write)
-                } else {
-                    write().map(|result| result.map(Some))
+                    Some(FirstWrite::Video { expires_at, timing: Some(timing), encoded_at }) => {
+                        match timing {
+                            VideoWriteTiming::Direct(tracker) =>
+                                tracker.poll_direct_frame_write(seq, *encoded_at, *expires_at, write),
+                            VideoWriteTiming::Mirror(tracker) =>
+                                tracker.poll_video_frame_write(seq, *encoded_at, *expires_at, write),
+                        }
+                    }
+                    _ => write().map(|result| result.map(Some)),
                 }
             });
             let written = if let Some(deadline) = deadline {
@@ -1968,6 +1990,7 @@ mod tests {
 
         tokio::time::sleep(HALF_CLOSED_IDLE_GRACE / 2).await;
         let mut next = first_packet(0);
+        next.encoded_at = tokio::time::Instant::now().into_std();
         next.is_idr = false;
         next.codec_config = None;
         assert!(tx.send(next).is_ok());
@@ -2394,6 +2417,60 @@ mod tests {
         result.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn unsent_live_delta_expires_and_does_not_register_a_latency_sample() {
+        let latency = LatencyTracker::new(0);
+        let sessions = VideoSessions::with_latency(latency.clone());
+        let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (session, rx) = sessions.join(&rx, Viewer::Tablet);
+        let (mut wire, mut writer) = tokio::io::duplex(12);
+        let publish = |tx: &broadcast::Sender<VideoPacket>, is_idr| {
+            let mut packet = first_packet(0);
+            packet.seq = latency.video_sequence();
+            packet.encoded_at = tokio::time::Instant::now().into_std();
+            packet.is_idr = is_idr;
+            packet.codec_config = None;
+            let seq = packet.seq;
+            assert!(tx.send(packet).is_ok());
+            seq
+        };
+        let initial = publish(&tx, true);
+        let expired = publish(&tx, false);
+        let send = StreamServer::send_video(&mut writer, rx, &session);
+        tokio::pin!(send);
+
+        // Keep the initial packet in the socket until the first-byte
+        // deadline of the next packet has passed.
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert_eq!(session.bytes_written.load(Ordering::Relaxed), 12);
+        tokio::time::advance(Duration::from_millis(510)).await;
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert_eq!(session.bytes_written.load(Ordering::Relaxed), 12);
+        latency.on_rendered(expired, -1, None, None);
+        let stale_sample_registered = latency.presented_directly_in(expired, expired);
+
+        let dependent = publish(&tx, false);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let resumed = publish(&tx, true);
+        let next = publish(&tx, false);
+        let receive = async {
+            for seq in [initial, resumed, next] {
+                let mut frame = [0; 12];
+                wire.read_exact(&mut frame).await.unwrap();
+                assert_eq!(&frame[..5], b"\0\0\0\x08\x01");
+                assert_eq!(u32::from_be_bytes(frame[5..9].try_into().unwrap()), seq,
+                    "expired {expired} and dependent {dependent} must be skipped");
+                assert_eq!(&frame[9..], b"idr");
+            }
+            assert!(!stale_sample_registered);
+            drop(tx);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(&mut send, receive)
+        }).await.unwrap();
+        result.unwrap();
+    }
+
     #[derive(Debug, PartialEq, Eq)]
     enum CachedRecovery {
         Fresh,
@@ -2422,7 +2499,7 @@ mod tests {
             packet.is_idr = idr;
             packet.encoded_at = tokio::time::Instant::now().into_std();
             if seq == 2 && case == CachedRecovery::ExpiredIdr {
-                packet.encoded_at -= RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1);
+                packet.encoded_at -= MAX_UNSENT_FRAME_AGE + Duration::from_millis(1);
             }
             if !idr {
                 packet.codec_config = None;
@@ -2461,7 +2538,7 @@ mod tests {
                         }
                     } else {
                         assert_eq!(slow_wire.read_u8().await.unwrap(), 0);
-                        tokio::time::advance(RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1)).await;
+                        tokio::time::advance(MAX_UNSENT_FRAME_AGE + Duration::from_millis(1)).await;
                         slow_wire.read_exact(&mut remainder).await.unwrap();
                         assert_eq!(&remainder, b"\0\0\x08\x01\0\0\0\x03idr");
                     }
@@ -2511,24 +2588,24 @@ mod tests {
         for socket_full in [true, false] {
             let (mut reader, mut writer) = tokio::io::duplex(1);
             let bytes_written = AtomicU64::new(0);
-            let deadline = tokio::time::Instant::now() + RECOVERY_REPLAY_MAX_AGE;
+            let deadline = tokio::time::Instant::now() + MAX_UNSENT_FRAME_AGE;
             if socket_full {
                 writer.write_all(b"X").await.unwrap();
             }
             let send = StreamServer::write_frame_parts(
                 &mut writer, 2, b"idr", Some(b"config"), None, Some(&bytes_written),
-                Some(FirstWrite::Before(deadline)),
+                Some(FirstWrite::Video { expires_at: Some(deadline), timing: None, encoded_at: Instant::now() }),
             );
             let receive = async {
                 if socket_full {
                     tokio::task::yield_now().await;
-                    tokio::time::advance(RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1)).await;
+                    tokio::time::advance(MAX_UNSENT_FRAME_AGE + Duration::from_millis(1)).await;
                     assert_eq!(reader.read_u8().await.unwrap(), b'X');
                     let unexpected = tokio::time::timeout(Duration::from_millis(100), reader.read_u8()).await;
                     assert!(unexpected.is_err(), "unexpected write after deadline: {unexpected:?}");
                 } else {
                     assert_eq!(reader.read_u8().await.unwrap(), 0);
-                    tokio::time::advance(RECOVERY_REPLAY_MAX_AGE + Duration::from_millis(1)).await;
+                    tokio::time::advance(MAX_UNSENT_FRAME_AGE + Duration::from_millis(1)).await;
                     let mut remainder = [0; 22];
                     reader.read_exact(&mut remainder).await.unwrap();
                     assert_eq!(&remainder, b"\0\0\x07\0config\0\0\0\x08\x01\0\0\0\x02idr");

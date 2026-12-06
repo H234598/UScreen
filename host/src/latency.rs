@@ -210,6 +210,22 @@ impl Inner {
         }
     }
 
+    fn track_direct_write(&mut self, seq: u32, encoded_at: Instant) {
+        // A live reader can be slower than another reader of the same stream.
+        // Restrict registration to the newest bounded set of wire sequences
+        // so older writes cannot reuse a slot in the deduplication history.
+        if !(1..=MAX_TRACKED as u32).contains(&self.next_seq.wrapping_sub(seq)) {
+            return;
+        }
+        let writes = self.direct_writes.get_or_insert_with(|| Box::new([None; MAX_TRACKED]));
+        let entry = &mut writes[seq as usize % MAX_TRACKED];
+        if *entry == Some((seq, encoded_at)) {
+            return;
+        }
+        *entry = Some((seq, encoded_at));
+        self.track(PendingFrame { seq, encoded_at, queue_us: None, stream: None });
+    }
+
     fn report_mut(&mut self, stream: Option<u64>) -> &mut ReportWindow {
         match stream {
             Some(id) => self.mirror_reports.get_mut(&id).expect("open mirror report window"),
@@ -333,21 +349,39 @@ impl LatencyTracker {
         self.inner.lock().unwrap().next_sequence()
     }
 
-    pub(crate) fn on_direct_frame_write(&self, seq: u32, encoded_at: Instant) {
+    fn poll_video_frame_start(
+        &self, seq: u32, encoded_at: Instant, stream: Option<u64>,
+        expires_at: Option<tokio::time::Instant>, write: impl FnOnce() -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<Option<usize>>> {
+        // A peer can acknowledge the frame before the writer resumes. Hold
+        // the ACK lock across the nonblocking poll and register only progress.
         let mut g = self.inner.lock().unwrap();
-        // A live reader can be slower than another reader of the same stream.
-        // Restrict registration to the newest bounded set of wire sequences
-        // so older writes cannot reuse a slot in the deduplication history.
-        if !(1..=MAX_TRACKED as u32).contains(&g.next_seq.wrapping_sub(seq)) {
-            return;
+        if expires_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            return Poll::Ready(Ok(None));
         }
-        let writes = g.direct_writes.get_or_insert_with(|| Box::new([None; MAX_TRACKED]));
-        let entry = &mut writes[seq as usize % MAX_TRACKED];
-        if *entry == Some((seq, encoded_at)) {
-            return;
+        let result = write();
+        if matches!(result, Poll::Ready(Ok(bytes)) if bytes > 0) {
+            if stream.is_some() {
+                g.track(PendingFrame {
+                    seq, encoded_at, stream, queue_us: Some(elapsed_us(encoded_at)),
+                });
+            } else {
+                g.track_direct_write(seq, encoded_at);
+            }
         }
-        *entry = Some((seq, encoded_at));
-        g.track(PendingFrame { seq, encoded_at, queue_us: None, stream: None });
+        result.map(|result| result.map(Some))
+    }
+
+    pub(crate) fn poll_direct_frame_write(
+        &self, seq: u32, encoded_at: Instant, expires_at: Option<tokio::time::Instant>,
+        write: impl FnOnce() -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<Option<usize>>> {
+        self.poll_video_frame_start(seq, encoded_at, None, expires_at, write)
+    }
+
+    #[cfg(test)]
+    fn on_direct_frame_write(&self, seq: u32, encoded_at: Instant) {
+        self.inner.lock().unwrap().track_direct_write(seq, encoded_at);
     }
 
     #[cfg(test)]
@@ -696,6 +730,7 @@ impl MirrorVideoTiming {
         Ok(waited)
     }
 
+    #[cfg(test)]
     pub fn frame_sequence(&self, encoded_at: Option<Instant>) -> u32 {
         let mut g = self.tracker.inner.lock().unwrap();
         let seq = g.next_sequence();
@@ -715,6 +750,13 @@ impl MirrorVideoTiming {
 
     pub(crate) fn reserve_sequence(&self) -> u32 {
         self.tracker.video_sequence()
+    }
+
+    pub(crate) fn poll_video_frame_write(
+        &self, seq: u32, encoded_at: Instant, expires_at: Option<tokio::time::Instant>,
+        write: impl FnOnce() -> Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<Option<usize>>> {
+        self.tracker.poll_video_frame_start(seq, encoded_at, Some(self.generation), expires_at, write)
     }
 
     pub(crate) fn poll_preview_write(
