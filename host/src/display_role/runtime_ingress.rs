@@ -13,8 +13,9 @@ struct PendingIngress {
     relay: RoleRelay,
     ticket: Ticket,
     hardware: String,
-    old: RolePorts,
+    old: Option<RolePorts>,
     _admission: tokio::sync::OwnedRwLockReadGuard<()>,
+    fresh: Option<input::RoleControlLease>,
 }
 
 impl PendingIngress {
@@ -25,14 +26,37 @@ impl PendingIngress {
         // The retiring relay remains alive until the exact old pair is
         // restored or the old server/device can no longer be safely used.
         if still_selected().is_ok() {
-            timeout_at(deadline, rebind(&self.ticket, self.old, still_selected)).await
-                .context("Restoring the previous ADB pair timed out")??;
+            timeout_at(deadline, async {
+                if let Some(old) = self.old {
+                    rebind(&self.ticket, old, still_selected).await?;
+                } else {
+                    let ports = self.relay.ports();
+                    adb_server::remove_role_reverse_if_ours(self.ticket.tracked.address(),
+                        &self.ticket.owner.alias, self.ticket.owner.transport_id,
+                        reverse_ports(ports.video, ports.control), still_selected).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await.context("Restoring the previous ADB pair timed out")??;
         }
         Ok(())
     }
 }
 
-struct RestoreIngress(Option<PendingIngress>);
+pub(super) struct RestoreIngress(Option<PendingIngress>);
+
+impl RestoreIngress {
+    pub(super) fn check(&self, deadline: Instant) -> Result<()> {
+        let pending = self.0.as_ref().context("Role ingress custody was released")?;
+        pending.ticket.check_transport(&pending.hardware, Path::new("/sys/bus/usb/devices"), deadline)?;
+        ensure!(pending.fresh.as_ref().is_some_and(input::RoleControlLease::current),
+            "The reopened role control owner changed");
+        Ok(())
+    }
+
+    pub(super) fn publish(mut self) -> RoleRelay {
+        self.0.take().expect("Only a prepared ingress can be published").relay
+    }
+}
 
 impl Drop for RestoreIngress {
     fn drop(&mut self) {
@@ -66,40 +90,45 @@ async fn rebind(ticket: &Ticket, ports: RolePorts, check: impl FnOnce() -> Resul
     listed(ticket, ports).await
 }
 
-pub(super) async fn attach(
+/// Cold reopen is authorized by the tablet's signed role checkpoint in the
+/// owning actor, before this call creates a new scoped control connection.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reopen(
     template: &ExtraSessionTemplate,
     authority: &Authority,
     selected: watch::Receiver<Option<Owner>>,
     tracked: adb_server::TrackedDevices,
-    control: input::RoleControlLease,
-    old: RolePorts,
     target: RoleTargets,
     credentials: RoleBackendCredentials,
+    slot: &input::InputDeviceSlot,
     handoff: u64,
     deadline: Instant,
-) -> Result<RoleRelay> {
+) -> Result<RestoreIngress> {
     ensure!(adb_server::managed_default(), "Display role ingress requires managed local ADB");
     ensure!(credentials.belongs_to(&authority.hardware) && handoff > 0 && handoff <= i64::MAX as u64,
         "The role ingress has no device-scoped reconnect credentials");
     let admission = timeout_at(deadline, template.admission.enter()).await
         .context("The role ingress was not admitted in time")?.context("The role ingress is paused")?;
-    let mut ticket = Ticket::open(selected, tracked)?;
-    ticket.control = Some(control);
+    let prior_slot = slot.role_epoch();
+    let ticket = Ticket::open(selected, tracked)?;
     ensure!(ticket.tracked.address() == adb_endpoint::DEFAULT_ADDRESS, "The role ingress lost managed ADB");
     let sysfs = Path::new("/sys/bus/usb/devices");
     let check = || ticket.check(authority, sysfs, deadline);
     check()?;
 
-    let relay = timeout_at(deadline, async {
-        listed(&ticket, old).await?;
+    let (relay, old) = timeout_at(deadline, async {
+        let rows = adb_server::reverse_listing(&ticket.owner.alias, ticket.owner.transport_id).await?
+            .context("ADB cannot describe the previous role forwards")?;
+        let old = previous_role_ports(&rows)?;
         check()?;
         let video = bind_mirror_listener(template.video_port, template.input_port, template.slot_count).await?;
         let input = bind_mirror_listener(template.video_port, template.input_port, template.slot_count).await?;
-        RoleRelay::start(DirectListeners { video, input }, target, template.shutdown_rx.clone()).await
+        let relay = RoleRelay::start(DirectListeners { video, input }, target, template.shutdown_rx.clone()).await?;
+        Ok::<_, anyhow::Error>((relay, old))
     }).await.context("Preparing the role ingress timed out")??;
 
     let mut pending = RestoreIngress(Some(PendingIngress { relay, ticket, hardware: authority.hardware.clone(),
-        old, _admission: admission }));
+        old, _admission: admission, fresh: None }));
     let staged = pending.0.as_ref().unwrap();
     let ticket = &staged.ticket;
     let check = || ticket.check(authority, sysfs, deadline);
@@ -112,33 +141,66 @@ pub(super) async fn attach(
         check()?;
         // The current credential authorizes onNewIntent to reconnect existing
         // sockets. Same Activity and keys, no force-stop or argv disclosure.
-        let command = format!("if [ \"$(getprop ro.serialno)\" = '{}' ] && am start --user {} -n {}/com.uscreen.MainActivity --es token {} --es control_token {} --el transport_handoff {handoff} >/dev/null 2>&1; then printf 'USCREEN_ROLE_REBOUND\\n'; fi",
-            authority.hardware, authority.android_user, authority.package, credentials.video, credentials.input);
+        let command = format!("if [ \"$(getprop ro.serialno)\" = '{}' ]; then am broadcast --user {} -n {}/com.uscreen.MediaSessionReceiver -a com.uscreen.MEDIA_SESSION --es secret {} >/dev/null 2>&1; if am start --user {} -n {}/com.uscreen.MainActivity --es token {} --es control_token {} --el transport_handoff {handoff} >/dev/null 2>&1; then printf 'USCREEN_ROLE_REBOUND\\n'; fi; fi",
+            authority.hardware, authority.android_user, authority.package, credentials.media,
+            authority.android_user, authority.package, credentials.video, credentials.input);
         let response = adb_server::selected_shell(socket, &command, 128).await?;
         ensure!(response == REBOUND, "The selected tablet did not accept the reconnect intent");
         // Shell acknowledgement is not proof of the new application session.
         // The new connection must reach the routed control backend and claim
         // its authenticated role epoch before the ADB owner adopts this pair.
-        let previous = ticket.control.as_ref().context("No previous authorized control session")?;
         let fresh = loop {
             transport_current()?;
             if staged.relay.control_admissions() > 0 {
-                if let Some(next) = previous.replacement() { break next; }
+                let next = if let Some(previous) = prior_slot.as_ref() {
+                    previous.replacement()
+                } else {
+                    slot.role_epoch()
+                };
+                if let Some(next) = next { break next; }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         transport_current()?;
         listed(ticket, staged.relay.ports()).await?;
         ensure!(fresh.current(), "The reopened role control session was replaced");
-        transport_current()
+        transport_current()?;
+        Ok::<_, anyhow::Error>(fresh)
     }).await.context("The role ingress did not reopen in time").and_then(|result| result);
-    if let Err(error) = result {
-        let restored = pending.0.as_ref().unwrap().rollback().await;
-        let _ = pending.0.take();
-        if let Err(rollback) = restored {
-            return Err(error.context(format!("Could not restore the previous ADB pair: {rollback:#}")));
+    match result {
+        Ok(fresh) => {
+            pending.0.as_mut().unwrap().fresh = Some(fresh);
+            Ok(pending)
         }
-        return Err(error);
+        Err(error) => {
+            let restored = pending.0.as_ref().unwrap().rollback().await;
+            let _ = pending.0.take();
+            if let Err(rollback) = restored {
+                return Err(error.context(format!("Could not restore the previous ADB pair: {rollback:#}")));
+            }
+            Err(error)
+        }
     }
-    Ok(pending.0.take().unwrap().relay)
+}
+
+fn previous_role_ports(rows: &str) -> Result<Option<RolePorts>> {
+    let port = |local: &str| -> Result<Option<u16>> {
+        let mut entries = rows.lines().filter_map(|row| {
+            let mut fields = row.split_whitespace().rev();
+            let target = fields.next()?;
+            (fields.next() == Some(local) && fields.next().is_some()).then_some(target)
+        });
+        let selected = entries.next();
+        ensure!(entries.next().is_none(), "Ambiguous previous role forwarding");
+        selected.map(|target| {
+            let port = target.strip_prefix("tcp:").context("Non-TCP previous role forwarding")?.parse::<u16>()?;
+            ensure!(port != 0, "Invalid role forwarding port");
+            Ok(port)
+        }).transpose()
+    };
+    match (port("tcp:8890")?, port("tcp:8891")?) {
+        (None, None) => Ok(None),
+        (Some(video), Some(control)) if video != control => Ok(Some(RolePorts { video, control })),
+        _ => anyhow::bail!("The previous role forward pair is incomplete"),
+    }
 }

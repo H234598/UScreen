@@ -1,10 +1,10 @@
 //! Exclusive per-device routing state. The ADB monitor supplies the
 //! selected transport and the host's already authorized mirror source.
-use super::{Owner, PersistedRole, Role, durable, enrollment, native, poll, runtime_ingress};
-use crate::{DirectListeners, ExtraSession, ExtraSessionTemplate, MirrorControl, adb_server, config, input,
+use super::{Owner, PersistedRole, Reply, Role, Ticket, durable, enrollment, native, poll, runtime_ingress};
+use crate::{ExtraSession, ExtraSessionTemplate, MirrorControl, adb_server, config, input,
     role_relay::{RolePorts, RoleRelay, RoleTargets}, stream::ReadyRoleVideo};
 use anyhow::{Context, Result, ensure};
-use tokio::{sync::watch, time::Instant};
+use tokio::{sync::watch, time::{Instant, timeout_at}};
 
 pub(crate) struct RuntimeRole {
     record: PersistedRole,
@@ -48,55 +48,79 @@ impl RuntimeRole {
         self.extended.as_ref()
     }
 
+    pub(crate) fn active(&self) -> bool {
+        self.relay.is_some() || self.extended.is_some()
+    }
+
     /// Reopen an already committed extended slot without sharing the direct
     /// daemon token. The monitor must reserve the persisted slot first.
-    pub(crate) async fn reopen_extended(&self, tick: &RouteTick<'_>) -> Result<ExtraSession> {
+    async fn reopen_extended(&self, tick: &RouteTick<'_>, owner: &Ticket, deadline: Instant) -> Result<native::StagedExtended> {
         durable::verify_grant(&self.record)?;
         let (role, Some(slot)) = self.committed()? else { anyhow::bail!("No committed extended role slot") };
         ensure!(role == Role::Extended && tick.free_slot == Some(slot) && self.extended.is_none()
             && self.relay.is_none(), "The reserved slot does not match the committed extended role");
-        let template = tick.template;
-        let guard = template.admission.enter().await.context("The role reopen was paused")?;
-        (tick.verify_destination)(Role::Extended)?;
-        let prepared = crate::prepare_extra_session(template, slot, &self.record.authority.hardware, None)
-            .context("The committed extended slot is no longer available")?;
-        crate::apply_tablet_profile(tick.alias, &self.record.authority.hardware, &prepared.settings, &template.cli_rates);
-        let listeners = DirectListeners::bind(template.video_port + 2 * slot as u16,
-            template.input_port + 2 * slot as u16).await?;
-        prepared.start_with_role_listeners(listeners, tick.mirror.role_credentials(&self.record.authority.hardware), &guard)
+        native::stage_extended(tick.template, tick.mirror, &self.record.authority.hardware,
+            tick.alias, slot, || {
+                owner.check(&self.record.authority, std::path::Path::new("/sys/bus/usb/devices"), deadline)?;
+                (tick.verify_destination)(Role::Extended)
+            }).await
     }
 
-    /// Begin from the durable role, including after daemon reopen. Only
-    /// adopt a legacy connection when its route and credentials match the
-    /// same role backend. No ADB request is exposed before this succeeds.
-    pub(crate) async fn attach(
-        &mut self, tick: &RouteTick<'_>, session: Option<ExtraSession>,
-        legacy_forward: RolePorts, handoff: u64, deadline: Instant,
+    pub(crate) async fn reopen(
+        &mut self, tick: &RouteTick<'_>, handoff: u64, deadline: Instant,
     ) -> Result<()> {
-        ensure!(self.relay.is_none() && self.extended.is_none(), "This tablet's role relay is already owned");
         durable::verify_grant(&self.record)?;
-        let role = self.record.committed_role()?;
-        (tick.verify_destination)(role.0)?;
-        let (target, control) = match (role, session.as_ref()) {
-            ((Role::Mirror, None), None) => (
-                tick.mirror_target.context("No verified mirror destination for role ingress")?.clone(),
-                tick.mirror.device_slot.role_epoch(),
-            ),
-            ((Role::Extended, Some(slot)), Some(session)) if session.instance == slot
-                && session.hardware == self.record.authority.hardware => (
+        // A signed checkpoint reply proves this Android user/package still
+        // has the durable key. Without a control epoch it authorizes no
+        // role request, only reopening the already-committed backend.
+        let receipt = poll(&mut self.record, tick.selected.clone(), tick.tracked.clone(), None, deadline).await?;
+        ensure!(receipt.reply != Reply::NoAcknowledgement, "The selected Android user did not authenticate the role reopen");
+        let owner = receipt.ticket;
+
+        let (role, slot) = self.committed()?;
+        (tick.verify_destination)(role)?;
+        let mut started = None;
+        if role == Role::Extended && self.extended.is_none() {
+            started = Some(timeout_at(deadline, self.reopen_extended(tick, &owner, deadline)).await
+                .context("Opening the durable extended slot timed out")??);
+        }
+        let session = self.extended.as_ref().or(started.as_ref().map(|started| &started.session));
+        let (target, control_slot) = match (role, slot, session) {
+            (Role::Mirror, None, None) => (tick.mirror_target.context("No verified mirror destination for role reopen")?.clone(),
+                &tick.mirror.device_slot),
+            (Role::Extended, Some(slot), Some(session)) if session.instance == slot => (
                 session.role_backend.as_ref().context("Role reopen needs device-scoped direct listeners")?.targets.clone(),
-                tick.template.input_slots.get(slot as usize).and_then(input::InputDeviceSlot::role_epoch),
+                tick.template.input_slots.get(slot as usize).context("The committed role input slot is absent")?,
             ),
             _ => anyhow::bail!("The live route does not match the durable display role and slot"),
         };
-        let control = control.context("The durable role has no current authorized control owner")?;
-        let relay = runtime_ingress::attach(tick.template, &self.record.authority, tick.selected.clone(),
-            tick.tracked.clone(), control, legacy_forward, target,
-            tick.mirror.role_credentials(&self.record.authority.hardware), handoff, deadline).await?;
-        // The helper checked the replacement control epoch and exact native
-        // ADB pair. No force-stop or assumed role acknowledgement is needed.
-        self.extended = session;
-        self.relay = Some(relay);
+        let current = || -> Result<()> {
+            durable::verify_grant(&self.record)?;
+            owner.check(&self.record.authority, std::path::Path::new("/sys/bus/usb/devices"), deadline)?;
+            (tick.verify_destination)(role)
+        };
+        current()?;
+        let ingress = runtime_ingress::reopen(tick.template, &self.record.authority, tick.selected.clone(),
+            tick.tracked.clone(), target, tick.mirror.role_credentials(&self.record.authority.hardware),
+            control_slot, handoff, deadline).await?;
+        current()?;
+        ingress.check(deadline)?;
+        if let Some(native::StagedExtended { output, session, capture, video, admission }) = started {
+            let relay = capture.commit_and_promote(session.instance, || {
+                output.commit(|| {
+                    ensure!(tick.template.admission.permits(&admission) && video.current(),
+                        "The reopened role renderer lost its backend owner");
+                    ingress.check(deadline)?;
+                    current()
+                })?;
+                Ok(ingress.publish())
+            })?;
+            self.renderer = Some(video);
+            self.extended = Some(session);
+            self.relay = Some(relay);
+        } else {
+            self.relay = Some(ingress.publish());
+        }
         Ok(())
     }
 
@@ -135,6 +159,10 @@ impl RuntimeRole {
     /// Call when the grant is revoked or the selected hardware leaves its
     /// transport grace period. This changes neither other slots nor sources.
     pub(crate) async fn withdraw(mut self) {
+        self.detach().await;
+    }
+
+    pub(crate) async fn detach(&mut self) {
         if let Some(relay) = self.relay.take() { relay.stop().await; }
         self.renderer.take();
         if let Some(session) = self.extended.take() { session.stop().await; }

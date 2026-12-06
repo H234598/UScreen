@@ -277,7 +277,10 @@ pub(crate) async fn rebind_reverse_pair_fenced(
 }
 
 async fn set_reverse(socket: &mut TcpStream, (device, host): (u16, u16)) -> Result<()> {
-    let service = format!("reverse:forward:tcp:{device};tcp:{host}");
+    reverse_action(socket, format!("reverse:forward:tcp:{device};tcp:{host}"), device).await
+}
+
+async fn reverse_action(socket: &mut TcpStream, service: String, device: u16) -> Result<()> {
     let request = format!("{:04X}{service}", service.len());
     // The local ADB server acknowledges opening the service. Only adbd's
     // second status confirms that it bound the port on the tablet.
@@ -289,6 +292,26 @@ async fn set_reverse(socket: &mut TcpStream, (device, host): (u16, u16)) -> Resu
         anyhow::bail!("ADB reverse tcp:{device} failed: {}", String::from_utf8_lossy(&message));
     }
     anyhow::ensure!(&status == b"OKAY", "missing Android acknowledgement for reverse tcp:{device}");
+    Ok(())
+}
+
+/// Roll back a cold role attach without touching a forwarding entry owned by
+/// another process or a newly selected ADB transport.
+pub(crate) async fn remove_role_reverse_if_ours(
+    address: SocketAddr, serial: &str, transport_id: u64, ports: [(u16, u16); 2],
+    current: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let rows = query_reverse_listing(address, serial, transport_id).await?
+        .context("ADB lacks the role reverse listing selector")?;
+    let rows = std::str::from_utf8(&rows).context("Invalid ADB reverse listing")?;
+    for (device, host) in ports {
+        if !crate::reverse_maps(rows, device, host) { continue; }
+        let Some(mut socket) = select_transport(address, serial, transport_id).await? else {
+            anyhow::bail!("ADB cannot select the role reverse owner");
+        };
+        current()?;
+        reverse_action(&mut socket, format!("reverse:killforward:tcp:{device}"), device).await?;
+    }
     Ok(())
 }
 

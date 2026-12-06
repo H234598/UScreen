@@ -242,7 +242,7 @@ fn valid_hardware(hardware: &str) -> bool {
         && !is_fake_serial(hardware)
 }
 
-fn granted(config: &config::FileConfig, hardware: &str) -> bool {
+pub(super) fn granted(config: &config::FileConfig, hardware: &str) -> bool {
     config.require_token && config.tablets.get(hardware).is_some_and(|profile| {
         profile.apk_role_managed == Some(true) && profile.mirror_source.is_some()
     })
@@ -459,11 +459,30 @@ impl PollReceipt<'_> {
         inspect(&self.reply, &self.record.checkpoint)
     }
 
-    /// Preparation owns only tentative resources. Keep the authenticated
-    /// request and its mutable checkpoint borrow through the final owner check.
+    fn pending_role(&self) -> Result<Option<Role>> {
+        self.ticket.check(&self.record.authority, self.sysfs, self.deadline)?;
+        Ok(match (&self.ticket.control, &self.reply) {
+            (Some(_), Reply::Current(request)) => Some(request.role()),
+            _ => None,
+        })
+    }
+
+    #[cfg(test)]
     pub(super) async fn apply<A, T>(self, actor: &mut A,
         prepare: impl AsyncFnOnce(&mut A, Role) -> Result<Preparation<T>>,
         commit: impl FnOnce(&mut A, Option<T>, RoleCommit<'_>) -> Result<()>) -> Result<bool> {
+        let prepared = match self.pending_role()? {
+            Some(role) => Some(timeout_at(self.deadline, prepare(actor, role)).await
+                .context("Display role preparation expired")??),
+            None => None,
+        };
+        self.resolve(prepared, |prepared, checkpoint| commit(actor, prepared, checkpoint)).await
+    }
+
+    /// Keep the authenticated request and its checkpoint borrow through the
+    /// final owner check. Until then preparation holds tentative resources.
+    async fn resolve<T>(self, prepared: Option<Preparation<T>>,
+        commit: impl FnOnce(Option<T>, RoleCommit<'_>) -> Result<()>) -> Result<bool> {
         let record = self.record;
         let ticket = self.ticket;
         let deadline = self.deadline;
@@ -475,8 +494,7 @@ impl PollReceipt<'_> {
         }
         let (request, prepared, outcome) = match &reply {
             Reply::Current(request) => {
-                let prepared = timeout_at(deadline, prepare(actor, request.role())).await
-                    .context("Display role preparation expired")??;
+                let prepared = prepared.context("The current display role request was not prepared")?;
                 let (prepared, outcome) = match prepared {
                     Preparation::Ready(value) => (Some(value), Outcome::Confirmed),
                     Preparation::NoSlot => (None, Outcome::NoSlot),
@@ -493,7 +511,7 @@ impl PollReceipt<'_> {
         let next = record.checkpoint.resolve(request, outcome)?;
         let current = || ticket.check(&record.authority, sysfs, deadline);
         current()?;
-        commit(actor, prepared, RoleCommit::new(record, &next, &current))?;
+        commit(prepared, RoleCommit::new(record, &next, &current))?;
         record.profile.adopt(&next)?;
         record.checkpoint = next;
         Ok(true)
