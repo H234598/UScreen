@@ -145,6 +145,36 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
     return count;
 }
 
+static void copy_preview_plane(uint8_t *destination, int stride, int rows,
+                               const uint8_t *pixels, int source_rows)
+{
+    if (stride == WIDTH) {
+        if (rows == source_rows) {
+            memcpy(destination, pixels, (size_t)source_rows * WIDTH);
+            return;
+        }
+
+        int extra_rows = rows - source_rows;
+        if (extra_rows > 0 && source_rows % extra_rows == 0) {
+            // The 600-to-608 and 300-to-304 mappings repeat the first row
+            // of each 75-row group, then copy that group without gaps.
+            size_t group_bytes = (size_t)(source_rows / extra_rows) * WIDTH;
+            for (int group = 0; group < extra_rows; ++group) {
+                memcpy(destination, pixels, WIDTH);
+                memcpy(destination + WIDTH, pixels, group_bytes);
+                destination += WIDTH + group_bytes;
+                pixels += group_bytes;
+            }
+            return;
+        }
+    }
+
+    for (int y = 0; y < rows; ++y) {
+        int source_y = y * source_rows / rows;
+        memcpy(destination + y * stride, pixels + source_y * WIDTH, WIDTH);
+    }
+}
+
 static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t *pixels, bool unchanged)
 {
     av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
@@ -155,14 +185,9 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
         return false;
     /* Scale across the whole visible surface so normalized mirror input
        still reaches the same place after the height alignment. */
-    for (int y = 0; y < frame->height; ++y) {
-        int source_y = y * HEIGHT / frame->height;
-        memcpy(frame->data[0] + y * frame->linesize[0], pixels + source_y * WIDTH, WIDTH);
-    }
-    for (int y = 0; y < frame->height / 2; ++y) {
-        int source_y = y * HEIGHT / frame->height;
-        memcpy(frame->data[1] + y * frame->linesize[1], pixels + LUMA_BYTES + source_y * WIDTH, WIDTH);
-    }
+    copy_preview_plane(frame->data[0], frame->linesize[0], frame->height, pixels, HEIGHT);
+    copy_preview_plane(frame->data[1], frame->linesize[1], frame->height / 2,
+                       pixels + LUMA_BYTES, HEIGHT / 2);
 
     if (!previous || memcmp(previous, pixels, LUMA_BYTES) == 0)
         return true;
