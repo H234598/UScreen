@@ -46,6 +46,13 @@ static atomic_llong preview_fixture_now_ms;
 static _Thread_local bool use_preview_fixture_clock;
 static atomic_llong capture_fixture_now_ms;
 static atomic_int capture_fixture_write_count;
+static atomic_int main_fifo_write_calls;
+static atomic_int main_fifo_writev_calls;
+static atomic_int main_fifo_partial_writev_calls;
+static atomic_int main_fifo_poll_calls;
+static _Thread_local bool main_fifo_counted_writer;
+static _Thread_local bool main_fifo_first_record_done;
+static _Thread_local size_t main_fifo_first_record_bytes;
 static atomic_bool capture_fixture_rescue_done;
 static atomic_bool capture_fixture_drain_on_expiry;
 static int capture_fixture_reader = -1;
@@ -142,7 +149,16 @@ static void *capture_writer_with_fixture_clock(void *arg) {
 }
 
 static ssize_t capture_fixture_write(int fd, const void *buffer, size_t count) {
+    bool first_record = main_fifo_counted_writer && fd == g_capture_fifo_fd
+            && !main_fifo_first_record_done;
+    if (first_record)
+        atomic_fetch_add(&main_fifo_write_calls, 1);
     ssize_t written = write(fd, buffer, count);
+    if (first_record && written > 0) {
+        main_fifo_first_record_bytes += (size_t)written;
+        if (main_fifo_first_record_bytes >= (size_t)g_packed_size + 1)
+            main_fifo_first_record_done = true;
+    }
     if (written > 0 && use_capture_fixture_clock && fd == g_capture_fifo_fd)
         atomic_fetch_add(&capture_fixture_write_count, 1);
     if (fd == g_preview_fifo_fd && use_preview_deadline_fixture_clock) {
@@ -159,7 +175,22 @@ static ssize_t capture_fixture_write(int fd, const void *buffer, size_t count) {
 }
 
 static ssize_t preview_deadline_fixture_writev(int fd, const struct iovec *iov, int count) {
+    bool first_record = main_fifo_counted_writer && fd == g_capture_fifo_fd
+            && !main_fifo_first_record_done;
+    size_t requested = 0;
+    for (int i = 0; i < count; i++) requested += iov[i].iov_len;
+    if (first_record)
+        atomic_fetch_add(&main_fifo_writev_calls, 1);
     ssize_t written = writev(fd, iov, count);
+    if (first_record) {
+        if (written > 0 && (size_t)written < requested)
+            atomic_fetch_add(&main_fifo_partial_writev_calls, 1);
+        if (written > 0) {
+            main_fifo_first_record_bytes += (size_t)written;
+            if (main_fifo_first_record_bytes >= (size_t)g_packed_size + 1)
+                main_fifo_first_record_done = true;
+        }
+    }
     if (fd == g_preview_fifo_fd && use_preview_deadline_fixture_clock) {
         if (atomic_exchange(&preview_deadline_fixture_expired, false))
             atomic_fetch_add(&preview_deadline_fixture_expired_attempts, 1);
@@ -184,6 +215,15 @@ static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
 }
 
 static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
+    if (main_fifo_counted_writer && !main_fifo_first_record_done
+            && main_fifo_first_record_bytes > 0) {
+        for (nfds_t i = 0; i < count; i++) {
+            if (fds[i].fd == g_capture_fifo_fd && (fds[i].events & POLLOUT)) {
+                atomic_fetch_add(&main_fifo_poll_calls, 1);
+                break;
+            }
+        }
+    }
     if (ms > 0) observe_full_fifo_wait(fds, count);
     return poll(fds, count, ms);
 }
@@ -719,14 +759,49 @@ static void main_fifo_repeat_requires_exact_opt_in(void) {
     assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
 }
 
-static void main_fifo_repeat_protocol(void) {
+static void reset_main_fifo_counters(void) {
+    atomic_store(&main_fifo_write_calls, 0);
+    atomic_store(&main_fifo_writev_calls, 0);
+    atomic_store(&main_fifo_partial_writev_calls, 0);
+    atomic_store(&main_fifo_poll_calls, 0);
+}
+
+static void *main_fifo_counted_writer_thread(void *arg) {
+    main_fifo_counted_writer = true;
+    main_fifo_first_record_done = false;
+    main_fifo_first_record_bytes = 0;
+    return writer_thread(arg);
+}
+
+static void read_main_fifo_payload(int fd, unsigned char *data, size_t length) {
+    size_t offset = 0;
+    while (offset < length) {
+        struct pollfd ready = { .fd = fd, .events = POLLIN };
+        assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN)
+               && "tagged main FIFO payload timed out");
+        ssize_t got = read(fd, data + offset, length - offset);
+        assert(got > 0);
+        offset += (size_t)got;
+    }
+}
+
+static void assert_uniform_main_nv12(const unsigned char *frame, int width, int height,
+                                     unsigned char luma) {
+    size_t y_size = (size_t)width * height;
+    size_t total = y_size + y_size / 2;
+    for (size_t i = 0; i < total; i++)
+        assert(frame[i] == (i < y_size ? luma : 128));
+}
+
+static void run_main_fifo_repeat_protocol(int width, int height, bool require_partial) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], tagged[PATH_MAX];
     int len = snprintf(dir, sizeof(dir), "%s/uscreen-main-repeat.XXXXXX", tmp ? tmp : "/tmp");
     assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
     len = snprintf(base, sizeof(base), "%s/capture.fifo", dir);
     assert(len > 0 && (size_t)len < sizeof(base) && mkfifo(base, 0600) == 0);
-    len = snprintf(tagged, sizeof(tagged), "%s.4x4.repeat-v1", base);
+    len = snprintf(tagged, sizeof(tagged), "%s.%dx%d%s", base, width, height,
+                   FIFO_REPEAT_SUFFIX);
     assert(len > 0 && (size_t)len < sizeof(tagged) && link(base, tagged) == 0);
     assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
     assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", "1", 1) == 0);
@@ -734,17 +809,36 @@ static void main_fifo_repeat_protocol(void) {
     int reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(reader >= 0);
     g_fifo_path = base;
-    mode(4, 4, FOURCC('X','R','2','4'));
+    g_scale = 1;
+    atomic_store(&g_fps, 30);
+    mode(width, height, FOURCC('X','R','2','4'));
+    assert(!require_partial || g_packed_size > CAPTURE_FIFO_CAPACITY_LIMIT);
+    size_t frame_size = (size_t)g_packed_size;
+    unsigned char *frame = malloc(frame_size);
+    assert(frame);
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
+    reset_main_fifo_counters();
     g_running = 1;
     pthread_t writer;
-    assert(pthread_create(&writer, NULL, writer_thread, NULL) == 0);
+    assert(pthread_create(&writer, NULL, main_fifo_counted_writer_thread, NULL) == 0);
 
-    unsigned char frame[24];
     assert(read_preview_tag(reader) == 0 && "first main-FIFO repeat record must be full");
-    assert(read(reader, frame, sizeof(frame)) == (ssize_t)sizeof(frame));
-    for (size_t i = 0; i < sizeof(frame); i++) assert(frame[i] == (i < 16 ? 235 : 128));
+    read_main_fifo_payload(reader, frame, frame_size);
+    assert_uniform_main_nv12(frame, width, height, 235);
+    int writes = atomic_load(&main_fifo_write_calls);
+    int writevs = atomic_load(&main_fifo_writev_calls);
+    int partials = atomic_load(&main_fifo_partial_writev_calls);
+    int polls = atomic_load(&main_fifo_poll_calls);
+    fprintf(stderr, "Main FIFO %s full record: write=%d writev=%d partial-writev=%d POLLOUT-poll-after-first-byte=%d\n",
+            require_partial ? "partial" : "small", writes, writevs, partials, polls);
+    if (require_partial) {
+        assert(writevs == 1 && partials == 1 && polls > 0
+               && "bounded pipe must partially accept the tagged full-record writev");
+    } else {
+        assert(writevs == 1 && writes == 0 && partials == 0 && polls == 0
+               && "tag and initial NV12 bytes should share one writev without a poll between them");
+    }
     assert(read_preview_tag(reader) == 1 && "idle main-FIFO record must be one-byte repeat");
 
     memset(g_framebuffer, 0, (size_t)g_fb_size);
@@ -755,8 +849,8 @@ static void main_fifo_repeat_protocol(void) {
         unsigned char tag = read_preview_tag(reader);
         if (tag == 1) continue;
         assert(tag == 0);
-        assert(read(reader, frame, sizeof(frame)) == (ssize_t)sizeof(frame));
-        for (size_t i = 0; i < sizeof(frame); i++) assert(frame[i] == (i < 16 ? 16 : 128));
+        read_main_fifo_payload(reader, frame, frame_size);
+        assert_uniform_main_nv12(frame, width, height, 16);
         break;
     }
 
@@ -772,6 +866,15 @@ static void main_fifo_repeat_protocol(void) {
     assert(unsetenv("USCREEN_CAPTURE_FIFO_REPEAT_V1") == 0);
     assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
     assert(unlink(tagged) == 0 && unlink(base) == 0 && rmdir(dir) == 0);
+    free(frame);
+}
+
+static void main_fifo_repeat_protocol(void) {
+    run_main_fifo_repeat_protocol(4, 4, false);
+}
+
+static void main_fifo_repeat_partial_writev_preserves_records(void) {
+    run_main_fifo_repeat_protocol(1024, 700, true);
 }
 
 static void main_fifo_repeat_open_selection(void) {
@@ -2735,6 +2838,13 @@ int main(int argc, char **argv) {
         main_fifo_repeat_requires_exact_opt_in();
         main_fifo_repeat_open_selection();
         main_fifo_repeat_protocol();
+        main_fifo_repeat_partial_writev_preserves_records();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "main-fifo-repeat-partial") == 0) {
+        main_fifo_repeat_partial_writev_preserves_records();
         close(g_writer_event);
         close(g_preview_event);
         return 0;
@@ -2773,6 +2883,7 @@ int main(int argc, char **argv) {
     full_fifo_keeps_new_damage_ahead_of_early_repeat(244, 96, 24);
     full_fifo_keeps_new_damage_ahead_of_early_repeat(246, 24, 96);
     fifo_reopen_replays_static_frame();
+    main_fifo_repeat_partial_writev_preserves_records();
     stalled_fifo_releases_the_writer();
     late_writer_rechecks_for_progress_after_deadline();
     expired_final_write_quarantines_partial_fifo();

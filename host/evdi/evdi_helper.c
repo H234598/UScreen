@@ -2018,11 +2018,11 @@ static void *writer_thread(void *arg) {
         const bool repeat_record = repeat_v1 && have_repeat_frame && !fresh && !opened_fifo;
         size_t remaining = repeat_record ? 0 : (size_t)g_packed_size;
         bool tag_pending = repeat_v1;
-        const unsigned char tag = repeat_record ? 1 : 0;
+        unsigned char tag = repeat_record ? 1 : 0;
         unsigned char *frame = g_write;
         g_write = NULL;
         g_preview_in_flight = frame;
-        const unsigned char *ptr = frame;
+        unsigned char *ptr = frame;
         pthread_mutex_unlock(&g_swap_mutex);
 
         if (fresh || opened_fifo) {
@@ -2064,7 +2064,13 @@ static void *writer_thread(void *arg) {
                     report_raw_frame(output.fd, &fifo_identity, ordinal, frame_revision);
             }
             ssize_t written;
-            if (tag_pending) {
+            if (tag_pending && remaining > 0) {
+                struct iovec parts[] = {
+                    { .iov_base = &tag, .iov_len = 1 },
+                    { .iov_base = ptr, .iov_len = remaining },
+                };
+                written = writev(g_capture_fifo_fd, parts, 2);
+            } else if (tag_pending) {
                 written = write(g_capture_fifo_fd, &tag, 1);
             } else {
                 written = write(g_capture_fifo_fd, ptr, remaining);
