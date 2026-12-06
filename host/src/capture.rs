@@ -1727,10 +1727,12 @@ impl CaptureManager {
         let gop = fps.max(1);
 
         let mut encoder_args: Vec<String> = vec!["-hide_banner".into()];
+        // Periodic console progress is unused and floods journald for production encoders.
+        encoder_args.push("-nostats".into());
         if track_frames {
             // Progress records end in a carriage return and can obscure the
             // next mux note on the shared diagnostics pipe.
-            encoder_args.extend(["-nostats", "-loglevel", "warning"].map(String::from));
+            encoder_args.extend(["-loglevel", "warning"].map(String::from));
         }
 
         if vaapi {
@@ -3660,6 +3662,9 @@ mod tests {
         let mut writer = tokio::net::unix::pipe::OpenOptions::new()
             .read_write(true).open_sender(&path)?;
         let mut child = CaptureManager::spawn_external_encoder(&config, size, fifo.into(), &mut None, false).await?;
+        let cmdline = std::fs::read(format!("/proc/{}/cmdline", child.id().context("missing encoder PID")?))?;
+        assert!(cmdline.split(|byte| *byte == 0).any(|arg| arg == b"-nostats"),
+            "external encoders must disable periodic console progress");
         let mut stdout = child.stdout.take().context("missing encoder stdout")?;
 
         let luma_bytes = (size.0 * size.1) as usize;
