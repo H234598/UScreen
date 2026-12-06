@@ -2585,10 +2585,8 @@ impl CaptureManager {
                 };
             }
 
-            // The blocking encode loop cannot be aborted, so it is asked to
-            // stop through a flag; the helper's keepalive guarantees it wakes
-            // from the FIFO read a few times a second to notice.
-            let stop_encode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            #[cfg(feature = "inproc-encoder")]
+            let mut stop_encode = None;
 
             // Both encoder paths are driven as one task returning the same
             // type, because tokio::select! cannot take #[cfg] on its branches
@@ -2608,17 +2606,18 @@ impl CaptureManager {
                         self.config.quality,
                         self.config.ten_bit,
                     );
-                    let (tx2, idr, stopc, lat) = (
+                    let (tx2, idr, lat) = (
                         tx.clone(),
                         self.idr_wanted.clone(),
-                        stop_encode.clone(),
                         self.latency.clone(),
                     );
                     let fifo = self.fifo_size_link.clone().context("No size-bound capture FIFO")?;
                     let repeat_records = self.capture_repeat_enabled();
+                    let (stop, wake) = crate::encoder::EncoderStop::channel();
+                    stop_encode = Some(stop);
                     Some(tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
-                            &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, stopc,
+                            &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, wake,
                             lat, repeat_records,
                         )
                     }))
@@ -2894,7 +2893,8 @@ impl CaptureManager {
                     // otherwise block writing into a full pipe and never reach
                     // its signal handling — a wasted 1.5s SIGTERM timeout on
                     // every stop. Closed, it gets EPIPE and exits at once.
-                    stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
+                    #[cfg(feature = "inproc-encoder")]
+                    drop(stop_encode.take());
                     sessions.close_generation();
                     encode_task.abort();
                     x11_layout.shutdown().await;
@@ -2932,7 +2932,8 @@ impl CaptureManager {
 
             if replace_encoder {
                 // Finish the old reader and child before opening the new FIFO.
-                stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature = "inproc-encoder")]
+                drop(stop_encode.take());
                 if !encode_task_joined {
                     encode_task.abort();
                     let _ = (&mut encode_task).await;
@@ -2973,8 +2974,9 @@ impl CaptureManager {
             sessions.close_generation();
             // Close the FFmpeg stdout reader before waiting for it. The helper
             // can keep feeding the child until the pipeline tears down below.
-            // A running blocking native task instead polls the stop flag.
-            stop_encode.store(true, std::sync::atomic::Ordering::Relaxed);
+            // Closing the stop channel wakes a blocked native FIFO reader.
+            #[cfg(feature = "inproc-encoder")]
+            drop(stop_encode.take());
             if !encode_task_joined {
                 encode_task.abort();
                 let _ = (&mut encode_task).await;

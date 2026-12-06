@@ -16,7 +16,16 @@
 use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
 use anyhow::{Context, Result};
 use ffmpeg_next::ffi;
-use std::{ffi::CString, ptr};
+use std::{
+    ffi::CString,
+    os::fd::{AsRawFd, RawFd},
+    os::unix::net::UnixStream,
+    ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 pub struct Encoder {
     inner: ffmpeg_next::encoder::Video,
@@ -405,6 +414,44 @@ fn start_hevc_low_power<T>(
     })
 }
 
+pub(crate) struct EncoderStop {
+    stopped: Arc<AtomicBool>,
+    _signal: Option<UnixStream>,
+}
+
+pub(crate) struct EncoderWake {
+    stopped: Arc<AtomicBool>,
+    signal: Option<UnixStream>,
+}
+
+impl EncoderStop {
+    pub(crate) fn channel() -> (Self, EncoderWake) {
+        let (tx, rx) = match UnixStream::pair() {
+            Ok((tx, rx)) => (Some(tx), Some(rx)),
+            Err(error) => {
+                tracing::warn!(%error, "Using timed native encoder waits");
+                (None, None)
+            }
+        };
+        let stopped = Arc::new(AtomicBool::new(false));
+        (Self { stopped: stopped.clone(), _signal: tx }, EncoderWake { stopped, signal: rx })
+    }
+}
+
+impl Drop for EncoderStop {
+    fn drop(&mut self) {
+        // The peer becomes readable on close, including when the capture
+        // task is dropped before it can join the blocking encoder.
+        self.stopped.store(true, Ordering::Release);
+    }
+}
+
+impl EncoderWake {
+    fn wait_readable(&self, fifo: RawFd, after_eof: bool) -> std::io::Result<()> {
+        wait_fifo_readable(fifo, self.signal.as_ref().map(AsRawFd::as_raw_fd), after_eof)
+    }
+}
+
 /// Read whole NV12 frames from the helper's FIFO, encode them, and publish the
 /// access units. Replaces spawning ffmpeg and parsing Annex B out of its stdout.
 ///
@@ -422,13 +469,11 @@ pub fn run(
     ten_bit: bool,
     tx: tokio::sync::broadcast::Sender<crate::capture::VideoPacket>,
     generation: u64,
-    idr_wanted: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    idr_wanted: Arc<AtomicBool>,
+    wake: EncoderWake,
     latency: crate::latency::LatencyTracker,
     repeat_records: bool,
 ) -> Result<()> {
-    use std::sync::atomic::Ordering;
-
     let open = |low_power| Encoder::new(encoder_name, width, height, fps, bitrate_kbps, quality, low_power);
     let try_low_power = encoder_name == "hevc_vaapi" && fps >= 120 && !ten_bit;
     let mut enc = if try_low_power { None } else { Some(open(false)?) };
@@ -437,15 +482,14 @@ pub fn run(
     // Opened non-blocking on purpose. A plain open() on a FIFO blocks until a
     // writer appears, and with no tablet attached the display stays off and the
     // helper never writes — the task would sit in that open() ignoring the stop
-    // flag until the process exited. O_NONBLOCK returns immediately for a
-    // reader, and reads below poll for data while staying responsive to stop.
+    // flag until the process exited. Reads below wait for the writer or the
+    // stop signal without a periodic wakeup.
     use std::os::unix::fs::OpenOptionsExt;
     let mut fifo = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(fifo_path)
         .with_context(|| format!("open {} for reading", fifo_path))?;
-    use std::os::fd::AsRawFd;
     let fifo_fd = fifo.as_raw_fd();
     tracing::info!(
         "In-process encoder running: {} at {}x{}",
@@ -456,18 +500,19 @@ pub fn run(
 
     let mut buf = vec![0u8; frame_size];
     let mut have_complete_frame = false;
-    let mut wait_readable = || wait_fifo_readable(fifo_fd, &stop);
-    while !stop.load(Ordering::Relaxed) {
+    let stop = &wake.stopped;
+    let mut wait_readable = |after_eof| wake.wait_readable(fifo_fd, after_eof);
+    while !stop.load(Ordering::Acquire) {
         let frame_kind = match if repeat_records {
             read_tagged_nv12_frame(
                 &mut fifo,
                 &mut buf,
                 &mut have_complete_frame,
-                &stop,
+                stop,
                 &mut wait_readable,
             )
         } else {
-            read_frame(&mut fifo, &mut buf, &stop, &mut wait_readable).map(|ready| {
+            read_frame(&mut fifo, &mut buf, stop, &mut wait_readable).map(|ready| {
                 if ready {
                     TaggedFrameRead::Full
                 } else {
@@ -525,12 +570,11 @@ fn read_frame(
     fifo: &mut impl std::io::Read,
     buf: &mut [u8],
     stop: &std::sync::atomic::AtomicBool,
-    wait_readable: &mut impl FnMut() -> std::io::Result<()>,
+    wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
-    use std::sync::atomic::Ordering;
     let mut filled = 0;
     while filled < buf.len() {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return Ok(false);
         }
         match fifo.read(&mut buf[filled..]) {
@@ -538,11 +582,11 @@ fn read_frame(
                 // A reopened writer starts at a frame boundary. Discard any
                 // partial frame left by the previous writer.
                 filled = 0;
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                wait_readable(true)?;
             }
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                wait_readable()?;
+                wait_readable(false)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -566,12 +610,10 @@ fn read_tagged_nv12_frame(
     buf: &mut [u8],
     have_complete_frame: &mut bool,
     stop: &std::sync::atomic::AtomicBool,
-    wait_readable: &mut impl FnMut() -> std::io::Result<()>,
+    wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
 ) -> std::io::Result<TaggedFrameRead> {
-    use std::sync::atomic::Ordering;
-
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             *have_complete_frame = false;
             return Ok(TaggedFrameRead::Stopped);
         }
@@ -582,20 +624,20 @@ fn read_tagged_nv12_frame(
                 *have_complete_frame = false;
                 return Ok(TaggedFrameRead::Ended);
             }
-            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Ok(0) => wait_readable(true)?,
             Ok(1) => match tag[0] {
                 0 => {
                     *have_complete_frame = false;
                     let mut filled = 0;
                     while filled < buf.len() {
-                        if stop.load(Ordering::Relaxed) {
+                        if stop.load(Ordering::Acquire) {
                             return Ok(TaggedFrameRead::Stopped);
                         }
                         match fifo.read(&mut buf[filled..]) {
                             Ok(0) => return Ok(TaggedFrameRead::Ended),
                             Ok(n) => filled += n,
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                wait_readable()?;
+                                wait_readable(false)?;
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                             Err(e) => return Err(e),
@@ -621,7 +663,7 @@ fn read_tagged_nv12_frame(
             },
             Ok(_) => unreachable!("one-byte tag buffer cannot read more than one byte"),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                wait_readable()?;
+                wait_readable(false)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -629,27 +671,31 @@ fn read_tagged_nv12_frame(
     }
 }
 
-fn wait_fifo_readable(
-    fd: std::os::fd::RawFd,
-    stop: &std::sync::atomic::AtomicBool,
-) -> std::io::Result<()> {
-    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-        return Ok(());
+fn wait_fifo_readable(fd: RawFd, stop_fd: Option<RawFd>, after_eof: bool) -> std::io::Result<()> {
+    let mut descriptors = [
+        libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: stop_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+    ];
+    poll_encoder_input(&mut descriptors, if stop_fd.is_some() { -1 } else { 5 })?;
+    // A named FIFO keeps reporting HUP after its writer disconnects. During
+    // an allowed reopen, back off until another writer attaches or stop fires.
+    let fifo_events = descriptors[0].revents;
+    if after_eof && fifo_events & (libc::POLLIN | libc::POLLHUP) == libc::POLLHUP
+        && descriptors[1].revents == 0
+    {
+        poll_encoder_input(&mut descriptors[1..], 5)?;
     }
-    let mut descriptor = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let result = unsafe { libc::poll(&mut descriptor, 1, 5) };
-    if result < 0 {
+    Ok(())
+}
+
+fn poll_encoder_input(descriptors: &mut [libc::pollfd], timeout_ms: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: the slice supplies every pollfd and stays borrowed for the call.
+    if unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout_ms) } < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error);
         }
     }
-    // HUP and ERR are intentionally handled by the next read, preserving the
-    // existing EOF and error behavior for a replaced FIFO writer.
     Ok(())
 }
 
@@ -671,8 +717,8 @@ mod tests {
         Ok(())
     }
 
-    fn no_wait() -> impl FnMut() -> std::io::Result<()> {
-        || Ok(())
+    fn no_wait() -> impl FnMut(bool) -> std::io::Result<()> {
+        |_| Ok(())
     }
 
     fn decode_h264_luma_sequence(
@@ -1068,7 +1114,6 @@ mod tests {
         use std::{
             io::Write,
             os::fd::{AsRawFd, FromRawFd},
-            sync::{atomic::AtomicBool, Arc},
         };
 
         fn pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
@@ -1090,20 +1135,20 @@ mod tests {
                 .expect("reader did not reach WouldBlock wait");
             writer.write_all(&[3, 4])
         });
-        let stop = AtomicBool::new(false);
+        let (_stop, wake) = EncoderStop::channel();
         let mut frame = [0; 4];
         let mut waits = 0;
         let reader_fd = reader.as_raw_fd();
         let ready = {
             let mut release_tail = Some(release_tail);
-            let mut wait = || {
+            let mut wait = |after_eof| {
                 waits += 1;
                 if let Some(release) = release_tail.take() {
                     release.send(()).expect("fragment writer stopped early");
                 }
-                wait_fifo_readable(reader_fd, &stop)
+                wake.wait_readable(reader_fd, after_eof)
             };
-            read_frame(&mut reader, &mut frame, &stop, &mut wait)?
+            read_frame(&mut reader, &mut frame, &wake.stopped, &mut wait)?
         };
         assert!(ready);
         tail.join().expect("fragment writer panicked")?;
@@ -1119,25 +1164,25 @@ mod tests {
                 .expect("reader did not reach tagged WouldBlock wait");
             writer.write_all(&[7, 8])
         });
-        let stop = AtomicBool::new(false);
+        let (_stop, wake) = EncoderStop::channel();
         let mut frame = [0; 4];
         let mut have_complete_frame = false;
         let mut waits = 0;
         let reader_fd = reader.as_raw_fd();
         let result = {
             let mut release_tail = Some(release_tail);
-            let mut wait = || {
+            let mut wait = |after_eof| {
                 waits += 1;
                 if let Some(release) = release_tail.take() {
                     release.send(()).expect("tagged fragment writer stopped early");
                 }
-                wait_fifo_readable(reader_fd, &stop)
+                wake.wait_readable(reader_fd, after_eof)
             };
             read_tagged_nv12_frame(
                 &mut reader,
                 &mut frame,
                 &mut have_complete_frame,
-                &stop,
+                &wake.stopped,
                 &mut wait,
             )?
         };
@@ -1148,38 +1193,69 @@ mod tests {
         assert!(waits > 0, "fragmented tagged payload must wait for FIFO readiness");
 
         let (mut reader, _writer) = pipe()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_after_wait = Arc::clone(&stop);
-        let (wait_finished, first_wait_finished) = std::sync::mpsc::channel();
-        let stopper = std::thread::spawn(move || {
-            first_wait_finished
-                .recv()
-                .expect("reader did not enter readiness wait");
-            stop_after_wait.store(true, std::sync::atomic::Ordering::Relaxed);
-        });
-        let mut frame = [0; 1];
-        let reader_fd = reader.as_raw_fd();
-        let mut signalled = false;
-        let mut wait = || {
-            wait_fifo_readable(reader_fd, &stop)?;
-            if !signalled {
-                signalled = true;
-                wait_finished.send(()).expect("stopper exited early");
-            }
-            Ok(())
-        };
-        let mut have_complete_frame = false;
-        assert_eq!(
+        let (stop, wake) = EncoderStop::channel();
+        assert!(wake.signal.is_some());
+        let (polling, entered) = std::sync::mpsc::channel();
+        let idle = std::thread::spawn(move || {
+            let reader_fd = reader.as_raw_fd();
+            let mut have_complete_frame = false;
+            let mut wait = |after_eof| {
+                let _ = polling.send(after_eof);
+                wake.wait_readable(reader_fd, after_eof)
+            };
             read_tagged_nv12_frame(
                 &mut reader,
-                &mut frame,
+                &mut [0; 1],
                 &mut have_complete_frame,
-                &stop,
+                &wake.stopped,
                 &mut wait,
-            )?,
-            TaggedFrameRead::Stopped
-        );
-        stopper.join().expect("stopper panicked");
+            )
+        });
+        assert!(!entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+        let periodic_wake = entered.recv_timeout(std::time::Duration::from_millis(75));
+        drop(stop);
+        assert_eq!(idle.join().expect("idle reader panicked")?, TaggedFrameRead::Stopped);
+        assert_eq!(periodic_wake, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        Ok(())
+    }
+
+    #[test]
+    fn native_fifo_waits_for_the_first_writer_and_recovers_legacy_reopen() -> std::io::Result<()> {
+        use std::{
+            fs::OpenOptions,
+            io::Write,
+            os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+            sync::mpsc,
+            time::Duration,
+        };
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("native-input.fifo");
+        let fifo_name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the string is NUL-terminated and owned for the call.
+        if unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut reader = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&path)?;
+        let (stop, wake) = EncoderStop::channel();
+        let (waiting, entered) = mpsc::channel();
+        let task = std::thread::spawn(move || -> std::io::Result<[u8; 4]> {
+            let fd = reader.as_raw_fd();
+            let mut frame = [0; 4];
+            let mut wait = |after_eof| {
+                let _ = waiting.send(after_eof);
+                wake.wait_readable(fd, after_eof)
+            };
+            assert!(read_frame(&mut reader, &mut frame, &wake.stopped, &mut wait)?);
+            Ok(frame)
+        });
+        assert!(entered.recv_timeout(Duration::from_secs(2)).unwrap());
+        let open_writer = || OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&path);
+        open_writer()?.write_all(&[1, 2])?;
+        while !entered.recv_timeout(Duration::from_secs(2)).unwrap() {}
+        open_writer()?.write_all(&[5, 6, 7, 8])?;
+        assert_eq!(task.join().expect("FIFO reader panicked")?, [5, 6, 7, 8]);
+        drop(stop);
         Ok(())
     }
 
