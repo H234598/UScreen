@@ -203,6 +203,37 @@ impl NativeRoleFixture {
     }
 }
 
+#[test]
+#[ignore = "requires an explicitly bound private Dummy Xorg server"]
+fn planned_role_change_uses_only_an_idle_compatible_crtc() -> Result<()> {
+    let fixture = NativeRoleFixture::start()?;
+    let (conn, screen) = super::tests::fixture()?;
+    let root = conn.setup().roots[screen].root;
+    let idle = Scene::read(&conn, root, None)?;
+    let mode = idle.modes.get(&fixture.mode).context("No advertised fixture mode")?;
+    let size = (u16::from_ne_bytes(mode[4..6].try_into()?), u16::from_ne_bytes(mode[6..8].try_into()?));
+    assert!(Prepared::plan(&conn, screen, &fixture.target, Some((1, 1))).is_err());
+    assert_same(&idle, &Scene::read(&conn, root, None)?);
+
+    let on = Prepared::plan(&conn, screen, &fixture.target, Some(size))?;
+    let crtc = on.crtc;
+    let frame = on.frame;
+    let before = Scene::read(&conn, root, Some(crtc))?;
+    assert_eq!(on.output, fixture.output);
+    assert_eq!(before.crtcs[&crtc].config, CrtcConfig::off());
+    let wanted = on.wanted.clone();
+    assert_eq!((wanted.x, wanted.y), (idle.pixels.0 as i16, 0));
+    on.commit(&conn, screen, || Ok(()), || Ok(()))?;
+    let enabled = Scene::read(&conn, root, Some(crtc))?;
+    before.verify_applied(&enabled, fixture.output, crtc, &wanted, frame)?;
+    assert!(Prepared::plan(&conn, screen, &fixture.target, Some(size)).is_err());
+
+    let off = Prepared::plan(&conn, screen, &fixture.target, None)?;
+    off.commit(&conn, screen, || Ok(()), || Ok(()))?;
+    enabled.verify_applied(&Scene::read(&conn, root, Some(crtc))?, fixture.output, crtc, &CrtcConfig::off(), frame)?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires an explicitly bound private Dummy Xorg server"]
 async fn tentative_extension_releases_x_and_rolls_back_after_cancel_or_owner_loss() -> Result<()> {

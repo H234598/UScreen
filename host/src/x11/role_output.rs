@@ -161,6 +161,23 @@ pub(crate) async fn prepare_role_output(
     }).await?
 }
 
+/// Plan a change using the exact EVDI helper's connector and the current
+/// RandR inventory. None disables only that target; a requested mode needs
+/// a compatible idle CRTC. Place a new output beyond the current framebuffer
+/// so neither existing coordinates nor primary selection need to change.
+#[allow(dead_code)] // Consumed by the admitted role actor.
+pub(crate) async fn plan_role_output(card: u32, mode: Option<(u16, u16)>) -> Result<PreparedRoleOutput> {
+    ensure!(super::active() && !LAYOUT_CLOSING.load(Ordering::Acquire), "X11 layout is closing");
+    tokio::task::spawn_blocking(move || {
+        let owner = CaptureOwner::read(card)?;
+        let (conn, screen) = x11rb::connect(None)?;
+        let target = Target { name: owner.connector.clone(), edid: owner.edid.clone() };
+        let change = Prepared::plan(&conn, screen, &target, mode)?;
+        owner.verify()?;
+        Ok(PreparedRoleOutput { owner: OutputOwner::Capture(owner), change })
+    }).await?
+}
+
 impl PreparedRoleOutput {
     pub(crate) fn disables_output(&self) -> bool {
         self.change.wanted.mode == x11rb::NONE
@@ -488,6 +505,35 @@ struct Prepared {
 }
 
 impl Prepared {
+    fn plan(
+        conn: &RustConnection, screen: usize, target: &Target, mode: Option<(u16, u16)>,
+    ) -> Result<Self> {
+        let root = conn.setup().roots[screen].root;
+        let observed = Scene::read(conn, root, None)?;
+        let (id, output) = observed.owned_output(target).context("No unique owned EVDI target")?;
+        let Some((width, height)) = mode else {
+            return Self::from_scene(conn, screen, observed, id, RoleOutputChange::Disable);
+        };
+        ensure!(output.crtc == x11rb::NONE, "The role target already has an active CRTC");
+        let mode = output.modes.iter().copied().find(|mode| {
+            observed.modes.get(mode).is_some_and(|wire| {
+                u16::from_ne_bytes(wire[4..6].try_into().unwrap()) == width
+                    && u16::from_ne_bytes(wire[6..8].try_into().unwrap()) == height
+            })
+        }).context("The role target has no advertised mode of the requested size")?;
+        let x = i16::try_from(observed.pixels.0).context("No space beside the current framebuffer")?;
+        for crtc in output.crtcs.iter().copied().filter(|id| !observed.crtcs.contains_key(id)) {
+            let current = Scene::read(conn, root, Some(crtc))?;
+            ensure!(current.time == observed.time && current.pixels == observed.pixels && current.outputs == observed.outputs,
+                "The RandR layout changed while selecting the role CRTC");
+            let idle = current.crtcs.get(&crtc).context("The role target CRTC disappeared")?;
+            if idle.ordinary && idle.config == CrtcConfig::off() {
+                return Self::from_scene(conn, screen, current, id, RoleOutputChange::Prime { crtc, mode, x, y: 0 });
+            }
+        }
+        anyhow::bail!("The role target has no unused compatible CRTC")
+    }
+
     fn new(
         conn: &RustConnection, screen: usize, target: &Target, output: u32, change: RoleOutputChange,
     ) -> Result<Self> {
