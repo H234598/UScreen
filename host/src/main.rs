@@ -1589,7 +1589,6 @@ fn wifi_port_change_keeps_display_for_sixty_seconds() {
     assert!(!within_transport_grace(start + Duration::from_secs(15), start, false));
 }
 
-
 struct RelaunchBackoff {
     last: Option<Instant>,
     delay: Duration,
@@ -1972,6 +1971,12 @@ async fn adb_monitor(
         if adb_events.generation() != generation {
             continue;
         }
+        // A reused WLAN address belongs to the new peer. Do not select it,
+        // clean its forwards, or interpret its app state on behalf of the old slot.
+        let foreign_wlan: HashSet<_> = wlan_owners.iter().filter(|(alias, owner)| {
+            network_owner_changed(alias, owner, &hardware_ids)
+        }).map(|(alias, _)| alias.clone()).collect();
+        devices.retain(|serial| !foreign_wlan.contains(serial));
         mirror_reconnect.observe_selected(
             &devices, &hardware_ids, &bluetooth_routes, &extra.mirror_sources, live_network,
         );
@@ -2043,7 +2048,8 @@ async fn adb_monitor(
 
         // The same ADB address can now reach a different physical tablet.
         // Retire old slots locally, without removing forwards on the new peer.
-        let changed_owner = |serial: &str, owner: &str| network_owner_changed(serial, owner, &hardware_ids);
+        let changed_owner = |serial: &str, owner: &str| !foreign_wlan.contains(serial)
+            && network_owner_changed(serial, owner, &hardware_ids);
         if let Some(serial) = current.as_deref().filter(|serial| {
             primary_hardware.as_deref().is_some_and(|owner| changed_owner(serial, owner))
         }) {
@@ -2065,7 +2071,8 @@ async fn adb_monitor(
             handoff_launches.remove(&serial);
             stopping.push(session.stop());
         }
-        let can_modify_forwarding = |serial: &str| !is_network_serial(serial) || hardware_ids.contains_key(serial);
+        let can_modify_forwarding = |serial: &str| !is_network_serial(serial)
+            || (hardware_ids.contains_key(serial) && !foreign_wlan.contains(serial));
 
         let usb_sysfs = Path::new("/sys/bus/usb/devices");
         // Even in USB-only mode a partial listing can precede the server-loss event.
@@ -2079,8 +2086,8 @@ async fn adb_monitor(
                 if missing_since.remove(serial).is_some() {
                     retry_forwarding.insert(serial.clone());
                 }
-            } else if extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
-                || app_states.get(serial) == Some(&Some(false)) || is_fake_serial(serial)
+            } else if (!foreign_wlan.contains(serial) && (extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
+                || app_states.get(serial) == Some(&Some(false)))) || is_fake_serial(serial)
                 || (usb_only_grace && (attached.contains(serial) || denied_usb.contains(serial)
                     || !usb_slots.remembered_usb_present(usb_sysfs, serial)))
             {
@@ -2131,7 +2138,7 @@ async fn adb_monitor(
         if let Some(old) = current.as_ref() {
             if found.as_ref() != Some(old)
                 && attached.contains(old)
-                && !(wlan_owners.contains_key(old) && !hardware_ids.contains_key(old))
+                && !(wlan_owners.contains_key(old) && !can_modify_forwarding(old))
                 && (!can_modify_forwarding(old)
                     || !release_forwarding(old, transport_ids.get(old.as_str()).copied(), video_port, input_port).await)
             {
@@ -2234,7 +2241,7 @@ async fn adb_monitor(
         }
 
         wlan_owners.retain(|serial, _| current.as_ref() == Some(serial) || extras.contains_key(serial));
-        for serial in current.iter().chain(extras.keys()) {
+        for serial in current.iter().chain(extras.keys()).filter(|s| devices.contains(*s)) {
             if let Some(owner) = hardware_ids.get(serial) {
                 if !is_fake_serial(serial) && (serial.contains("._adb-tls-connect._tcp")
                     || matches!(bluetooth_routes.get(serial), Some(bluetooth::AdbLink::NonPan))) {
