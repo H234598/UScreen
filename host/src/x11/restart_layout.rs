@@ -63,7 +63,7 @@ pub(super) struct Frame {
     pub mm_height: u32,
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct Signature {
     id: u32,
     name: String,
@@ -71,7 +71,7 @@ struct Signature {
     mode: [u8; 32],
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 struct Placement {
     signature: Signature,
     x: i16,
@@ -86,10 +86,21 @@ struct Snapshot {
     server: XServer,
     expires_ms: u64,
     config_sha: [u8; 32],
+    #[serde(default)]
+    purpose: SnapshotPurpose,
     frame: Frame,
     primary: u32,
     placements: Vec<Placement>,
     virtual_ids: Vec<u32>,
+    #[serde(default)]
+    hinted_ids: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+enum SnapshotPurpose {
+    #[default]
+    SavedLayout,
+    PlacementHint,
 }
 
 impl Snapshot {
@@ -189,6 +200,25 @@ pub(super) fn claimed_snapshot() -> Result<Option<[u8; 32]>> {
     Ok(Some(snapshot.fingerprint()?))
 }
 
+pub(super) fn claimed_hint_for(name: &str, edid: &[u8]) -> Result<Option<[u8; 32]>> {
+    let Some(invocation) = invocation() else { return Ok(None) };
+    let Some(snapshot) = load_snapshot(&snapshot_path()?)? else { return Ok(None) };
+    if snapshot.purpose != SnapshotPurpose::PlacementHint
+        || snapshot.claimed.as_ref() != Some(&invocation)
+        || snapshot.expired(monotonic_ms()?)
+        || !snapshot_xml_unchanged(&snapshot)
+        || !snapshot.placements.iter().any(|placement| {
+            snapshot.virtual_ids.contains(&placement.signature.id)
+                && !snapshot.hinted_ids.contains(&placement.signature.id)
+                && placement.signature.name == name
+                && placement.signature.edid == edid
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(snapshot.fingerprint()?))
+}
+
 fn consume_claim(path: &Path, expected: [u8; 32]) -> Result<bool> {
     if claimed_snapshot()? != Some(expected) { return Ok(false) }
     std::fs::remove_file(path)?;
@@ -222,12 +252,18 @@ impl BeforeStop {
         let placements: Vec<_> = scene.outputs.into_iter().map(|(placement, _)| placement).collect();
         let virtual_ids = placements.iter().filter(|out| virtual_names.contains(&out.signature.name.as_str()))
             .map(|out| out.signature.id).collect();
-        let snapshot = Snapshot {
+        let mut snapshot = Snapshot {
             stopped: self.job, claimed: None, server: current_server(conn, screen)?,
             expires_ms: monotonic_ms()? + CLAIM_LIFETIME_MS, config_sha: Sha256::digest(&self.xml).into(),
-            frame: scene.frame, primary: scene.primary, placements, virtual_ids,
+            purpose: SnapshotPurpose::SavedLayout, frame: scene.frame, primary: scene.primary,
+            placements, virtual_ids, hinted_ids: Vec::new(),
         };
-        ensure!(snapshot.matches_saved_layout(&self.xml), "Active outputs do not match one saved Cinnamon layout");
+        if !snapshot.matches_saved_layout(&self.xml) {
+            ensure!(!snapshot.virtual_ids.is_empty()
+                && std::str::from_utf8(&self.xml).ok().and_then(cinnamon::parse_saved_layout).is_some(),
+                "No verified Cinnamon layout or safe placement hint to retain across restart");
+            snapshot.purpose = SnapshotPurpose::PlacementHint;
+        }
         save_snapshot(&snapshot_path()?, &snapshot)
     }
 }
@@ -253,6 +289,7 @@ impl Placement {
     }
 }
 
+#[derive(Eq, PartialEq)]
 struct Scene {
     frame: Frame,
     primary: u32,
@@ -392,6 +429,11 @@ pub(super) fn restore(expected: [u8; 32], mut targets: impl FnMut() -> Result<Ve
     if snapshot.claimed.as_ref() != Some(&invocation) || snapshot.fingerprint()? != expected {
         return Ok(Outcome::Changed);
     }
+    if snapshot.purpose == SnapshotPurpose::PlacementHint {
+        // A hint is consumed only by the first activation of its exact owned
+        // output. It never grants the saved-layout restore child permission.
+        return Ok(Outcome::Changed);
+    }
     if !cinnamon::saved_layout_bytes().is_some_and(|xml| snapshot.matches_saved_layout(&xml)) {
         consume_claim(&path, expected)?;
         return Ok(Outcome::Changed);
@@ -427,6 +469,233 @@ pub(super) fn restore(expected: [u8; 32], mut targets: impl FnMut() -> Result<Ve
     }
     conn.ungrab_server()?.check()?;
     Ok(outcome)
+}
+
+fn hint_scene_matches(snapshot: &Snapshot, scene: &Scene, owned: &[Target]) -> bool {
+    if scene.primary != snapshot.primary || scene.outputs.len() > snapshot.placements.len() {
+        return false;
+    }
+    for (active, _) in &scene.outputs {
+        if !snapshot.placements.iter().any(|before| before.signature == active.signature
+            && before.size == active.size && before.x == active.x && before.y == active.y) {
+            return false;
+        }
+        if snapshot.virtual_ids.contains(&active.signature.id) {
+            let output = active.as_output(snapshot.primary);
+            if !owned.iter().any(|target| target.edid == active.signature.edid
+                && super::is_ours(&output, std::slice::from_ref(target)))
+            {
+                return false;
+            }
+        }
+    }
+    snapshot.placements.iter().filter(|before| !snapshot.virtual_ids.contains(&before.signature.id))
+        .all(|before| scene.outputs.iter().any(|(active, _)| active == before))
+}
+
+fn overlaps(a: &Placement, x: i16, y: i16, size: (u16, u16)) -> bool {
+    let (ax, ay) = (i32::from(a.x), i32::from(a.y));
+    let (x, y) = (i32::from(x), i32::from(y));
+    ax < x + i32::from(size.0) && ax + i32::from(a.size.0) > x
+        && ay < y + i32::from(size.1) && ay + i32::from(a.size.1) > y
+}
+
+fn snapshot_xml_unchanged(snapshot: &Snapshot) -> bool {
+    cinnamon::saved_layout_bytes().is_some_and(|xml| <[u8; 32]>::from(Sha256::digest(xml)) == snapshot.config_sha)
+}
+
+/// Activate one previously visible owned output at its captured position,
+/// only while its restart claim and every still-active anchor remain exact.
+pub(super) fn try_activate_hint(
+    target: &Target,
+    owned: &[Target],
+    expected: [u8; 32],
+    mut verify_owner: impl FnMut() -> Result<()>,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    let Some(invocation) = invocation() else { return Ok(false) };
+    let path = snapshot_path()?;
+    let Some(mut snapshot) = load_snapshot(&path)? else { return Ok(false) };
+    if snapshot.purpose != SnapshotPurpose::PlacementHint
+        || snapshot.claimed.as_ref() != Some(&invocation)
+        || snapshot.fingerprint()? != expected
+        || !snapshot_xml_unchanged(&snapshot)
+        || snapshot.expired(monotonic_ms()?)
+    {
+        return Ok(false);
+    }
+    let Some(before) = snapshot.placements.iter().find(|placement| {
+        snapshot.virtual_ids.contains(&placement.signature.id)
+            && placement.signature.edid == target.edid
+            && super::is_ours(&placement.as_output(snapshot.primary), std::slice::from_ref(target))
+    }).cloned() else { return Ok(false) };
+    if snapshot.hinted_ids.contains(&before.signature.id)
+        || !owned.iter().any(|owner| owner.edid == target.edid
+            && super::is_ours(&before.as_output(snapshot.primary), std::slice::from_ref(owner)))
+    {
+        return Ok(false);
+    }
+    let x = before.x;
+    let y = before.y;
+    let size = before.size;
+    if x < 0 || y < 0
+        || i32::from(x) + i32::from(size.0) > i32::from(snapshot.frame.width)
+        || i32::from(y) + i32::from(size.1) > i32::from(snapshot.frame.height)
+        || snapshot.placements.iter().any(|other| other.signature.id != before.signature.id
+            && overlaps(other, x, y, size))
+    {
+        return Ok(false);
+    }
+    verify_owner()?;
+    let (conn, screen) = x11rb::connect(None)?;
+    if current_server(&conn, screen)? != snapshot.server {
+        return Ok(false);
+    }
+    if claimed_snapshot()? != Some(snapshot.fingerprint()?) {
+        return Ok(false);
+    }
+    conn.grab_server()?.check()?;
+    let result = (|| {
+        if !snapshot_xml_unchanged(&snapshot) || snapshot.expired(monotonic_ms()?) {
+            return Ok(false);
+        }
+        let (root, current) = scene(&conn, screen)?;
+        if !hint_scene_matches(&snapshot, &current, owned)
+            || i32::from(current.frame.width) < i32::from(x) + i32::from(size.0)
+            || i32::from(current.frame.height) < i32::from(y) + i32::from(size.1)
+        {
+            return Ok(false);
+        }
+        let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+        let output_id = before.signature.id;
+        let info = conn.randr_get_output_info(output_id, resources.config_timestamp)?.reply()?;
+        let edid_atom = conn.intern_atom(true, b"EDID")?.reply()?.atom;
+        if edid_atom == x11rb::NONE || info.connection != randr::Connection::CONNECTED
+            || info.crtc != x11rb::NONE || String::from_utf8_lossy(&info.name) != before.signature.name
+        {
+            return Ok(false);
+        }
+        let property = conn.randr_get_output_property(output_id, edid_atom, AtomEnum::INTEGER,
+            0, 256, false, false)?.reply()?;
+        if property.format != 8 || property.bytes_after != 0 || property.data != target.edid {
+            return Ok(false);
+        }
+        let Some(mode) = resources.modes.iter().find(|mode| mode.serialize() == before.signature.mode
+            && (mode.width, mode.height) == size && info.modes.contains(&mode.id)) else {
+            return Ok(false);
+        };
+        let mode_id = mode.id;
+        let mut selected = None;
+        for crtc in info.crtcs.iter().copied() {
+            let state = conn.randr_get_crtc_info(crtc, resources.config_timestamp)?.reply()?;
+            if state.status != randr::SetConfig::SUCCESS || state.mode != x11rb::NONE
+                || !state.outputs.is_empty() || state.rotation != Rotation::ROTATE0
+            {
+                continue;
+            }
+            let transform = conn.randr_get_crtc_transform(crtc)?.reply()?;
+            if transform.has_transforms && (!identity(transform.current_transform)
+                || !identity(transform.pending_transform) || !transform.current_params.is_empty()
+                || !transform.pending_params.is_empty())
+            {
+                continue;
+            }
+            selected = Some(crtc);
+            break;
+        }
+        let Some(crtc) = selected else { return Ok(false) };
+        authorize()?;
+        snapshot.hinted_ids.push(output_id);
+        save_snapshot(&path, &snapshot)?;
+        let consumed = snapshot.fingerprint()?;
+        if claimed_snapshot()? != Some(consumed) || !snapshot_xml_unchanged(&snapshot)
+            || snapshot.expired(monotonic_ms()?) || current_server(&conn, screen)? != snapshot.server
+        {
+            return Ok(false);
+        }
+        verify_owner()?;
+        let (_, rechecked) = scene(&conn, screen)?;
+        let latest = conn.randr_get_screen_resources_current(root)?.reply()?;
+        if rechecked != current || latest.config_timestamp != resources.config_timestamp
+            || latest.timestamp != resources.timestamp
+        {
+            return Ok(false);
+        }
+        let latest_info = conn.randr_get_output_info(output_id, latest.config_timestamp)?.reply()?;
+        if latest_info.connection != randr::Connection::CONNECTED || latest_info.crtc != x11rb::NONE
+            || latest_info.name != info.name || !latest_info.crtcs.contains(&crtc)
+            || !latest_info.modes.contains(&mode_id)
+        {
+            return Ok(false);
+        }
+        let latest_property = conn.randr_get_output_property(output_id, edid_atom, AtomEnum::INTEGER,
+            0, 256, false, false)?.reply()?;
+        let latest_mode = latest.modes.iter().find(|mode| mode.id == mode_id);
+        if latest_property.format != 8 || latest_property.bytes_after != 0
+            || latest_property.data != target.edid
+            || !latest_mode.is_some_and(|mode| mode.serialize() == before.signature.mode
+                && (mode.width, mode.height) == size)
+            || claimed_snapshot()? != Some(consumed) || !snapshot_xml_unchanged(&snapshot)
+            || snapshot.expired(monotonic_ms()?) || current_server(&conn, screen)? != snapshot.server
+        {
+            return Ok(false);
+        }
+        verify_owner()?;
+        let applied = conn.randr_set_crtc_config(crtc, x11rb::CURRENT_TIME, latest.config_timestamp,
+            x, y, mode_id, Rotation::ROTATE0, &[output_id])?.reply()?;
+        if applied.status != randr::SetConfig::SUCCESS {
+            return Ok(false);
+        }
+        let verified = (|| -> Result<[bool; 7]> {
+            let after = scene(&conn, screen)?.1;
+            let target_after = after.outputs.iter().find(|(placement, found_crtc)| {
+                placement.signature.id == output_id && *found_crtc == crtc
+            });
+            let peers_unchanged = current.outputs.iter().all(|old| after.outputs.contains(old));
+            let target_matches = target_after.is_some_and(|(placement, _)| {
+                    placement.signature == before.signature && placement.x == x && placement.y == y
+                        && placement.size == size
+                });
+            let config_matches = snapshot_xml_unchanged(&snapshot) && !snapshot.expired(monotonic_ms()?);
+            let owner_matches = current_server(&conn, screen)? == snapshot.server && verify_owner().is_ok();
+            Ok([after.frame == current.frame, after.primary == current.primary,
+                after.outputs.len() == current.outputs.len() + 1, peers_unchanged,
+                target_matches, config_matches, owner_matches])
+        })();
+        if verified.as_ref().is_ok_and(|checks| checks.iter().all(|check| *check)) {
+            return Ok(true);
+        }
+        let current_resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+        let target_state = conn.randr_get_output_info(output_id, current_resources.config_timestamp)?.reply()?;
+        if target_state.crtc == crtc {
+            let crtc_state = conn.randr_get_crtc_info(crtc, current_resources.config_timestamp)?.reply()?;
+            ensure!(crtc_state.status == randr::SetConfig::SUCCESS && crtc_state.mode == mode_id
+                && crtc_state.x == x && crtc_state.y == y && crtc_state.rotation == Rotation::ROTATE0
+                && crtc_state.outputs == [output_id],
+                "Failed hint verification {verified:?}; expected CRTC {crtc:#x}, mode {mode_id:#x}, position ({x}, {y}), rotation ROTATE0, outputs [{output_id:#x}]; actual CRTC {:#x} status {:?}, mode {:#x}, position ({}, {}), rotation {:?}, outputs {:?}",
+                target_state.crtc, crtc_state.status, crtc_state.mode, crtc_state.x, crtc_state.y,
+                crtc_state.rotation, crtc_state.outputs);
+            let rollback = conn.randr_set_crtc_config(crtc, x11rb::CURRENT_TIME,
+                current_resources.config_timestamp, 0, 0, x11rb::NONE,
+                Rotation::ROTATE0, &[])?.reply()?;
+            ensure!(rollback.status == randr::SetConfig::SUCCESS,
+                "Could not return a failed hint activation to the inactive CRTC state");
+        }
+        if let Err(error) = verified {
+            return Err(error);
+        }
+        Ok(false)
+    })();
+    let released = (|| -> Result<()> { conn.ungrab_server()?.check()?; Ok(()) })();
+    match (result, released) {
+        (Ok(true), Err(error)) => {
+            tracing::warn!(%error, "The X11 server grab release failed after a verified placement hint");
+            Ok(true)
+        }
+        (Ok(false), Err(error)) => Err(error),
+        (Err(error), Err(release)) => Err(error.context(release)),
+        (result, Ok(())) => result,
+    }
 }
 
 pub(super) fn resize(conn: &impl Connection, root: Window, frame: Frame) -> Result<()> {
@@ -499,6 +768,38 @@ fn apply_positions(
 mod tests {
     use super::*;
 
+    fn private_xorg() -> Result<(RustConnection, usize)> {
+        let expected: i32 = std::env::var("USCREEN_PRIVATE_ROLE_XORG_PID")?.parse()?;
+        let (conn, screen) = x11rb::connect(None)?;
+        ensure!(current_server(&conn, screen)?.pid == expected, "Refusing a non-fixture Xorg server");
+        Ok((conn, screen))
+    }
+
+    fn set_edid(conn: &RustConnection, output: u32, edid: &[u8]) -> Result<()> {
+        use x11rb::protocol::xproto::PropMode;
+        let atom = conn.intern_atom(false, b"EDID")?.reply()?.atom;
+        conn.randr_change_output_property(output, atom, AtomEnum::INTEGER.into(), 8,
+            PropMode::REPLACE, edid.len().try_into()?, edid)?.check()?;
+        Ok(())
+    }
+
+    fn r198_saved_xml() -> String {
+        fn monitor(name: &str, vendor: &str, product: &str, serial: &str,
+            x: i32, width: u16, height: u16) -> String {
+            format!("<logicalmonitor><x>{x}</x><y>0</y><scale>1</scale><monitor><monitorspec>\
+                <connector>{name}</connector><vendor>{vendor}</vendor><product>{product}</product>\
+                <serial>{serial}</serial></monitorspec><mode><width>{width}</width><height>{height}</height>\
+                <rate>60</rate></mode></monitor></logicalmonitor>")
+        }
+        // Same R198 geometry failure: target has a saved position at 12800,
+        // while the physical anchors are saved in the opposite order.
+        format!("<monitors version=\"2\"><configuration>{}{}{}{}</configuration></monitors>",
+            monitor("DUMMY2", "LKV", "Desk monitor", "0x00000010", 0, 1920, 1080),
+            monitor("DUMMY1", "LKV", "Desk monitor", "0x00000010", 1920, 1920, 1080),
+            monitor("DUMMY0", "LKV", "Desk monitor", "0x00000010", 3840, 1920, 1080),
+            monitor("DUMMY3", "USC", "UScreen", "0x00000006", 12800, 1024, 600))
+    }
+
     fn job(id: u32, owner: &str, invocation: &str) -> Job {
         Job { id, manager: owner.into(), bus: "test-bus".into(), invocation: invocation.into() }
     }
@@ -513,12 +814,14 @@ mod tests {
     fn stopped() -> Snapshot {
         Snapshot {
             stopped: job(42, ":1.0", "old"), claimed: None, config_sha: [0; 32],
+            purpose: SnapshotPurpose::SavedLayout,
             server: XServer { pid: 100, start_tick: 10, root: 23 }, expires_ms: 30_010,
             frame: Frame { width: 7680, height: 2400, mm_width: 2032, mm_height: 635 }, primary: 2,
             placements: [(1, 1920, 1200), (2, 3840, 1200), (3, 5760, 1200),
                 (4, 834, 0), (5, 2754, 0), (6, 4674, 0), (7, 0, 1200)].into_iter()
                 .map(|(id, x, y)| placement(id, x, y)).collect(),
             virtual_ids: vec![4, 5, 6, 7],
+            hinted_ids: Vec::new(),
         }
     }
 
@@ -542,6 +845,132 @@ mod tests {
         assert_eq!(snapshot.fingerprint().unwrap(), digest);
         assert!(!snapshot.expired(75_008));
         assert!(snapshot.expired(75_009));
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly bound private Dummy Xorg with the R198 DUMMY0-DUMMY3 scene"]
+    fn stale_saved_profile_uses_one_owned_inactive_output_hint() -> Result<()> {
+        use std::{fs, process::Command};
+
+        let (conn, screen) = private_xorg()?;
+        let config_home = std::env::var("XDG_CONFIG_HOME")?;
+        let xml = r198_saved_xml();
+        fs::create_dir_all(&config_home)?;
+        fs::write(Path::new(&config_home).join("cinnamon-monitors.xml"), &xml)?;
+        std::env::set_var("XDG_CURRENT_DESKTOP", "Cinnamon");
+
+        let mut physical = crate::edid::make_edid(1920, 1080, 60);
+        physical[8..10].copy_from_slice(&[0x31, 0x76]); // LKV
+        physical[12..16].copy_from_slice(&16_u32.to_le_bytes());
+        physical[95..108].copy_from_slice(b"Desk monitor\n");
+        let tablet = crate::edid::make_edid_sized(1024, 600, 60, 261, 152, 5);
+        let root = conn.setup().roots[screen].root;
+        let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+        let mut target_id = None;
+        for id in resources.outputs {
+            let info = conn.randr_get_output_info(id, resources.config_timestamp)?.reply()?;
+            let name = String::from_utf8_lossy(&info.name);
+            let edid = match name.as_ref() {
+                "DUMMY0" | "DUMMY1" | "DUMMY2" => physical.as_slice(),
+                "DUMMY3" => {
+                    target_id = Some(id);
+                    tablet.as_slice()
+                }
+                _ => continue,
+            };
+            set_edid(&conn, id, edid)?;
+        }
+        let target_id = target_id.context("The private fixture did not create DUMMY3")?;
+        let run_xrandr = |args: &[&str]| -> Result<()> {
+            let status = Command::new("xrandr").args(args).status()?;
+            ensure!(status.success(), "Private xrandr scene command failed: {args:?}");
+            Ok(())
+        };
+        // Avoid the private DDX choosing its static `r198-target` alias when
+        // setting the captured mode back. Keep the saved 60 Hz geometry.
+        run_xrandr(&["--current", "--newmode", "r198-hint-target", "48.961",
+            "1024", "1064", "1168", "1312", "600", "601", "604", "622", "+HSync", "+VSync"])?;
+        run_xrandr(&["--current", "--addmode", "DUMMY3", "r198-hint-target"])?;
+        run_xrandr(&["--current", "--fb", "14720x1200", "--output", "DUMMY3",
+            "--mode", "r198-hint-target", "--pos", "12800x0"])?;
+        let before = scene(&conn, screen)?.1;
+        ensure!(before.frame.width == 14720 && before.frame.height == 1200,
+            "The private fixture does not match the R198 framebuffer");
+        ensure!(before.outputs.iter().any(|(output, _)| output.signature.id == target_id
+            && (output.x, output.y, output.size) == (12800, 0, (1024, 600))),
+            "DUMMY3 did not start at the captured R198 target position");
+        let saved = cinnamon::parse_saved_layout(&xml).context("Invalid stale fixture layout")?;
+        let inactive_target = before.outputs.iter().find(|(output, _)| output.signature.id == target_id)
+            .context("No DUMMY3 scene output")?.0.as_output(before.primary);
+        let inactive_target = Output { geometry: None, ..inactive_target };
+        let active_outputs: Vec<_> = before.outputs.iter().map(|(output, _)| output.as_output(before.primary)).collect();
+        ensure!(cinnamon::saved_position(&saved, &active_outputs, &inactive_target).is_none(),
+            "The intentionally mismatched saved physical ordering projected a target position");
+
+        let stopped_invocation = "00000000000000000000000000000001";
+        let started_invocation = "00000000000000000000000000000002";
+        let manager = "fixture-systemd-manager";
+        std::env::set_var("INVOCATION_ID", stopped_invocation);
+        let stopped_job = job(42, manager, stopped_invocation);
+        let before_stop = BeforeStop::read(&serde_json::to_string(&stopped_job)?)?;
+        conn.grab_server()?.check()?;
+        let captured = before_stop.capture(&conn, screen, &["DUMMY3"]);
+        let released = conn.ungrab_server()?.check();
+        captured?;
+        released?;
+        let path = snapshot_path()?;
+        let captured: Snapshot = serde_json::from_slice(&fs::read(&path)?)?;
+        ensure!(captured.purpose == SnapshotPurpose::PlacementHint
+            && captured.virtual_ids == [target_id]
+            && captured.placements.iter().any(|p| p.signature.id == target_id && p.x == 12800 && p.y == 0),
+            "A stale saved profile did not create an exact hint-only snapshot");
+
+        run_xrandr(&["--current", "--fb", "14720x1200", "--output", "DUMMY3", "--off"])?;
+        let disabled = scene(&conn, screen)?.1;
+        ensure!(disabled.outputs.iter().all(|(output, _)| output.signature.id != target_id),
+            "The fixture did not disable DUMMY3");
+
+        // Red control: existing edge placement puts target at x=5760.
+        run_xrandr(&["--current", "--fb", "14720x1200", "--output", "DUMMY3",
+            "--mode", "r198-hint-target", "--right-of", "DUMMY2"])?;
+        let fallback = scene(&conn, screen)?.1;
+        ensure!(fallback.outputs.iter().any(|(output, _)| output.signature.id == target_id
+            && (output.x, output.y) == (5760, 0)),
+            "The private scene did not reproduce the x=5760 edge-placement failure");
+        run_xrandr(&["--current", "--fb", "14720x1200", "--output", "DUMMY3", "--off"])?;
+
+        std::env::set_var("INVOCATION_ID", started_invocation);
+        claim(job(42, manager, started_invocation))?;
+        let digest = claimed_snapshot()?.context("The private fixture did not claim the same restart")?;
+        ensure!(restore(digest, || Ok(Vec::new()), || anyhow::bail!("hint must not request restore authorization"))?
+            == Outcome::Changed && claimed_snapshot()?.is_some(),
+            "Hint-only state was consumed by the ordinary restore child");
+
+        let target = Target { name: "DUMMY3".into(), edid: tablet.clone() };
+        let owned = vec![Target { name: "DUMMY3".into(), edid: tablet }];
+        ensure!(try_activate_hint(&target, &owned, digest, || anyhow::bail!("helper owner changed"), || Ok(())).is_err(),
+            "A lost helper owner was accepted");
+        ensure!(scene(&conn, screen)?.1.outputs.iter().all(|(output, _)| output.signature.id != target_id),
+            "An owner failure changed the private RandR scene");
+
+        let changed_scene = scene(&conn, screen)?.1;
+        ensure!(try_activate_hint(&target, &owned, digest, || Ok(()), || Ok(()))?,
+            "The exact captured hint was not applied to DUMMY3");
+        let after = scene(&conn, screen)?.1;
+        ensure!(after.frame == changed_scene.frame && after.primary == changed_scene.primary,
+            "Hint activation changed the framebuffer or primary output");
+        for old in &changed_scene.outputs {
+            ensure!(after.outputs.contains(old), "Hint activation changed an active anchor or peer CRTC");
+        }
+        ensure!(after.outputs.iter().any(|(output, crtc)| output.signature.id == target_id
+            && (*crtc != x11rb::NONE) && (output.x, output.y, output.size) == (12800, 0, (1024, 600))),
+            "DUMMY3 did not return to its captured R198 position and mode");
+
+        run_xrandr(&["--current", "--fb", "14720x1200", "--output", "DUMMY3", "--off"])?;
+        ensure!(!try_activate_hint(&target, &owned, digest, || Ok(()), || Ok(()))?,
+            "The same target hint was applied more than once");
+        fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]

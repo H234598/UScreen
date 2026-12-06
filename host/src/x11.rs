@@ -25,6 +25,7 @@ pub mod text_input;
 // Take a fresh snapshot under the same lock used to apply each change.
 static LAYOUT_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static LAYOUT_CLOSING: AtomicBool = AtomicBool::new(false);
+
 // Card ownership lasts only while this exact child is alive.
 static CAPTURE_HELPERS: Mutex<Vec<(u32, u32, u64)>> = Mutex::new(Vec::new());
 // A request only stays eligible while its enable task holds these targets.
@@ -191,6 +192,7 @@ impl Output {
 }
 
 /// One of our virtual outputs, as the kernel knows it.
+#[derive(Clone)]
 struct Target {
     name: String,
     edid: Vec<u8>,
@@ -437,6 +439,120 @@ pub(crate) fn restore_restart_in_child(helpers: &str, claim: [u8; 32]) -> anyhow
     Ok(())
 }
 
+pub(crate) fn restore_restart_hint_in_child(helpers: &str, claim: &str, target: &str) -> anyhow::Result<()> {
+    use std::io::{Read, Write};
+    let claim: [u8; 32] = serde_json::from_str(claim)?;
+    let (name, edid): (String, Vec<u8>) = serde_json::from_str(target)?;
+    if restart_layout::claimed_hint_for(&name, &edid)? != Some(claim) {
+        println!("changed");
+        return Ok(());
+    }
+    let target = Target { name, edid };
+    let output = Output {
+        name: target.name.clone(), connected: true, geometry: None, primary: false,
+        edid: target.edid.clone(),
+    };
+    let owned = owned_capture_targets(helpers, CapturePurpose::Restore)?;
+    if !owned.iter().any(|owner| owner.edid == output.edid
+        && is_ours(&output, std::slice::from_ref(owner)))
+    {
+        println!("changed");
+        return Ok(());
+    }
+    let verify_owner = || -> anyhow::Result<()> {
+        let current = owned_capture_targets(helpers, CapturePurpose::Restore)?;
+        anyhow::ensure!(current.iter().any(|owner| owner.edid == output.edid
+            && is_ours(&output, std::slice::from_ref(owner))),
+            "EVDI helper ownership changed during restart position activation");
+        Ok(())
+    };
+    let authorize = || -> anyhow::Result<()> {
+        println!("ready");
+        std::io::stdout().flush()?;
+        let mut permit = [0];
+        std::io::stdin().read_exact(&mut permit)?;
+        anyhow::ensure!(permit == [b'Y'], "Restart position activation was not authorized by the daemon");
+        Ok(())
+    };
+    if restart_layout::try_activate_hint(&target, &owned, claim, verify_owner, authorize)? {
+        println!("restored");
+    } else {
+        println!("changed");
+    }
+    Ok(())
+}
+
+async fn activate_restart_hint(name: &str, edid: &[u8]) -> anyhow::Result<bool> {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Some(claim) = restart_layout::claimed_hint_for(name, edid)? else { return Ok(false) };
+    let helpers = CAPTURE_HELPERS.lock().unwrap().clone();
+    if helpers.is_empty() {
+        return Ok(false);
+    }
+    let target = serde_json::to_string(&(name, edid))?;
+    let mut command = tokio::process::Command::new("/proc/self/exe");
+    command.arg("x11-restart-hint")
+        .arg(serde_json::to_string(&helpers)?)
+        .arg(serde_json::to_string(&claim)?)
+        .arg(target)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut stdout = BufReader::new(child.stdout.take().expect("piped restart hint readiness"));
+    let mut status = String::new();
+    let prepared = tokio::time::timeout_at(deadline, stdout.read_line(&mut status)).await;
+    let permitted = matches!(&prepared, Ok(Ok(_))) && status == "ready\n"
+        && !LAYOUT_CLOSING.load(Ordering::Acquire)
+        && CAPTURE_HELPERS.lock().unwrap().as_slice() == helpers.as_slice()
+        && restart_layout::claimed_hint_for(name, edid)? == Some(claim);
+    if !permitted {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if matches!(&prepared, Err(_)) {
+            anyhow::bail!("Restart position helper exceeded its one-second preparation bound");
+        }
+        return Ok(false);
+    }
+    let mut stdin = child.stdin.take().expect("piped restart hint permit");
+    if !matches!(tokio::time::timeout_at(deadline, stdin.write_all(b"Y")).await, Ok(Ok(()))) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        anyhow::bail!("Could not authorize restart position helper within one second");
+    }
+    drop(stdin);
+    status.clear();
+    let completed = tokio::time::timeout_at(deadline, stdout.read_line(&mut status)).await;
+    if !matches!(completed, Ok(Ok(_))) {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        anyhow::bail!("Restart position helper exceeded its one-second apply bound");
+    }
+    match status.as_str() {
+        "restored\n" => {
+            match tokio::time::timeout_at(deadline, child.wait()).await {
+                Ok(Ok(exit)) if exit.success() => Ok(true),
+                Ok(Ok(exit)) => anyhow::bail!("Restart position helper exited with {exit}"),
+                Ok(Err(error)) => Err(error.into()),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    anyhow::bail!("Restart position helper did not exit within one second")
+                }
+            }
+        }
+        "changed\n" => {
+            let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+            Ok(false)
+        }
+        other => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("Restart position helper returned unexpected status {other:?}")
+        }
+    }
+}
+
 pub(crate) async fn restore_restart_layout(admission: crate::admission::Admission) {
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -680,6 +796,27 @@ pub async fn enable_output(
             // again before deciding whether to use the usual placement.
             let Some(current) = outputs(&targets, |all| all.iter().any(matches)).await else { return };
             all = current;
+        }
+        let Some(mine) = all.iter().find(|o| matches(o)) else { continue };
+        if mine.geometry.is_none() {
+            match activate_restart_hint(&mine.name, &mine.edid).await {
+                Ok(true) => {
+                    info!("Restored the captured restart position for {}", mine.name);
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(%error, "The restart position hint is no longer safe");
+                    let Some(current) = outputs(&targets, |all| all.iter().any(matches)).await else { return };
+                    if current.iter().find(|output| matches(output)).is_some_and(|output| output.geometry.is_some()) {
+                        return;
+                    }
+                    all = current;
+                }
+            }
+        }
+        if LAYOUT_CLOSING.load(Ordering::Acquire) {
+            return;
         }
         if let Some(mine) = all.iter().find(|o| matches(o)) {
             if !tried_edge {

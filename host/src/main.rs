@@ -191,6 +191,8 @@ enum Commands {
     X11RestartPre { job: Option<String> },
     #[command(hide = true)]
     X11RestartRestore { helpers: String, claim: String },
+    #[command(hide = true)]
+    X11RestartHint { helpers: String, claim: String, target: String },
 }
 
 type IncomingHandover = reexec::Inherited<serde_json::Value>;
@@ -246,6 +248,8 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
         Some(Commands::X11DisableCapture { helper }) => x11::role_output::disable_capture_in_child(helper)?,
         Some(Commands::X11RestartPre { job }) => x11::restart_pre(job.as_deref()).await?,
         Some(Commands::X11RestartRestore { helpers, claim }) => x11::restore_restart_in_child(helpers, serde_json::from_str(claim)?)?,
+        Some(Commands::X11RestartHint { helpers, claim, target }) =>
+            x11::restore_restart_hint_in_child(helpers, claim, target)?,
         Some(Commands::ApplyRates { frame_rate, video_bitrate, video_quality }) => {
             live_rates::request(live_rates::RateEdits {
                 fps: *frame_rate, bitrate: *video_bitrate, quality: *video_quality,
