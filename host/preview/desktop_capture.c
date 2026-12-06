@@ -104,9 +104,8 @@ static bool open_desktop_codec(AVCodecContext **out, const AVCodec *encoder, con
         && av_ok(avcodec_open2(codec, encoder, NULL), "open desktop x264");
 }
 
-/* The fourth byte of BGR0 is unspecified. Compare all visible bytes in one
- * pass, with a vectorizable reduction and early exit on moving pictures. */
-static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes)
+/* The fourth byte of BGR0 is unspecified. Compare only the visible bytes. */
+static bool same_visible_pixels(const uint8_t *a, const uint8_t *b, size_t bytes)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const uint32_t mask = UINT32_C(0x00ffffff);
@@ -124,6 +123,20 @@ static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes)
             difference |= left ^ right;
         }
         if (difference & mask) return false;
+    }
+    return true;
+}
+
+static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes)
+{
+    const size_t chunk = 1024;
+    for (size_t start = 0; start < bytes; start += chunk) {
+        size_t remaining = bytes - start;
+        size_t length = remaining < chunk ? remaining : chunk;
+        /* Skip equal packed bytes. One mismatch switches the rest of the
+         * picture to the visible-byte scan, even if the padding keeps changing. */
+        if (memcmp(a + start, b + start, length) != 0)
+            return same_visible_pixels(a + start, b + start, remaining);
     }
     return true;
 }
