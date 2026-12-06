@@ -565,6 +565,8 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     let card_rx = capture_mgr.card_rx();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = capture_mgr.stream_size_rx();
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview_producer_rx = capture_mgr.preview_producer_rx();
     let latency = capture_mgr.latency_tracker();
     let stream_srv = stream::StreamServer::new(
         stream::StreamConfig {
@@ -665,7 +667,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
     });
     #[cfg(not(feature = "inproc-encoder"))]
     let preview = preview::PreviewServer::start(
-        0, &mirrors, preview_size_rx, shutdown_tx.subscribe(), admission.clone(), high_quality_preview,
+        0, &mirrors, preview_size_rx, preview_producer_rx, shutdown_tx.subscribe(), admission.clone(), high_quality_preview,
     );
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview.as_ref().map(|(port, _)| *port);
@@ -1551,6 +1553,8 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let card_rx = cap.card_rx();
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_size_rx = cap.stream_size_rx();
+    #[cfg(not(feature = "inproc-encoder"))]
+    let preview_producer_rx = cap.preview_producer_rx();
     let latency = cap.latency_tracker();
     let (relaunch, relaunch_rx) = watch::channel(());
     let (video_token, input_token, media_token) = match role_backend.as_ref() {
@@ -1592,7 +1596,7 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
     let mut tasks = vec![gate_task];
     #[cfg(not(feature = "inproc-encoder"))]
     let preview_video_port = preview::PreviewServer::start(
-        instance, &t.mirrors, preview_size_rx, stop_rx.clone(), t.admission.clone(), t.high_quality_preview,
+        instance, &t.mirrors, preview_size_rx, preview_producer_rx, stop_rx.clone(), t.admission.clone(), t.high_quality_preview,
     ).map(|(port, task)| {
         tasks.push(task);
         port

@@ -140,10 +140,21 @@ impl EvdiRendition {
 }
 
 type FrameSize = (u32, u32);
+type PreviewProducerWatch = watch::Receiver<Option<crate::capture::PreviewFifoProducer>>;
+
+async fn preview_producer_changed(owner: &mut Option<PreviewProducerWatch>,
+    expected: Option<crate::capture::PreviewFifoProducer>) {
+    if let Some(owner) = owner {
+        let _ = owner.wait_for(|current| *current != expected).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
 
 struct EvdiPreviewSource {
     size: watch::Receiver<Option<FrameSize>>,
     fifo_base: PathBuf,
+    producer: Option<PreviewProducerWatch>,
     run: Mutex<Option<RawPreviewRun>>,
 }
 
@@ -160,6 +171,8 @@ impl Drop for RawPreviewRun {
 
 struct RawPreviewLease {
     size: FrameSize,
+    producer: Option<crate::capture::PreviewFifoProducer>,
+    producer_watch: Option<PreviewProducerWatch>,
     mode: watch::Receiver<Option<FrameSize>>,
     frames: watch::Receiver<Option<RawPreviewFrame>>,
     error: Arc<OnceLock<anyhow::Error>>,
@@ -173,41 +186,80 @@ struct RawPreviewFrame {
 }
 
 impl EvdiPreviewSource {
+    #[cfg(test)]
     fn new(size: watch::Receiver<Option<FrameSize>>, fifo_base: PathBuf) -> Self {
-        Self { size, fifo_base, run: Mutex::new(None) }
+        Self { size, fifo_base, producer: None, run: Mutex::new(None) }
+    }
+
+    fn with_producer(size: watch::Receiver<Option<FrameSize>>, fifo_base: PathBuf,
+        producer: PreviewProducerWatch) -> Self {
+        Self { size, fifo_base, producer: Some(producer), run: Mutex::new(None) }
     }
 
     async fn subscribe(&self, size: FrameSize, admission: crate::admission::Admission) -> Option<Arc<RawPreviewLease>> {
-        let mut run = self.run.lock().await;
-        if *self.size.borrow() != Some(size) {
-            return None;
-        }
-        if let Some(lease) = run.as_ref().and_then(|current| current.lease.upgrade())
-            .filter(|lease| lease.size == size && lease.frames.has_changed().is_ok())
-        {
+        loop {
+            if *self.size.borrow() != Some(size) {
+                return None;
+            }
+            let mut producer_watch = self.producer.clone();
+            let producer = if let Some(owner) = producer_watch.as_mut() {
+                loop {
+                    if let Some(current) = *owner.borrow_and_update() {
+                        break Some(current);
+                    }
+                    let mut size_rx = self.size.clone();
+                    tokio::select! {
+                        changed = owner.changed() => if changed.is_err() { return None },
+                        _ = size_rx.wait_for(|mode| *mode != Some(size)) => return None,
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut run = self.run.lock().await;
+            if *self.size.borrow() != Some(size) {
+                return None;
+            }
+            if producer_watch.as_ref().is_some_and(|owner| *owner.borrow() != producer) {
+                continue;
+            }
+            if let Some(lease) = run.as_ref().and_then(|current| current.lease.upgrade())
+                .filter(|lease| lease.size == size && lease.producer == producer
+                    && lease.frames.has_changed().is_ok())
+            {
+                return Some(lease);
+            }
+            if let Some(old) = run.as_mut() {
+                // A replacement may not open the FIFO until its previous reader retires.
+                let _ = (&mut old.task).await;
+                *run = None;
+                continue;
+            }
+            let mut size_rx = self.size.clone();
+            if *size_rx.borrow_and_update() != Some(size) {
+                return None;
+            }
+            if producer_watch.as_ref().is_some_and(|owner| *owner.borrow() != producer) {
+                continue;
+            }
+            let (frames_tx, frames) = watch::channel(None);
+            let (lifetime, idle) = watch::channel(());
+            let error = Arc::new(OnceLock::new());
+            let lease = Arc::new(RawPreviewLease {
+                size, producer, producer_watch: producer_watch.clone(), mode: size_rx.clone(),
+                frames, error: error.clone(), _lifetime: lifetime,
+            });
+            let fifo = preview_fifo(&self.fifo_base, dimensions(size), producer);
+            let task = tokio::spawn(async move {
+                if let Err(failure) = read_raw_preview(fifo, size, producer, producer_watch,
+                    size_rx, idle, &frames_tx, admission).await {
+                    let _ = error.set(failure);
+                }
+            });
+            *run = Some(RawPreviewRun { lease: Arc::downgrade(&lease), task });
             return Some(lease);
         }
-        if let Some(old) = run.as_mut() {
-            // The producer retires on a mode change or last-reader exit.
-            // A replacement may not open the same path until it has retired.
-            let _ = (&mut old.task).await;
-        }
-        let mut size_rx = self.size.clone();
-        if *size_rx.borrow_and_update() != Some(size) {
-            return None;
-        }
-        let (frames_tx, frames) = watch::channel(None);
-        let (lifetime, idle) = watch::channel(());
-        let error = Arc::new(OnceLock::new());
-        let lease = Arc::new(RawPreviewLease { size, mode: size_rx.clone(), frames, error: error.clone(), _lifetime: lifetime });
-        let fifo = sized_fifo(&self.fifo_base, dimensions(size));
-        let task = tokio::spawn(async move {
-            if let Err(failure) = read_raw_preview(fifo, size, size_rx, idle, &frames_tx, admission).await {
-                let _ = error.set(failure);
-            }
-        });
-        *run = Some(RawPreviewRun { lease: Arc::downgrade(&lease), task });
-        Some(lease)
     }
 
     async fn reap(&self) {
@@ -332,6 +384,7 @@ impl PreviewServer {
         instance: u32,
         mirrors: &MirrorViewers,
         source_size: watch::Receiver<Option<(u32, u32)>>,
+        producer: watch::Receiver<Option<crate::capture::PreviewFifoProducer>>,
         shutdown: watch::Receiver<bool>,
         admission: crate::admission::Admission,
         enable_high_quality: bool,
@@ -342,7 +395,8 @@ impl PreviewServer {
             return None;
         }
         let source = Source::Evdi {
-            raw: Arc::new(EvdiPreviewSource::new(source_size, crate::runtime::preview_fifo_path_for(instance))),
+            raw: Arc::new(EvdiPreviewSource::with_producer(source_size,
+                crate::runtime::preview_fifo_path_for(instance), producer)),
             rendition: EvdiRendition::Constrained,
         };
         let (ports, handle) = match Self::spawn(source, mirrors, readers, shutdown, admission, enable_high_quality) {
@@ -465,6 +519,18 @@ fn sized_fifo(base: &std::path::Path, (w, h): (u32, u32)) -> PathBuf {
     let mut name = base.as_os_str().to_os_string();
     name.push(format!(".{w}x{h}"));
     PathBuf::from(name)
+}
+
+fn preview_fifo(base: &std::path::Path, size: (u32, u32),
+    producer: Option<crate::capture::PreviewFifoProducer>) -> PathBuf {
+    let path = sized_fifo(base, size);
+    if producer.is_some_and(|current| current.repeat_v1) {
+        let mut name = path.into_os_string();
+        name.push(".repeat-v1");
+        PathBuf::from(name)
+    } else {
+        path
+    }
 }
 
 struct FifoLease {
@@ -688,6 +754,7 @@ impl PreviewJoin {
                 // Reject a transition away and back even if the current
                 // dimensions once again equal the lease's original mode.
                 && matches!(raw.mode.has_changed(), Ok(false))
+                && raw.producer_watch.as_ref().is_none_or(|owner| *owner.borrow() == raw.producer)
         })
     }
 }
@@ -916,7 +983,12 @@ async fn encode(source: &Source, frames: PreviewOutput, mut idle: watch::Receive
                 }
             };
             let preview_size = dimensions(raw_size);
-            let Some(lease) = raw.subscribe(raw_size, admission.clone()).await else { return Ok(()) };
+            let Some(lease) = (tokio::select! {
+                biased;
+                _ = crate::admission::wait_paused(&mut pause) => return Ok(()),
+                _ = idle.changed() => return Ok(()),
+                lease = raw.subscribe(raw_size, admission.clone()) => lease,
+            }) else { return Ok(()) };
             let probe = tokio::select! {
                 biased;
                 _ = crate::admission::wait_paused(&mut pause) => None,
@@ -999,6 +1071,8 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
     let stdout = child.stdout.take().context("preview encoder stdout")?;
     let stdin = child.stdin.take();
     ready.send_replace(true);
+    let mut producer_watch = raw.as_ref().and_then(|lease| lease.producer_watch.clone());
+    let producer = raw.as_ref().and_then(|lease| lease.producer);
     let result = tokio::select! {
         biased;
         _ = crate::admission::wait_paused(&mut pause) => {
@@ -1013,6 +1087,10 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
             let Some((size_rx, raw_size)) = size_watch.as_mut() else { return std::future::pending().await };
             let _ = size_rx.wait_for(|size| *size != Some(*raw_size)).await;
         } => {
+            ready.send_replace(false);
+            Ok(())
+        },
+        _ = preview_producer_changed(&mut producer_watch, producer) => {
             ready.send_replace(false);
             Ok(())
         },
@@ -1048,11 +1126,24 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
     result
 }
 
-async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::Receiver<Option<FrameSize>>,
-    mut idle: watch::Receiver<()>, frames: &watch::Sender<Option<RawPreviewFrame>>,
+async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
+    producer: Option<crate::capture::PreviewFifoProducer>,
+    mut producer_watch: Option<PreviewProducerWatch>,
+    mut size: watch::Receiver<Option<FrameSize>>, mut idle: watch::Receiver<()>,
+    frames: &watch::Sender<Option<RawPreviewFrame>>,
     admission: crate::admission::Admission) -> Result<()> {
-    let Some(_activity) = admission.enter().await else { return Ok(()) };
     let mut pause = admission.subscribe();
+    if let Some(owner) = producer_watch.as_mut() {
+        let _ = owner.borrow_and_update();
+    }
+    let Some(_activity) = (tokio::select! {
+        biased;
+        _ = crate::admission::wait_paused(&mut pause) => return Ok(()),
+        _ = size.wait_for(|mode| *mode != Some(raw_size)) => return Ok(()),
+        _ = preview_producer_changed(&mut producer_watch, producer) => return Ok(()),
+        _ = idle.changed() => return Ok(()),
+        activity = admission.enter() => activity,
+    }) else { return Ok(()) };
     let _fifo_lease = FifoLease::create(fifo.clone())?;
     // Avoid EOF before the helper attaches. Its later disconnect ends the
     // shared source, even if one of the rendition encoders is blocked.
@@ -1067,15 +1158,36 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize, mut size: watch::R
         biased;
         _ = crate::admission::wait_paused(&mut pause) => Ok(()),
         _ = size.wait_for(|mode| *mode != Some(raw_size)) => Ok(()),
+        _ = preview_producer_changed(&mut producer_watch, producer) => Ok(()),
         _ = idle.changed() => Ok(()),
         result = async {
             loop {
-                let received = pipe.read(&mut current).await.context("read preview producer")?;
-                if received == 0 {
-                    return Ok(());
+                if producer.is_some_and(|current| current.repeat_v1) {
+                    let mut tag = [0];
+                    if pipe.read(&mut tag).await.context("read preview producer tag")? == 0 {
+                        return Ok(());
+                    }
+                    startup_writer.take();
+                    match tag[0] {
+                        0 => {
+                            pipe.read_exact(&mut current).await.context("read complete tagged preview pixels")?;
+                        }
+                        1 => {
+                            let frame = previous.as_ref().context("preview repeat tag preceded its first full frame")?;
+                            frames.send_replace(Some(frame.clone()));
+                            spare = None;
+                            continue;
+                        }
+                        other => anyhow::bail!("unknown preview producer tag: {other}"),
+                    }
+                } else {
+                    let received = pipe.read(&mut current).await.context("read preview producer")?;
+                    if received == 0 {
+                        return Ok(());
+                    }
+                    startup_writer.take();
+                    pipe.read_exact(&mut current[received..]).await.context("read complete preview pixels")?;
                 }
-                startup_writer.take();
-                pipe.read_exact(&mut current[received..]).await.context("read complete preview pixels")?;
                 let picture = match &previous {
                     Some(frame) if *frame.pixels == current => {
                         frames.send_replace(Some(frame.clone()));
@@ -1945,7 +2057,7 @@ printf 'static-resume-v1\n'
         let size = (64, 48);
         let (mode, active_mode) = watch::channel(Some(size));
         let (frames, pixels) = watch::channel(Some(RawPreviewFrame { pixels: Arc::new(Vec::new()), revision: 1 }));
-        let lease = Arc::new(RawPreviewLease { size, mode: active_mode, frames: pixels,
+        let lease = Arc::new(RawPreviewLease { size, producer: None, producer_watch: None, mode: active_mode, frames: pixels,
             error: Arc::new(OnceLock::new()), _lifetime: watch::channel(()).0 });
         let source = Arc::downgrade(&lease);
         assert!(PreviewJoin::is_current(&source, Some(1)));
@@ -2849,6 +2961,110 @@ printf 'static-resume-v1\n'
         }).await.expect("late-released preview pixels must not stall the source");
     }
 
+    #[tokio::test]
+    async fn tagged_raw_preview_repeats_last_full_frame_and_rejects_bad_tags() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let dir = tempfile::tempdir().unwrap();
+            let size = (64, 32);
+            let bytes = size.0 as usize * size.1 as usize * 3 / 2;
+            let fifo_base = dir.path().join("tagged.fifo");
+            let producer_value = crate::capture::PreviewFifoProducer { epoch: 1, repeat_v1: true };
+            let fifo = preview_fifo(&fifo_base, size, Some(producer_value));
+            let (_mode, source_size) = watch::channel(Some(size));
+            let (_owner, producer) = watch::channel(Some(producer_value));
+            let raw = EvdiPreviewSource::with_producer(source_size, fifo_base, producer);
+            let lease = raw.subscribe(size, crate::admission::Admission::default()).await.unwrap();
+            let mut reader = lease.frames.clone();
+            let mut writer = open_preview_fifo(&fifo).await.unwrap();
+
+            let first_pixels = vec![0x31; bytes];
+            writer.write_u8(0).await.unwrap();
+            writer.write_all(&first_pixels).await.unwrap();
+            reader.changed().await.unwrap();
+            let first = reader.borrow_and_update().clone().unwrap();
+            assert_eq!(first.revision, 1);
+            assert_eq!(&*first.pixels, &first_pixels);
+
+            writer.write_u8(1).await.unwrap();
+            reader.changed().await.unwrap();
+            let repeated = reader.borrow_and_update().clone().unwrap();
+            assert_eq!(repeated.revision, first.revision);
+            assert!(Arc::ptr_eq(&repeated.pixels, &first.pixels));
+
+            let second_pixels = vec![0x72; bytes];
+            writer.write_u8(0).await.unwrap();
+            writer.write_all(&second_pixels).await.unwrap();
+            reader.changed().await.unwrap();
+            let second = reader.borrow_and_update().clone().unwrap();
+            assert_eq!(second.revision, 2);
+            assert_eq!(&*second.pixels, &second_pixels);
+            drop(writer);
+            assert!(reader.changed().await.is_err(), "clean tagged EOF closes reader");
+            raw.reap().await;
+        }).await.unwrap();
+
+        async fn rejects(input: &[u8], expected: &str) {
+            let dir = tempfile::tempdir().unwrap();
+            let size = (2, 2);
+            let fifo_base = dir.path().join("reject.fifo");
+            let producer_value = crate::capture::PreviewFifoProducer { epoch: 1, repeat_v1: true };
+            let fifo = preview_fifo(&fifo_base, size, Some(producer_value));
+            let (_mode, source_size) = watch::channel(Some(size));
+            let (_owner, producer) = watch::channel(Some(producer_value));
+            let raw = EvdiPreviewSource::with_producer(source_size, fifo_base, producer);
+            let lease = raw.subscribe(size, crate::admission::Admission::default()).await.unwrap();
+            let mut reader = lease.frames.clone();
+            let mut writer = open_preview_fifo(&fifo).await.unwrap();
+            writer.write_all(input).await.unwrap();
+            drop(writer);
+            assert!(reader.changed().await.is_err());
+            assert!(lease.error.get().unwrap().to_string().contains(expected), "{expected}");
+            raw.reap().await;
+        }
+
+        rejects(&[1], "repeat tag preceded").await;
+        rejects(&[7], "unknown preview producer tag").await;
+        rejects(&[0, 0x11], "read complete tagged preview pixels").await;
+    }
+
+    #[tokio::test]
+    async fn same_size_preview_producer_epoch_retires_old_fifo_before_replacement() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let dir = tempfile::tempdir().unwrap();
+            let size = (2, 2);
+            let fifo_base = dir.path().join("epoch.fifo");
+            let old_producer = crate::capture::PreviewFifoProducer { epoch: 1, repeat_v1: true };
+            let new_producer = crate::capture::PreviewFifoProducer { epoch: 2, repeat_v1: false };
+            let old_fifo = preview_fifo(&fifo_base, size, Some(old_producer));
+            let new_fifo = preview_fifo(&fifo_base, size, Some(new_producer));
+            let (_mode, source_size) = watch::channel(Some(size));
+            let (owner, producer) = watch::channel(Some(old_producer));
+            let raw = EvdiPreviewSource::with_producer(source_size, fifo_base, producer);
+            let old_lease = raw.subscribe(size, crate::admission::Admission::default()).await.unwrap();
+            let mut old_frames = old_lease.frames.clone();
+            let mut old_writer = open_preview_fifo(&old_fifo).await.unwrap();
+            old_writer.write_u8(0).await.unwrap();
+            old_writer.write_all(&[0x41; 6]).await.unwrap();
+            old_frames.changed().await.unwrap();
+            old_frames.borrow_and_update();
+
+            owner.send_replace(Some(new_producer));
+            let new_lease = raw.subscribe(size, crate::admission::Admission::default()).await.unwrap();
+            assert!(old_frames.changed().await.is_err(), "old epoch's frame channel must close");
+            assert!(!old_fifo.exists(), "old FIFO lease must retire before same-size replacement");
+            assert_eq!(new_lease.producer, Some(new_producer));
+
+            let mut new_frames = new_lease.frames.clone();
+            let mut new_writer = open_preview_fifo(&new_fifo).await.unwrap();
+            assert!(new_fifo.exists(), "legacy replacement uses unsuffixed dimensions path");
+            new_writer.write_all(&[0x52; 6]).await.unwrap();
+            new_frames.changed().await.unwrap();
+            assert_eq!(&*new_frames.borrow().as_ref().unwrap().pixels, &[0x52; 6]);
+            drop((old_writer, new_writer));
+            raw.reap().await;
+        }).await.unwrap();
+    }
+
     fn test_raw_frame(value: u8) -> Option<RawPreviewFrame> {
         Some(RawPreviewFrame { pixels: Arc::new(vec![value]), revision: value.into() })
     }
@@ -2857,7 +3073,7 @@ printf 'static-resume-v1\n'
         let (frames, source) = watch::channel(test_raw_frame(1));
         let (_mode, mode) = watch::channel(Some((2, 2)));
         let (lifetime, _) = watch::channel(());
-        let raw = Arc::new(RawPreviewLease { size: (2, 2), mode, frames: source,
+        let raw = Arc::new(RawPreviewLease { size: (2, 2), producer: None, producer_watch: None, mode, frames: source,
             error: Arc::new(OnceLock::new()), _lifetime: lifetime });
         (frames, raw)
     }

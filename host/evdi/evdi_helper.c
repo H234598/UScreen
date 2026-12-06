@@ -14,6 +14,7 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <limits.h>
@@ -104,6 +105,7 @@ static int g_packed_size = 0;          /* NV12 frame: out_w*out_h*3/2 */
 #define PREVIEW_PERIOD_MS 111       /* ~9 Hz when the preview pixels change */
 #define PREVIEW_WRITE_STALL_MS 100
 #define PREVIEW_OPEN_RETRY_MS 50
+#define PREVIEW_REPEAT_SUFFIX ".repeat-v1"
 #define PREVIEW_FIFO_CAPACITY_LIMIT (1 << 17)
 #define CAPTURE_FIFO_CAPACITY_LIMIT (1 << 20)
 static const char *g_preview_fifo_path = NULL;
@@ -509,9 +511,11 @@ static int watch_preview_directory(const char *fifo) {
     return watch;
 }
 
-static void wait_for_preview_reader(int *watch, const char *fifo) {
+static void wait_for_preview_reader(int *watch, const char *fifo, const char *tagged_fifo) {
     const char *slash = strrchr(fifo, '/');
     const char *name = slash ? slash + 1 : fifo;
+    const char *tagged_slash = tagged_fifo ? strrchr(tagged_fifo, '/') : NULL;
+    const char *tagged_name = tagged_slash ? tagged_slash + 1 : tagged_fifo;
     struct pollfd fds[] = {
         { .fd = g_preview_event, .events = POLLIN },
         { .fd = *watch, .events = POLLIN },
@@ -534,7 +538,8 @@ static void wait_for_preview_reader(int *watch, const char *fifo) {
             offset += sizeof(*event) + event->len;
             /* An overflow can hide a directory removal as well as an open. */
             invalidated |= (event->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_MOVE_SELF | IN_DELETE_SELF)) != 0;
-            retry_open |= event->len && !strcmp(event->name, name);
+            retry_open |= event->len && (!strcmp(event->name, name)
+                    || (tagged_name && !strcmp(event->name, tagged_name)));
         }
         if (invalidated) {
             close(*watch);
@@ -555,7 +560,13 @@ static bool grow_capture_fifo(int fd, int limit) {
     return capacity >= minimum_capacity;
 }
 
-static int try_open_preview_fifo(const char *path, const struct stat *stalled, bool *retry) {
+struct stalled_preview_fifo {
+    struct stat identity;
+    bool pending;
+};
+
+static int try_open_preview_fifo(const char *path, bool tagged,
+        const struct stalled_preview_fifo stalled[2], bool *retry) {
     struct stat expected, opened;
     *retry = false;
     if (lstat(path, &expected) < 0) {
@@ -564,21 +575,39 @@ static int try_open_preview_fifo(const char *path, const struct stat *stalled, b
     }
     /* A foreign file remains in place. Opening it would enqueue our own
        IN_OPEN every time and keep the preview thread spinning. */
-    if (!S_ISFIFO(expected.st_mode) || (stalled && expected.st_dev == stalled->st_dev
-            && expected.st_ino == stalled->st_ino))
+    if (!S_ISFIFO(expected.st_mode) || (tagged && expected.st_nlink != 1))
         return -1;
+    for (int i = 0; i < 2; i++) {
+        if (stalled[i].pending && expected.st_dev == stalled[i].identity.st_dev
+                && expected.st_ino == stalled[i].identity.st_ino)
+            return -1;
+    }
 
     int fd = open(path, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         *retry = errno != ENOENT && errno != ENXIO;
         return -1;
     }
+    /* A tagged endpoint must never be a hard link to the raw FIFO. */
     if (fstat(fd, &opened) == 0 && S_ISFIFO(opened.st_mode)
+            && (!tagged || opened.st_nlink == 1)
             && opened.st_dev == expected.st_dev && opened.st_ino == expected.st_ino)
         return fd;
     close(fd);
     *retry = true;
     return -1;
+}
+
+static int try_open_preview_output(const char *raw_path, const char *tagged_path,
+        const struct stalled_preview_fifo stalled[2], bool *tagged, bool *retry) {
+    bool retry_tagged = false;
+    int fd = tagged_path ? try_open_preview_fifo(tagged_path, true, stalled, &retry_tagged) : -1;
+    *tagged = fd >= 0;
+    *retry = false;
+    if (fd < 0)
+        fd = try_open_preview_fifo(raw_path, false, stalled, retry);
+    *retry |= retry_tagged;
+    return fd;
 }
 
 static void *preview_writer_thread(void *arg) {
@@ -589,8 +618,8 @@ static void *preview_writer_thread(void *arg) {
     struct preview_snapshot sample = {0};
     size_t last_size = 0;
     long long last_write_ms = 0;
-    struct stat stalled_fifo = {0};
-    int awaiting_replacement = 0;
+    bool tagged = false, have_full_record = false;
+    struct stalled_preview_fifo stalled[2] = {0};
     while (g_running) {
         pthread_mutex_lock(&g_preview_mutex);
         int w = g_preview_w, h = g_preview_h;
@@ -600,6 +629,7 @@ static void *preview_writer_thread(void *arg) {
             free(last_frame);
             last_frame = NULL;
             last_size = 0;
+            have_full_record = false;
             if (w != opened_w || h != opened_h) {
                 close(g_preview_fifo_fd);
                 g_preview_fifo_fd = -1;
@@ -612,21 +642,22 @@ static void *preview_writer_thread(void *arg) {
             free(sample.data);
             sample = (struct preview_snapshot){0};
             if (w < 2 || h < 2) { preview_wait(-1); continue; }
-            char path[PATH_MAX];
+            char path[PATH_MAX], tagged_path[PATH_MAX];
             if (snprintf(path, sizeof(path), "%s.%dx%d", g_preview_fifo_path, w, h)
                     >= (int)sizeof(path)) break;
-            const struct stat *stalled = awaiting_replacement ? &stalled_fifo : NULL;
+            int tagged_len = snprintf(tagged_path, sizeof(tagged_path), "%s%s", path, PREVIEW_REPEAT_SUFFIX);
+            const char *tagged_fifo = tagged_len >= 0 && tagged_len < (int)sizeof(tagged_path) ? tagged_path : NULL;
             bool retry;
-            int fd = try_open_preview_fifo(path, stalled, &retry);
+            int fd = try_open_preview_output(path, tagged_fifo, stalled, &tagged, &retry);
             if (fd < 0 && !retry) {
                 /* An active reader gets the descriptor before the watcher.
                    Probe again after installing it to catch a reader that
                    opened before inotify could observe it. */
                 int reader_watch = watch_preview_directory(path);
                 if (reader_watch >= 0)
-                    fd = try_open_preview_fifo(path, stalled, &retry);
+                    fd = try_open_preview_output(path, tagged_fifo, stalled, &tagged, &retry);
                 if (fd < 0 && !retry)
-                    wait_for_preview_reader(&reader_watch, path);
+                    wait_for_preview_reader(&reader_watch, path, tagged_fifo);
                 if (reader_watch >= 0) close(reader_watch);
             }
             if (fd < 0) {
@@ -644,7 +675,8 @@ static void *preview_writer_thread(void *arg) {
             opened_generation = generation;
             opened_w = w;
             opened_h = h;
-            awaiting_replacement = 0;
+            stalled[tagged].pending = false;
+            have_full_record = false;
             free(last_frame);
             last_frame = NULL;
             last_size = 0;
@@ -655,6 +687,7 @@ static void *preview_writer_thread(void *arg) {
         size_t remaining = 0;
         long long retry_ms = -1;
         unsigned int frame_generation = opened_generation;
+        bool repeat = false;
         unsigned char *frame = preview_sample_latest(frame_generation,
                 &sample, &remaining, &retry_ms, last_frame, last_size);
         if (!frame) {
@@ -663,6 +696,7 @@ static void *preview_writer_thread(void *arg) {
                 if (now_ms() >= keepalive_ms) {
                     frame = last_frame;
                     remaining = last_size;
+                    repeat = tagged && have_full_record;
                 } else if (retry_ms < 0 || keepalive_ms < retry_ms) {
                     retry_ms = keepalive_ms;
                 }
@@ -686,8 +720,12 @@ static void *preview_writer_thread(void *arg) {
             last_size = remaining;
         }
         unsigned char *ptr = frame;
+        unsigned char tag = repeat ? 1 : 0;
+        bool tag_pending = tagged;
+        bool stale_repeat = false;
+        if (repeat) remaining = 0;
         long long deadline = now_ms() + PREVIEW_WRITE_STALL_MS;
-        while (remaining && g_running) {
+        while ((tag_pending || remaining) && g_running) {
             if (frame_generation != atomic_load(&g_preview_generation)) {
                 pthread_mutex_lock(&g_preview_mutex);
                 int changed_size = g_preview_w != opened_w || g_preview_h != opened_h;
@@ -699,17 +737,37 @@ static void *preview_writer_thread(void *arg) {
             int ready = wait > 0 ? poll(&pfd, 1, (int)wait) : 0;
             if (ready < 0 && errno == EINTR) continue;
             if (ready <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
-            ssize_t n = write(g_preview_fifo_fd, ptr, remaining);
+            ssize_t n;
+            if (repeat) {
+                /* Poll may have slept through a mode change. Serialize the
+                   nonblocking repeat byte with that generation transition. */
+                pthread_mutex_lock(&g_preview_mutex);
+                stale_repeat = frame_generation != atomic_load(&g_preview_generation);
+                n = stale_repeat ? 0 : write(g_preview_fifo_fd, &tag, 1);
+                pthread_mutex_unlock(&g_preview_mutex);
+            } else if (tag_pending) {
+                struct iovec pieces[] = { { &tag, 1 }, { ptr, remaining } };
+                n = writev(g_preview_fifo_fd, pieces, 2);
+            } else {
+                n = write(g_preview_fifo_fd, ptr, remaining);
+            }
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
+            if (tag_pending) {
+                tag_pending = false;
+                n--;
+            }
             ptr += n;
             remaining -= (size_t)n;
             deadline = now_ms() + PREVIEW_WRITE_STALL_MS;
         }
-        if (!remaining) last_write_ms = now_ms();
-        if (remaining && g_preview_fifo_fd >= 0) {
+        if (stale_repeat) continue;
+        if (!tag_pending && !remaining) {
+            last_write_ms = now_ms();
+            if (!repeat) have_full_record = true;
+        } else if (g_preview_fifo_fd >= 0) {
             atomic_fetch_add(&g_preview_stalls, 1);
-            awaiting_replacement = fstat(g_preview_fifo_fd, &stalled_fifo) == 0;
+            stalled[tagged].pending = fstat(g_preview_fifo_fd, &stalled[tagged].identity) == 0;
             close(g_preview_fifo_fd);
             g_preview_fifo_fd = -1;
             atomic_store(&g_preview_reader, 0);
@@ -2024,6 +2082,8 @@ static void apply_capture_controls(const unsigned char *controls, size_t count, 
            change together. A controller reopening its event reader can learn
            both sizes without requesting a new DRM mode or touching scanout. */
         bool ready = g_have_mode && g_buffer_registered;
+        if (g_preview_fifo_path)
+            printf("PREVIEW_FIFO_REPEAT_V1 card%d\n", card);
         printf("CAPTURE_STATE %d %d %d %u %d %d %u\n", card,
                ready ? g_mode_w : 0, ready ? g_mode_h : 0, ready ? g_display_refresh : 0,
                ready ? g_out_w : 0, ready ? g_out_h : 0, fps);
@@ -2353,6 +2413,8 @@ int main(int argc, char *argv[]) {
     evdi_connect(handle, edid, (unsigned int)edid_size, 0);
     free(edid);
 
+    if (fifo_path && preview_fifo_path)
+        printf("PREVIEW_FIFO_REPEAT_V1 card%d\n", dev_idx);
     printf("EVDI_CONNECTED card%d\n", dev_idx);
     fflush(stdout);
 

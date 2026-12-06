@@ -1776,6 +1776,138 @@ static void preview_only_reader_gets_static_frame(void) {
     assert(sleeps < 12 && "a readerless preview must not poll for a new FIFO");
 }
 
+static unsigned char read_preview_tag(int fd) {
+    struct pollfd ready = { .fd = fd, .events = POLLIN };
+    assert(poll(&ready, 1, 1000) == 1 && (ready.revents & POLLIN)
+           && "tagged preview reader did not receive a record");
+    unsigned char tag;
+    assert(read(fd, &tag, 1) == 1);
+    return tag;
+}
+
+static void preview_repeat_fifo_protocol(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], raw[PATH_MAX], tagged[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/uscreen-preview-repeat.XXXXXX", tmp ? tmp : "/tmp");
+    assert(mkdtemp(dir));
+    snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    snprintf(raw, sizeof(raw), "%s.4x4", base);
+    snprintf(tagged, sizeof(tagged), "%s.4x4.repeat-v1", base);
+    assert(mkfifo(raw, 0600) == 0 && mkfifo(tagged, 0600) == 0);
+
+    int raw_reader = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int tagged_reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(raw_reader >= 0 && tagged_reader >= 0);
+    g_preview_fifo_path = base;
+    mode(4, 4, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, preview_writer_thread, NULL) == 0);
+
+    assert(read_preview_tag(tagged_reader) == 0 && read_test_frame(tagged_reader) == 235);
+    assert(read_preview_tag(tagged_reader) == 1);
+    assert(read_preview_tag(tagged_reader) == 1 && "a repeat has no NV12 payload");
+    unsigned char never;
+    assert(read(raw_reader, &never, 1) == 0 && "tagged reader must take precedence at open");
+
+    unsigned int generation = atomic_load(&g_preview_generation);
+    mode(5, 4, FOURCC('X','R','2','4')); /* A new source mode still fits the 4x4 FIFO. */
+    assert(atomic_load(&g_preview_generation) != generation && g_preview_w == 4 && g_preview_h == 4);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    unsigned char tag = read_preview_tag(tagged_reader);
+    long long deadline = now_ms() + 1000;
+    while (tag == 1 && now_ms() < deadline) tag = read_preview_tag(tagged_reader);
+    assert(tag == 0 && read_test_frame(tagged_reader) == 16);
+    assert(read_preview_tag(tagged_reader) == 1);
+
+    assert(close(tagged_reader) == 0);
+    assert(read_test_frame(raw_reader) == 16);
+    assert(read_test_frame(raw_reader) == 16 && "the legacy FIFO keeps its full NV12 idle repeat");
+    assert(unlink(tagged) == 0 && mkfifo(tagged, 0600) == 0);
+    tagged_reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(tagged_reader >= 0);
+    assert(read_test_frame(raw_reader) == 16 && "an open legacy descriptor must never switch formats");
+    assert(close(raw_reader) == 0);
+    assert(read_preview_tag(tagged_reader) == 0 && read_test_frame(tagged_reader) == 16);
+    assert(read_preview_tag(tagged_reader) == 1);
+
+    assert(close(tagged_reader) == 0);
+    deadline = now_ms() + 1000;
+    while (atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
+    assert(!atomic_load(&g_preview_reader));
+    assert(unlink(tagged) == 0 && link(raw, tagged) == 0);
+    raw_reader = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(raw_reader >= 0);
+    assert(read_test_frame(raw_reader) == 16 && "a tagged pathname cannot alias a raw FIFO");
+
+    g_running = 0;
+    notify_event(g_preview_event);
+    pthread_join(writer, NULL);
+    assert(close(raw_reader) == 0);
+    g_preview_fifo_path = NULL;
+    assert(unlink(tagged) == 0 && unlink(raw) == 0 && rmdir(dir) == 0);
+    puts("PASS: tagged preview emits one-byte stills and full pictures on FIFO and mode changes");
+}
+
+static void preview_quarantines_partial_tagged_fifo_across_legacy_fallback(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], raw[PATH_MAX], tagged[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/uscreen-preview-partial.XXXXXX", tmp ? tmp : "/tmp");
+    assert(mkdtemp(dir));
+    snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    snprintf(raw, sizeof(raw), "%s.960x600", base);
+    snprintf(tagged, sizeof(tagged), "%s.960x600.repeat-v1", base);
+    assert(mkfifo(raw, 0600) == 0 && mkfifo(tagged, 0600) == 0);
+    int raw_reader = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int old_tagged = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(raw_reader >= 0 && old_tagged >= 0);
+    assert(fcntl(old_tagged, F_SETPIPE_SZ, 4096) > 0);
+
+    g_preview_fifo_path = base;
+    mode(960, 600, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, preview_writer_thread, NULL) == 0);
+    assert(read_preview_tag(old_tagged) == 0);
+    /* Leave most of the full record blocked; the writer must switch only
+       after retiring that incomplete inode. */
+    unsigned char first;
+    assert(read_white_nv12(raw_reader, 960, 600, &first));
+    unsigned char chunk[4096];
+    size_t partial_bytes = 0;
+    ssize_t count;
+    while ((count = read(old_tagged, chunk, sizeof(chunk))) > 0)
+        partial_bytes += (size_t)count;
+    assert(count == 0 && partial_bytes > 0 && partial_bytes < (size_t)g_packed_size);
+
+    int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    assert(watch >= 0 && inotify_add_watch(watch, tagged, IN_OPEN) >= 0);
+    assert(close(raw_reader) == 0);
+    struct pollfd reopened = { .fd = watch, .events = POLLIN };
+    assert(poll(&reopened, 1, PREVIEW_WRITE_STALL_MS + PREVIEW_OPEN_RETRY_MS) == 0
+           && "legacy fallback must not clear the incomplete tagged inode");
+    assert(close(watch) == 0);
+
+    assert(unlink(tagged) == 0 && mkfifo(tagged, 0600) == 0);
+    int replacement = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(replacement >= 0);
+    assert(read_preview_tag(replacement) == 0 && read_white_nv12(replacement, 960, 600, &first));
+    assert(read_preview_tag(replacement) == 1);
+
+    g_running = 0;
+    notify_event(g_preview_event);
+    pthread_join(writer, NULL);
+    assert(close(old_tagged) == 0 && close(replacement) == 0);
+    g_preview_fifo_path = NULL;
+    assert(unlink(tagged) == 0 && unlink(raw) == 0 && rmdir(dir) == 0);
+    printf("PASS: %zu partial tagged payload bytes stayed on the quarantined inode\n", partial_bytes);
+}
+
 static int main_writer_holds_frame(void) {
     pthread_mutex_lock(&g_swap_mutex);
     int busy = g_preview_in_flight != NULL && !g_latest_valid;
@@ -1961,6 +2093,13 @@ int main(int argc, char **argv) {
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
     const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "preview-repeat") == 0) {
+        preview_repeat_fifo_protocol();
+        preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "partial-pool") == 0) {
         /* Fail after one successful worker, then run real conversions and join it. */
         remaining_worker_starts = 1;
@@ -2009,6 +2148,8 @@ int main(int argc, char **argv) {
     preview_fractional_scale_keeps_thin_strokes_and_chroma();
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
+    preview_repeat_fifo_protocol();
+    preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
     preview_can_read_an_inflight_primary_frame();
     preview_retries_at_the_pacing_deadline();
     preview_scaled_rows_match_full_frames();

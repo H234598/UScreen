@@ -755,6 +755,17 @@ pub(crate) struct InheritedCapture {
     pub(crate) events: OwnedFd,
 }
 
+#[cfg(not(feature = "inproc-encoder"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PreviewFifoProducer {
+    pub(crate) epoch: u64,
+    pub(crate) repeat_v1: bool,
+}
+
+fn preview_repeat_card(line: &str) -> Option<u32> {
+    line.strip_prefix("PREVIEW_FIFO_REPEAT_V1 card")?.parse().ok()
+}
+
 pub(crate) struct PreparedCapture {
     instance: u32,
     card: u32,
@@ -762,6 +773,7 @@ pub(crate) struct PreparedCapture {
     events: Lines<BufReader<HelperEvents>>,
     mode: DetectedMode,
     stream: (u32, u32),
+    preview_repeat_v1: bool,
 }
 
 impl PreparedCapture {
@@ -810,12 +822,16 @@ impl PreparedCapture {
         let mut control = HelperControl::from_owned_fd(entry.control).context("use inherited helper stdin")?;
         let events = HelperEvents::from_owned_fd(entry.events).context("use inherited helper stdout")?;
         let mut events = BufReader::new(events).lines();
-        let (mode, stream) = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, async {
+        let ((mode, stream), preview_repeat_v1) = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, async {
             control.write_u8(CAPTURE_STATE_QUERY).await?;
+            let mut preview_repeat_v1 = false;
             while let Some(line) = events.next_line().await? {
+                if preview_repeat_card(&line) == Some(entry.card) {
+                    preview_repeat_v1 = true;
+                }
                 if let Some(record) = line.strip_prefix("CAPTURE_STATE ") {
                     if let Some(snapshot) = parse_capture_snapshot(record, entry.card) {
-                        return Ok(snapshot);
+                        return Ok((snapshot, preview_repeat_v1));
                     }
                     anyhow::bail!("Incorrect or unready mode from inherited card{}", entry.card);
                 }
@@ -829,7 +845,7 @@ impl PreparedCapture {
             instance: entry.instance,
             card: entry.card,
             helper: RunningHelper { process, control, handoff: None },
-            events, mode, stream,
+            events, mode, stream, preview_repeat_v1,
         })
     }
 }
@@ -886,6 +902,10 @@ pub struct CaptureManager {
     /// the encoder must be configured for.
     stream_tx: watch::Sender<Option<(u32, u32)>>,
     stream_rx: watch::Receiver<Option<(u32, u32)>>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    preview_producer_tx: watch::Sender<Option<PreviewFifoProducer>>,
+    #[cfg(not(feature = "inproc-encoder"))]
+    preview_epoch: u64,
     /// Identity of the FIFO the current helper stopped writing.
     fifo_stall_rx: watch::Receiver<Option<(u64, u64)>>,
     fifo_progress_rx: watch::Receiver<Option<(u64, u64)>>,
@@ -929,6 +949,10 @@ impl CaptureManager {
             mode_rx,
             stream_tx,
             stream_rx,
+            #[cfg(not(feature = "inproc-encoder"))]
+            preview_producer_tx: watch::channel(None).0,
+            #[cfg(not(feature = "inproc-encoder"))]
+            preview_epoch: 0,
             fifo_stall_rx: watch::channel(None).1,
             fifo_progress_rx: watch::channel(None).1,
             #[cfg(not(feature = "inproc-encoder"))]
@@ -949,6 +973,7 @@ impl CaptureManager {
         );
         self.install_helper(
             capture.helper, capture.events, capture.card, Some((capture.mode, capture.stream)),
+            capture.preview_repeat_v1,
         );
         Ok(())
     }
@@ -1049,6 +1074,11 @@ impl CaptureManager {
     #[cfg(not(feature = "inproc-encoder"))]
     pub fn stream_size_rx(&self) -> watch::Receiver<Option<(u32, u32)>> {
         self.stream_rx.clone()
+    }
+
+    #[cfg(not(feature = "inproc-encoder"))]
+    pub(crate) fn preview_producer_rx(&self) -> watch::Receiver<Option<PreviewFifoProducer>> {
+        self.preview_producer_tx.subscribe()
     }
 
     /// Frame size the encoder must be configured for.
@@ -1542,13 +1572,17 @@ impl CaptureManager {
 
         let configured_card = self.config.card;
         let wait_for_card = async {
+            let mut repeat_card = None;
             while let Some(line) = lines.next_line().await.context("evdi-helper stdout error")? {
+                if let Some(card) = preview_repeat_card(&line) {
+                    repeat_card = Some(card);
+                }
                 if let Some(rest) = line.strip_prefix("EVDI_CONNECTED card") {
                     let card: u32 = rest.trim().parse().context("Invalid card reported by evdi-helper")?;
                     if let Some(expected) = configured_card {
                         anyhow::ensure!(card == expected, "evdi-helper reported card{card}; slot expects card{expected}");
                     }
-                    return Ok(card);
+                    return Ok((card, repeat_card == Some(card)));
                 }
             }
             anyhow::bail!("evdi-helper exited before reporting a connected card")
@@ -1565,8 +1599,8 @@ impl CaptureManager {
                 )).and_then(|result| result).map(Some)
             }
         };
-        let card = match ready {
-            Ok(Some(card)) => card,
+        let (card, preview_repeat_v1) = match ready {
+            Ok(Some(endpoint)) => endpoint,
             stopped_or_failed => {
                 Self::terminate_helper(&mut process).await;
                 return stopped_or_failed.map(|_| ());
@@ -1577,7 +1611,7 @@ impl CaptureManager {
         // A helper can already know its mode when the host takes over its
         // control pipes. Older helpers ignore this advisory command.
         let _ = tokio::time::timeout(Duration::from_millis(250), control.write_u8(CAPTURE_STATE_QUERY)).await;
-        self.install_helper(RunningHelper { process, control, handoff: None }, lines, card, None);
+        self.install_helper(RunningHelper { process, control, handoff: None }, lines, card, None, preview_repeat_v1);
         Ok(())
     }
 
@@ -1587,15 +1621,13 @@ impl CaptureManager {
         mut lines: Lines<BufReader<HelperEvents>>,
         card: u32,
         initial_mode: Option<(DetectedMode, (u32, u32))>,
+        preview_repeat_v1: bool,
     ) {
+        #[cfg(feature = "inproc-encoder")]
+        let _ = preview_repeat_v1;
         helper.handoff = register_capture_endpoint(
             &self.config, card, &helper, lines.get_ref().get_ref(), self.stream_rx.clone(),
         ).ok();
-        self.helper_card = Some(card);
-        self.card_tx.send_replace(Some(card));
-        self.mode_tx.send_replace(initial_mode.map(|(mode, _)| mode));
-        self.stream_tx.send_replace(initial_mode.map(|(_, size)| size));
-
         // Keep draining stdout for the life of the helper. Dropping the reader
         // here (as this code used to) closes the pipe, so every later
         // MODE_CHANGED line dies with EPIPE and the host never learns what the
@@ -1603,6 +1635,14 @@ impl CaptureManager {
         if let Some(task) = self.helper_stdout_task.take() {
             task.abort();
         }
+        // Never pair the previous helper's format with newly published geometry.
+        #[cfg(not(feature = "inproc-encoder"))]
+        self.preview_producer_tx.send_if_modified(|active| active.take().is_some());
+        self.helper_card = Some(card);
+        self.card_tx.send_replace(Some(card));
+        self.mode_tx.send_replace(initial_mode.map(|(mode, _)| mode));
+        self.stream_tx.send_replace(initial_mode.map(|(_, size)| size));
+
         let mode_tx = self.mode_tx.clone();
         let stream_tx = self.stream_tx.clone();
         let (fifo_stall_tx, fifo_stall_rx) = watch::channel(None);
@@ -1613,6 +1653,13 @@ impl CaptureManager {
         let raw_revisions = {
             self.raw_revisions = SharedRawRevisions::default();
             self.raw_revisions.clone()
+        };
+        #[cfg(not(feature = "inproc-encoder"))]
+        let (preview_producer_tx, preview_producer) = {
+            self.preview_epoch = self.preview_epoch.wrapping_add(1);
+            let producer = PreviewFifoProducer { epoch: self.preview_epoch, repeat_v1: preview_repeat_v1 };
+            self.preview_producer_tx.send_replace(Some(producer));
+            (self.preview_producer_tx.clone(), producer)
         };
         self.helper_stdout_task = Some(tokio::spawn(async move {
             while let Ok(Some(line)) = lines.next_line().await {
@@ -1677,6 +1724,12 @@ impl CaptureManager {
                 );
                 let _ = mode_tx.send(Some(mode));
             }
+            #[cfg(not(feature = "inproc-encoder"))]
+            preview_producer_tx.send_if_modified(|active| {
+                if *active != Some(preview_producer) { return false; }
+                *active = None;
+                true
+            });
         }));
 
         if crate::x11::active() {
@@ -1685,6 +1738,15 @@ impl CaptureManager {
             }
         }
         self.helper_child = Some(helper);
+    }
+
+    fn take_helper(&mut self) -> Option<RunningHelper> {
+        let helper = self.helper_child.take();
+        #[cfg(not(feature = "inproc-encoder"))]
+        if helper.is_some() {
+            self.preview_producer_tx.send_replace(None);
+        }
+        helper
     }
 
     /// With the in-process encoder there is no child to spawn; the encode loop
@@ -2038,7 +2100,7 @@ impl CaptureManager {
                         s.width, s.height, s.fps, s.width_mm, s.height_mm
                     );
                     x11_layout.shutdown().await;
-                    if let Some(mut h) = self.helper_child.take() {
+                    if let Some(mut h) = self.take_helper() {
                         let _ = h.process.start_kill();
                     }
                     // Give the compositor a moment to process the unplug
@@ -2097,7 +2159,7 @@ impl CaptureManager {
             // disappear exactly like a cable being plugged in and out.
             if !*display_rx.borrow() {
                 x11_layout.shutdown().await;
-                if let Some(mut h) = self.helper_child.take() {
+                if let Some(mut h) = self.take_helper() {
                     info!("No tablet is a screen — disconnecting the virtual display");
                     let _ = h.process.start_kill();
                 }
@@ -2242,7 +2304,7 @@ impl CaptureManager {
                             // While FFmpeg is parked, only helper EOF matters.
                             warn!("Capture helper closed its event stream — restarting capture");
                             x11_layout.shutdown().await;
-                            if let Some(mut helper) = self.helper_child.take() {
+                            if let Some(mut helper) = self.take_helper() {
                                 Self::terminate_helper(&mut helper.process).await;
                             }
                             if pipeline_started_at.elapsed().as_secs() >= 30 {
@@ -2288,7 +2350,7 @@ impl CaptureManager {
                         recovering_encoder = mode_known && self.helper_is_running();
                         if !recovering_encoder {
                             x11_layout.shutdown().await;
-                            if let Some(mut h) = self.helper_child.take() {
+                            if let Some(mut h) = self.take_helper() {
                                 let _ = h.process.start_kill();
                             }
                         }
@@ -2729,7 +2791,7 @@ impl CaptureManager {
             // Planned reconfiguration takes the encoder-only path above.
             // A failed transition or a detached display tears down the pipeline.
             x11_layout.shutdown().await;
-            if let Some(mut h) = self.helper_child.take() {
+            if let Some(mut h) = self.take_helper() {
                 let _ = h.process.start_kill();
             }
             if let Some(mut e) = self.encoder_child.take() {
@@ -2918,7 +2980,7 @@ impl CaptureManager {
         if let Some(task) = self.helper_stdout_task.take() {
             task.abort();
         }
-        if let Some(mut child) = self.helper_child.take() {
+        if let Some(mut child) = self.take_helper() {
             let _ = child.process.start_kill();
         }
         if let Some(mut child) = self.encoder_child.take() {
@@ -2940,7 +3002,7 @@ impl CaptureManager {
         if let Some(mut child) = self.encoder_child.take() {
             Self::terminate(&mut child, "ffmpeg").await;
         }
-        if let Some(mut child) = self.helper_child.take() {
+        if let Some(mut child) = self.take_helper() {
             Self::terminate_helper(&mut child.process).await;
         }
         self.remove_fifo_size_link();
@@ -3263,6 +3325,10 @@ while IFS= read -n 1 -r; do :; done
         let fixture = r#"
             while IFS= read -n 1 -r command; do
                 if [[ $command == $'\xf3' ]]; then
+                    case "$1" in
+                        422) printf 'PREVIEW_FIFO_REPEAT_V1 card422\n' ;;
+                        423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\n' ;;
+                    esac
                     printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\n' "$1"
                 fi
             done
@@ -3294,10 +3360,16 @@ while IFS= read -n 1 -r; do :; done
         for (resumed, ((instance, card), origin)) in prepared.into_iter().zip(slots.into_iter().zip(origins)) {
             let cap = CaptureConfig { instance, card: Some(card), ..Default::default() };
             let mut manager = CaptureManager::new(cap, watch::channel(Vec::new()).1);
+            #[cfg(not(feature = "inproc-encoder"))]
+            let producer = manager.preview_producer_rx();
+            #[cfg(not(feature = "inproc-encoder"))]
+            assert_eq!(*producer.borrow(), None);
             manager.adopt_prepared(resumed)?;
             assert_eq!(manager.helper_child.as_ref().unwrap().process.identity()?, origin);
             assert_eq!(*manager.card_rx().borrow(), Some(card));
             assert_eq!(manager.active_mode(), (960, 600));
+            #[cfg(not(feature = "inproc-encoder"))]
+            assert_eq!(*producer.borrow(), Some(PreviewFifoProducer { epoch: 1, repeat_v1: card == 422 }));
             managers.push(manager);
         }
         assert!(CaptureExport::for_slots(&slots[..2]).is_err());
@@ -3311,6 +3383,8 @@ while IFS= read -n 1 -r; do :; done
         }
         for manager in &mut managers {
             manager.shutdown().await;
+            #[cfg(not(feature = "inproc-encoder"))]
+            assert_eq!(*manager.preview_producer_rx().borrow(), None);
         }
         assert!(CaptureExport::for_slots(&slots).is_err());
         Ok(())
