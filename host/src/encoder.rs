@@ -35,6 +35,14 @@ enum InputFrameMode {
     TaggedRepeat,
 }
 
+fn packetizer_codec_for(id: ffmpeg_next::codec::Id) -> Result<Codec> {
+    match id {
+        ffmpeg_next::codec::Id::H264 => Ok(Codec::H264),
+        ffmpeg_next::codec::Id::HEVC => Ok(Codec::Hevc),
+        _ => anyhow::bail!("unsupported codec ID for Annex B packetizer"),
+    }
+}
+
 impl Encoder {
     /// `name` is an libavcodec encoder name such as `h264_nvenc`.
     pub fn new(
@@ -52,10 +60,11 @@ impl Encoder {
             "vaapih264enc" => "h264_vaapi",
             _ => name,
         };
-        let hevc = name == "hevc_vaapi";
-        let vaapi = hevc || name == "h264_vaapi";
+        let vaapi = matches!(name, "hevc_vaapi" | "h264_vaapi");
         let codec = ffmpeg_next::encoder::find_by_name(name)
             .with_context(|| format!("encoder {} not available in this libavcodec", name))?;
+        let packetizer_codec = packetizer_codec_for(codec.id())?;
+        let hevc = packetizer_codec == Codec::Hevc;
 
         let mut ctx = ffmpeg_next::codec::context::Context::new_with_codec(codec)
             .encoder()
@@ -147,7 +156,7 @@ impl Encoder {
             inner,
             frame,
             repeat_surface: None,
-            packetizer: H264AnnexBPacketizer::new(if hevc { Codec::Hevc } else { Codec::H264 }),
+            packetizer: H264AnnexBPacketizer::new(packetizer_codec),
             pts: 0,
             #[cfg(test)]
             vaapi_uploads: std::cell::Cell::new(0),
@@ -647,6 +656,20 @@ fn wait_fifo_readable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_ids_select_matching_annex_b_packetizer() -> Result<()> {
+        assert_eq!(packetizer_codec_for(ffmpeg_next::codec::Id::H264)?, Codec::H264);
+        assert_eq!(packetizer_codec_for(ffmpeg_next::codec::Id::HEVC)?, Codec::Hevc);
+        assert!(packetizer_codec_for(ffmpeg_next::codec::Id::MPEG4).is_err());
+
+        ffmpeg_next::init()?;
+        if let Some(codec) = ffmpeg_next::encoder::find_by_name("hevc_nvenc") {
+            assert_eq!(codec.id(), ffmpeg_next::codec::Id::HEVC);
+            assert_eq!(packetizer_codec_for(codec.id())?, Codec::Hevc);
+        }
+        Ok(())
+    }
 
     fn no_wait() -> impl FnMut() -> std::io::Result<()> {
         || Ok(())
