@@ -10,6 +10,7 @@ use tokio::{sync::watch, time::{timeout_at, Instant}};
 
 mod durable;
 mod enrollment;
+mod native;
 pub(super) use durable::RoleCommit;
 pub(super) use enrollment::enroll;
 
