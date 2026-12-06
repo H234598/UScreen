@@ -332,7 +332,35 @@ fn run_system_setup() -> Result<(), String> {
     }
 }
 
+fn daemon_unit_action(verb: &str) -> Result<(), String> {
+    let out = Command::new("systemctl")
+        .args(["--user", verb, "uscreen.service"])
+        .output()
+        .map_err(|error| format!("systemctl {verb} failed: {error}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("systemctl {verb} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
 fn start_daemon() -> Result<(), String> {
+    // Starting a loaded (but inactive) unit keeps its drop-ins and Android
+    // package selection. Only a genuinely absent unit uses standalone mode.
+    match Command::new("systemctl")
+        .args(["--user", "show", "--property=LoadState", "--value", "uscreen.service"])
+        .output()
+    {
+        Ok(out) if out.status.success() => match String::from_utf8_lossy(&out.stdout).trim() {
+            "not-found" => (),
+            "" => return Err("systemctl did not report the UScreen service load state".into()),
+            _ => return daemon_unit_action("start"),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+        Ok(out) => return Err(format!("systemctl show failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        Err(error) => return Err(format!("systemctl show failed: {error}")),
+    }
+
     let bin = find_uscreen_bin().ok_or("uscreen binary not found — run `make install`")?;
     let log_dir = PathBuf::from(format!("{}/.local/share/uscreen", home()));
     let _ = std::fs::create_dir_all(&log_dir);
@@ -424,15 +452,7 @@ impl DaemonAction {
             .output()
             .is_ok_and(|out| out.status.success());
         if managed {
-            let out = Command::new("systemctl")
-                .args(["--user", verb, "uscreen.service"])
-                .output()
-                .map_err(|e| format!("systemctl {verb} failed: {e}"))?;
-            return if out.status.success() {
-                Ok(())
-            } else {
-                Err(format!("systemctl {verb} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
-            };
+            return daemon_unit_action(verb);
         }
         stop_daemon()?;
         if matches!(self, Self::Restart) {
@@ -1457,6 +1477,61 @@ test "$1" = apply-rates
             std::fs::read_to_string(PathBuf::from(home()).join("daemon-actions")).unwrap(),
             "apply-rates --fps 0 --quality 16\n"
         );
+    }
+
+    #[test]
+    fn inactive_installed_service_starts_via_systemd() {
+        if !isolated("inactive_installed_service_starts_via_systemd", r#"#!/bin/sh
+echo standalone > "$HOME/standalone"
+"#) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(home());
+        let systemctl = root.join("systemctl");
+        std::fs::write(&systemctl, r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/unit-actions"
+case "$2" in
+    show) printf '%s\n' loaded ;;
+    start) test ! -f "$HOME/start-fails" || { echo 'User unit start failed' >&2; exit 1; } ;;
+    *) exit 1 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        DaemonAction::Start.run().unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("unit-actions")).unwrap(),
+            "--user show --property=LoadState --value uscreen.service\n--user start uscreen.service\n");
+        std::fs::write(root.join("start-fails"), "").unwrap();
+        assert!(DaemonAction::Start.run().unwrap_err().contains("User unit start failed"));
+        assert!(!root.join("standalone").exists());
+    }
+
+    #[test]
+    fn missing_user_service_keeps_the_standalone_start() {
+        if !isolated("missing_user_service_keeps_the_standalone_start", r#"#!/bin/sh
+echo "$1" > "$HOME/standalone"
+"#) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(home());
+        let systemctl = root.join("systemctl");
+        std::fs::write(&systemctl, r#"#!/bin/sh
+if [ "$2" = show ]; then
+    printf '%s\n' not-found
+else
+    exit 1
+fi
+"#).unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        DaemonAction::Start.run().unwrap();
+        let started = root.join("standalone");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "Standalone daemon did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read_to_string(started).unwrap(), "start\n");
     }
 
     #[test]
