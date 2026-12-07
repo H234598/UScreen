@@ -2348,6 +2348,13 @@ static void *writer_thread(void *arg) {
                     deadline = idle_deadline_ns;
             }
             if (now_ns >= deadline) {
+                /* An identical NV12 frame does not need space in the FIFO. */
+                if (have_frame && !opened_fifo && g_latest_valid && !capture_pixels_changed()) {
+                    g_latest_valid = 0;
+                    /* Do not clear dirty rows. A newer grab may have marked
+                       rows for a frame that is still being converted. */
+                    continue;
+                }
                 struct pollfd fifo = { .fd = g_capture_fifo_fd, .events = POLLOUT };
                 if (poll(&fifo, 1, 0) != 1 || fifo.revents != POLLOUT) {
                     if (early_repeat) {
@@ -2371,12 +2378,6 @@ static void *writer_thread(void *arg) {
                         continue;
                     }
                     wait_for_writer_event(awaiting_room_until_ns - now_ns, POLLOUT);
-                    continue;
-                }
-                if (have_frame && !opened_fifo && g_latest_valid && !capture_pixels_changed()) {
-                    g_latest_valid = 0;
-                    /* Do not clear dirty rows. A newer grab may have marked
-                       rows for a frame that is still being converted. */
                     continue;
                 }
                 /* An already paced quiet picture can leave the decoder

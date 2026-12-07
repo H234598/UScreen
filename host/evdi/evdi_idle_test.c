@@ -50,6 +50,8 @@ static atomic_int main_fifo_write_calls;
 static atomic_int main_fifo_writev_calls;
 static atomic_int main_fifo_partial_writev_calls;
 static atomic_int main_fifo_poll_calls;
+static atomic_int quantized_fifo_to_count = -1;
+static atomic_int quantized_fifo_polls;
 static atomic_bool main_fifo_reader_waiting;
 static _Thread_local bool main_fifo_counted_writer;
 static _Thread_local bool main_fifo_first_record_done;
@@ -221,6 +223,9 @@ static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
 }
 
 static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
+    if (count == 1 && ms == 0 && fds[0].fd >= 0
+            && (fds[0].events & POLLOUT) && fds[0].fd == atomic_load(&quantized_fifo_to_count))
+        atomic_fetch_add(&quantized_fifo_polls, 1);
     if (count == 1 && ms > 0 && (fds[0].events & POLLOUT)) {
         const bool capture = use_capture_fixture_clock && fds[0].fd == g_capture_fifo_fd;
         const bool preview = use_preview_deadline_fixture_clock && fds[0].fd == g_preview_fifo_fd;
@@ -1512,9 +1517,13 @@ static void quantized_rgb_changes_do_not_write_a_new_nv12_frame(void) {
     assert(read(pipes[0], frame, sizeof(frame)) == (ssize_t)sizeof(frame) && frame[0] == 16 && frame[32] == 128);
     offer_settled_picture(&identity, 1, now_ms() + 2500);
 
+    atomic_store(&quantized_fifo_polls, 0);
+    atomic_store(&quantized_fifo_to_count, pipes[1]);
     g_framebuffer[g_off_b] = 1;
     grab_now();
     assert(poll(&ready, 1, 150) == 0 && "this RGB change left the packed Y and UV unchanged");
+    atomic_store(&quantized_fifo_to_count, -1);
+    assert(atomic_load(&quantized_fifo_polls) == 0 && "identical NV12 need not poll for FIFO space");
 
     /* A real chroma change with the same luma must still be sent. */
     for (int y = 0; y < 2; y++) {
@@ -3342,6 +3351,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(test_mode, "settled-fifo") == 0) {
         settled_fifo_waits_longer_only_for_the_current_picture();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "unchanged-nv12") == 0) {
+        packed_dirty_rows_match_a_full_comparison();
+        quantized_rgb_changes_do_not_write_a_new_nv12_frame();
         close(g_writer_event);
         close(g_preview_event);
         return 0;
