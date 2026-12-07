@@ -277,14 +277,23 @@ impl SettledPicture {
     fn new(generation: u64, revision: u64) -> Option<Self> {
         // Share Linux's clock with the helper. Measure when the picture is
         // granted, so a delayed control byte cannot renew it on arrival.
+        let expires_ms = Self::monotonic_ms()?.checked_add(2500)?;
+        Some(Self { generation, revision, expires_ms })
+    }
+
+    fn monotonic_ms() -> Option<u64> {
         let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
             return None;
         }
-        let expires_ms = u64::try_from(now.tv_sec).ok()?.checked_mul(1000)?
-            .checked_add(u64::try_from(now.tv_nsec).ok()? / 1_000_000)?
-            .checked_add(2500)?;
-        Some(Self { generation, revision, expires_ms })
+        u64::try_from(now.tv_sec).ok()?.checked_mul(1000)?
+            .checked_add(u64::try_from(now.tv_nsec).ok()? / 1_000_000)
+    }
+
+    #[cfg(feature = "inproc-encoder")]
+    pub(crate) fn covers(self, generation: u64, revision: Option<u64>) -> bool {
+        self.generation == generation && Some(self.revision) == revision
+            && Self::monotonic_ms().is_some_and(|now| now < self.expires_ms)
     }
 }
 
@@ -1613,6 +1622,82 @@ mod tests {
     async fn sole_tablet_holds_only_a_mature_presented_revision_and_resets_after_a_skip() {
         check_direct_still(Codec::H264).await;
         check_direct_still(Codec::Hevc).await;
+    }
+
+    #[cfg(feature = "inproc-encoder")]
+    #[tokio::test]
+    async fn native_capture_encodes_fewer_confirmed_still_repeats() -> Result<()> {
+        use std::{io::Write, os::unix::ffi::OsStrExt};
+        use tokio::{net::unix::pipe::OpenOptions, time::timeout};
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("still.fifo");
+        let fifo = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+        // The private directory owns the FIFO for this test.
+        if unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut input = OpenOptions::new().read_write(true).open_sender(&path)?;
+        let full = |luma| {
+            let mut record = vec![128; 1 + 32 * 32 * 3 / 2];
+            record[0] = 0;
+            record[1..=32 * 32].fill(luma);
+            record
+        };
+        let (output, mut packets) = broadcast::channel(8);
+        let sessions = Arc::new(VideoSessions::default());
+        let worker_sessions = sessions.clone();
+        let requested = Arc::new(AtomicBool::new(false));
+        let worker_requested = requested.clone();
+        let (stop, wake) = crate::encoder::EncoderStop::channel();
+        let signal = stop.keyframe_signal().context("missing encoder wake socket")?;
+        let worker = tokio::task::spawn_blocking(move || {
+            crate::encoder::run(path.to_str().context("test FIFO path")?, "libx264",
+                32, 32, 30, 4_000, 16, false, output, &worker_sessions, 0,
+                worker_requested, wake, LatencyTracker::new(0), true)
+        });
+        let packet_timeout = Duration::from_secs(2);
+        input.write_all(&full(40)).await?;
+        let first = timeout(packet_timeout, packets.recv()).await??;
+        assert_eq!(first.raw_revision, Some(1), "native tagged pictures must have a content revision");
+        let settled = sessions.state.lock().unwrap().settled.clone();
+        settled.send_replace(SettledPicture::new(0, 1));
+
+        input.write_all(&[1, 1, 1, 1]).await?;
+        assert!(timeout(Duration::from_millis(100), packets.recv()).await.is_err(),
+            "a confirmed picture must skip early repeat records");
+
+        requested.store(true, Ordering::Relaxed);
+        (&*signal).write_all(&[1])?;
+        let keyframe = timeout(packet_timeout, packets.recv()).await??;
+        assert!(keyframe.is_idr && keyframe.codec_config.is_some());
+        assert_eq!(keyframe.raw_revision, Some(1));
+
+        // The stream keeps publishing at a low rate so the viewer receives a heartbeat.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        input.write_all(&[1]).await?;
+        let still = timeout(packet_timeout, packets.recv()).await??;
+        assert_eq!(still.raw_revision, Some(1));
+
+        input.write_all(&full(210)).await?;
+        let changed = timeout(packet_timeout, packets.recv()).await??;
+        assert_eq!(changed.raw_revision, Some(2));
+        assert!(settled.borrow().is_none(), "new pixels must revoke the settled interval");
+
+        // A stale generation, a stale picture, and an expired lease cannot hold repeats.
+        for lease in [
+            SettledPicture::new(1, 2).unwrap(),
+            SettledPicture::new(0, 1).unwrap(),
+            SettledPicture { generation: 0, revision: 2, expires_ms: 0 },
+        ] {
+            settled.send_replace(Some(lease));
+            input.write_all(&[1]).await?;
+            assert_eq!(timeout(packet_timeout, packets.recv()).await??.raw_revision, Some(2));
+        }
+
+        drop(stop);
+        timeout(packet_timeout, worker).await???;
+        Ok(())
     }
 
     async fn check_direct_still(codec: Codec) {

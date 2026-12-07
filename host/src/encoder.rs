@@ -25,7 +25,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
+
+const SETTLED_REPEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Encoder {
     inner: ffmpeg_next::encoder::Video,
@@ -33,6 +36,7 @@ pub struct Encoder {
     repeat_surface: Option<ffmpeg_next::frame::Video>,
     packetizer: H264AnnexBPacketizer,
     pts: i64,
+    tagged_revision: Option<u64>,
     #[cfg(test)]
     vaapi_uploads: std::cell::Cell<usize>,
 }
@@ -170,6 +174,7 @@ impl Encoder {
             repeat_surface: None,
             packetizer: H264AnnexBPacketizer::new_native(packetizer_codec),
             pts: 0,
+            tagged_revision: None,
             #[cfg(test)]
             vaapi_uploads: std::cell::Cell::new(0),
         })
@@ -227,7 +232,11 @@ impl Encoder {
         force_idr: bool,
         frame_mode: InputFrameMode,
     ) -> Result<VideoPacketList> {
-        self.frame.set_pts(Some(self.pts));
+        if matches!(frame_mode, InputFrameMode::Full) {
+            self.tagged_revision = self.tagged_revision.and_then(|revision| revision.checked_add(1));
+        }
+        let submitted_pts = self.pts;
+        self.frame.set_pts(Some(submitted_pts));
         self.pts += 1;
         if force_idr {
             self.frame.set_kind(ffmpeg_next::picture::Type::I);
@@ -257,7 +266,7 @@ impl Encoder {
         self.inner
             .send_frame(surface.unwrap_or(&self.frame))
             .context("send frame")?;
-        self.drain()
+        self.drain(submitted_pts)
     }
 
     fn upload_vaapi(&self) -> Result<ffmpeg_next::frame::Video> {
@@ -281,16 +290,22 @@ impl Encoder {
         Ok(surface)
     }
 
-    fn drain(&mut self) -> Result<VideoPacketList> {
+    fn drain(&mut self, submitted_pts: i64) -> Result<VideoPacketList> {
         let mut out = VideoPacketList::new();
         let mut packet = ffmpeg_next::Packet::empty();
         loop {
             match self.inner.receive_packet(&mut packet) {
                 Ok(()) => {
                     if let Some(data) = packet.data() {
-                        for mut frame in self.packetizer.push_frame(data) {
+                        let frames = self.packetizer.push_frame(data);
+                        // Missing or delayed timestamps cannot identify the retained pixels.
+                        let revision = self.tagged_revision.filter(|_| {
+                            packet.pts() == Some(submitted_pts) && frames.len() == 1
+                        });
+                        for mut frame in frames {
                             // A new receiver needs a random-access picture and its parameter sets.
                             frame.is_idr &= frame.codec_config.is_some();
+                            frame.raw_revision = revision;
                             out.push(frame);
                         }
                     }
@@ -505,7 +520,11 @@ pub fn run(
     latency: crate::latency::LatencyTracker,
     repeat_records: bool,
 ) -> Result<()> {
-    let open = |low_power| Encoder::new(encoder_name, width, height, fps, bitrate_kbps, quality, low_power);
+    let open = |low_power| -> Result<Encoder> {
+        let mut encoder = Encoder::new(encoder_name, width, height, fps, bitrate_kbps, quality, low_power)?;
+        encoder.tagged_revision = repeat_records.then_some(0);
+        Ok(encoder)
+    };
     let try_low_power = encoder_name == "hevc_vaapi" && fps >= 120 && !ten_bit;
     let mut enc = if try_low_power { None } else { Some(open(false)?) };
     let frame_size = (width as usize) * (height as usize) * 3 / 2;
@@ -532,6 +551,8 @@ pub fn run(
     let mut buf = vec![0u8; frame_size];
     let mut have_complete_frame = false;
     let mut allow_idle_idr = true;
+    let settled = repeat_records.then(|| sessions.settled_pictures());
+    let mut last_submission = Instant::now();
     let stop = &wake.stopped;
     let mut wait_readable = |after_eof| wake.wait_readable(fifo_fd, after_eof);
     while !stop.load(Ordering::Acquire) {
@@ -558,6 +579,14 @@ pub fn run(
         // At most one extra IDR between capture records, even with repeated joins.
         allow_idle_idr = !requested_idr;
         let force = requested_idr || idr_wanted.swap(false, Ordering::Relaxed);
+        if frame_kind == FrameRead::Repeat && !force && last_submission.elapsed() < SETTLED_REPEAT_INTERVAL
+            && settled.as_ref().and_then(|state| *state.borrow()).is_some_and(|picture| {
+                picture.covers(generation, enc.as_ref().and_then(|encoder| encoder.tagged_revision))
+            })
+        {
+            continue;
+        }
+        last_submission = Instant::now();
         let packets = if let Some(encoder) = &mut enc {
             if frame_kind != FrameRead::Full {
                 // Repeat retains the prior full pixels in the AVFrame; refresh only timing/kind.
@@ -1454,6 +1483,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(2), input.write_all(&full(48))).await??;
         let first = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
+        assert_eq!(first.raw_revision, repeat_records.then_some(1));
         let request = || -> Result<()> {
             pending.store(true, Ordering::Relaxed);
             if let Some(mut signal) = signal.as_deref() {
@@ -1466,12 +1496,14 @@ mod tests {
         let repeat = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
             .context("idle keyframe waited for another capture record")??;
         assert!(repeat.is_idr && repeat.codec_config.is_some());
+        assert_eq!(repeat.raw_revision, first.raw_revision);
         request()?;
         assert!(tokio::time::timeout(Duration::from_millis(60), rx.recv()).await.is_err(),
             "only one extra IDR may be generated between capture records");
         tokio::time::timeout(Duration::from_secs(2), input.write_all(&full(208))).await??;
         let changed = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
         assert!(changed.is_idr && changed.codec_config.is_some());
+        assert_eq!(changed.raw_revision, repeat_records.then_some(2));
         let pixels = decode_luma_sequence(&[first, repeat, changed], width, height)?;
         assert!(pixels[0].abs_diff(pixels[1]) <= 2);
         assert!(pixels[1].abs_diff(pixels[2]) >= 80);
