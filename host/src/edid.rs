@@ -20,6 +20,9 @@ pub const DEFAULT_WIDTH_MM: u32 = 310;
 pub const DEFAULT_HEIGHT_MM: u32 = 194;
 const BLOCK_BYTES: usize = 128;
 const TIMING_BYTES: usize = 18;
+// Cinnamon's XRandR reader requests 400 bytes and requires complete 128-byte
+// blocks. Keep the monitor identity readable using two extension blocks.
+const MAX_ALTERNATE_TIMINGS: usize = 1 + 2 * 6;
 const H_BLANK: u32 = 160;
 const V_BLANK: u32 = 38;
 
@@ -62,26 +65,34 @@ fn checksum(block: &mut [u8]) {
 
 fn alternate_timings(width: u32, height: u32, panel_refresh: u32) -> Vec<(u32, u32, u32)> {
     let preferred = panel_refresh.min(max_refresh(width, height));
+    let scaled = ((width * 3 / 4) & !1, (height * 3 / 4) & !1);
     let sizes = [
-        (width, height),
-        ((width * 3 / 4) & !1, (height * 3 / 4) & !1),
         (1920, 1200), (1920, 1080), (1280, 800), (1280, 720), (1024, 600), (800, 600),
         ((width / 2) & !1, (height / 2) & !1),
     ];
-    let mut timings = Vec::new();
+    let mut timings = Vec::with_capacity(MAX_ALTERNATE_TIMINGS);
+    let mut add = |(w, h), hz| {
+        let mode = (w, h, hz);
+        if timings.len() < MAX_ALTERNATE_TIMINGS
+            && (320..=width).contains(&w) && (200..=height).contains(&h)
+            && (24..=panel_refresh.min(max_refresh(w, h))).contains(&hz)
+            && (h + V_BLANK) * hz >= 15_000
+            && mode != (width, height, preferred) && !timings.contains(&mode)
+        {
+            timings.push(mode);
+        }
+    };
+    for hz in [30, 50, 60, 75, 90] {
+        add((width, height), hz);
+    }
+    for hz in [60, 90, panel_refresh.min(max_refresh(scaled.0, scaled.1)), 30] {
+        add(scaled, hz);
+    }
     for (w, h) in sizes {
-        if w < 320 || h < 200 || w > width || h > height {
-            continue;
-        }
-        let max = panel_refresh.min(max_refresh(w, h));
-        for hz in [24, 30, 50, 60, 75, 90, 100, 120, max] {
-            let mode = (w, h, hz);
-            if hz >= 24 && hz <= max && (h + V_BLANK) * hz >= 15_000
-                && mode != (width, height, preferred) && !timings.contains(&mode)
-            {
-                timings.push(mode);
-            }
-        }
+        add((w, h), 60.min(panel_refresh).min(max_refresh(w, h)));
+    }
+    for hz in [24, 100] {
+        add((width, height), hz);
     }
     timings
 }
@@ -185,6 +196,13 @@ pub fn make_edid_sized(
     edid[i + 10] = 0x01; // range limits only
     edid[i + 11..i + 18].copy_from_slice(b"\x0A      ");
 
+    let mut alternatives = alternatives.as_slice();
+    if let Some((&(w, h, hz), rest)) = alternatives.split_first() {
+        let timing = detailed_timing(w, h, hz, width_mm, height_mm);
+        edid[72..90].copy_from_slice(&timing);
+        max_clock = max_clock.max(u16::from_le_bytes([timing[0], timing[1]]));
+        alternatives = rest;
+    }
     // CTA-861 extensions hold six detailed timings per block. The preferred
     // mode and the monitor identity remain in the base block.
     for modes in alternatives.chunks(6) {
@@ -215,7 +233,7 @@ pub fn make_edid(width: u32, height: u32, refresh: u32) -> Vec<u8> {
 /// Bumped whenever the generator changes. It is part of the cache filename so
 /// that fixing a bug here actually reaches existing installs — without it, a
 /// stale file from a previous version would be reused forever.
-const EDID_GENERATION: u32 = 4;
+const EDID_GENERATION: u32 = 5;
 
 /// Write (or reuse) a generated EDID for this mode and return its path.
 pub fn ensure_edid_sized(
@@ -280,7 +298,7 @@ mod tests {
             let pixels = (w + blank(2)) * (h + blank(5));
             Some((w, h, (clock * 10_000 + pixels / 2) / pixels))
         };
-        let mut modes: Vec<_> = decode(&edid[54..72]).into_iter().collect();
+        let mut modes: Vec<_> = edid[54..126].chunks_exact(TIMING_BYTES).filter_map(decode).collect();
         for extension in edid[BLOCK_BYTES..].chunks_exact(BLOCK_BYTES) {
             assert_eq!(&extension[..4], &[0x02, 0x03, 0x04, 0]);
             modes.extend(extension[4..127].chunks_exact(TIMING_BYTES).filter_map(decode));
@@ -328,16 +346,20 @@ mod tests {
 
     #[test]
     fn tablet_edid_offers_native_and_smaller_modes_at_multiple_rates() {
-        let modes = advertised_modes(&make_edid(1920, 1200, 120));
+        let edid = make_edid(1920, 1200, 120);
+        assert!(edid.len() <= 384);
+        let modes = advertised_modes(&edid);
         assert_eq!(modes[0], (1920, 1200, 120));
-        for size in [(1920, 1200), (1920, 1080), (1440, 900), (1280, 800)] {
+        for size in [(1920, 1200), (1440, 900)] {
             for hz in [30, 60, 90, 120] {
                 assert_eq!(modes.iter().filter(|&&m| m == (size.0, size.1, hz)).count(), 1);
             }
         }
+        assert!(modes.contains(&(1920, 1080, 60)));
+        assert!(modes.contains(&(1280, 800, 60)));
         let large = advertised_modes(&make_edid(2960, 1848, 120));
         assert_eq!(large[0], (2960, 1848, 111));
-        assert!(large.contains(&(1920, 1200, 120)));
+        assert!(large.contains(&(2220, 1386, 120)));
         let limited = advertised_modes(&make_edid(1024, 600, 66));
         assert_eq!(limited[0], (1024, 600, 66));
         assert!(limited.contains(&(800, 600, 60)));
