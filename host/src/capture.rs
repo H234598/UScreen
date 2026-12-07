@@ -566,8 +566,12 @@ fn select_encoder_backend(
     }
 }
 
-fn capture_repeat_requested(backend_requested: bool, feature_available: bool, repeat_opt_in: bool) -> bool {
-    backend_requested && feature_available && repeat_opt_in
+fn capture_repeat_requested(
+    backend_requested: bool,
+    feature_available: bool,
+    repeat_setting: Option<&std::ffi::OsStr>,
+) -> bool {
+    backend_requested && feature_available && repeat_setting.is_none_or(|value| value == "1")
 }
 
 fn capture_repeat_enabled(requested: bool, native_backend: bool, helper_supported: bool) -> bool {
@@ -1079,7 +1083,7 @@ impl CaptureManager {
             capture_repeat_requested: capture_repeat_requested(
                 native_backend_requested,
                 cfg!(feature = "inproc-encoder"),
-                std::env::var_os(CAPTURE_FIFO_REPEAT_ENV).as_deref() == Some(std::ffi::OsStr::new("1")),
+                std::env::var_os(CAPTURE_FIFO_REPEAT_ENV).as_deref(),
             ),
             video_sessions: Arc::new(crate::stream::VideoSessions::with_latency(latency.clone())),
             mode_tx,
@@ -1729,8 +1733,8 @@ impl CaptureManager {
         if self.capture_repeat_requested {
             cmd.env(CAPTURE_FIFO_REPEAT_ENV, "1");
         } else {
-            // The default external encoder cannot decode the tagged stream,
-            // even if its parent happened to set the optional feature's flag.
+            // Only request support when a native encoder can use it later.
+            // The size alias still selects the protocol for each generation.
             cmd.env_remove(CAPTURE_FIFO_REPEAT_ENV);
         }
         cmd.env("USCREEN_FRAME_RATE_CONTROL", "1");
@@ -3630,7 +3634,13 @@ while IFS= read -n 1 -r; do :; done
     #[test]
     fn adopt_three_capture_slots_only_after_every_helper_is_verified() -> Result<()> {
         let private = tempfile::tempdir()?;
-        for request in [Some("1"), None] {
+        for (native, repeat) in [
+            (true, None),
+            (true, Some("1")),
+            (true, Some("0")),
+            (false, Some("1")),
+            (false, None),
+        ] {
             let runtime = tempfile::tempdir_in(private.path())?;
             let mut child = std::process::Command::new(std::env::current_exe()?);
             child.args(["--exact", "capture::helper_snapshot_tests::capture_fifo_handover_child",
@@ -3638,15 +3648,16 @@ while IFS= read -n 1 -r; do :; done
                 .env("XDG_RUNTIME_DIR", runtime.path())
                 .env("USCREEN_PRIVATE_FIFO_HANDOVER", runtime.path())
                 .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
-                .env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XAUTHORITY");
-            if let Some(request) = request {
-                child.env("USCREEN_CAPTURE_FIFO_REPEAT_V1", request)
-                    .env("USCREEN_ENCODER_BACKEND", "native");
-            } else {
-                child.env_remove("USCREEN_CAPTURE_FIFO_REPEAT_V1")
-                    .env_remove("USCREEN_ENCODER_BACKEND");
+                .env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XAUTHORITY")
+                .env_remove(CAPTURE_FIFO_REPEAT_ENV)
+                .env_remove(ENCODER_BACKEND_ENV);
+            if native {
+                child.env(ENCODER_BACKEND_ENV, "native");
             }
-            anyhow::ensure!(child.status()?.success(), "Private capture FIFO handover failed: {request:?}");
+            if let Some(value) = repeat {
+                child.env(CAPTURE_FIFO_REPEAT_ENV, value);
+            }
+            anyhow::ensure!(child.status()?.success(), "Private capture FIFO handover failed: native={native}, repeat={repeat:?}");
         }
         Ok(())
     }
@@ -3657,7 +3668,9 @@ while IFS= read -n 1 -r; do :; done
         let runtime = std::env::var_os("USCREEN_PRIVATE_FIFO_HANDOVER").context("No private FIFO fixture")?;
         anyhow::ensure!(Path::new(&runtime).is_dir() && std::env::var_os("XDG_RUNTIME_DIR") == Some(runtime),
             "The FIFO fixture requires a private runtime directory");
-        let requested = std::env::var("USCREEN_CAPTURE_FIFO_REPEAT_V1").as_deref() == Ok("1");
+        let native = std::env::var(ENCODER_BACKEND_ENV).as_deref() == Ok("native");
+        let repeat = std::env::var_os(CAPTURE_FIFO_REPEAT_ENV);
+        let requested = native && repeat.as_deref() != Some(std::ffi::OsStr::new("0"));
         let bash = std::path::Path::new("/bin/bash");
         let slots = [(1022, 422), (1021, 421), (1023, 423)];
         let fixture = r#"
@@ -4132,11 +4145,15 @@ mod tests {
     }
 
     #[test]
-    fn repeat_opt_in_alone_does_not_select_native_or_tagged_input() {
+    fn native_capture_requests_repeats_by_default_and_accepts_an_override() {
+        use std::ffi::OsStr;
         use super::capture_repeat_requested;
-        assert!(!capture_repeat_requested(false, true, true));
-        assert!(!capture_repeat_requested(true, false, true));
-        assert!(capture_repeat_requested(true, true, true));
+        assert!(capture_repeat_requested(true, true, None));
+        assert!(capture_repeat_requested(true, true, Some(OsStr::new("1"))));
+        assert!(!capture_repeat_requested(true, true, Some(OsStr::new("0"))));
+        assert!(!capture_repeat_requested(true, true, Some(OsStr::new(""))));
+        assert!(!capture_repeat_requested(false, true, Some(OsStr::new("1"))));
+        assert!(!capture_repeat_requested(true, false, None));
         assert!(!super::capture_repeat_enabled(true, false, true));
         assert!(!super::capture_repeat_enabled(true, true, false));
         assert!(super::capture_repeat_enabled(true, true, true));

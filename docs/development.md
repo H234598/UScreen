@@ -118,10 +118,11 @@ The native encoder starts when the first video viewer connects and parks
 eight seconds after the last viewer leaves. The virtual display and its
 independent preview stay active.
 
-Set `USCREEN_CAPTURE_FIFO_REPEAT_V1=1` as well to opt into one-byte repeat
-records with a compatible capture helper. This preserves the frame cadence
-and lets the native encoder reuse the previous pixels. FFmpeg never reads
-this tagged format.
+With a compatible capture helper, the native encoder uses one-byte repeat
+records for unchanged images by default. This preserves frame cadence and
+lets the encoder reuse the previous pixels. Set
+`USCREEN_CAPTURE_FIFO_REPEAT_V1=0` to use full NV12 frames for diagnostics.
+The external FFmpeg encoder uses full NV12 frames.
 
 The feature needs FFmpeg development headers (`ffmpeg-devel` from RPM Fusion
 on Fedora, or `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev` on
