@@ -449,6 +449,30 @@ class SpeakerPcmQueueTest {
         assertNull(queue.receiveWithin(0))
     }
 
+    @Test fun panPcmKeepsDelayedSamplesUsingTheNegotiatedBufferProfile() = runBlocking {
+        val pan = SpeakerBufferProfile.fromReady(680, requestedProfile = "bluetooth_pan")
+        val wireless = SpeakerBufferProfile.fromReady(680, requestedProfile = "unknown")
+        assertEquals(SpeakerBufferProfile.BLUETOOTH_PAN, pan)
+        assertEquals(SpeakerBufferProfile.HIGH_JITTER, wireless)
+        assertEquals(SpeakerBufferProfile.STANDARD, SpeakerBufferProfile.fromReady(null, requestedProfile = "bluetooth_pan"))
+        assertEquals(pan, SpeakerBufferProfile.fromReady(680, SpeakerOpusMode.LEGACY, "bluetooth_pan"))
+        assertEquals(wireless.trackFrames, pan.trackFrames)
+
+        // This 1.2 second burst fits the PAN receive queue but exceeds the WLAN budget.
+        val packets = List(450) { id -> ByteArray(512) { id.toByte() }.toByteString() }
+        val queue = SpeakerPcmQueue().apply { configure(pan) }
+        val wlanQueue = SpeakerPcmQueue().apply { configure(wireless) }
+        packets.forEach {
+            queue.offer(it)
+            wlanQueue.offer(it)
+        }
+
+        assertEquals(0L, queue.takeArrivalStats().discardedPcmBytes)
+        assertEquals(57_600L, wlanQueue.takeArrivalStats().discardedPcmBytes)
+        for (packet in packets) assertEquals(packet, queue.receiveWithin(0))
+        assertNull(queue.receiveWithin(0))
+    }
+
     @Test fun emptyTrackKeepsMoreOfAPanRecoveryBurst() = runBlocking {
         for (opus in listOf(false, true)) {
             val queue = highJitterQueue(opus)

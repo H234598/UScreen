@@ -388,6 +388,9 @@ fn ready_response(kind: MediaKind, instance: u32, speaker_route: SpeakerRoute) -
     let mut response = serde_json::json!({"status": "ready", "device": kind.label(instance)});
     if let Some(milliseconds) = speaker_route.buffer_ms().filter(|_| kind == MediaKind::Speaker) {
         response["speaker_buffer_ms"] = milliseconds.into();
+        if speaker_route.is_pan() {
+            response["speaker_buffer_profile"] = "bluetooth_pan".into();
+        }
     }
     response
 }
@@ -1112,6 +1115,11 @@ mod tests {
                 } else {
                     assert!(ready.get("speaker_buffer_ms").is_none());
                 }
+                let pan = kind == MediaKind::Speaker && route.is_pan();
+                assert_eq!(
+                    ready.get("speaker_buffer_profile").and_then(serde_json::Value::as_str),
+                    pan.then_some("bluetooth_pan"),
+                );
             }
         }
     }

@@ -280,7 +280,9 @@ internal class TabletMediaUpload(
                             if (hostVerified) {
                                 if (ready.isCompleted) return
                                 val profile = speakerFrames?.let {
-                                    SpeakerBufferProfile.fromReady(reply.opt("speaker_buffer_ms"), speakerOpus)
+                                    SpeakerBufferProfile.fromReady(
+                                        reply.opt("speaker_buffer_ms"), speakerOpus, reply.opt("speaker_buffer_profile"),
+                                    )
                                 } ?: SpeakerBufferProfile.STANDARD
                                 // Publish the authenticated limits before the playback coroutine can resume.
                                 speakerFrames?.configure(
@@ -376,8 +378,8 @@ internal class TabletMediaUpload(
             if (speakerFrames != null) {
                 val decoder = speakerOpus?.let { SpeakerOpusDecoder.open(it) }
                 decoder.use {
-                    val profile = speakerOpus?.let { "opus bitrateKbps=${it.bitrateKbps}" } ?: "pcm"
-                    Log.i("UScreenMedia", "Tablet speaker ready, mode=$profile")
+                    val mode = speakerOpus?.let { "opus bitrateKbps=${it.bitrateKbps}" } ?: "pcm"
+                    Log.i("UScreenMedia", "Tablet speaker ready, mode=$mode bufferProfile=$speakerBuffer")
                     streamSpeaker(speakerFrames, decoder, speakerBuffer) { onActive(device) }
                 }
                 return

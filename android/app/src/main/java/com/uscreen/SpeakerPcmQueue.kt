@@ -29,9 +29,15 @@ internal enum class SpeakerBufferProfile(
     val sharesTrackSpace: Boolean get() = this != STANDARD
 
     companion object {
-        fun fromReady(requestedTrackMs: Any?, opusMode: SpeakerOpusMode? = null): SpeakerBufferProfile = when (requestedTrackMs) {
+        fun fromReady(
+            requestedTrackMs: Any?,
+            opusMode: SpeakerOpusMode? = null,
+            requestedProfile: Any? = null,
+        ): SpeakerBufferProfile = when (requestedTrackMs) {
             HIGH_JITTER.trackMs, HIGH_JITTER.trackMs.toLong() ->
-                if (opusMode == SpeakerOpusMode.PAN_72) BLUETOOTH_PAN else HIGH_JITTER
+                if (requestedProfile == "bluetooth_pan" || opusMode == SpeakerOpusMode.PAN_72) {
+                    BLUETOOTH_PAN
+                } else HIGH_JITTER
             else -> STANDARD
         }
     }
