@@ -108,9 +108,9 @@ cargo build --release --manifest-path host/Cargo.toml --features inproc-encoder
 
 The feature adds an optional libavcodec backend and keeps the FFmpeg child as
 the default. Set `USCREEN_ENCODER_BACKEND=auto` in the daemon's environment
-to try in-process encoding for eligible 8-bit VAAPI streams. The
-`USCREEN_ENCODER_BACKEND=native` setting also enables eligible NVENC and
-software `libx264` streams.
+to try in-process encoding for eligible 8-bit VAAPI and software `libx264`
+streams. The `USCREEN_ENCODER_BACKEND=native` setting also enables eligible
+NVENC streams.
 Set `USCREEN_ENCODER_BACKEND=external` to select the FFmpeg child for every
 profile. Main10 streams use the FFmpeg child.
 If the native encoder reports a failure, the stream restarts with FFmpeg using a new

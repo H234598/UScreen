@@ -594,10 +594,11 @@ fn select_encoder_backend(
     encoder: &str,
     ten_bit: bool,
 ) -> EncoderBackend {
+    let supports_auto = is_vaapi(encoder) || encoder == "libx264";
     let native_codec_supported = match preference {
         EncoderBackendPreference::External => false,
-        EncoderBackendPreference::Auto => is_vaapi(encoder),
-        EncoderBackendPreference::Native => is_vaapi(encoder) || matches!(encoder, "h264_nvenc" | "hevc_nvenc" | "libx264"),
+        EncoderBackendPreference::Auto => supports_auto,
+        EncoderBackendPreference::Native => supports_auto || matches!(encoder, "h264_nvenc" | "hevc_nvenc"),
     };
     if feature_available && native_codec_supported && !ten_bit {
         EncoderBackend::Native
@@ -4540,7 +4541,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_uses_native_for_eight_bit_vaapi_only_when_available() {
+    fn auto_uses_native_for_eight_bit_vaapi_and_x264_when_available() {
         use super::{select_encoder_backend, EncoderBackend, EncoderBackendPreference::*};
 
         assert_eq!(select_encoder_backend(External, true, "h264_nvenc", false), EncoderBackend::External);
@@ -4555,7 +4556,9 @@ mod tests {
 
         assert_eq!(select_encoder_backend(Auto, true, "hevc_vaapi", true), EncoderBackend::External);
         assert_eq!(select_encoder_backend(Native, true, "hevc_vaapi", true), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Auto, true, "libx264", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, "libx264", false), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(Auto, false, "libx264", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, "libx264", true), EncoderBackend::External);
         assert_eq!(select_encoder_backend(External, true, "libx264", false), EncoderBackend::External);
         assert_eq!(select_encoder_backend(Native, false, "libx264", false), EncoderBackend::External);
         assert_eq!(select_encoder_backend(Native, true, "libx264", false), EncoderBackend::Native);
