@@ -1515,14 +1515,18 @@ static inline bool rgb_block_changed_at(const u32a *src, const u32a *ref,
         && (rgb_block_difference(src + offset, ref + offset) & mask);
 }
 
-static inline int rgb_row_changed(const u32a *src, const u32a *ref,
-                                   int width, uint32_t mask, struct rgb_row_hints *hints) {
-    if (width > 0 && ((src[0] ^ ref[0]) & mask)) return 1;
+static inline bool rgb_row_matches_hint(const u32a *src, const u32a *ref,
+                                        int width, uint32_t mask, const struct rgb_row_hints *hints) {
     /* Keep both discoveries in place on hits. Alternating changes then
        reach either block without exchanging their order on every row. */
-    if (rgb_block_changed_at(src, ref, width, mask, hints->recent)
-            || rgb_block_changed_at(src, ref, width, mask, hints->earlier))
-        return 1;
+    return (width > 0 && ((src[0] ^ ref[0]) & mask))
+        || rgb_block_changed_at(src, ref, width, mask, hints->recent)
+        || rgb_block_changed_at(src, ref, width, mask, hints->earlier);
+}
+
+static inline int rgb_row_changed(const u32a *src, const u32a *ref,
+                                   int width, uint32_t mask, struct rgb_row_hints *hints) {
+    if (rgb_row_matches_hint(src, ref, width, mask, hints)) return 1;
     /* A byte comparison has already found a difference. Probe the end of
        the row before scanning so right-edge changes don't make us reread it. */
     if (width >= 16) {
@@ -1560,20 +1564,36 @@ static int framebuffer_changed(unsigned char *changed_rows) {
     memset(changed_rows, 0, (size_t)g_dirty_bytes);
     int changed = 0;
     struct rgb_row_hints hints = { .recent = -1, .earlier = -1 };
+    int previous_row = -1;
     int width = g_out_w * g_scale;
     if (width > g_mode_w) width = g_mode_w;
     for (int cy = 0; cy < g_chroma_rows; cy++) {
         int y0 = cy * 2 * g_scale, y1 = y0 + 2 * g_scale;
         if (y1 > g_mode_h) y1 = g_mode_h;
         int row_changed = 0;
+        /* Motion often continues in the same part of the next chroma row.
+           A masked RGB hit is sufficient to mark the whole group. */
+        if (previous_row >= 0 && y0 + previous_row < y1) {
+            size_t offset = (size_t)(y0 + previous_row) * g_mode_stride;
+            const u32a *src = (const u32a *)(g_framebuffer + offset);
+            const u32a *ref = (const u32a *)(g_reference_frame + offset);
+            row_changed = rgb_row_matches_hint(src, ref, width, mask, &hints);
+        }
         for (int y = y0; y < y1 && !row_changed; y++) {
             const u32a *src = (const u32a *)(g_framebuffer + (size_t)y * g_mode_stride);
             const u32a *ref = (const u32a *)(g_reference_frame + (size_t)y * g_mode_stride);
             if (memcmp(src, ref, (size_t)width * 4) == 0)
                 continue;
+            int previous_hint = hints.recent;
             row_changed = rgb_row_changed(src, ref, width, mask, &hints);
+            /* A newly discovered column still needs to recur before it is
+               worth probing its row ahead of the full comparison. */
+            if (row_changed) previous_row = hints.recent == previous_hint ? y - y0 : -1;
         }
-        if (!row_changed) continue;
+        if (!row_changed) {
+            previous_row = -1;
+            continue;
+        }
         changed = 1;
         changed_rows[cy >> 3] |= (unsigned char)(1u << (cy & 7));
     }
