@@ -180,6 +180,7 @@ static long long now_us(void);
    Reported as percentiles so the cost of the pipe-to-ffmpeg design can be
    compared against the decode and wire costs measured on the other side. */
 #define LAT_SAMPLES 256
+static bool g_capture_stats = false;
 static int g_lat_us[LAT_SAMPLES];
 static int g_lat_count = 0;
 static long long g_latest_grab_us = 0;
@@ -1830,9 +1831,9 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
 static void request_update(long long now) {
     g_last_request_ms = now;
-    g_req_us = now_us();
+    if (g_capture_stats) g_req_us = now_us();
     if (evdi_request_update(g_handle, 0)) {
-        g_immediate_n++;
+        if (g_capture_stats) g_immediate_n++;
         g_update_state = UPDATE_READY;
     } else {
         g_update_state = UPDATE_WAITING;
@@ -1842,7 +1843,7 @@ static void request_update(long long now) {
 static void grab_frame(bool rearm_after_grab) {
     struct evdi_rect rects[64];
     int num_rects = 64;
-    long long t0 = now_us();
+    const long long t0 = g_capture_stats ? now_us() : 0;
     evdi_grab_pixels(g_handle, rects, &num_rects);
     long long grab_us = now_us();
     /* The ioctl has copied the pixels and released the driver's flip. Start
@@ -1851,11 +1852,13 @@ static void grab_frame(bool rearm_after_grab) {
        Empty or failed grabs retain the paced retry. */
     if (rearm_after_grab && num_rects > 0)
         request_update(now_ms());
-    g_grab_sum_us += grab_us - t0;
-    g_grab_n++;
-    if (num_rects <= 0) g_empty_n++;
+    if (g_capture_stats) {
+        g_grab_sum_us += grab_us - t0;
+        g_grab_n++;
+        if (num_rects <= 0) g_empty_n++;
+        else g_grab_count++;
+    }
     if (num_rects > 0) {
-        g_grab_count++;
         /* Under the swap lock: the writer thread reassigns the mask pointers
            when it takes a frame, so touching them unlocked would race.
            If the driver returned more rectangles than we gave it room for,
@@ -1881,8 +1884,10 @@ static void on_update_ready(int buffer_to_be_updated, void *user_data) {
     (void)buffer_to_be_updated;
     if (g_update_state != UPDATE_WAITING)
         return;
-    g_wait_sum_us += now_us() - g_req_us;
-    g_wait_n++;
+    if (g_capture_stats) {
+        g_wait_sum_us += now_us() - g_req_us;
+        g_wait_n++;
+    }
     g_update_state = UPDATE_IDLE;
     if (g_have_mode)
         grab_frame(g_pipeline);
@@ -2474,7 +2479,7 @@ static void *writer_thread(void *arg) {
         if (repeat_v1 && !repeat_record && !tag_pending && remaining == 0 && g_capture_fifo_fd >= 0)
             have_repeat_frame = true;
         /* Keepalive replays don't contribute to capture latency. */
-        long long latency_us = fresh && remaining == 0 && grab_us > 0 ? now_us() - grab_us : -1;
+        long long latency_us = g_capture_stats && fresh && remaining == 0 && grab_us > 0 ? now_us() - grab_us : -1;
         pthread_mutex_lock(&g_swap_mutex);
         g_preview_in_flight = NULL;
         /* Give the buffer back only if the grabber still uses its
@@ -2724,7 +2729,7 @@ static void run_event_loop(evdi_handle handle, int card) {
                 grab_now();
         }
 
-        if (now - last_stats_ms >= 5000) {
+        if (g_capture_stats && now - last_stats_ms >= 5000) {
             double elapsed = (now - last_stats_ms) / 1000.0;
             long long grabs = g_grab_count - stats_grab_base;
             fprintf(stderr, "[evdi-helper] %.1f grabs/s (total %lld), mode:%d dpms:%d pending:%d card=%d\n",
@@ -2802,6 +2807,8 @@ static int wait_for_device(int timeout_ms) {
 }
 
 int main(int argc, char *argv[]) {
+    const char *capture_stats = getenv("USCREEN_CAPTURE_STATS");
+    g_capture_stats = capture_stats && strcmp(capture_stats, "1") == 0;
     const char *edid_path = NULL;
     const char *fifo_path = NULL;
     const char *preview_fifo_path = NULL;

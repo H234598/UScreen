@@ -17,7 +17,7 @@ use tokio::net::unix::pipe::{Receiver as HelperEvents, Sender as HelperControl};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const RECONNECT_DELAY_MS: u64 = 2000;
 const ENCODER_IDLE_GRACE: Duration = Duration::from_secs(8);
@@ -1756,6 +1756,7 @@ impl CaptureManager {
         cmd.args(["--preview-fifo", &crate::runtime::preview_fifo_path_for(self.config.instance).to_string_lossy()]);
         cmd.env("USCREEN_SIZE_BOUND_FIFO", "1");
         cmd.env(CAPTURE_FIFO_STATUS_ENV, "1");
+        cmd.env("USCREEN_CAPTURE_STATS", if tracing::enabled!(tracing::Level::DEBUG) { "1" } else { "0" });
         if self.capture_repeat_requested {
             cmd.env(CAPTURE_FIFO_REPEAT_ENV, "1");
         } else {
@@ -3104,6 +3105,7 @@ impl CaptureManager {
         output_ready: Arc<AtomicBool>,
         tracked: Option<(tokio::process::ChildStderr, Option<OutputFrameRevisions>)>,
     ) -> Result<()> {
+        let report_rate = tracing::enabled!(tracing::Level::DEBUG);
         let mut total: u64 = 0;
         let mut frames: u64 = 0;
         let mut last_log = Instant::now();
@@ -3160,7 +3162,9 @@ impl CaptureManager {
                 return Ok(());
             }
 
-            total += n as u64;
+            if report_rate {
+                total += n as u64;
+            }
 
             for mut data in parsed_frames.flat_map(|frame| {
                 let revision = revisions.as_mut().and_then(|revisions| revisions.resolve_chunk(frame.is_empty()));
@@ -3174,6 +3178,9 @@ impl CaptureManager {
                 if waiting_for_first_idr.is_some() && data.codec_config.is_none() {
                     continue;
                 }
+                if report_rate {
+                    frames += 1;
+                }
                 if let Some(ready) = first_output.take() {
                     ready.store(true, Ordering::Release);
                 }
@@ -3185,10 +3192,8 @@ impl CaptureManager {
                     );
                     data.seq = latency.video_sequence();
                     sessions.publish_first_vaapi_idr(&tx, data);
-                    frames += 1;
                     continue;
                 }
-                frames += 1;
                 if tx.receiver_count() > 0 {
                     data.seq = latency.video_sequence();
                     if cached_keyframe.is_some() {
@@ -3200,7 +3205,7 @@ impl CaptureManager {
             }
             latency.maybe_report();
 
-            if last_log.elapsed().as_secs() >= 5 {
+            if report_rate && last_log.elapsed().as_secs() >= 5 {
                 let elapsed = last_log.elapsed().as_secs_f64();
                 let mbps = if elapsed > 0.0 {
                     (total as f64 / elapsed) / 1_048_576.0
@@ -3208,7 +3213,7 @@ impl CaptureManager {
                     0.0
                 };
                 let kbps = mbps * 8.0 * 1024.0;
-                info!(
+                debug!(
                     "Encoder: {} access units in {:.1}s, {:.1} MB/s ({:.0} kbps)",
                     frames, elapsed, mbps, kbps
                 );

@@ -535,7 +535,7 @@ impl LatencyTracker {
             } else {
                 "Direct video retained its displayed picture"
             };
-            info!(slot = self.slot, video_generation = stream, mirror = self.mirror, retained, aged_out = lost,
+            debug!(slot = self.slot, video_generation = stream, mirror = self.mirror, retained, aged_out = lost,
                 "{message}");
         }
         if samples.is_empty() {
@@ -557,9 +557,12 @@ impl LatencyTracker {
             }
             return;
         }
+        if !tracing::enabled!(tracing::Level::DEBUG) {
+            return;
+        }
 
         samples.sort_unstable();
-        info!(
+        debug!(
             slot = self.slot,
             video_generation = stream,
             mirror = self.mirror,
@@ -574,20 +577,20 @@ impl LatencyTracker {
 
         if !queue.is_empty() {
             queue.sort_unstable();
-            info!(video_generation = stream, mirror = self.mirror,
+            debug!(video_generation = stream, mirror = self.mirror,
                 "Mirror encoder output→write: p50 {:.1}ms  p95 {:.1}ms  ({} acknowledged frames)",
                 percentile_ms(&queue, 50), percentile_ms(&queue, 95), queue.len());
         }
         if !transport.is_empty() {
             transport.sort_unstable();
-            info!(video_generation = stream, mirror = self.mirror,
+            debug!(video_generation = stream, mirror = self.mirror,
                 "Mirror write start→video arrival + callback→host ACK: p50 {:.1}ms  p95 {:.1}ms  ({} paired samples)",
                 percentile_ms(&transport, 50), percentile_ms(&transport, 95), transport.len());
         }
         if !tablet.is_empty() {
             tablet.sort_unstable();
             remainder.sort_unstable();
-            info!(
+            debug!(
                 slot = self.slot,
                 video_generation = stream,
                 mirror = self.mirror,
@@ -602,7 +605,7 @@ impl LatencyTracker {
         if !release.is_empty() {
             release.sort_unstable();
             after_release.sort_unstable();
-            info!(slot = self.slot, video_generation = stream, mirror = self.mirror,
+            debug!(slot = self.slot, video_generation = stream, mirror = self.mirror,
                 "  tablet arrival→output release p50 {:.1}ms  p95 {:.1}ms  output release→callback p50 {:.1}ms  p95 {:.1}ms  ({} paired samples)",
                 percentile_ms(&release, 50), percentile_ms(&release, 95),
                 percentile_ms(&after_release, 50), percentile_ms(&after_release, 95), release.len());
@@ -610,7 +613,7 @@ impl LatencyTracker {
         if !codec.is_empty() {
             codec.sort_unstable();
             after_codec.sort_unstable();
-            info!(
+            debug!(
                 slot = self.slot,
                 video_generation = stream,
                 mirror = self.mirror,
@@ -1313,6 +1316,36 @@ mod tests {
         let seq = preview.frame_sequence_for_preview(Instant::now(), 1);
         current.acknowledge(seq, 0, None, None, false);
         assert!(tracker.begin_constrained_preview().has_bounded_bootstrap());
+    }
+
+    #[test]
+    fn routine_latency_reports_require_debug_but_missing_acknowledgements_are_visible() {
+        use std::io::{Read, Seek};
+
+        for level in [tracing::Level::INFO, tracing::Level::DEBUG] {
+            let mut log = tempfile::tempfile().unwrap();
+            let writer = log.try_clone().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time().with_ansi(false).with_max_level(level)
+                .with_writer(move || writer.try_clone().unwrap()).finish();
+            tracing::subscriber::with_default(subscriber, || {
+                let tracker = LatencyTracker::new(0);
+                let started = Instant::now() - std::time::Duration::from_millis(20);
+                let seq = tracker.on_encoded(started);
+                tracker.on_rendered(seq, 8_000, None, Some(4_000));
+                tracker.report(None, true, None);
+
+                tracker.inner.lock().unwrap().output.lost = 2;
+                tracker.report(None, true, None);
+            });
+            let mut records = String::new();
+            log.rewind().unwrap();
+            log.read_to_string(&mut records).unwrap();
+            let debug = level == tracing::Level::DEBUG;
+            assert_eq!(records.contains("Latency encode→render ACK"), debug, "{records}");
+            assert_eq!(records.contains("tablet arrival→output release"), debug, "{records}");
+            assert!(records.contains("no frames acknowledged by the tablet"), "{records}");
+        }
     }
 
     #[test]

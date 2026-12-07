@@ -40,6 +40,9 @@ These intervals need no clock synchronisation. Capture is measured separately
 changes, compare a known visual marker on the source and tablet and account
 for the capture or readback overhead.
 
+Set `RUST_LOG=uscreen=debug` for the daemon to collect the periodic capture,
+encoder throughput, and latency reports.
+
 ## Results
 
 ### Encode→render ACK over USB
@@ -118,4 +121,4 @@ on the roadmap.
 
 Reports with other hardware are welcome as
 [compatibility issues](https://github.com/majmichu1/UScreen/issues/new?template=compatibility.yml);
-the daemon's `Latency encode→display` log line is all it takes.
+the daemon's `Latency encode→render ACK` debug log is all it takes.
