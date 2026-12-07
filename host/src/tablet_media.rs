@@ -137,7 +137,9 @@ impl SpeakerFormat {
     fn ready_batch_limit(&self, route: SpeakerRoute) -> usize {
         match (route, self) {
             (SpeakerRoute::BluetoothPan, Self::Opus(_))
-            | (SpeakerRoute::ConfirmedNetwork, Self::Pcm { chunks: true }) => READY_SPEAKER_BATCH_PACKETS,
+            | (SpeakerRoute::BluetoothPan | SpeakerRoute::ConfirmedNetwork, Self::Pcm { chunks: true }) => {
+                READY_SPEAKER_BATCH_PACKETS
+            }
             _ => 1,
         }
     }
@@ -931,6 +933,8 @@ mod tests {
         for (opus, limit, expected_groups) in [
             (Some(SpeakerOpusMode::Pan72), 1, vec![1; 5]),
             (Some(SpeakerOpusMode::Pan72), READY_SPEAKER_BATCH_PACKETS, vec![4, 1]),
+            (None, chunks.ready_batch_limit(SpeakerRoute::BluetoothPan), vec![4, 1]),
+            (None, legacy.ready_batch_limit(SpeakerRoute::BluetoothPan), vec![1; 5]),
             (None, chunks.ready_batch_limit(SpeakerRoute::ConfirmedNetwork), vec![4, 1]),
             (None, legacy.ready_batch_limit(SpeakerRoute::ConfirmedNetwork), vec![1; 5]),
             (None, chunks.ready_batch_limit(SpeakerRoute::Unspecified), vec![1; 5]),
