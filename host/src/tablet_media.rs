@@ -134,6 +134,14 @@ enum SpeakerFormat {
 }
 
 impl SpeakerFormat {
+    fn ready_batch_limit(&self, route: SpeakerRoute) -> usize {
+        match (route, self) {
+            (SpeakerRoute::BluetoothPan, Self::Opus(_))
+            | (SpeakerRoute::ConfirmedNetwork, Self::Pcm { chunks: true }) => READY_SPEAKER_BATCH_PACKETS,
+            _ => 1,
+        }
+    }
+
     fn negotiate(kind: MediaKind, chunks: bool, opus: bool, opus_72: bool, prefer_opus: bool) -> Self {
         if kind == MediaKind::Speaker && prefer_opus {
             for mode in [opus_72.then_some(SpeakerOpusMode::Pan72), opus.then_some(SpeakerOpusMode::Legacy)]
@@ -388,14 +396,10 @@ async fn play_on_tablet(
     // A burst of short capture chunks must have the same continuity budget
     // as one of full-sized packets while the network catches up.
     let audio = SpeakerQueue::new(instance);
-    let batch_packets = if speaker_route.is_pan() && matches!(&speaker, SpeakerFormat::Opus(_)) {
-        PAN_OPUS_BATCH_PACKETS
-    } else {
-        1
-    };
+    let batch_packets = speaker.ready_batch_limit(speaker_route);
     let capture = async {
         match speaker {
-            SpeakerFormat::Pcm { chunks } => capture_speaker_pcm(stdout, &audio, chunks).await,
+            SpeakerFormat::Pcm { chunks } => capture_speaker_pcm(stdout, &audio, chunks, batch_packets).await,
             SpeakerFormat::Opus(encoder) => capture_speaker_opus(stdout, &audio, encoder, batch_packets).await,
         }
     };
@@ -408,7 +412,7 @@ async fn play_on_tablet(
 
 const SPEAKER_CAPTURE_IDLE: Duration = Duration::from_millis(40);
 const SPEAKER_CAPTURE_BLOCK_FRAMES: usize = 4096;
-const PAN_OPUS_BATCH_PACKETS: usize = 4;
+const READY_SPEAKER_BATCH_PACKETS: usize = 4;
 
 #[derive(Default)]
 struct SpeakerCaptureIdle {
@@ -512,12 +516,14 @@ async fn capture_speaker_pcm(
     stdout: impl AsyncRead + Unpin,
     audio: &SpeakerQueue,
     speaker_chunks: bool,
+    batch_packets: usize,
 ) -> Result<()> {
     let mut stdout = BufReader::with_capacity(SPEAKER_CAPTURE_BLOCK_FRAMES * PCM_FRAME_BYTES, stdout);
     // 20 ms of 48 kHz stereo signed 16-bit PCM.
     let mut pcm = [0; PCM_PACKET_BYTES];
     let mut buffered = 0;
     let mut idle = SpeakerCaptureIdle::default();
+    let mut packets_since_yield = 0;
     loop {
         let deadline = (!speaker_chunks && buffered >= PCM_FRAME_BYTES).then(|| idle.deadline());
         match read_speaker_input(&mut stdout, &mut pcm[buffered..], deadline).await? {
@@ -546,8 +552,13 @@ async fn capture_speaker_pcm(
                 buffered = remainder;
             }
         }
-        // Give a writable socket a turn during a burst from the capture pipe.
-        tokio::task::yield_now().await;
+        // A pending pipe read already gives the socket a turn. Bound the
+        // work when several chunks are buffered in one capture block.
+        packets_since_yield += 1;
+        if packets_since_yield == batch_packets {
+            packets_since_yield = 0;
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -870,7 +881,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn speaker_batches_ready_opus_without_waiting_or_changing_message_boundaries() {
+    async fn speaker_batches_ready_audio_without_waiting_or_changing_message_boundaries() {
         use std::{io, pin::Pin, task::{Context, Poll}};
         use tokio_tungstenite::tungstenite::{protocol::Role, WebSocket};
 
@@ -894,18 +905,32 @@ mod tests {
             }
         }
 
-        let mode = SpeakerOpusMode::Pan72;
-        for (limit, expected_groups) in [(1, vec![1; 5]), (PAN_OPUS_BATCH_PACKETS, vec![4, 1])] {
+        let chunks = SpeakerFormat::Pcm { chunks: true };
+        let legacy = SpeakerFormat::Pcm { chunks: false };
+        for (opus, limit, expected_groups) in [
+            (Some(SpeakerOpusMode::Pan72), 1, vec![1; 5]),
+            (Some(SpeakerOpusMode::Pan72), READY_SPEAKER_BATCH_PACKETS, vec![4, 1]),
+            (None, chunks.ready_batch_limit(SpeakerRoute::ConfirmedNetwork), vec![4, 1]),
+            (None, legacy.ready_batch_limit(SpeakerRoute::ConfirmedNetwork), vec![1; 5]),
+            (None, chunks.ready_batch_limit(SpeakerRoute::Unspecified), vec![1; 5]),
+        ] {
+            let frames_per_packet = if opus.is_some() { 480 } else { 512 };
+            let packet_bytes = opus.map_or(frames_per_packet * PCM_FRAME_BYTES, SpeakerOpusMode::packet_bytes);
             let audio = SpeakerQueue::new(0);
             for marker in 1..=5 {
-                audio.push_opus(vec![marker; mode.packet_bytes()], mode);
+                let bytes = vec![marker; packet_bytes];
+                if let Some(mode) = opus {
+                    audio.push_opus(bytes, mode);
+                } else {
+                    audio.push_pcm(&bytes);
+                }
             }
             let mut ws = WebSocketStream::from_raw_socket(Writes::default(), Role::Server, None).await;
             let started = Instant::now();
             let mut observed = Vec::new();
             while let Some(first) = audio.try_recv() {
                 let (frames, packets) = write_speaker_batch(&mut ws, &audio, first, limit).await.unwrap();
-                assert_eq!(frames, packets * 480);
+                assert_eq!(frames, packets * frames_per_packet);
                 observed.push(packets);
             }
             assert_eq!(started.elapsed(), Duration::ZERO);
@@ -915,9 +940,31 @@ mod tests {
             let bytes = writes.concat();
             let mut tablet = WebSocket::from_raw_socket(io::Cursor::new(bytes), Role::Client, None);
             for marker in 1..=5 {
-                assert_eq!(tablet.read().unwrap(), Message::Binary(vec![marker; mode.packet_bytes()]));
+                assert_eq!(tablet.read().unwrap(), Message::Binary(vec![marker; packet_bytes]));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn network_speaker_capture_releases_a_bounded_batch_of_ready_pcm() {
+        use std::{future::{Future, poll_fn}, task::Poll};
+
+        let audio = SpeakerQueue::new(0);
+        let limit = SpeakerFormat::Pcm { chunks: true }.ready_batch_limit(SpeakerRoute::ConfirmedNetwork);
+        let pcm: Vec<_> = (1u8..=5).flat_map(|marker| [marker; PCM_PACKET_BYTES]).collect();
+        let capture = capture_speaker_pcm(pcm.as_slice(), &audio, true, limit);
+        tokio::pin!(capture);
+        poll_fn(|cx| {
+            assert!(capture.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }).await;
+        // Both the aligned PCM and the per-message order survive the batch.
+        for marker in 1..=4 {
+            let packet = audio.try_recv().expect("ready network PCM was not batched");
+            assert_eq!(packet.bytes, vec![marker; PCM_PACKET_BYTES]);
+            assert_eq!(packet.frames, PCM_PACKET_BYTES / PCM_FRAME_BYTES);
+        }
+        assert!(audio.try_recv().is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1172,7 +1219,7 @@ mod tests {
             let packets = Arc::new(SpeakerQueue::new(0));
             let audio = packets.clone();
             let Ok(encoder) = SpeakerOpusEncoder::open(mode) else { continue };
-            let batch_packets = if matches!(mode, Pan72) { PAN_OPUS_BATCH_PACKETS } else { 1 };
+            let batch_packets = if matches!(mode, Pan72) { READY_SPEAKER_BATCH_PACKETS } else { 1 };
             let mut capture = tokio::spawn(async move { capture_speaker_opus(reader, &audio, encoder, batch_packets).await });
 
             // Both inputs contain a whole number of 480-sample Opus frames.
@@ -1286,7 +1333,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(3);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();
-        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, true).await });
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, true, 1).await });
         writer.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]).await.unwrap();
         let received = tokio::time::timeout(Duration::from_secs(1), async {
             let mut received = Vec::new();
@@ -1307,7 +1354,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(16);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();
-        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, false).await });
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, false, 1).await });
 
         writer.write_all(&[1, 2, 3]).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(80), packets.recv()).await.is_err());
@@ -1331,7 +1378,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(PCM_PACKET_BYTES);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();
-        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, false).await });
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, false, 1).await });
         let expected = [23, 51, 82].repeat(PCM_PACKET_BYTES / 3);
         let mut quanta = expected.chunks_exact(PCM_PACKET_BYTES / 3);
         for quantum in quanta.by_ref().take(2) {
@@ -1370,7 +1417,7 @@ mod tests {
             }
             assert!(packets.try_recv().is_none());
         };
-        let (_, capture, ()) = tokio::join!(source, capture_speaker_pcm(reader, &packets, false), verify);
+        let (_, capture, ()) = tokio::join!(source, capture_speaker_pcm(reader, &packets, false, 1), verify);
         assert_eq!(capture.unwrap_err().to_string(), "Linux speaker sink closed");
     }
 
@@ -1379,7 +1426,7 @@ mod tests {
         let (mut writer, reader) = tokio::io::duplex(8192);
         let packets = Arc::new(SpeakerQueue::new(0));
         let audio = packets.clone();
-        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, true).await });
+        let capture = tokio::spawn(async move { capture_speaker_pcm(reader, &audio, true, 1).await });
         let input: Vec<_> = (0..6 * 1024u32).flat_map(u32::to_le_bytes).collect();
         let received = tokio::time::timeout(Duration::from_secs(1), async {
             for quantum in input.chunks(1024 * PCM_FRAME_BYTES) {
