@@ -1294,7 +1294,25 @@ async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWri
     let mut replaced_repeats = 0u8;
     let mut deadline = Instant::now();
     loop {
-        if let Some((frame, early)) = next.take() {
+        if let Some((mut frame, mut early)) = next.take() {
+            let already_advanced = advance_still && !early
+                && revision == Some(frame.revision) && replaced_repeats > 0;
+            let permit = if !already_advanced && content.capacity() == 0 {
+                let permit = content.reserve().await.context("preview ended before encoding its input")?;
+                // Nothing from this picture has reached the encoder yet.
+                // Keep a pending repeat notification unless we substitute a
+                // different picture, so idle decoders still get successors.
+                let newer = frames.borrow().as_ref().is_some_and(|latest| latest.revision != frame.revision);
+                if newer {
+                    if let Some(latest) = frames.borrow_and_update().clone() {
+                        frame = latest;
+                        early = false;
+                    }
+                }
+                Some(permit)
+            } else {
+                None
+            };
             let mut write = true;
             if advance_still {
                 if early {
@@ -1319,7 +1337,11 @@ async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWri
             if write {
                 // A zero-latency, passthrough encoder delivers one AVI video
                 // chunk per input. Publish the exact revision before its bytes.
-                content.send(frame.revision).await.context("preview ended before encoding its input")?;
+                if let Some(permit) = permit {
+                    permit.send(frame.revision);
+                } else {
+                    content.send(frame.revision).await.context("preview ended before encoding its input")?;
+                }
                 let repeat = repeat_input && last_written == Some(frame.revision);
                 if repeat_input {
                     stdin.write_u8(u8::from(repeat)).await.context("feed preview encoder input tag")?;
@@ -3588,6 +3610,69 @@ printf 'static-resume-v1\n'
             forward.await.unwrap().unwrap();
             assert_eq!(encoder.read(&mut [0]).await.unwrap(), 0);
         }).await.expect("native preview input must progress to EOF");
+    }
+
+    #[tokio::test]
+    async fn raw_preview_chooses_the_latest_picture_after_encoder_backpressure() {
+        for advance_still in [false, true] {
+            for repeat_input in [false, true] {
+                let (frames, raw) = test_raw_source();
+                let (content, mut revisions) = mpsc::channel(2);
+                let (mut encoder, stdin) = tokio::io::duplex(16);
+                let mut forward = std::pin::pin!(forward_raw_preview(raw, stdin, content, advance_still, repeat_input));
+
+                assert!(futures_util::poll!(&mut forward).is_pending());
+                frames.send_replace(test_raw_frame(2));
+                assert!(futures_util::poll!(&mut forward).is_pending());
+                frames.send_replace(test_raw_frame(3));
+                assert!(futures_util::poll!(&mut forward).is_pending());
+                frames.send_replace(test_raw_frame(4));
+
+                assert_eq!(revisions.try_recv().unwrap(), 1);
+                assert!(futures_util::poll!(&mut forward).is_pending());
+                assert_eq!(revisions.try_recv().unwrap(), 2);
+                assert_eq!(revisions.try_recv().unwrap(), 4);
+                assert!(revisions.try_recv().is_err());
+                for picture in [1, 2, 4] {
+                    if repeat_input {
+                        assert_eq!(encoder.read_u8().await.unwrap(), 0);
+                    }
+                    assert_eq!(encoder.read_u8().await.unwrap(), picture);
+                }
+
+                frames.send_replace(test_raw_frame(4));
+                assert!(futures_util::poll!(&mut forward).is_pending());
+                assert_eq!(revisions.try_recv().unwrap(), 4);
+                assert_eq!(encoder.read_u8().await.unwrap(), if repeat_input { 1 } else { 4 });
+
+                drop(frames);
+                forward.await.unwrap();
+                assert_eq!(encoder.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_preview_keeps_a_same_revision_notification_during_backpressure() {
+        let (frames, raw) = test_raw_source();
+        let (content, mut revisions) = mpsc::channel(1);
+        let (mut encoder, stdin) = tokio::io::duplex(16);
+        let mut forward = std::pin::pin!(forward_raw_preview(raw, stdin, content, false, true));
+
+        assert!(futures_util::poll!(&mut forward).is_pending());
+        frames.send_replace(test_raw_frame(2));
+        assert!(futures_util::poll!(&mut forward).is_pending());
+        frames.send_replace(test_raw_frame(2));
+
+        for revision in [1, 2, 2] {
+            assert_eq!(revisions.try_recv().unwrap(), revision);
+            assert!(futures_util::poll!(&mut forward).is_pending());
+        }
+        let mut records = [0; 5];
+        encoder.read_exact(&mut records).await.unwrap();
+        assert_eq!(records, [0, 1, 0, 2, 1]);
+        drop(frames);
+        forward.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
