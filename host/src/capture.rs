@@ -3087,7 +3087,6 @@ impl CaptureManager {
         output_ready: Arc<AtomicBool>,
         tracked: Option<(tokio::process::ChildStderr, Option<OutputFrameRevisions>)>,
     ) -> Result<()> {
-        let mut buf = vec![0u8; 512 * 1024];
         let mut total: u64 = 0;
         let mut frames: u64 = 0;
         let mut last_log = Instant::now();
@@ -3106,7 +3105,7 @@ impl CaptureManager {
         loop {
             // FFmpeg emits the mux note before writing the corresponding AVI
             // packet. Drain ready notes first, but never wait for correlation.
-            let n = tokio::select! {
+            let (n, parsed_frames) = tokio::select! {
                 biased;
                 note = async {
                     match mux_notes.as_mut() {
@@ -3134,7 +3133,7 @@ impl CaptureManager {
                     }
                     continue;
                 }
-                n = stdout.read(&mut buf) => n.context("Read error from encoder")?,
+                result = avi.read_frames(&mut stdout, 512 * 1024) => result?,
             };
 
             if n == 0 {
@@ -3146,7 +3145,7 @@ impl CaptureManager {
 
             total += n as u64;
 
-            for mut data in avi.push(&buf[..n])?.flat_map(|frame| {
+            for mut data in parsed_frames.flat_map(|frame| {
                 let revision = revisions.as_mut().and_then(|revisions| revisions.resolve_chunk(frame.is_empty()));
                 let mut packets = packetizer.push_direct_frame(frame);
                 if let [packet] = packets.as_mut_slice() {

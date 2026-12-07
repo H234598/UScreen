@@ -6,8 +6,10 @@
 //! carries the encoder's packet untouched, so a frame can leave the moment it
 //! is complete.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use bytes::BufMut;
 use std::ops::Range;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 const MOVI: &[u8] = b"movi";
 const VIDEO_CHUNK: &[u8] = b"00dc";
@@ -34,9 +36,32 @@ impl AviDemuxer {
 
     /// Add bytes from the encoder and borrow each completed frame until the next read.
     pub fn push(&mut self, data: &[u8]) -> Result<impl Iterator<Item = &[u8]> + '_> {
+        self.prepare_read();
+        self.buffer.extend_from_slice(data);
+        self.scan_frames()
+    }
+
+    /// Read directly into the demux buffer, keeping the caller's read limit.
+    pub(crate) async fn read_frames<'avi>(
+        &'avi mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        max_read: usize,
+    ) -> Result<(usize, impl Iterator<Item = &'avi [u8]> + 'avi)> {
+        self.prepare_read();
+        self.buffer.reserve(max_read);
+        let count = reader.read_buf(&mut (&mut self.buffer).limit(max_read)).await
+            .context("Read error from encoder")?;
+        Ok((count, self.scan_frames()?))
+    }
+
+    fn prepare_read(&mut self) {
+        // Only discard frames already returned to the caller. A cancelled
+        // read can leave an incomplete chunk here for the next read.
         self.buffer.drain(..std::mem::take(&mut self.consumed));
         self.frames.clear();
-        self.buffer.extend_from_slice(data);
+    }
+
+    fn scan_frames(&mut self) -> Result<impl Iterator<Item = &[u8]> + '_> {
         if self.in_movi || self.skip_header()? {
             self.scan_chunks()?;
         }
@@ -106,6 +131,38 @@ mod tests {
         data.extend_from_slice(&[0; 192]);
         data.extend_from_slice(b"LIST\0\0\0\0movi");
         data
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_reads_keep_partial_chunks_across_cancellation_and_respect_the_limit() {
+        use std::time::Duration;
+        use tokio::io::AsyncWriteExt;
+
+        let mut initial = header();
+        initial.extend(chunk(b"00dc", b"first"));
+        let next = chunk(b"00dc", b"second");
+        initial.extend_from_slice(&next[..9]);
+        let (mut writer, mut reader) = tokio::io::duplex(512);
+        let mut avi = AviDemuxer::with_empty_frames();
+        writer.write_all(&initial).await.unwrap();
+        {
+            let (read, frames) = avi.read_frames(&mut reader, 512).await.unwrap();
+            assert_eq!(read, initial.len());
+            assert!(frames.eq([b"first".as_slice()]));
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(1), avi.read_frames(&mut reader, 512))
+            .await.is_err());
+
+        writer.write_all(&next[9..]).await.unwrap();
+        writer.write_all(&chunk(b"00dc", b"")).await.unwrap();
+        {
+            let (read, frames) = avi.read_frames(&mut reader, next.len() - 9).await.unwrap();
+            assert_eq!(read, next.len() - 9);
+            assert!(frames.eq([b"second".as_slice()]));
+        }
+        let (read, frames) = avi.read_frames(&mut reader, 512).await.unwrap();
+        assert_eq!(read, CHUNK_HEADER_BYTES);
+        assert!(frames.eq([b"".as_slice()]));
     }
 
     #[test]

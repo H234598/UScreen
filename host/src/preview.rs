@@ -1356,21 +1356,21 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, output: &Previe
     } else {
         crate::avi::AviDemuxer::default()
     };
-    let mut buf = [0; 64 * 1024];
     let mut seq = 0u32;
     let mut deadline = progress_timeout.map(|gap| Instant::now() + gap);
     loop {
-        let count = if let Some(deadline) = deadline {
+        let read = avi.read_frames(&mut stdout, 64 * 1024);
+        let (count, frames) = if let Some(deadline) = deadline {
             anyhow::ensure!(Instant::now() < deadline, "native desktop encoder stopped producing AVC pictures");
-            tokio::time::timeout_at(deadline, stdout.read(&mut buf)).await
+            tokio::time::timeout_at(deadline, read).await
                 .context("native desktop encoder stopped producing AVC pictures")??
         } else {
-            stdout.read(&mut buf).await?
+            read.await?
         };
         if count == 0 {
             return Ok(());
         }
-        for frame in avi.push(&buf[..count])? {
+        for frame in frames {
             let content = match &mut raw_revisions {
                 Some((revisions, _)) => Some(revisions.recv().await.context("unpaired encoded preview frame")?),
                 None => None,
