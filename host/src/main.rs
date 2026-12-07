@@ -2179,7 +2179,7 @@ async fn adb_monitor(
                 if !standby_pending {
                     tokio::select! {
                         _ = display_standby::HostPower::changed(&mut host_power) => {},
-                        _ = standby.finished() => {},
+                        _ = standby.wait_for_work() => {},
                     }
                     standby_pending = true;
                 }
@@ -3080,7 +3080,7 @@ async fn adb_monitor(
             _ = display_standby::HostPower::changed(&mut host_power) => {
                 standby_pending = true;
             },
-            _ = standby.finished() => {
+            _ = standby.wait_for_work() => {
                 standby_pending = true;
             },
             _ = desktop_changed => {},

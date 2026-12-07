@@ -1,8 +1,8 @@
 //! Follow the host's DPMS state without changing the RandR layout.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
-use tokio::{sync::watch, task::JoinSet};
+use std::time::Duration;
+use tokio::{sync::watch, task::JoinSet, time::Instant};
 use x11rb::protocol::dpms::{ConnectionExt, DPMSMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -245,6 +245,7 @@ impl Controller {
                 continue;
             };
             tablet.in_flight = true;
+            tablet.retry_after = None;
             let serial = route.serial.to_owned();
             let hardware = route.hardware.to_owned();
             let transport_id = route.transport_id;
@@ -271,12 +272,30 @@ impl Controller {
         }
     }
 
-    pub(crate) async fn finished(&mut self) {
-        let Some(result) = self.jobs.join_next().await else {
-            return std::future::pending::<()>().await;
+    pub(crate) async fn wait_for_work(&mut self) {
+        let retry = self.tablets.values().filter_map(|tablet| tablet.retry_after).min();
+        let wait_for_retry = async {
+            match retry {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
         };
-        self.record_completion(result);
-        self.drain_completed();
+        tokio::select! {
+            Some(result) = self.jobs.join_next() => {
+                self.record_completion(result);
+                self.drain_completed();
+            }
+            _ = wait_for_retry => {
+                // Consume each elapsed deadline once, including for
+                // tablets without a route in the next reconciliation.
+                let now = Instant::now();
+                for tablet in self.tablets.values_mut() {
+                    if tablet.retry_after.is_some_and(|deadline| deadline <= now) {
+                        tablet.retry_after = None;
+                    }
+                }
+            }
+        }
     }
 
     fn drain_completed(&mut self) {
@@ -575,7 +594,7 @@ mod tests {
                 let (_power, observed) = watch::channel(Power::Awake);
                 controller.reconcile(&HostPower(observed), "test.package", std::iter::empty());
             } else {
-                controller.finished().await;
+                controller.wait_for_work().await;
             }
             for stamp in 1..=8 {
                 let tablet = &controller.tablets[&format!("tablet-{stamp}")];
@@ -586,6 +605,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standby_retry_wakes_the_monitor_when_its_delay_expires() {
+        let start = tokio::time::Instant::now();
+        let mut controller = Controller::default();
+        controller.tablets.insert(
+            "tablet".into(),
+            Tablet { slept_at: Some(12), in_flight: true, ..Tablet::default() },
+        );
+        controller.record_completion(Ok(Completion {
+            hardware: "tablet".into(),
+            action: Action::Wake(12),
+            result: Err(anyhow::anyhow!("ADB temporarily unavailable")),
+        }));
+        assert!(controller.tablets["tablet"].action(Power::Awake, true, Instant::now()).is_none());
+
+        tokio::time::timeout(Duration::from_secs(6), controller.wait_for_work())
+            .await
+            .expect("an elapsed standby retry must wake the monitor without an ADB completion");
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert_eq!(
+            controller.tablets["tablet"].action(Power::Awake, true, Instant::now()),
+            Some(Action::Wake(12))
+        );
+
+        // A detached tablet can have no route when the monitor reconciles.
+        // Its elapsed deadline must not keep the monitor awake in a loop.
+        let retry = controller.wait_for_work();
+        tokio::pin!(retry);
+        assert!(futures_util::poll!(&mut retry).is_pending());
     }
 
     #[test]
