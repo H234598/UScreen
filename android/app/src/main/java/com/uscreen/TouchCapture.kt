@@ -926,32 +926,12 @@ class TouchCapture internal constructor(
 
     private fun emitPen(x: Double, y: Double, pressure: Double,
                         tiltX: Double, tiltY: Double, eraser: Boolean, action: Int) {
-        val msg = JSONObject().apply {
-            put("type", "pen")
-            put("x", x)
-            put("y", y)
-            put("pressure", pressure.coerceIn(0.0, 1.0))
-            put("tilt_x", tiltX)
-            put("tilt_y", tiltY)
-            put("eraser", eraser)
-            put("action", action)
-        }
-        webSocket?.send(msg.toString())
+        webSocket?.send(penMessage(x, y, pressure, tiltX, tiltY, eraser, action))
     }
 
     private fun sendPenButton(down: Boolean) {
-        val msg = JSONObject().apply {
-            put("type", "pen")
-            put("x", 0.0)
-            put("y", 0.0)
-            put("pressure", 0.0)
-            put("tilt_x", 0.0)
-            put("tilt_y", 0.0)
-            put("eraser", false)
-            // 5 = stylus button down, 6 = stylus button up
-            put("action", if (down) 5 else 6)
-        }
-        webSocket?.send(msg.toString())
+        // 5 = stylus button down, 6 = stylus button up
+        emitPen(0.0, 0.0, 0.0, 0.0, 0.0, false, if (down) 5 else 6)
     }
 
     private fun sendPenProximityExit() {
@@ -961,30 +941,12 @@ class TouchCapture internal constructor(
             penButtonDown = false
             sendPenButton(false)
         }
-        val msg = JSONObject().apply {
-            put("type", "pen")
-            put("x", 0.0)
-            put("y", 0.0)
-            put("pressure", 0.0)
-            put("tilt_x", 0.0)
-            put("tilt_y", 0.0)
-            put("eraser", false)
-            put("action", 4) // HOVER_EXIT / pen left proximity
-        }
-        webSocket?.send(msg.toString())
+        emitPen(0.0, 0.0, 0.0, 0.0, 0.0, false, 4)
     }
 
     private fun sendTouch(x: Float, y: Float, pressure: Double,
                           action: Int, slot: Int) {
-        val msg = JSONObject().apply {
-            put("type", "touch")
-            put("x", x.toDouble())
-            put("y", y.toDouble())
-            put("pressure", pressure.coerceIn(0.0, 1.0))
-            put("action", action)
-            put("slot", slot)
-        }
-        webSocket?.send(msg.toString())
+        webSocket?.send(touchMessage(x, y, pressure, action, slot))
     }
 
     /**
@@ -1096,23 +1058,12 @@ class TouchCapture internal constructor(
         private set
 
     private val pad = TouchpadGestures(object : TouchpadGestures.Output {
-        override fun move(dx: Float, dy: Float) = sendRel("rel", dx, dy)
+        override fun move(dx: Float, dy: Float) {
+            webSocket?.send(relativePointerMessage(dx, dy))
+        }
         override fun scroll(dx: Float, dy: Float, anchor: TouchpadGestures.ScrollAnchor?) {
-            webSocket?.send(JSONObject().apply {
-                put("type", "scroll")
-                put("dx", dx.toDouble())
-                put("dy", dy.toDouble())
-                if (anchor != null) {
-                    put("start", true)
-                    val view = surfaceView
-                    if (!isPenOnly && view != null && view.width > 0 && view.height > 0) {
-                        put("anchor", JSONObject().apply {
-                            put("x", (anchor.x / view.width).toDouble())
-                            put("y", (anchor.y / view.height).toDouble())
-                        })
-                    }
-                }
-            }.toString())
+            val view = if (anchor != null && !isPenOnly) surfaceView else null
+            webSocket?.send(scrollMessage(dx, dy, anchor, view?.width ?: 0, view?.height ?: 0))
         }
         override fun button(button: Int, down: Boolean) {
             webSocket?.send(JSONObject().apply {
@@ -1134,14 +1085,6 @@ class TouchCapture internal constructor(
         // Whatever the old mode left pressed has to be let go of.
         liftTouches()
         pad.cancel()
-    }
-
-    private fun sendRel(type: String, dx: Float, dy: Float) {
-        webSocket?.send(JSONObject().apply {
-            put("type", type)
-            put("dx", dx.toDouble())
-            put("dy", dy.toDouble())
-        }.toString())
     }
 
     /** Release every finger the host still thinks is pressed. */
