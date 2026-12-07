@@ -546,7 +546,7 @@ internal class TabletMediaUpload(
                     if (head != refilling.head || queued >= threshold) {
                         rebuffer = null
                     } else if (queued > 0) {
-                        next = frames.receiveWithin(refilling.packetWaitMillis(System.nanoTime()))
+                        next = frames.receiveWithin(refilling.packetWaitMillis(System.nanoTime(), frames))
                         if (next == null) {
                             // Unlike initial startup, an active track can
                             // restart from a lower threshold without play().

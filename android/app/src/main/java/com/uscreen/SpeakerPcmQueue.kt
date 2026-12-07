@@ -202,6 +202,9 @@ internal class SpeakerPcmQueue {
     }
 
     @Synchronized
+    fun hasBufferedAudio(bytes: Int): Boolean = bufferedBytes >= bytes
+
+    @Synchronized
     fun observePending(): PendingObservation =
         PendingObservation(System.nanoTime(), lastArrivalNs, bufferedBytes, maxArrivalGapNs)
 
@@ -245,6 +248,8 @@ internal class SpeakerPcmQueue {
 }
 
 internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
+private const val SPEAKER_REFILL_BURST_BYTES =
+    (SPEAKER_SHORT_CLIP_WAIT_MS * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES).toInt()
 
 /** A bounded refill window after an underrun during bursty PAN playback. */
 internal class SpeakerRebuffer(
@@ -254,19 +259,23 @@ internal class SpeakerRebuffer(
     writtenAtNs: Long,
     receiveQueuedBytes: Int,
 ) {
-    private val burstDeadlineNs: Long? = if (
+    private val refillDeadlineNs: Long? = if (
         profile == SpeakerBufferProfile.BLUETOOTH_PAN &&
         previousWriteNs != 0L &&
-        writtenAtNs - previousWriteNs in 0..profile.receiveMs * 1_000_000L &&
-        receiveQueuedBytes >= SPEAKER_SHORT_CLIP_WAIT_MS * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES
+        writtenAtNs - previousWriteNs in 0..profile.receiveMs * 1_000_000L
     ) {
-        // There is a real burst to refill the track with. An empty queue
-        // between deliveries should not immediately restart a tiny clip.
         writtenAtNs + profile.trackMs * 1_000_000L
     } else null
+    private var collectingBurst = receiveQueuedBytes >= SPEAKER_REFILL_BURST_BYTES
 
-    fun packetWaitMillis(nowNanos: Long): Long {
-        val deadline = burstDeadlineNs ?: return SPEAKER_SHORT_CLIP_WAIT_MS
+    fun packetWaitMillis(nowNanos: Long, frames: SpeakerPcmQueue? = null): Long {
+        val deadline = refillDeadlineNs ?: return SPEAKER_SHORT_CLIP_WAIT_MS
+        // The first packet can arrive ahead of the rest of the burst. Check
+        // again while the playback head is stopped, without renewing the deadline.
+        if (!collectingBurst && nowNanos < deadline && frames?.hasBufferedAudio(SPEAKER_REFILL_BURST_BYTES) == true) {
+            collectingBurst = true
+        }
+        if (!collectingBurst) return SPEAKER_SHORT_CLIP_WAIT_MS
         return ((deadline - nowNanos).coerceAtLeast(0L) + 999_999L) / 1_000_000L
     }
 }

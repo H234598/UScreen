@@ -70,6 +70,31 @@ class SpeakerPcmQueueTest {
         }
     }
 
+    @Test fun panRecoveryRecognizesABurstAfterASparsePrefixWithoutRenewingTheDeadline() = runBlocking {
+        val observed = 2_000_000_000L
+        val profile = SpeakerBufferProfile.BLUETOOTH_PAN
+        val frames = SpeakerPcmQueue().apply { configure(profile, 480 * SPEAKER_FRAME_BYTES) }
+        val recovery = SpeakerRebuffer(0, profile, observed - 605_000_000L, observed, 0)
+        val finished = observed + 680_000_000L
+        val packets = (1..4).map { marker -> ByteArray(90) { marker.toByte() }.toByteString() }
+
+        assertEquals(40L, recovery.packetWaitMillis(observed, frames))
+        packets.take(3).forEach(frames::offer)
+        assertEquals(40L, recovery.packetWaitMillis(observed + 20_000_000L, frames))
+        frames.offer(packets.last())
+        assertEquals(655L, recovery.packetWaitMillis(observed + 25_000_000L, frames))
+        for (packet in packets) assertEquals(packet, frames.receiveWithin(0))
+        assertNull(frames.receiveWithin(0))
+        assertEquals(600L, recovery.packetWaitMillis(observed + 80_000_000L, frames))
+        assertEquals(0L, recovery.packetWaitMillis(finished, frames))
+
+        packets.forEach(frames::offer)
+        val isolated = SpeakerRebuffer(0, profile, observed - 110_000_000_000L, observed, 0)
+        assertEquals(40L, isolated.packetWaitMillis(observed + 25_000_000L, frames))
+        val pastWindow = SpeakerRebuffer(0, profile, observed - 605_000_000L, observed, 0)
+        assertEquals(40L, pastWindow.packetWaitMillis(finished, frames))
+    }
+
     @Test fun pcmWriteStallEndsAfterTwoSecondsWithoutProgress() = runBlocking {
         var now = 0L
         var writes = 0
