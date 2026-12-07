@@ -2232,11 +2232,12 @@ async fn adb_monitor(
             &devices, &hardware_ids, &bluetooth_routes, &extra.mirror_sources, live_network,
         );
         mirror_reconnect.start(&adb_transport, &discovery_hardware);
-        let candidates = scanned.then(|| devices.clone()).unwrap_or_default();
+        let available_devices = devices;
         // The enrolled owner must be exclusive: normal attach/repair must
         // never change its pair or issue the shared direct credentials.
-        let (mirrors, mut normal): (Vec<_>, Vec<_>) = devices.into_iter()
+        let (mirrors, mut normal): (Vec<_>, Vec<_>) = available_devices.iter()
             .filter(|serial| !role_owners.contains_key(hardware_id(serial, &hardware_ids)))
+            .cloned()
             .partition(|serial| {
                 let hardware = hardware_id(serial, &hardware_ids);
                 extra.mirror_sources.contains_key(hardware) && !revoked_roles.contains(hardware)
@@ -2244,7 +2245,7 @@ async fn adb_monitor(
         let now = Instant::now();
         filter_wlan_handoff_candidates(&mut normal, &wlan_owners, &hardware_ids, &missing_since, now);
         let primary_hardware = serial_tx.borrow().clone();
-        devices = eligible_tablets(normal, &app_states, |serial| {
+        let devices = eligible_tablets(normal, &app_states, |serial| {
             let hardware = hardware_id(serial, &hardware_ids);
             (current.as_deref() == Some(serial) && primary_hardware.as_deref() == Some(hardware))
                 || extras.get(serial).is_some_and(|session| session.hardware == hardware)
@@ -2931,7 +2932,8 @@ async fn adb_monitor(
 
         if let Some(host_power) = host_power.as_ref().filter(|power| standby.wants_routes(power)) {
             let display_mode = !*extra.mode_tx.borrow();
-            standby.reconcile(host_power, app_package, candidates.iter()
+            // A DPMS change wakes this loop between periodic ADB app scans.
+            standby.reconcile(host_power, app_package, available_devices.iter()
                 .filter(|serial| !is_fake_serial(serial) && can_modify_forwarding(serial))
                 .map(|serial| {
                     let hardware = hardware_id(serial, &hardware_ids);
@@ -2964,16 +2966,18 @@ async fn adb_monitor(
         // A restart can assign a different tablet to a slot while ADB still
         // forwards the previous tablet to it. Inspect only canonical devices:
         // both transports of one tablet can share the same reverse listeners.
-        let unassigned = candidates.iter().filter(|serial| {
-            can_modify_forwarding(serial) && current.as_ref() != Some(*serial)
-                && !extras.contains_key(*serial)
-                && !extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
-                && !is_fake_serial(serial)
-        });
-        futures_util::future::join_all(unassigned.map(|serial| {
-            release_stale_forwarding(serial, transport_ids.get(serial.as_str()).copied(),
-                video_port, input_port, extra.slot_count.max(1))
-        })).await;
+        if scanned {
+            let unassigned = available_devices.iter().filter(|serial| {
+                can_modify_forwarding(serial) && current.as_ref() != Some(*serial)
+                    && !extras.contains_key(*serial)
+                    && !extra.mirror_sources.contains_key(hardware_id(serial, &hardware_ids))
+                    && !is_fake_serial(serial)
+            });
+            futures_util::future::join_all(unassigned.map(|serial| {
+                release_stale_forwarding(serial, transport_ids.get(serial.as_str()).copied(),
+                    video_port, input_port, extra.slot_count.max(1))
+            })).await;
+        }
 
         if postponed_app_scan {
             // Run one full maintenance pass before another switch can defer it.
