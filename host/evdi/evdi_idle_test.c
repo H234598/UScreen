@@ -459,6 +459,32 @@ static void scale_two_means_keep_channel_order_and_rounding(void) {
     puts("PASS: scale-two means preserve every supported byte order and padded row bounds");
 }
 
+static void nv12_chroma_matches_every_rgb_mean(void) {
+    enum { colors = 256, width = 2 * colors };
+    unsigned char rgb[width * 4], y0[width], y1[width], uv[width];
+    for (int g = 0; g < colors; g++) {
+        for (int b = 0; b < colors; b++) {
+            for (int r = 0; r < colors; r++) {
+                unsigned char *pixel = rgb + 8 * r;
+                pixel[0] = b;
+                pixel[1] = g;
+                pixel[2] = r;
+                pixel[3] = 0xff;
+                memcpy(pixel + 4, pixel, 4);
+            }
+            /* A uniform 2x2 block yields the same mean as its four pixels. */
+            convert_rows(rgb, rgb, y0, y1, uv, width, 2, 1, 0, NULL, NULL);
+            for (int r = 0; r < colors; r++) {
+                int cb = (32896 - 25*r - 87*g + 112*b) / 256;
+                int cr = (32896 + 112*r - 102*g - 10*b) / 256;
+                assert(uv[2 * r] == cb);
+                assert(uv[2 * r + 1] == cr);
+            }
+        }
+    }
+    puts("PASS: NV12 chroma matches the reference for all 16,777,216 RGB means");
+}
+
 static void display_updates_do_not_wait_for_stream_rate(void) {
     mode(6, 6, FOURCC('X','R','2','4'));
     black_frame();
@@ -3198,6 +3224,12 @@ int main(int argc, char **argv) {
     }
     if (strcmp(test_mode, "scale-two-means") == 0) {
         scale_two_means_keep_channel_order_and_rounding();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "nv12-chroma-range") == 0) {
+        nv12_chroma_matches_every_rgb_mean();
         close(g_writer_event);
         close(g_preview_event);
         return 0;

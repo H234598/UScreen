@@ -1264,6 +1264,7 @@ static inline void convert_rows(const unsigned char *row0, const unsigned char *
                                 unsigned char *yo0, unsigned char *yo1,
                                 unsigned char *uv, int w, int or_, int og, int ob,
                                 unsigned char *restrict ref0, unsigned char *restrict ref1) {
+    const int chroma_center = (128 << 8) + 128;
     /* Source and NV12 planes never overlap; iterations own disjoint pixels. */
     #pragma GCC ivdep
     for (int x = 0; x < w; x += 2) {
@@ -1282,12 +1283,12 @@ static inline void convert_rows(const unsigned char *row0, const unsigned char *
         yo1[x+1] = (unsigned char)(((47*r + 157*g + 16*b + 128) >> 8) + 16);
         sb += b; sg += g; sr += r;
         int ar = sr >> 2, ag = sg >> 2, ab = sb >> 2;
-        int cb = (((-25*ar - 87*ag + 112*ab + 128) >> 8) + 128);
-        int cr = (((112*ar - 102*ag - 10*ab + 128) >> 8) + 128);
-        if (cb < 0) cb = 0; else if (cb > 255) cb = 255;
-        if (cr < 0) cr = 0; else if (cr > 255) cr = 255;
-        uv[x]   = (unsigned char)cb;
-        uv[x+1] = (unsigned char)cr;
+        int red_minus_green = ar - ag;
+        int blue_minus_green = ab - ag;
+        /* Sharing the differences keeps the original BT.709 coefficients.
+           The biased sums are positive and shift into the range 16..240. */
+        uv[x] = (unsigned char)((chroma_center + 112 * blue_minus_green - 25 * red_minus_green) >> 8);
+        uv[x + 1] = (unsigned char)((chroma_center + 112 * red_minus_green - 10 * blue_minus_green) >> 8);
         if (ref0) {
             memcpy(ref0 + (size_t)x * 4, row0 + (size_t)x * 4, 8);
             memcpy(ref1 + (size_t)x * 4, row1 + (size_t)x * 4, 8);
