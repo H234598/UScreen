@@ -5,6 +5,7 @@ use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
 use crate::latency::{MirrorVideoTiming, PreviewRefinementTarget};
 use crate::stream::{MirrorViewers, PreviewWrite, StreamServer};
 use anyhow::{Context, Result};
+use bytes::BufMut;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -1244,7 +1245,9 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
     let mut startup_writer = Some(tokio::net::unix::pipe::OpenOptions::new().open_sender(&fifo)?);
     let (width, height) = dimensions(raw_size);
     let bytes = width as usize * height as usize * 3 / 2;
-    let mut current = vec![0; bytes];
+    let tagged = producer.is_some_and(|producer| producer.repeat_v1);
+    let read_context = if tagged { "read complete tagged preview pixels" } else { "read complete preview pixels" };
+    let mut current = Vec::with_capacity(bytes);
     let mut previous: Option<RawPreviewFrame> = None;
     let mut spare = None;
     tokio::select! {
@@ -1255,16 +1258,14 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
         _ = idle.changed() => Ok(()),
         result = async {
             loop {
-                if producer.is_some_and(|current| current.repeat_v1) {
+                if tagged {
                     let mut tag = [0];
                     if pipe.read(&mut tag).await.context("read preview producer tag")? == 0 {
                         return Ok(());
                     }
                     startup_writer.take();
                     match tag[0] {
-                        0 => {
-                            pipe.read_exact(&mut current).await.context("read complete tagged preview pixels")?;
-                        }
+                        0 => {}
                         1 => {
                             let frame = previous.as_ref().context("preview repeat tag preceded its first full frame")?;
                             frames.send_replace(Some(frame.clone()));
@@ -1272,13 +1273,22 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
                         }
                         other => anyhow::bail!("unknown preview producer tag: {other}"),
                     }
-                } else {
-                    let received = pipe.read(&mut current).await.context("read preview producer")?;
-                    if received == 0 {
-                        return Ok(());
+                }
+                // Fill spare capacity directly. The limit leaves the next
+                // record in the FIFO even when several frames are ready.
+                current.clear();
+                let mut picture = (&mut current).limit(bytes);
+                while picture.has_remaining_mut() {
+                    if pipe.read_buf(&mut picture).await.context(read_context)? == 0 {
+                        break;
                     }
                     startup_writer.take();
-                    pipe.read_exact(&mut current[received..]).await.context("read complete preview pixels")?;
+                }
+                if current.len() != bytes {
+                    if !tagged && current.is_empty() {
+                        return Ok(());
+                    }
+                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)).context(read_context);
                 }
                 let picture = match &previous {
                     Some(frame) if *frame.pixels == current => {
@@ -1305,7 +1315,7 @@ async fn read_raw_preview(fifo: PathBuf, raw_size: FrameSize,
                     }
                     Err(shared) => spare.replace(shared).and_then(Arc::into_inner),
                 });
-                current = reclaimed.unwrap_or_else(|| vec![0; bytes]);
+                current = reclaimed.unwrap_or_else(|| Vec::with_capacity(bytes));
             }
         } => result,
     }
@@ -3611,6 +3621,48 @@ printf 'static-resume-v1\n'
         rejects(&[1], "repeat tag preceded").await;
         rejects(&[7], "unknown preview producer tag").await;
         rejects(&[0, 0x11], "read complete tagged preview pixels").await;
+    }
+
+    #[tokio::test]
+    async fn raw_preview_publishes_only_complete_records_even_when_reads_can_cross_the_boundary() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for repeat_v1 in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let base = dir.path().join("burst.fifo");
+                let size = (64, 32);
+                let bytes = size.0 as usize * size.1 as usize * 3 / 2;
+                let producer = crate::capture::PreviewFifoProducer { epoch: 1, repeat_v1 };
+                let fifo = preview_fifo(&base, size, Some(producer));
+                let (_mode, mode) = watch::channel(Some(size));
+                let (_owner, owner) = watch::channel(Some(producer));
+                let source = EvdiPreviewSource::with_producer(mode, base, owner);
+                let lease = source.subscribe(size, crate::admission::Admission::default()).await.unwrap();
+                let mut reader = lease.frames.clone();
+                let mut writer = open_preview_fifo(&fifo).await.unwrap();
+                let record = |pixels: &[u8]| {
+                    if repeat_v1 { [&[0], pixels].concat() } else { pixels.to_vec() }
+                };
+                let first = vec![0x21; bytes];
+                writer.write_all(&record(&first)).await.unwrap();
+                reader.changed().await.unwrap();
+                let previous = reader.borrow_and_update().clone().unwrap();
+
+                let second = vec![0x42; bytes];
+                let burst = [record(&second), record(&[0x63; 73])].concat();
+                writer.write_all(&burst).await.unwrap();
+                drop(writer);
+                reader.changed().await.unwrap();
+                let latest = reader.borrow_and_update().clone().unwrap();
+                assert_eq!(latest.revision, 2);
+                assert_eq!(*latest.pixels, second);
+                assert_eq!(*previous.pixels, first);
+                assert!(reader.changed().await.is_err(), "a truncated record must never be published");
+                let failure = lease.error.get().unwrap().downcast_ref::<std::io::Error>().unwrap();
+                assert_eq!(failure.kind(), std::io::ErrorKind::UnexpectedEof);
+                drop((lease, reader));
+                source.reap().await;
+            }
+        }).await.unwrap();
     }
 
     #[tokio::test]
