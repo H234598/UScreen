@@ -401,7 +401,11 @@ impl VideoSession<'_> {
         after_seq: u32,
     ) -> Option<VecDeque<VideoPacket>> {
         let state = self.sessions.state.lock().unwrap();
-        if state.generation != generation || !self.viewer.can_use_replay(state.peers.len() > 1) {
+        // Recovery can use a newer entry point even for a tablet that is
+        // alone on this encoder. Joining still follows its own replay policy.
+        if self.viewer == Viewer::Legacy || state.generation != generation
+            || state.requested == Some(self.id)
+        {
             return None;
         }
         let start = state.gop.packets.front()?;
@@ -2786,7 +2790,7 @@ mod tests {
         assert!(new_keyframe.load(Ordering::Relaxed));
     }
 
-    async fn check_blocked_live_keyframe(viewer: Viewer) {
+    async fn check_blocked_live_keyframe(viewer: Viewer, shared: bool) {
         async fn read_config(wire: &mut tokio::io::DuplexStream, config: &[u8]) {
             assert_eq!(wire.read_u32().await.unwrap() as usize, 1 + config.len(), "codec config length");
             assert_eq!(wire.read_u8().await.unwrap(), PACKET_TYPE_CONFIG);
@@ -2808,7 +2812,7 @@ mod tests {
             let sessions = VideoSessions::default();
             let (tx, subscription) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
             let (slow, reader) = sessions.join(&subscription, viewer);
-            let _other = (viewer == Viewer::Tablet).then(|| sessions.join(&subscription, Viewer::Mirror));
+            let _other = shared.then(|| sessions.join(&subscription, Viewer::Mirror));
             let capacity = 23 + usize::from(config_started);
             let (mut wire, mut writer) = tokio::io::duplex(capacity);
             let mut first = first_packet(0);
@@ -2873,12 +2877,17 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn blocked_live_keyframe_uses_a_newer_cached_gop_before_its_first_byte() {
-        check_blocked_live_keyframe(Viewer::Tablet).await;
+        check_blocked_live_keyframe(Viewer::Tablet, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sole_tablet_replaces_a_blocked_unsent_keyframe_from_cache() {
+        check_blocked_live_keyframe(Viewer::Tablet, false).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn sole_mirror_replaces_a_blocked_unsent_keyframe_from_cache() {
-        check_blocked_live_keyframe(Viewer::Mirror).await;
+        check_blocked_live_keyframe(Viewer::Mirror, false).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -2982,7 +2991,7 @@ mod tests {
         ExpiresDuringWrite,
     }
 
-    async fn check_cached_recovery(case: CachedRecovery, viewer: Viewer) {
+    async fn check_cached_recovery(case: CachedRecovery, viewer: Viewer, shared: bool) {
         async fn read_frame(wire: &mut tokio::io::DuplexStream, seq: u32) {
             let mut frame = [0; 12];
             wire.read_exact(&mut frame).await.unwrap();
@@ -2993,7 +3002,7 @@ mod tests {
         let sessions = VideoSessions::default();
         let (tx, subscription) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
         let (slow, slow_rx) = sessions.join(&subscription, viewer);
-        let (healthy, healthy_rx) = sessions.join(&subscription, Viewer::Tablet);
+        let healthy = shared.then(|| sessions.join(&subscription, Viewer::Tablet));
         let (mut slow_wire, mut slow_writer) = tokio::io::duplex(1);
         let (mut healthy_wire, mut healthy_writer) = tokio::io::duplex(128);
         let publish = |seq, idr| {
@@ -3012,7 +3021,7 @@ mod tests {
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
 
         let receive = async {
-            for wire in [&mut slow_wire, &mut healthy_wire] {
+            for wire in std::iter::once(&mut slow_wire).chain(shared.then_some(&mut healthy_wire)) {
                 let mut config = [0; 11];
                 wire.read_exact(&mut config).await.unwrap();
                 assert_eq!(&config, b"\0\0\0\x07\0config");
@@ -3020,12 +3029,16 @@ mod tests {
             }
             publish(1, false);
             assert_eq!(slow_wire.read_u8().await.unwrap(), 0);
-            read_frame(&mut healthy_wire, 1).await;
+            if shared {
+                read_frame(&mut healthy_wire, 1).await;
+            }
 
             let last = 2 + VIDEO_QUEUE_CAPACITY as u32 + 1;
             for seq in 2..=last {
                 publish(seq, seq == 2 && case != CachedRecovery::AlreadyWrittenIdr);
-                read_frame(&mut healthy_wire, seq).await;
+                if shared {
+                    read_frame(&mut healthy_wire, seq).await;
+                }
             }
             let mut remainder = [0; 11];
             slow_wire.read_exact(&mut remainder).await.unwrap();
@@ -3055,16 +3068,25 @@ mod tests {
             }
             publish(last + 1, case != CachedRecovery::Fresh);
             read_frame(&mut slow_wire, last + 1).await;
-            read_frame(&mut healthy_wire, last + 1).await;
+            if shared {
+                read_frame(&mut healthy_wire, last + 1).await;
+            }
             let state = sessions.state.lock().unwrap();
             assert!(state.requested.is_none());
             assert_eq!(state.generation, 0);
         };
 
+        let serve_healthy = async {
+            if let Some((session, rx)) = healthy {
+                StreamServer::send_video(&mut healthy_writer, rx, &session).await
+            } else {
+                std::future::pending().await
+            }
+        };
         tokio::time::timeout(Duration::from_secs(2), async {
             tokio::select! {
                 _ = StreamServer::send_video(&mut slow_writer, slow_rx, &slow) => panic!("slow reader left"),
-                _ = StreamServer::send_video(&mut healthy_writer, healthy_rx, &healthy) => panic!("healthy reader left"),
+                _ = serve_healthy => panic!("healthy reader left"),
                 _ = receive => {},
             }
         }).await.unwrap();
@@ -3072,25 +3094,30 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn live_reader_recovers_a_fresh_cached_idr_after_its_ring_overruns() {
-        check_cached_recovery(CachedRecovery::Fresh, Viewer::Tablet).await;
+        check_cached_recovery(CachedRecovery::Fresh, Viewer::Tablet, true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sole_tablet_recovers_a_fresh_cached_idr_after_its_ring_overruns() {
+        check_cached_recovery(CachedRecovery::Fresh, Viewer::Tablet, false).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn mirror_recovers_a_fresh_cached_idr_after_its_ring_overruns() {
         for case in [CachedRecovery::Fresh, CachedRecovery::ExpiredIdr, CachedRecovery::ExpiresDuringWrite] {
-            check_cached_recovery(case, Viewer::Mirror).await;
+            check_cached_recovery(case, Viewer::Mirror, true).await;
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn live_reader_rejects_an_expired_or_already_written_cached_idr() {
-        check_cached_recovery(CachedRecovery::ExpiredIdr, Viewer::Tablet).await;
-        check_cached_recovery(CachedRecovery::AlreadyWrittenIdr, Viewer::Tablet).await;
+        check_cached_recovery(CachedRecovery::ExpiredIdr, Viewer::Tablet, true).await;
+        check_cached_recovery(CachedRecovery::AlreadyWrittenIdr, Viewer::Tablet, true).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn live_reader_finishes_one_partial_frame_before_dropping_an_expired_replay() {
-        check_cached_recovery(CachedRecovery::ExpiresDuringWrite, Viewer::Tablet).await;
+        check_cached_recovery(CachedRecovery::ExpiresDuringWrite, Viewer::Tablet, true).await;
     }
 
     #[tokio::test(start_paused = true)]
