@@ -611,6 +611,12 @@ pub struct DetectedMode {
     pub refresh: u32,
 }
 
+impl DetectedMode {
+    fn stream_fps(self, limit: u32) -> u32 {
+        if self.refresh > 0 { limit.min(self.refresh) } else { limit }
+    }
+}
+
 const CAPTURE_STATE_QUERY: u8 = 243;
 const CAPTURE_FIFO_REPEAT_ENV: &str = "USCREEN_CAPTURE_FIFO_REPEAT_V1";
 const CAPTURE_FIFO_STATUS_ENV: &str = "USCREEN_CAPTURE_FIFO_STATUS_V2";
@@ -1285,6 +1291,10 @@ impl CaptureManager {
         };
         let n = self.config.stream_scale.max(1);
         (((w / n) & !1).max(2), ((h / n) & !1).max(2))
+    }
+
+    fn active_fps(&self) -> u32 {
+        self.mode_rx.borrow().map_or(self.config.fps, |mode| mode.stream_fps(self.config.fps))
     }
 
     fn ensure_fifo(path: &str) -> Result<()> {
@@ -1965,7 +1975,7 @@ impl CaptureManager {
         helper
     }
 
-    async fn start_encoder(&mut self) -> Result<(u32, u32)> {
+    async fn start_encoder(&mut self, fps: u32) -> Result<(u32, u32)> {
         // Always the size the helper really emits, never the one we asked for:
         // a mismatch here shows up as a permanently skewed picture.
         let (w, h) = self.active_mode();
@@ -1976,9 +1986,8 @@ impl CaptureManager {
             ((self.config.height / n) & !1).max(2),
         );
         if (w, h) != expected {
-            warn!(
-                "Encoding at {}x{}, expected {}x{} — the compositor did not honour \
-                 the requested mode",
+            info!(
+                "Encoding at the negotiated {}x{} output size (preferred {}x{})",
                 w, h, expected.0, expected.1
             );
         } else if n > 1 {
@@ -1993,7 +2002,9 @@ impl CaptureManager {
         let fifo = fifo_path_for(self.config.instance);
         let track_frames = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate)
             && crate::frame_revision::mux_stats_supported().await;
-        let child = Self::spawn_external_encoder(&self.config, (w, h), fifo, &mut self.hevc_low_power, track_frames).await?;
+        let mut config = self.config.clone();
+        config.fps = fps;
+        let child = Self::spawn_external_encoder(&config, (w, h), fifo, &mut self.hevc_low_power, track_frames).await?;
         info!("Encoder started (PID: {})", child.id().unwrap_or(0));
         self.encoder_child = Some(child);
         Ok((w, h))
@@ -2215,11 +2226,15 @@ impl CaptureManager {
         cmd.spawn().context("Failed to spawn ffmpeg encoder")
     }
 
-    fn reject_failed_hevc_start(&mut self, size: Option<(u32, u32)>, output_ready: bool) -> bool {
+    fn reject_failed_hevc_start(&mut self, size: Option<(u32, u32)>, fps: u32, output_ready: bool) -> bool {
         if output_ready || self.config.encoder != "hevc_vaapi" || self.config.ten_bit {
             return false;
         }
-        if size.is_some_and(|size| VaapiMode::for_capture(size, &self.config).reject_low_power(&mut self.hevc_low_power)) {
+        if size.is_some_and(|size| {
+            let mut mode = VaapiMode::for_capture(size, &self.config);
+            mode.fps = fps;
+            mode.reject_low_power(&mut self.hevc_low_power)
+        }) {
             warn!("Low-power HEVC produced no decodable picture, retrying the regular VAAPI encoder");
             return true;
         }
@@ -2253,6 +2268,7 @@ impl CaptureManager {
         // Frame size the running encoder was configured for, so a later mode
         // change can be detected as a mismatch rather than silently skewing.
         let mut encoder_mode: Option<(u32, u32)> = None;
+        let mut encoder_fps = self.config.fps;
         let mut recovering_encoder = self.helper_child.is_some();
         if recovering_encoder {
             self.rotate_capture_fifo()?;
@@ -2564,6 +2580,7 @@ impl CaptureManager {
                     continue 'pipeline;
                 }
                 let mut pending_settings = settings_rx.clone();
+                encoder_fps = self.active_fps();
                 let started = tokio::select! {
                     biased;
                     _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
@@ -2583,7 +2600,7 @@ impl CaptureManager {
                                 .context("replace capture FIFO after handover pause")?;
                             rotate_after_handover = false;
                         }
-                        self.start_encoder().await
+                        self.start_encoder(encoder_fps).await
                     } => result,
                 };
                 encoder_mode = match started {
@@ -2623,7 +2640,7 @@ impl CaptureManager {
                     let (w, h) = encoder_mode.expect("encoder dimensions selected before encoding");
                     let (name, fps, bitrate, quality, ten_bit) = (
                         self.config.encoder.clone(),
-                        self.config.fps,
+                        encoder_fps,
                         self.config.bitrate,
                         self.config.quality,
                         self.config.ten_bit,
@@ -2657,7 +2674,7 @@ impl CaptureManager {
                     let stdout = child.stdout.take().context("Encoder has no stdout")?;
                     let tracked = child.stderr.take().map(|stderr| {
                         let revisions = encoder_fifo.map(|fifo|
-                            OutputFrameRevisions::new(self.raw_revisions.clone(), fifo, self.config.fps));
+                            OutputFrameRevisions::new(self.raw_revisions.clone(), fifo, encoder_fps));
                         (stderr, revisions)
                     });
                     let (tx2, sessions, lat) =
@@ -2716,7 +2733,7 @@ impl CaptureManager {
                         self.enable_external_helper_controls().await;
                         reconfigure_encoder = true;
                     }
-                    if self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire)) {
+                    if self.reject_failed_hevc_start(encoder_mode, encoder_fps, output_ready.load(Ordering::Acquire)) {
                         reconfigure_encoder = true;
                     }
                 }
@@ -2794,7 +2811,7 @@ impl CaptureManager {
                         let fifo = fifo_path_for(self.config.instance);
                         let published_after_ns = self.fifo_published_after_ns;
                         let changed_profile = || {
-                            self.reject_failed_hevc_start(encoder_mode, output_ready.load(Ordering::Acquire))
+                            self.reject_failed_hevc_start(encoder_mode, encoder_fps, output_ready.load(Ordering::Acquire))
                         };
                         match Self::prepare_fifo_stall_retry(
                             &fifo, stalled, published_after_ns, changed_profile, &mut last_fifo_repair, &sessions,
@@ -2837,7 +2854,7 @@ impl CaptureManager {
                             *previous = now;
                             if now.duration_since(*since) >= ENCODER_START_STALL {
                                 resume_same_encoder = false;
-                                if self.reject_failed_hevc_start(encoder_mode, false) {
+                                if self.reject_failed_hevc_start(encoder_mode, encoder_fps, false) {
                                     reconfigure_encoder = true;
                                 }
                                 if reconfigure_encoder {
@@ -2872,13 +2889,13 @@ impl CaptureManager {
                 }
                 _ = mode_rx.changed() => {
                     let now = self.active_mode();
-                    if Some(now) == encoder_mode {
-                        // KWin re-applying the same mode. Nothing to do.
+                    let fps = self.active_fps();
+                    if Some(now) == encoder_mode && fps == encoder_fps {
                         resume_same_encoder = true;
                     } else {
                         info!(
-                            "Virtual output changed to {}x{} — restarting encoder to match",
-                            now.0, now.1
+                            "Virtual output now streams at {}x{}@{}Hz — restarting encoder to match",
+                            now.0, now.1, fps
                         );
                         reconfigure_encoder = true;
                     }
@@ -4155,6 +4172,19 @@ fn native_hevc_irap_needs_all_parameter_sets_for_a_new_reader() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn monitor_refresh_caps_the_stream_without_replacing_the_user_limit() {
+        use super::{CaptureConfig, CaptureManager, DetectedMode};
+        let (_, assigned) = tokio::sync::watch::channel(Vec::new());
+        let manager = CaptureManager::new(CaptureConfig { fps: 90, ..Default::default() }, assigned);
+        assert_eq!(manager.active_fps(), 90);
+        for (refresh, expected) in [(120, 90), (30, 30), (60, 60), (0, 90), (120, 90)] {
+            manager.mode_tx.send_replace(Some(DetectedMode { width: 1920, height: 1200, refresh }));
+            assert_eq!(manager.active_fps(), expected);
+            assert_eq!(manager.config.fps, 90);
+        }
+    }
+
     #[test]
     fn auto_uses_native_for_eight_bit_vaapi_only_when_available() {
         use super::{select_encoder_backend, CaptureConfig, EncoderBackend, EncoderBackendPreference::*};

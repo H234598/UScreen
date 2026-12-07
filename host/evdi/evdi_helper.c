@@ -35,7 +35,7 @@ static atomic_bool g_capture_frame_metadata = false;
 /* Updated by the event thread under g_swap_mutex. */
 static unsigned int g_early_still_repeats = 0;
 static unsigned int g_early_still_generation = 0;
-static unsigned int g_display_refresh = 0;
+static atomic_uint g_display_refresh = 0;
 
 enum {
     CAPTURE_METADATA_ENABLE = 241,
@@ -1554,7 +1554,8 @@ static int g_buffer_registered = 0;
 
 static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     (void)user_data;
-    g_display_refresh = mode.refresh_rate > 0 ? (unsigned int)mode.refresh_rate : 0;
+    const unsigned int refresh = mode.refresh_rate > 0 ? (unsigned int)mode.refresh_rate : 0;
+    const unsigned int previous_refresh = atomic_exchange(&g_display_refresh, refresh);
     fprintf(stderr, "[evdi-helper] Mode: %dx%d@%dHz %dbpp fmt=0x%x\n",
             mode.width, mode.height, mode.refresh_rate,
             mode.bits_per_pixel, mode.pixel_format);
@@ -1575,10 +1576,13 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
        Re-registering on every event is what crashed libevdi before. */
     if (g_buffer_registered && new_w == g_mode_w && new_h == g_mode_h
             && new_bpp == g_mode_bpp) {
-        if (pixel_order_changed) {
-            g_reference_valid = 0;
+        if (pixel_order_changed || previous_refresh != refresh) {
             pthread_mutex_lock(&g_swap_mutex);
-            mark_all_dirty();
+            if (pixel_order_changed) {
+                g_reference_valid = 0;
+                mark_all_dirty();
+            }
+            if (previous_refresh != refresh) notify_writer();
             pthread_mutex_unlock(&g_swap_mutex);
         }
         fprintf(stderr, "[evdi-helper] Mode unchanged, keeping buffer\n");
@@ -1762,13 +1766,18 @@ static void on_update_ready(int buffer_to_be_updated, void *user_data) {
         grab_frame(g_pipeline);
 }
 
+static unsigned int stream_fps(void) {
+    const unsigned int fps = atomic_load(&g_fps);
+    const unsigned int refresh = atomic_load(&g_display_refresh);
+    return refresh && refresh < fps ? refresh : fps;
+}
+
 static unsigned int capture_request_period_ms(void) {
-    unsigned int fps = atomic_load(&g_fps);
+    const unsigned int refresh = atomic_load(&g_display_refresh);
     /* A pending EVDI flip can hold up the whole Xorg desktop until we grab
        its pixels. The display mode governs that handshake. The FIFO writer
        independently limits how often the encoder receives a frame. */
-    if (g_pipeline && g_display_refresh > fps)
-        fps = g_display_refresh > 240 ? 240 : g_display_refresh;
+    const unsigned int fps = g_pipeline && refresh ? (refresh > 240 ? 240 : refresh) : stream_fps();
     return 1000 / fps;
 }
 
@@ -2062,7 +2071,7 @@ static void *writer_thread(void *arg) {
         const int resuming_after_keepalive = last_write_ns != last_paced_write_ns;
         pthread_mutex_lock(&g_swap_mutex);
         while (g_running) {
-            const unsigned int requested_fps = atomic_load(&g_fps);
+            const unsigned int requested_fps = stream_fps();
             const long long requested_period = ns_per_second / requested_fps;
             if (requested_period != period_ns) {
                 period_ns = requested_period;
@@ -2489,7 +2498,7 @@ static void apply_capture_controls(const unsigned char *controls, size_t count, 
         if (g_preview_fifo_path)
             printf("PREVIEW_FIFO_REPEAT_V1 card%d\n", card);
         printf("CAPTURE_STATE %d %d %d %u %d %d %u\n", card,
-               ready ? g_mode_w : 0, ready ? g_mode_h : 0, ready ? g_display_refresh : 0,
+               ready ? g_mode_w : 0, ready ? g_mode_h : 0, ready ? atomic_load(&g_display_refresh) : 0,
                ready ? g_out_w : 0, ready ? g_out_h : 0, fps);
         fflush(stdout);
     }

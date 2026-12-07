@@ -425,6 +425,11 @@ static void display_updates_do_not_wait_for_stream_rate(void) {
     black_frame();
     unsigned int previous_fps = atomic_exchange(&g_fps, 30);
     assert(capture_request_period_ms() == 1000 / 60);
+    assert(stream_fps() == 30);
+    atomic_store(&g_display_refresh, 24);
+    assert(stream_fps() == 24);
+    assert(capture_request_period_ms() == 1000 / 24);
+    atomic_store(&g_display_refresh, 60);
 
     int start_grabs = grabs;
     int start_requests = update_requests;
