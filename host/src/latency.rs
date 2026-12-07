@@ -44,6 +44,7 @@ struct PendingFrame {
 #[derive(Default)]
 struct PreviewWindow {
     last_acknowledged: Option<tokio::time::Instant>,
+    has_presented: bool,
     refinement: Option<PreviewRefinement>,
     sent: VecDeque<(u32, usize)>,
     tracked_wire_bytes: u64,
@@ -72,6 +73,7 @@ struct PreviewCreditReport {
 struct PreviewRefinement {
     seq: u32,
     presented: bool,
+    released_at: Option<tokio::time::Instant>,
     traced_content: Option<u64>,
 }
 
@@ -455,6 +457,7 @@ impl LatencyTracker {
         let mut traced_refinement = None;
         if let Some(stream) = stream {
             if let Some(window) = g.preview_windows.get_mut(&stream) {
+                window.has_presented = true;
                 if let Some(refinement) = window.refinement.as_mut().filter(|target| target.seq == seq) {
                     if !refinement.presented && control.is_some() && control == active_owner && window.control == control {
                         traced_refinement = refinement.traced_content;
@@ -651,6 +654,9 @@ impl MirrorControlTiming {
         }
         for window in g.preview_windows.values_mut().filter(|w| w.control == Some(self.generation)) {
             if let Some(position) = window.sent.iter().position(|&(pending, _)| pending == seq) {
+                if let Some(refinement) = window.refinement.as_mut().filter(|target| target.seq == seq) {
+                    refinement.released_at = Some(tokio::time::Instant::now());
+                }
                 window.acknowledge(position);
                 if let Some(active) = g.preview_control.as_mut() {
                     active.proven = true;
@@ -827,7 +833,7 @@ impl MirrorVideoTiming {
                     PreviewRefinementTarget::Constrained(revision) if window.control.is_some() => Some(revision),
                     _ => None,
                 };
-                window.refinement = Some(PreviewRefinement { seq, presented: false, traced_content });
+                window.refinement = Some(PreviewRefinement { seq, presented: false, released_at: None, traced_content });
                 return traced_content;
             }
         }
@@ -837,6 +843,20 @@ impl MirrorVideoTiming {
     pub(crate) fn preview_refinement_presented(&self) -> bool {
         self.tracker.inner.lock().unwrap().preview_windows.get(&self.generation)
             .and_then(|window| window.refinement.as_ref()).is_some_and(|target| target.presented)
+    }
+
+    pub(crate) fn preview_refinement_needs_retry(&self, grace: std::time::Duration) -> bool {
+        let g = self.tracker.inner.lock().unwrap();
+        let Some(window) = g.preview_windows.get(&self.generation) else { return false };
+        // The current controller must have reported a real presentation on
+        // this stream and the output release of this exact refinement.
+        window.has_presented
+            && g.preview_control.as_ref().is_some_and(|control| {
+                window.control == Some(control.generation) && !control.failed && control.is_current()
+            })
+            && window.refinement.as_ref().is_some_and(|target| {
+                !target.presented && target.released_at.is_some_and(|at| at.elapsed() >= grace)
+            })
     }
 
     pub(crate) fn extend_preview_deadline(&self, deadline: &mut tokio::time::Instant,

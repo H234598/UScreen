@@ -1590,6 +1590,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
     timing: MirrorVideoTiming, rendition: Option<EvdiRendition>, mut join: Option<PreviewJoin>) -> Result<()> {
     let max_unacknowledged_bytes = rendition.map_or(MAX_UNACKNOWLEDGED_BYTES, EvdiRendition::in_flight_bytes);
     let high_quality = rendition == Some(EvdiRendition::HighQuality);
+    let constrained = rendition == Some(EvdiRendition::Constrained);
     let mut need_idr = true;
     let mut joined_at: Option<u32> = None;
     let mut dropped = 0u64;
@@ -1650,8 +1651,14 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         let drain_refinement = pending_refinement && !need_idr;
         // A dropped successor may have stranded the final visible AU in the
         // decoder. Reopen its reference chain once if presentation is unconfirmed.
-        let retry_refinement = pending_refinement && need_idr && packet.is_idr
-            && !presentation.refinement_retry_used && !timing.preview_refinement_presented();
+        let can_retry = hold_static && packet.is_idr && !presentation.refinement_retry_used;
+        let retry_hq = can_retry && pending_refinement && need_idr
+            && !timing.preview_refinement_presented();
+        // Use the ordinary constrained pulse to reopen a refinement whose
+        // decoder output was released but has had no presentation callback.
+        let retry_constrained = can_retry && constrained && now >= static_pulse_at
+            && timing.preview_refinement_needs_retry(MAX_PENDING_AGE);
+        let retry_refinement = retry_hq || retry_constrained;
         if hold_static && !drain_refinement && !retry_refinement && (!packet.is_idr || now < static_pulse_at) {
             // The original decoder stream continues for every viewer. After
             // skipping packets, resume this connection at an independent AU.
@@ -1702,8 +1709,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         // a fresh IDR that can fit in the remaining window.
         let admitted = loop {
             let room = async {
-                if rendition == Some(EvdiRendition::Constrained)
-                    && last_sent_config.is_some() && bootstrap_left.is_none()
+                if constrained && last_sent_config.is_some() && bootstrap_left.is_none()
                 {
                     wait_for_constrained_preview_room(&timing, wire_bytes, content, &mut pending, &mut prefetched, idr_wire_bytes).await
                 } else {
@@ -1739,7 +1745,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         let refinement = if !hold_static && next.refined(content) {
             if high_quality {
                 Some(PreviewRefinementTarget::HighQuality)
-            } else if resumes_with_idr && rendition == Some(EvdiRendition::Constrained) {
+            } else if resumes_with_idr && constrained {
                 content.map(PreviewRefinementTarget::Constrained)
             } else {
                 None
@@ -1747,7 +1753,8 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
         } else {
             None
         };
-        let still_current = || seed_source.as_ref().is_none_or(|source| PreviewJoin::is_current(source, content));
+        let still_current = || seed_source.as_ref().is_none_or(|source| PreviewJoin::is_current(source, content))
+            && (!retry_constrained || timing.preview_refinement_needs_retry(MAX_PENDING_AGE));
         let preview_write = PreviewWrite {
             timing: &timing, encoded_at, wire_bytes, refinement,
             expires_at: expires_at.min(frame_deadline),
@@ -3169,6 +3176,100 @@ printf 'static-resume-v1\n'
         publish(EVDI_PREVIEW_GOP + 4, 2, true, Instant::now());
         assert_eq!(&read_packet(&mut client).await.unwrap()[5..], b"sps-ppsimage");
         writer.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn constrained_preview_retries_a_released_refinement_without_presentation_once() {
+        use crate::tablet_media::SpeakerRoute;
+
+        for feedback in ["missing", "presented", "late_release", "foreign_release", "no_render_feedback"] {
+            let latency = crate::latency::LatencyTracker::for_mirror(0);
+            let (_route, route) = watch::channel(SpeakerRoute::BluetoothPan);
+            let (_codec, codec) = watch::channel(Some(Codec::H264));
+            let stale = latency.begin_mirror_control(route.clone(), codec.clone(), true);
+            let owner = latency.begin_mirror_control(route, codec, true);
+            let (mut client, server) = tokio::io::duplex(128 * 1024);
+            let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+            let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_constrained_preview(),
+                Some(EvdiRendition::Constrained), None));
+            let config = bytes::Bytes::from_static(b"sps-pps");
+            let publish = |seq, key| {
+                let packet = VideoPacket {
+                    codec: Codec::H264,
+                    data: bytes::Bytes::from_static(if key { b"sps-ppsimage" } else { b"image" }),
+                    is_idr: key,
+                    generation: 0,
+                    encoded_at: Instant::now().into_std(),
+                    codec_config: key.then(|| config.clone()),
+                    raw_revision: None,
+                    seq,
+                };
+                assert!(frames.send(PreviewFrame { packet, content: Some(1), resumes_with_idr: true }).is_ok());
+            };
+            let wire_seq = |frame: &[u8]| u32::from_be_bytes(frame[1..5].try_into().unwrap());
+            let budget = Duration::from_millis(50);
+            let gop = EVDI_PREVIEW_GOP;
+            let mut refinement = None;
+            for index in 0..gop {
+                publish(index, index == 0);
+                if index == 0 {
+                    assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+                }
+                let seq = wire_seq(&read_packet(&mut client).await.unwrap());
+                if index == gop - 1 {
+                    refinement = Some(seq);
+                } else if feedback == "no_render_feedback" {
+                    owner.release_preview_credit(seq);
+                } else {
+                    owner.acknowledge(seq, 0, None, None, true);
+                }
+            }
+            let refinement = refinement.unwrap();
+            match feedback {
+                "late_release" => {}
+                "foreign_release" => stale.release_preview_credit(refinement),
+                _ => owner.release_preview_credit(refinement),
+            }
+            if feedback == "presented" {
+                owner.acknowledge(refinement, 0, None, None, true);
+            }
+            publish(gop, true);
+            assert!(tokio::time::timeout(budget, read_packet(&mut client)).await.is_err(),
+                "the retry must use the scheduled pulse, even with no rendering yet");
+
+            tokio::time::advance(STATIC_PREVIEW_PULSE).await;
+            if feedback == "late_release" {
+                owner.release_preview_credit(refinement);
+            }
+            let pulse = 2 * gop;
+            publish(pulse, true);
+            let frame = tokio::time::timeout(budget, read_packet(&mut client)).await.unwrap().unwrap();
+            let retained_idr = [b"sps-pps".as_slice(), KEEP_PICTURE_SEI, b"image"].concat();
+            if feedback != "missing" {
+                assert_eq!(frame[5..], retained_idr, "{feedback}");
+                writer.abort();
+                continue;
+            }
+
+            assert_eq!(&frame[5..], b"sps-ppsimage", "retry must be visible");
+            owner.acknowledge(wire_seq(&frame), 0, None, None, true);
+            for index in 1..gop {
+                publish(pulse + index, false);
+                let next = read_packet(&mut client).await.unwrap();
+                assert_eq!(&next[5..], b"image");
+                let seq = wire_seq(&next);
+                if index == gop - 1 {
+                    owner.release_preview_credit(seq);
+                } else {
+                    owner.acknowledge(seq, 0, None, None, true);
+                }
+            }
+            tokio::time::advance(STATIC_PREVIEW_PULSE).await;
+            publish(pulse + gop, true);
+            let next_pulse = tokio::time::timeout(budget, read_packet(&mut client)).await.unwrap().unwrap();
+            assert_eq!(next_pulse[5..], retained_idr, "the same revision must not retry twice");
+            writer.abort();
+        }
     }
 
     #[tokio::test(start_paused = true)]
