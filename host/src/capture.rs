@@ -2661,8 +2661,9 @@ impl CaptureManager {
                         self.config.quality,
                         self.config.ten_bit,
                     );
-                    let (tx2, idr, lat) = (
+                    let (tx2, sessions, idr, lat) = (
                         tx.clone(),
+                        self.video_sessions.clone(),
                         self.idr_wanted.clone(),
                         self.latency.clone(),
                     );
@@ -2674,7 +2675,7 @@ impl CaptureManager {
                     stop_encode = Some(stop);
                     Some(tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
-                            &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, wake,
+                            &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, &sessions, generation, idr, wake,
                             lat, repeat_records,
                         )
                     }))
@@ -3222,7 +3223,7 @@ impl CaptureManager {
                 if tx.receiver_count() > 0 {
                     data.seq = latency.video_sequence();
                     if cached_keyframe.is_some() {
-                        sessions.publish_vaapi_packet(&tx, data);
+                        sessions.publish_replay_packet(&tx, data);
                     } else {
                         let _ = tx.send(data);
                     }

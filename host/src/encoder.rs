@@ -490,6 +490,7 @@ pub fn run(
     quality: u32,
     ten_bit: bool,
     tx: tokio::sync::broadcast::Sender<crate::capture::VideoPacket>,
+    sessions: &crate::stream::VideoSessions,
     generation: u64,
     idr_wanted: Arc<AtomicBool>,
     wake: EncoderWake,
@@ -579,7 +580,7 @@ pub fn run(
             if tx.receiver_count() > 0 {
                 packet.seq = latency.video_sequence();
                 packet.generation = generation;
-                let _ = tx.send(packet);
+                sessions.publish_replay_packet(&tx, packet);
             }
         }
         latency.maybe_report();
@@ -1362,7 +1363,8 @@ mod tests {
         let signal = stop.keyframe_signal();
         let worker = tokio::task::spawn_blocking(move || {
             run(path.to_str().context("test FIFO path")?, encoder, width, height, fps, bitrate, quality,
-                false, tx, 0, worker_pending, wake, crate::latency::LatencyTracker::new(0), true)
+                false, tx, &crate::stream::VideoSessions::default(), 0, worker_pending, wake,
+                crate::latency::LatencyTracker::new(0), true)
         });
         tokio::time::timeout(Duration::from_secs(2), input.write_all(&full(48))).await??;
         let first = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;

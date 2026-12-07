@@ -399,7 +399,7 @@ impl VideoSession<'_> {
             return None;
         }
         let state = self.sessions.state.lock().unwrap();
-        if !state.vaapi_ready || state.generation != generation || state.peers.len() < 2 {
+        if state.generation != generation || state.peers.len() < 2 {
             return None;
         }
         let start = state.gop.packets.front()?;
@@ -639,7 +639,7 @@ impl VideoSessions {
         }
     }
 
-    pub fn publish_vaapi_packet(&self, tx: &broadcast::Sender<VideoPacket>, packet: VideoPacket) {
+    pub fn publish_replay_packet(&self, tx: &broadcast::Sender<VideoPacket>, packet: VideoPacket) {
         // Publish and subscribe under the same lock so the replay ends
         // exactly where the new reader's live subscription begins.
         let mut state = self.state.lock().unwrap();
@@ -1466,7 +1466,7 @@ mod tests {
             let mut no_config = first_packet(sessions.generation());
             no_config.is_idr = false;
             no_config.codec_config = None;
-            sessions.publish_vaapi_packet(&packets, no_config);
+            sessions.publish_replay_packet(&packets, no_config);
             assert!(futures_util::poll!(&mut proof).is_pending());
 
             let mut keyframe = first_packet(sessions.generation());
@@ -1630,7 +1630,7 @@ mod tests {
                 }
             }
             let unconfirmed = packet(&latency, Some(1), true);
-            sessions.publish_vaapi_packet(&tx, unconfirmed.clone());
+            sessions.publish_replay_packet(&tx, unconfirmed.clone());
             read_frame(&mut wire, &unconfirmed, false).await;
             assert!(settled.borrow().is_none(), "decode alone does not grant quiet capture");
             latency.on_rendered(unconfirmed.seq, -1, None, None);
@@ -1639,7 +1639,7 @@ mod tests {
             // next predicted packet must start the hold without awaiting IDR.
             for is_idr in [false, true] {
                 let held = packet(&latency, Some(1), is_idr);
-                sessions.publish_vaapi_packet(&tx, held.clone());
+                sessions.publish_replay_packet(&tx, held.clone());
                 read_frame(&mut wire, &held, codec == Codec::H264).await;
                 {
                     settled.changed().await.unwrap();
@@ -1686,7 +1686,7 @@ mod tests {
                     is_idr: false, codec_config: None, data: Bytes::from(vec![0; JOIN_REPLAY_BYTES + 1]),
                     ..picture
                 };
-                sessions.publish_vaapi_packet(&tx, delta);
+                sessions.publish_replay_packet(&tx, delta);
                 assert!(settled.borrow().is_none(), "cache eviction must wake capture before a reader joins");
             }
             let (_late, reader) = sessions.join(&rx, Viewer::Mirror);
@@ -1820,7 +1820,7 @@ mod tests {
             delta.is_idr = false;
             delta.codec_config = None;
             delta.data = Bytes::from_static(b"p");
-            sessions.publish_vaapi_packet(&tx, delta.clone());
+            sessions.publish_replay_packet(&tx, delta.clone());
             let mut next = [0; 10];
             second.read_exact(&mut next).await.unwrap();
             assert_eq!(&next, b"\0\0\0\x06\x01\0\0\0\x01p");
@@ -1836,7 +1836,7 @@ mod tests {
             assert_eq!(&next, b"\0\0\0\x06\x01\0\0\0\x01p");
 
             delta.seq = 2;
-            sessions.publish_vaapi_packet(&tx, delta);
+            sessions.publish_replay_packet(&tx, delta);
             for client in [&mut first, &mut second] {
                 client.read_exact(&mut next).await.unwrap();
                 assert_eq!(&next, b"\0\0\0\x06\x01\0\0\0\x02p");
@@ -1847,6 +1847,57 @@ mod tests {
             assert_eq!(first.read(&mut next).await.unwrap(), 0);
             assert_eq!(second.read(&mut next).await.unwrap(), 0);
         }).await.unwrap();
+    }
+
+    #[cfg(feature = "inproc-encoder")]
+    #[tokio::test]
+    async fn native_encoder_replays_configured_gop_to_a_late_mirror() -> Result<()> {
+        if !crate::preview::x264_available().await {
+            return Ok(());
+        }
+        use std::io::Write;
+
+        let mut input = tempfile::NamedTempFile::new()?;
+        input.write_all(&[0])?;
+        input.write_all(&vec![128; 64 * 64 * 3 / 2])?;
+        input.write_all(&[1])?;
+        let sessions = Arc::new(VideoSessions::default());
+        let (tx, mut encoded) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (direct, _direct_reader) = sessions.join(&encoded, Viewer::Tablet);
+        let (stop, wake) = crate::encoder::EncoderStop::channel();
+        let writer = tx.clone();
+        let worker_sessions = sessions.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            crate::encoder::run(
+                input.path().to_str().unwrap(), "libx264", 64, 64, 30, 4_000, 16, false, writer,
+                &worker_sessions, 0, Arc::new(AtomicBool::new(false)), wake, LatencyTracker::new(0), true,
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(3), worker).await???;
+        drop(stop);
+
+        let start = encoded.try_recv()?;
+        let delta = encoded.try_recv()?;
+        assert!(start.is_idr && start.codec_config.is_some() && !delta.is_idr);
+        let (_mirror, mut reader) = sessions.join(&encoded, Viewer::Mirror);
+        assert_eq!(reader.replay.len(), 2, "native mirror should start without another picture");
+        assert_eq!(reader.replay[0].codec_config, start.codec_config);
+        assert_eq!(reader.replay[0].data, start.data);
+        assert_eq!(reader.replay[1].data, delta.data);
+        assert!(matches!(reader.live.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+
+        let replay = direct.replay_from_newer_keyframe(&mut reader.live, 0, start.seq.wrapping_sub(1)).unwrap();
+        assert_eq!(replay[0].seq, start.seq);
+        assert_eq!(replay[1].seq, delta.seq);
+
+        let live_seq = delta.seq.wrapping_add(1);
+        sessions.publish_replay_packet(&tx, VideoPacket { seq: live_seq, ..delta });
+        assert_eq!(reader.live.try_recv()?.seq, live_seq);
+
+        sessions.close_generation();
+        let (_next, after_restart) = sessions.join(&encoded, Viewer::Mirror);
+        assert!(after_restart.replay.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1866,9 +1917,9 @@ mod tests {
             codec_config: None,
             seq,
         };
-        sessions.publish_vaapi_packet(&tx, delta(1));
+        sessions.publish_replay_packet(&tx, delta(1));
         let (observer, reader) = sessions.join(&rx, Viewer::Tablet);
-        sessions.publish_vaapi_packet(&tx, delta(2));
+        sessions.publish_replay_packet(&tx, delta(2));
         assert!(!sessions.restart_if_alone(|| unreachable!()).unwrap());
 
         drop(tx);
@@ -2248,7 +2299,7 @@ mod tests {
             encoded_at: Instant::now() - encoded_age,
             codec_config: None,
         };
-        sessions.publish_vaapi_packet(&tx, live);
+        sessions.publish_replay_packet(&tx, live);
         let mut current = [0; 10];
         tokio::time::timeout(Duration::from_secs(3), client.read_exact(&mut current)).await.unwrap().unwrap();
         assert_eq!(&current, b"\0\0\0\x06\x01\0\0\0\x02p");
@@ -2265,7 +2316,7 @@ mod tests {
     async fn check_generation_change_before_replay_starts(overflow: bool) {
         let sessions = VideoSessions::default();
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
-        sessions.publish_vaapi_packet(&tx, first_packet(0));
+        sessions.publish_replay_packet(&tx, first_packet(0));
         let (session, reader) = sessions.join(&rx, Viewer::Mirror);
 
         sessions.close_generation();
@@ -2275,7 +2326,7 @@ mod tests {
             packet.seq = seq;
             packet.is_idr = seq == 10;
             packet.codec_config = (seq == 10).then(|| Bytes::from_static(b"new"));
-            sessions.publish_vaapi_packet(&tx, packet);
+            sessions.publish_replay_packet(&tx, packet);
         }
         drop(tx);
 
@@ -2324,7 +2375,7 @@ mod tests {
             });
             let sessions = Arc::new(VideoSessions::default());
             let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
-            sessions.publish_vaapi_packet(&tx, first_packet(0));
+            sessions.publish_replay_packet(&tx, first_packet(0));
             let mirrors = MirrorViewers::new(["fixture".into()].into_iter(), 2).unwrap();
             let (_, mirror) = mirrors.iter().next().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2341,7 +2392,7 @@ mod tests {
             }
             assert!(tokio::time::timeout(Duration::from_millis(25), client.read_u8()).await.is_err());
             sessions.close_generation();
-            sessions.publish_vaapi_packet(&tx, VideoPacket {
+            sessions.publish_replay_packet(&tx, VideoPacket {
                 codec: Codec::Hevc,
                 codec_config: Some(Bytes::from_static(b"vps")),
                 ..first_packet(1)
@@ -2392,7 +2443,7 @@ mod tests {
                 packet.seq = seq;
                 packet.is_idr = is_idr;
                 packet.codec_config = config;
-                sessions.publish_vaapi_packet(&tx, packet);
+                sessions.publish_replay_packet(&tx, packet);
             };
             publish(0, true, 0, Some(Bytes::from_static(b"config")));
             publish(1, false, 0, None);
@@ -2638,7 +2689,7 @@ mod tests {
             assert_eq!(slow.bytes_written.load(Ordering::Relaxed), 23);
 
             let obsolete = Bytes::from(vec![b'o'; 64 * 1024]);
-            sessions.publish_vaapi_packet(&tx, VideoPacket {
+            sessions.publish_replay_packet(&tx, VideoPacket {
                 seq: 1, data: obsolete.clone(), codec_config: Some(Bytes::from_static(b"obsolete-config")),
                 ..first.clone()
             });
@@ -2649,9 +2700,9 @@ mod tests {
                 tokio::time::advance(VIDEO_WRITE_STALL_TIMEOUT - Duration::from_millis(1)).await;
             }
             let encoded_at = tokio::time::Instant::now().into_std();
-            sessions.publish_vaapi_packet(&tx, VideoPacket { seq: 2, encoded_at, ..first.clone() });
+            sessions.publish_replay_packet(&tx, VideoPacket { seq: 2, encoded_at, ..first.clone() });
             let delta = VideoPacket { seq: 3, encoded_at, is_idr: false, codec_config: None, ..first };
-            sessions.publish_vaapi_packet(&tx, delta.clone());
+            sessions.publish_replay_packet(&tx, delta.clone());
             if stalls {
                 tokio::time::advance(Duration::from_millis(1)).await;
                 let error = tokio::time::timeout(Duration::from_millis(100), &mut send).await
@@ -2672,7 +2723,7 @@ mod tests {
                 }
                 read_frame(&mut wire, 2, b"idr").await;
                 read_frame(&mut wire, 3, b"idr").await;
-                sessions.publish_vaapi_packet(&tx, VideoPacket { seq: 4, ..delta });
+                sessions.publish_replay_packet(&tx, VideoPacket { seq: 4, ..delta });
                 read_frame(&mut wire, 4, b"idr").await;
                 drop(tx);
             };
@@ -2754,7 +2805,7 @@ mod tests {
             if !idr {
                 packet.codec_config = None;
             }
-            sessions.publish_vaapi_packet(&tx, packet);
+            sessions.publish_replay_packet(&tx, packet);
         };
         sessions.publish_first_vaapi_idr(&tx, first_packet(0));
 
