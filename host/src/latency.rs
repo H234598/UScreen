@@ -46,6 +46,7 @@ struct PreviewWindow {
     last_acknowledged: Option<tokio::time::Instant>,
     refinement: Option<PreviewRefinement>,
     sent: VecDeque<(u32, usize)>,
+    tracked_wire_bytes: u64,
     room_changed: Arc<Notify>,
     control: Option<u64>,
     credit_report: Option<PreviewCreditReport>,
@@ -82,16 +83,18 @@ pub(crate) enum PreviewRefinementTarget {
 
 impl PreviewWindow {
     fn track(&mut self, seq: u32, wire_bytes: usize) {
-        self.sent.push_back((seq, wire_bytes));
         // Old clients may never acknowledge video. Keep enough history to
         // recognize their first ACK without growing the queue indefinitely.
-        if self.last_acknowledged.is_none() && self.sent.len() > MAX_TRACKED {
-            self.sent.pop_front();
+        if self.last_acknowledged.is_none() && self.sent.len() == MAX_TRACKED {
+            if let Some((_, bytes)) = self.sent.pop_front() {
+                self.tracked_wire_bytes -= bytes as u64;
+            }
         }
+        self.sent.push_back((seq, wire_bytes));
+        self.tracked_wire_bytes += wire_bytes as u64;
         if let Some(report) = self.credit_report.as_mut() {
-            let tracked_bytes = self.sent.iter().map(|&(_, bytes)| bytes as u64).sum();
             report.peak_tracked_frames = report.peak_tracked_frames.max(self.sent.len());
-            report.peak_tracked_bytes = report.peak_tracked_bytes.max(tracked_bytes);
+            report.peak_tracked_bytes = report.peak_tracked_bytes.max(self.tracked_wire_bytes);
             report.registered_frames += 1;
             report.registered_wire_bytes += wire_bytes as u64;
             report.max_frame_bytes = report.max_frame_bytes.max(wire_bytes);
@@ -106,7 +109,7 @@ impl PreviewWindow {
         let mut completed = std::mem::take(report);
         completed.ack_seen = self.last_acknowledged.is_some();
         completed.tracked_frames = self.sent.len();
-        completed.tracked_bytes = self.sent.iter().map(|&(_, bytes)| bytes as u64).sum();
+        completed.tracked_bytes = self.tracked_wire_bytes;
         // The next window starts with any credit still held by these frames.
         report.peak_tracked_frames = completed.tracked_frames;
         report.peak_tracked_bytes = completed.tracked_bytes;
@@ -115,7 +118,7 @@ impl PreviewWindow {
 
     fn acknowledge(&mut self, position: usize) {
         self.last_acknowledged = Some(tokio::time::Instant::now());
-        self.sent.drain(..=position);
+        self.tracked_wire_bytes -= self.sent.drain(..=position).map(|(_, bytes)| bytes as u64).sum::<u64>();
         self.room_changed.notify_waiters();
     }
 
@@ -128,7 +131,7 @@ impl PreviewWindow {
         if self.sent.len() >= max_frames {
             return None;
         }
-        self.sent.iter().try_fold(max_bytes, |remaining, &(_, bytes)| remaining.checked_sub(bytes))
+        max_bytes.checked_sub(usize::try_from(self.tracked_wire_bytes).ok()?)
     }
 }
 
@@ -457,12 +460,16 @@ impl LatencyTracker {
                     refinement.presented = true;
                 }
             }
-            let mut index = 0;
-            g.sent.retain(|frame| {
-                let keep = index > pos || frame.stream != Some(stream);
-                index += 1;
-                keep
-            });
+            if pos == 0 {
+                g.sent.pop_front();
+            } else {
+                let mut index = 0;
+                g.sent.retain(|frame| {
+                    let keep = index > pos || frame.stream != Some(stream);
+                    index += 1;
+                    keep
+                });
+            }
         } else {
             if g.last_direct_rendered.is_none_or(|last| seq.wrapping_sub(last) < (1 << 31)) {
                 g.last_direct_rendered = Some(seq);
@@ -1089,6 +1096,31 @@ mod tests {
         let g = tracker.inner.lock().unwrap();
         assert!(!g.preview_windows.contains_key(&generation));
         assert!(g.preview_windows.contains_key(&other.generation));
+    }
+
+    #[test]
+    fn preview_credit_counts_only_frames_kept_after_eviction_and_acknowledgement() {
+        let mut window = PreviewWindow { credit_report: Some(PreviewCreditReport::default()), ..PreviewWindow::default() };
+        for seq in 0..=MAX_TRACKED {
+            window.track(seq as u32, seq + 1);
+        }
+        assert_eq!(window.sent.front().map(|&(seq, _)| seq), Some(1));
+        assert_eq!(window.byte_credit(4, 1024), Some(usize::MAX));
+
+        window.acknowledge(MAX_TRACKED - 3);
+        let remaining_bytes = 2 * MAX_TRACKED + 1;
+        assert_eq!(window.byte_credit(4, remaining_bytes - 1), None);
+        assert_eq!(window.byte_credit(4, 1024), Some(1024 - remaining_bytes));
+        let report = window.take_credit_report().unwrap();
+        assert_eq!(report.tracked_frames, 2);
+        assert_eq!(report.tracked_bytes, remaining_bytes as u64);
+        assert_eq!(report.peak_tracked_frames, MAX_TRACKED);
+        assert_eq!(report.peak_tracked_bytes, (2..=MAX_TRACKED as u64 + 1).sum::<u64>());
+
+        window.acknowledge(1);
+        assert_eq!(window.byte_credit(4, 1), Some(usize::MAX));
+        window.track(MAX_TRACKED as u32 + 1, 200);
+        assert_eq!(window.byte_credit(4, 201), Some(1));
     }
 
     #[tokio::test(start_paused = true)]
