@@ -189,12 +189,15 @@ internal class SpeakerPcmQueue {
         borrowedBytes = if (packets.isEmpty()) balance.takeIf { it > 0 } else balance.coerceAtLeast(0)
     }
 
+    fun hasPcmRefill(first: ByteString): Boolean =
+        hasBufferedAudio(SPEAKER_REFILL_BURST_BYTES - first.size)
+
     /** Combine a ready PCM burst without taking a packet that cannot fit in the track. */
     @Synchronized
     fun copyPcmRefill(first: ByteString, output: ByteArray, availableFrames: Int): Int {
         val capacity = minOf(availableFrames, output.size / SPEAKER_FRAME_BYTES) * SPEAKER_FRAME_BYTES
-        val minimum = SPEAKER_REFILL_BURST_FRAMES * SPEAKER_FRAME_BYTES
-        if (capacity < minimum || bufferedBytes < minimum - first.size) return 0
+        if (capacity < SPEAKER_REFILL_BURST_BYTES ||
+            bufferedBytes < SPEAKER_REFILL_BURST_BYTES - first.size) return 0
         check(checkNotNull(configuration).decodedPacketBytes == null)
 
         var written = first.size
@@ -298,6 +301,7 @@ internal class SpeakerPcmQueue {
 internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
 private const val SPEAKER_REFILL_BURST_FRAMES =
     (SPEAKER_SHORT_CLIP_WAIT_MS * SPEAKER_RATE / 1000).toInt()
+private const val SPEAKER_REFILL_BURST_BYTES = SPEAKER_REFILL_BURST_FRAMES * SPEAKER_FRAME_BYTES
 
 /** A bounded refill window after an underrun during bursty network playback. */
 internal class SpeakerRebuffer(

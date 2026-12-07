@@ -11,6 +11,7 @@ import kotlinx.coroutines.yield
 import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -188,9 +189,25 @@ class SpeakerPcmQueueTest {
         queue.offer(first)
         queue.offer(second)
 
-        assertEquals(0, queue.copyPcmRefill(queue.receive(), output, 2_048))
+        val next = queue.receive()
+        assertFalse(queue.hasPcmRefill(next))
+        assertEquals(0, queue.copyPcmRefill(next, output, 2_048))
         assertArrayEquals(ByteArray(8_192) { 3 }, output)
         assertEquals(second, queue.receiveWithin(0))
+    }
+
+    @Test fun networkPcmRefillCountsTheFirstPacketBeforeItsTrackWrite() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val packet = ByteArray(512 * SPEAKER_FRAME_BYTES).toByteString()
+        repeat(3) { queue.offer(packet) }
+        val first = queue.receive()
+        assertFalse(queue.hasPcmRefill(first))
+
+        queue.offer(ByteArray(384 * SPEAKER_FRAME_BYTES).toByteString())
+        assertTrue(queue.hasPcmRefill(first))
+        val output = ByteArray(1_920 * SPEAKER_FRAME_BYTES)
+        assertEquals(output.size, queue.copyPcmRefill(first, output, 1_920))
+        assertNull(queue.receiveWithin(0))
     }
 
     @Test fun pcmWriteStallBacksOffAndEndsAfterTwoSecondsWithoutProgress() = runBlocking {
