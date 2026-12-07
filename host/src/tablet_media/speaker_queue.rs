@@ -20,6 +20,16 @@ pub(super) struct Packet {
     pcm: bool,
 }
 
+impl Packet {
+    fn compact_pcm(&mut self) {
+        // The live PCM frames are always the suffix of the stored bytes.
+        let discarded_bytes = self.bytes.len() - self.frames * PCM_FRAME_BYTES;
+        if discarded_bytes != 0 {
+            drop(self.bytes.drain(..discarded_bytes));
+        }
+    }
+}
+
 struct Backlog {
     max_frames: usize,
     max_age: Duration,
@@ -67,9 +77,8 @@ impl Backlog {
             if let Some(front) = self.packets.front_mut()
                 .filter(|front| self.pcm_chunks && front.pcm && excess < front.frames)
             {
-                // Only PCM receivers that allow short chunks can play a
-                // packet suffix. Keep its original age bound.
-                drop(front.bytes.drain(..excess * PCM_FRAME_BYTES));
+                // Only chunked PCM can play a packet suffix. Track its
+                // remaining frames without shifting it on every capture read.
                 front.frames -= excess;
                 self.frames -= excess;
                 self.unreported_loss += excess;
@@ -83,9 +92,12 @@ impl Backlog {
         // backlog is governed by audio duration even with tiny source chunks.
         if let Some(tail) = self.packets.back_mut().filter(|tail| {
             pcm && tail.pcm
-                && tail.bytes.len() + bytes.len() <= PCM_PACKET_BYTES
+                && tail.frames * PCM_FRAME_BYTES + bytes.len() <= PCM_PACKET_BYTES
                 && now.saturating_duration_since(tail.queued) < PCM_PACKET_DURATION
         }) {
+            if tail.bytes.len() + bytes.len() > PCM_PACKET_BYTES {
+                tail.compact_pcm();
+            }
             tail.frames += frames;
             tail.bytes.extend_from_slice(&bytes);
         } else {
@@ -95,8 +107,11 @@ impl Backlog {
 
     fn pop(&mut self, now: Instant) -> Option<Packet> {
         self.discard_expired(now);
-        let packet = self.packets.pop_front()?;
+        let mut packet = self.packets.pop_front()?;
         self.frames -= packet.frames;
+        if packet.pcm {
+            packet.compact_pcm();
+        }
         Some(packet)
     }
 
@@ -276,5 +291,51 @@ mod tests {
             }
             assert_eq!(recovered, pcm[PCM_FRAME_BYTES..]);
         }
+    }
+
+    #[test]
+    fn repeated_pcm_overflow_keeps_the_prefix_in_place_until_dequeue() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(12);
+        for max_ms in [STANDARD_BACKLOG_MS, 680] {
+            let mut queue = Backlog::new(max_ms, true);
+            let kept = queue.max_frames;
+            let trimmed = 576;
+            let pcm: Vec<_> = (0..(kept + trimmed) as u32).flat_map(u32::to_le_bytes).collect();
+            for packet in pcm[..kept * PCM_FRAME_BYTES].chunks(PCM_PACKET_BYTES) {
+                queue.push(Cow::Borrowed(packet), packet.len() / PCM_FRAME_BYTES, true, start);
+            }
+            for frame in pcm[kept * PCM_FRAME_BYTES..].chunks_exact(PCM_FRAME_BYTES) {
+                queue.push(Cow::Borrowed(frame), 1, true, later);
+            }
+
+            let first = queue.packets.front().unwrap();
+            assert_eq!(first.frames, PCM_PACKET_BYTES / PCM_FRAME_BYTES - trimmed);
+            assert_eq!(first.bytes.len(), PCM_PACKET_BYTES, "overflow must not repeatedly move the PCM suffix");
+            assert_eq!(queue.loss_report(later), Some(trimmed));
+            let first = queue.pop(later).unwrap();
+            assert_eq!(first.queued, start);
+            let mut recovered = first.bytes;
+            while let Some(packet) = queue.pop(later) {
+                recovered.extend_from_slice(&packet.bytes);
+            }
+            assert_eq!(recovered, pcm[trimmed * PCM_FRAME_BYTES..]);
+        }
+    }
+
+    #[test]
+    fn a_trimmed_pcm_tail_can_fill_a_packet_again() {
+        let now = Instant::now();
+        let mut queue = Backlog::new(20, true);
+        push_pcm(&mut queue, 960, 1, now);
+        push_pcm(&mut queue, 4, 2, now);
+
+        assert_eq!(queue.packets.len(), 1);
+        assert_eq!(queue.loss_report(now), Some(4));
+        let packet = queue.pop(now).unwrap();
+        assert_eq!(packet.frames, 960);
+        assert_eq!(packet.bytes.len(), PCM_PACKET_BYTES);
+        assert_eq!(&packet.bytes[..956 * PCM_FRAME_BYTES], &[1; 956 * PCM_FRAME_BYTES]);
+        assert_eq!(&packet.bytes[956 * PCM_FRAME_BYTES..], &[2; 4 * PCM_FRAME_BYTES]);
     }
 }
