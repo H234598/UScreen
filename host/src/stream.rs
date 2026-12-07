@@ -848,8 +848,12 @@ impl StreamServer {
             rx.replay.clear();
         }
         session.mirror = mirror;
-        // The in-process encoder handles its own keyframe requests.
-        if viewer != Viewer::Mirror && !sessions.request_native_keyframe() {
+        if viewer == Viewer::Mirror {
+            // A native mirror can use cached video or wake the running encoder.
+            if rx.replay.is_empty() {
+                sessions.request_native_keyframe();
+            }
+        } else if !sessions.request_native_keyframe() {
             idr_wanted.store(true, Ordering::SeqCst);
         }
 
@@ -2350,6 +2354,71 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(send, receive);
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_mirror_with_an_empty_cache_wakes_only_the_native_encoder() -> Result<()> {
+        for (native, cached) in [(true, false), (true, true), (false, false)] {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let sessions = Arc::new(VideoSessions::default());
+                let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+                let mut entry = first_packet(0);
+                entry.seq = 1;
+                sessions.publish_replay_packet(&tx, entry.clone());
+                if !cached {
+                    // This GOP exceeded the cache limit before the mirror joined.
+                    sessions.publish_replay_packet(&tx, VideoPacket {
+                        seq: 2, data: Bytes::from(vec![0; JOIN_REPLAY_BYTES + 1]),
+                        is_idr: false, codec_config: None, ..entry.clone()
+                    });
+                }
+
+                let pending = Arc::new(AtomicBool::new(false));
+                let (signal, wake) = UnixStream::pair()?;
+                signal.set_nonblocking(true)?;
+                wake.set_nonblocking(true)?;
+                let mut wake = tokio::net::UnixStream::from_std(wake)?;
+                if native {
+                    sessions.set_native_keyframe_request(0, pending.clone(), Some(Arc::new(signal)));
+                }
+
+                let external_request = Arc::new(AtomicBool::new(false));
+                let mirrors = MirrorViewers::new(["fixture".into()].into_iter(), 2)?;
+                let (mut client, server) = socket_pair().await;
+                client.write_all(mirrors.iter().next().unwrap().1.token.as_bytes()).await?;
+                let task = tokio::spawn(StreamServer::handle_client(
+                    server, rx, sessions.clone(),
+                    StreamConfig { token: Some("a".repeat(64)), mirrors, ..Default::default() },
+                    external_request.clone(),
+                ));
+
+                if !cached {
+                    if native {
+                        let delivered = tokio::time::timeout(Duration::from_millis(250), wake.read_u8())
+                            .await.expect("native mirror did not request an initial keyframe")?;
+                        assert_eq!(delivered, 1);
+                        assert!(pending.load(Ordering::Relaxed));
+                    } else {
+                        sessions.wait_for_viewer().await;
+                    }
+                    sessions.publish_replay_packet(&tx, VideoPacket { seq: 3, ..entry });
+                }
+
+                let mut data = [0; 23];
+                client.read_exact(&mut data).await?;
+                assert_eq!(&data[..11], b"\0\0\0\x07\0config");
+                assert_eq!(&data[11..16], b"\0\0\0\x08\x01");
+                assert_eq!(&data[20..], b"idr");
+                assert_eq!(pending.load(Ordering::Relaxed), native && !cached);
+                assert!(!external_request.load(Ordering::SeqCst));
+
+                drop(tx);
+                drop(client);
+                task.await??;
+                Ok::<(), anyhow::Error>(())
+            }).await??;
+        }
+        Ok(())
     }
 
     #[tokio::test]
