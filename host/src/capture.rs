@@ -645,6 +645,48 @@ impl DetectedMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EncoderFormat {
+    size: (u32, u32),
+    fps: u32,
+}
+
+impl EncoderFormat {
+    fn from_reports(
+        config: &CaptureConfig, display: Option<DetectedMode>, stream: Option<(u32, u32)>,
+    ) -> Self {
+        let size = stream.filter(|&(w, h)| w > 0 && h > 0).unwrap_or_else(|| {
+            // Older helpers only announce the display mode. Their FIFO
+            // carries its even dimensions after the configured downscale.
+            let (w, h) = display.filter(|m| m.width > 0 && m.height > 0)
+                .map_or((config.width, config.height), |m| (m.width, m.height));
+            let n = config.stream_scale.max(1);
+            (((w / n) & !1).max(2), ((h / n) & !1).max(2))
+        });
+        let fps = display.map_or(config.fps, |mode| mode.stream_fps(config.fps));
+        Self { size, fps }
+    }
+
+    async fn changed(
+        self, config: &CaptureConfig,
+        mut display: watch::Receiver<Option<DetectedMode>>,
+        mut stream: watch::Receiver<Option<(u32, u32)>>,
+    ) {
+        loop {
+            let mode = *display.borrow_and_update();
+            let size = *stream.borrow_and_update();
+            if self != Self::from_reports(config, mode, size) {
+                return;
+            }
+            tokio::select! {
+                Ok(()) = display.changed() => {},
+                Ok(()) = stream.changed() => {},
+                else => std::future::pending::<()>().await,
+            }
+        }
+    }
+}
+
 const CAPTURE_STATE_QUERY: u8 = 243;
 const CAPTURE_FIFO_REPEAT_ENV: &str = "USCREEN_CAPTURE_FIFO_REPEAT_V1";
 const CAPTURE_FIFO_STATUS_ENV: &str = "USCREEN_CAPTURE_FIFO_STATUS_V2";
@@ -1307,27 +1349,11 @@ impl CaptureManager {
         self.preview_producer_tx.subscribe()
     }
 
-    /// Frame size the encoder must be configured for.
-    ///
-    /// This is what the helper emits, which is the negotiated display mode
-    /// divided by the stream scale — not the mode itself. Getting it wrong
-    /// skews every frame for the whole session.
-    fn active_mode(&self) -> (u32, u32) {
-        if let Some((w, h)) = *self.stream_rx.borrow() {
-            if w > 0 && h > 0 {
-                return (w, h);
-            }
-        }
-        let (w, h) = match *self.mode_rx.borrow() {
-            Some(m) if m.width > 0 && m.height > 0 => (m.width, m.height),
-            _ => (self.config.width, self.config.height),
-        };
-        let n = self.config.stream_scale.max(1);
-        (((w / n) & !1).max(2), ((h / n) & !1).max(2))
-    }
-
-    fn active_fps(&self) -> u32 {
-        self.mode_rx.borrow().map_or(self.config.fps, |mode| mode.stream_fps(self.config.fps))
+    /// Geometry and rate of the frames the helper emits.
+    fn active_encoder_format(&self) -> EncoderFormat {
+        let display = *self.mode_rx.borrow();
+        let stream = *self.stream_rx.borrow();
+        EncoderFormat::from_reports(&self.config, display, stream)
     }
 
     fn ensure_fifo(path: &str) -> Result<()> {
@@ -2019,10 +2045,39 @@ impl CaptureManager {
         helper
     }
 
-    async fn start_encoder(&mut self, fps: u32) -> Result<(u32, u32)> {
-        // Always the size the helper really emits, never the one we asked for:
-        // a mismatch here shows up as a permanently skewed picture.
-        let (w, h) = self.active_mode();
+    async fn start_encoder(&mut self) -> Result<Option<EncoderFormat>> {
+        let format = self.active_encoder_format();
+        let (w, h) = format.size;
+        let native = self.native_backend_active();
+        let config = &self.config;
+        let hevc_low_power = &mut self.hevc_low_power;
+        let prepare = async {
+            if native {
+                if is_vaapi(&config.encoder) {
+                    // A tablet can select VAAPI after the daemon starts.
+                    crate::encoders::ensure_configured_vaapi(&config.encoder).await;
+                }
+                return Ok(None);
+            }
+            let track_frames = track_raw_revision(&config.encoder, config.fps, config.bitrate)
+                && crate::frame_revision::mux_stats_supported().await;
+            let fifo = fifo_path_for(config.instance);
+            let mut effective = config.clone();
+            effective.fps = format.fps;
+            Self::external_encoder_command(&effective, format.size, fifo, hevc_low_power, track_frames)
+                .await.map(Some)
+        };
+        let command = tokio::select! {
+            biased;
+            _ = format.changed(config, self.mode_rx.clone(), self.stream_rx.clone()) => return Ok(None),
+            result = prepare => result,
+        };
+        // A report can arrive during the poll that finished preparation.
+        // Recheck before publishing a FIFO alias or spawning a reader.
+        if self.active_encoder_format() != format {
+            return Ok(None);
+        }
+        let command = command?;
         self.bind_fifo_size((w, h))?;
         let n = self.config.stream_scale.max(1);
         let expected = (
@@ -2038,28 +2093,18 @@ impl CaptureManager {
             info!("Encoding at {}x{} (desktop {}x{}, stream scale {})",
                   w, h, self.config.width, self.config.height, n);
         }
-        if self.native_backend_active() {
-            if is_vaapi(&self.config.encoder) {
-                // A tablet can select a VAAPI codec after daemon startup.
-                crate::encoders::ensure_configured_vaapi(&self.config.encoder).await;
-            }
-            return Ok((w, h));
+        if let Some(mut command) = command {
+            let child = command.spawn().context("Failed to spawn ffmpeg encoder")?;
+            info!("Encoder started (PID: {})", child.id().unwrap_or(0));
+            self.encoder_child = Some(child);
         }
-        let fifo = fifo_path_for(self.config.instance);
-        let track_frames = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate)
-            && crate::frame_revision::mux_stats_supported().await;
-        let mut config = self.config.clone();
-        config.fps = fps;
-        let child = Self::spawn_external_encoder(&config, (w, h), fifo, &mut self.hevc_low_power, track_frames).await?;
-        info!("Encoder started (PID: {})", child.id().unwrap_or(0));
-        self.encoder_child = Some(child);
-        Ok((w, h))
+        Ok(Some(format))
     }
 
-    async fn spawn_external_encoder(
+    async fn external_encoder_command(
         config: &CaptureConfig, (w, h): (u32, u32), source: String,
         hevc_low_power: &mut Option<(VaapiMode, bool)>, track_frames: bool,
-    ) -> Result<Child> {
+    ) -> Result<Command> {
         // Accept the old GStreamer-style name as an alias.
         let encoder = if config.encoder == "vaapih264enc" { "h264_vaapi" } else { &config.encoder };
         let vaapi = is_vaapi(encoder);
@@ -2269,7 +2314,7 @@ impl CaptureManager {
             .stdin(Stdio::null())
             .kill_on_drop(true);
 
-        cmd.spawn().context("Failed to spawn ffmpeg encoder")
+        Ok(cmd)
     }
 
     fn reject_failed_hevc_start(&mut self, size: Option<(u32, u32)>, fps: u32, output_ready: bool) -> bool {
@@ -2650,7 +2695,6 @@ impl CaptureManager {
                     continue 'pipeline;
                 }
                 let mut pending_settings = settings_rx.clone();
-                encoder_fps = self.active_fps();
                 let started = tokio::select! {
                     biased;
                     _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
@@ -2670,11 +2714,18 @@ impl CaptureManager {
                                 .context("replace capture FIFO after handover pause")?;
                             rotate_after_handover = false;
                         }
-                        self.start_encoder(encoder_fps).await
+                        self.start_encoder().await
                     } => result,
                 };
                 encoder_mode = match started {
-                    Ok(size) => Some(size),
+                    Ok(Some(format)) => {
+                        encoder_fps = format.fps;
+                        Some(format.size)
+                    }
+                    Ok(None) => {
+                        recovering_encoder = true;
+                        continue 'pipeline;
+                    }
                     Err(e) => {
                         error!("Failed to start encoder: {}. Retrying within {}ms...", e, backoff_ms);
                         // Keep a connected display through an encoder launch
@@ -2953,23 +3004,23 @@ impl CaptureManager {
                     }
                 }
                 _ = stream_rx.changed() => {
-                    let now = self.active_mode();
-                    if Some(now) == encoder_mode {
+                    let format = self.active_encoder_format();
+                    if Some(format.size) == encoder_mode && format.fps == encoder_fps {
                         resume_same_encoder = true;
                     } else {
-                        info!("Stream size is now {}x{} — restarting encoder", now.0, now.1);
+                        info!("Stream is now {}x{}@{}Hz — restarting encoder",
+                            format.size.0, format.size.1, format.fps);
                         reconfigure_encoder = true;
                     }
                 }
                 _ = mode_rx.changed() => {
-                    let now = self.active_mode();
-                    let fps = self.active_fps();
-                    if Some(now) == encoder_mode && fps == encoder_fps {
+                    let format = self.active_encoder_format();
+                    if Some(format.size) == encoder_mode && format.fps == encoder_fps {
                         resume_same_encoder = true;
                     } else {
                         info!(
                             "Virtual output now streams at {}x{}@{}Hz — restarting encoder to match",
-                            now.0, now.1, fps
+                            format.size.0, format.size.1, format.fps
                         );
                         reconfigure_encoder = true;
                     }
@@ -3913,7 +3964,7 @@ while IFS= read -n 1 -r; do :; done
             manager.adopt_prepared(resumed)?;
             assert_eq!(manager.helper_child.as_ref().unwrap().process.identity()?, origin);
             assert_eq!(*manager.card_rx().borrow(), Some(card));
-            assert_eq!(manager.active_mode(), (960, 600));
+            assert_eq!(manager.active_encoder_format().size, (960, 600));
             {
                 // These events followed the snapshot in the same pipe write.
                 let progress = tokio::time::timeout(
@@ -4296,12 +4347,34 @@ mod tests {
         use super::{CaptureConfig, CaptureManager, DetectedMode};
         let (_, assigned) = tokio::sync::watch::channel(Vec::new());
         let manager = CaptureManager::new(CaptureConfig { fps: 90, ..Default::default() }, assigned);
-        assert_eq!(manager.active_fps(), 90);
+        assert_eq!(manager.active_encoder_format().fps, 90);
         for (refresh, expected) in [(120, 90), (30, 30), (60, 60), (0, 90), (120, 90)] {
             manager.mode_tx.send_replace(Some(DetectedMode { width: 1920, height: 1200, refresh }));
-            assert_eq!(manager.active_fps(), expected);
+            assert_eq!(manager.active_encoder_format().fps, expected);
             assert_eq!(manager.config.fps, 90);
         }
+    }
+
+    #[tokio::test]
+    async fn encoder_preparation_follows_only_effective_changes() {
+        let config = CaptureConfig { fps: 60, ..CaptureConfig::default() };
+        let initial_mode = DetectedMode { width: 1920, height: 1080, refresh: 120 };
+        let (mode_tx, mode_rx) = watch::channel(Some(initial_mode));
+        let (stream_tx, stream_rx) = watch::channel(Some((1920, 1080)));
+        let input = EncoderFormat::from_reports(&config, Some(initial_mode), Some((1920, 1080)));
+        {
+            let mut changed = std::pin::pin!(input.changed(&config, mode_rx.clone(), stream_rx.clone()));
+            assert!(futures_util::poll!(&mut changed).is_pending());
+            mode_tx.send_replace(Some(DetectedMode { refresh: 90, ..initial_mode }));
+            assert!(futures_util::poll!(&mut changed).is_pending());
+            stream_tx.send_replace(Some((1280, 720)));
+            assert!(futures_util::poll!(&mut changed).is_ready());
+        }
+        let input = EncoderFormat::from_reports(&config, *mode_rx.borrow(), *stream_rx.borrow());
+        let mut changed = std::pin::pin!(input.changed(&config, mode_rx, stream_rx));
+        assert!(futures_util::poll!(&mut changed).is_pending());
+        mode_tx.send_replace(Some(DetectedMode { refresh: 30, ..initial_mode }));
+        assert!(futures_util::poll!(&mut changed).is_ready());
     }
 
     #[test]
@@ -4539,7 +4612,8 @@ mod tests {
         CaptureManager::ensure_fifo(fifo)?;
         let mut writer = tokio::net::unix::pipe::OpenOptions::new()
             .read_write(true).open_sender(&path)?;
-        let mut child = CaptureManager::spawn_external_encoder(&config, size, fifo.into(), &mut None, false).await?;
+        let mut child = CaptureManager::external_encoder_command(&config, size, fifo.into(), &mut None, false)
+            .await?.spawn()?;
         let mut stdout = child.stdout.take().context("missing encoder stdout")?;
 
         let luma_bytes = (size.0 * size.1) as usize;
@@ -4592,9 +4666,9 @@ mod tests {
 
         // Check the probed path as well as a device whose driver rejected it.
         for mut low_power in [None, Some((mode, false))] {
-            let mut child = CaptureManager::spawn_external_encoder(
+            let mut child = CaptureManager::external_encoder_command(
                 &config, size, raw.path().display().to_string(), &mut low_power, false,
-            ).await?;
+            ).await?.spawn()?;
             let stdout = child.stdout.take().context("missing encoder stdout")?;
             let (tx, mut rx) = broadcast::channel(16);
             let sessions = Arc::new(crate::stream::VideoSessions::default());
@@ -4710,9 +4784,9 @@ mod tests {
             raw_revisions.lock().unwrap().record(&format!("1 12 {ordinal} {revision}"));
         }
 
-        let mut child = CaptureManager::spawn_external_encoder(
+        let mut child = CaptureManager::external_encoder_command(
             &config, size, input.path().display().to_string(), &mut None, true,
-        ).await?;
+        ).await?.spawn()?;
         let stdout = child.stdout.take().context("missing encoder stdout")?;
         let stderr = child.stderr.take().context("missing encoder stderr")?;
         let revisions = OutputFrameRevisions::new(raw_revisions, (1, 12), config.fps);
