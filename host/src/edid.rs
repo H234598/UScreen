@@ -18,15 +18,75 @@ fn encode_manufacturer_id(s: &[u8; 3]) -> (u8, u8) {
 /// Roughly a 14.6" 16:10 panel.
 pub const DEFAULT_WIDTH_MM: u32 = 310;
 pub const DEFAULT_HEIGHT_MM: u32 = 194;
+const BLOCK_BYTES: usize = 128;
+const TIMING_BYTES: usize = 18;
+const H_BLANK: u32 = 160;
+const V_BLANK: u32 = 38;
 
 /// Greatest integer refresh whose rounded clock fits in the EDID base block.
 pub fn max_refresh(width: u32, height: u32) -> u32 {
-    let pixels = (u64::from(width) + 160).saturating_mul(u64::from(height) + 38);
+    let pixels = (u64::from(width) + u64::from(H_BLANK))
+        .saturating_mul(u64::from(height) + u64::from(V_BLANK));
     (((u64::from(u16::MAX) * 10_000 + 4_999) / pixels) as u32)
         .clamp(1, crate::config::MAX_FPS)
 }
 
-/// Build a 128-byte EDID with a single detailed timing descriptor.
+fn detailed_timing(width: u32, height: u32, refresh: u32, width_mm: u32, height_mm: u32)
+    -> [u8; TIMING_BYTES]
+{
+    let mut timing = [0; TIMING_BYTES];
+    let clock = (((u64::from(width) + u64::from(H_BLANK)) *
+        (u64::from(height) + u64::from(V_BLANK)) * u64::from(refresh) + 5000) / 10000)
+        .min(u64::from(u16::MAX)) as u16;
+    timing[..2].copy_from_slice(&clock.to_le_bytes());
+    timing[2] = width as u8;
+    timing[3] = H_BLANK as u8;
+    timing[4] = ((width >> 8) << 4 | H_BLANK >> 8) as u8;
+    timing[5] = height as u8;
+    timing[6] = V_BLANK as u8;
+    timing[7] = ((height >> 8) << 4 | V_BLANK >> 8) as u8;
+    timing[8] = 48; // horizontal front porch
+    timing[9] = 32; // horizontal sync width
+    timing[10] = (3 << 4) | 10; // vertical front porch and sync width
+    timing[12] = width_mm as u8;
+    timing[13] = height_mm as u8;
+    timing[14] = (((width_mm >> 8) & 15) << 4 | ((height_mm >> 8) & 15)) as u8;
+    timing[17] = 0x1e; // non-interlaced, digital separate sync, positive polarities
+    timing
+}
+
+fn checksum(block: &mut [u8]) {
+    block[BLOCK_BYTES - 1] = block[..BLOCK_BYTES - 1]
+        .iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte)).wrapping_neg();
+}
+
+fn alternate_timings(width: u32, height: u32, panel_refresh: u32) -> Vec<(u32, u32, u32)> {
+    let preferred = panel_refresh.min(max_refresh(width, height));
+    let sizes = [
+        (width, height),
+        ((width * 3 / 4) & !1, (height * 3 / 4) & !1),
+        (1920, 1200), (1920, 1080), (1280, 800), (1280, 720), (1024, 600), (800, 600),
+        ((width / 2) & !1, (height / 2) & !1),
+    ];
+    let mut timings = Vec::new();
+    for (w, h) in sizes {
+        if w < 320 || h < 200 || w > width || h > height {
+            continue;
+        }
+        let max = panel_refresh.min(max_refresh(w, h));
+        for hz in [24, 30, 50, 60, 75, 90, 100, 120, max] {
+            let mode = (w, h, hz);
+            if hz >= 24 && hz <= max && (h + V_BLANK) * hz >= 15_000
+                && mode != (width, height, preferred) && !timings.contains(&mode)
+            {
+                timings.push(mode);
+            }
+        }
+    }
+    timings
+}
+
+/// Build an EDID with a preferred tablet mode and selectable alternatives.
 ///
 /// `width_mm`/`height_mm` are the panel's real physical size. They matter more
 /// than they look: the compositor derives DPI from them, and that is what KDE
@@ -40,7 +100,9 @@ pub fn make_edid_sized(
     height_mm: u32,
     instance: u32,
 ) -> Vec<u8> {
-    let mut edid = vec![0u8; 128];
+    let preferred = refresh.min(max_refresh(width, height));
+    let alternatives = alternate_timings(width, height, refresh);
+    let mut edid = vec![0u8; BLOCK_BYTES];
 
     // Header
     edid[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
@@ -77,43 +139,10 @@ pub fn make_edid_sized(
         edid[39 + i * 2] = 0x01;
     }
 
-    // CVT-RB style blanking
-    let h_active = width;
-    let v_active = height;
-    let (h_front, h_sync, h_back) = (48u32, 32u32, 80u32);
-    let h_blank = h_front + h_sync + h_back;
-    let (v_front, v_sync, v_back) = (3u32, 10u32, 25u32);
-    let v_blank = v_front + v_sync + v_back;
-
-    let h_total = h_active + h_blank;
-    let v_total = v_active + v_blank;
-    let refresh = refresh.min(max_refresh(width, height));
-    let pixel_clock_10khz = ((h_total as u64 * v_total as u64 * refresh as u64 + 5000) / 10000)
-        .min(u16::MAX as u64) as u16;
-
-    let h_image = width_mm;
-    let v_image = height_mm;
-
     // === DTD 1 (bytes 54-71) ===
-    let i = 54;
-    edid[i..i + 2].copy_from_slice(&pixel_clock_10khz.to_le_bytes());
-    edid[i + 2] = (h_active & 0xFF) as u8;
-    edid[i + 3] = (h_blank & 0xFF) as u8;
-    edid[i + 4] = ((((h_active >> 8) & 0x0F) << 4) | ((h_blank >> 8) & 0x0F)) as u8;
-    edid[i + 5] = (v_active & 0xFF) as u8;
-    edid[i + 6] = (v_blank & 0xFF) as u8;
-    edid[i + 7] = ((((v_active >> 8) & 0x0F) << 4) | ((v_blank >> 8) & 0x0F)) as u8;
-    edid[i + 8] = (h_front & 0xFF) as u8;
-    edid[i + 9] = (h_sync & 0xFF) as u8;
-    edid[i + 10] = (((v_front & 0x0F) << 4) | (v_sync & 0x0F)) as u8;
-    edid[i + 11] = ((((h_front >> 8) & 0x03) << 6)
-        | (((h_sync >> 8) & 0x03) << 4)
-        | (((v_front >> 4) & 0x03) << 2)
-        | ((v_sync >> 4) & 0x03)) as u8;
-    edid[i + 12] = (h_image & 0xFF) as u8;
-    edid[i + 13] = (v_image & 0xFF) as u8;
-    edid[i + 14] = ((((h_image >> 8) & 0x0F) << 4) | ((v_image >> 8) & 0x0F)) as u8;
-    edid[i + 17] = 0x1E; // non-interlaced, digital separate sync, +h +v
+    let first = detailed_timing(width, height, preferred, width_mm, height_mm);
+    edid[54..72].copy_from_slice(&first);
+    let mut max_clock = u16::from_le_bytes([first[0], first[1]]);
 
     // === Monitor name descriptor (bytes 90-107) ===
     let i = 90;
@@ -126,16 +155,28 @@ pub fn make_edid_sized(
     edid[i + 3] = 0xFD;
     edid[i + 5] = 23; // min V rate Hz
     edid[i + 6] = 145; // max V rate Hz
-    edid[i + 7] = 30; // min H rate kHz
+    edid[i + 7] = 15; // min H rate kHz
     edid[i + 8] = 255; // max H rate kHz
-    let max_pclk_mhz = (pixel_clock_10khz as u32 * 10_000).div_ceil(1_000_000);
-    edid[i + 9] = max_pclk_mhz.div_ceil(10).min(255) as u8;
-    edid[i + 10] = 0x01; // GTF
+    edid[i + 10] = 0x01; // range limits only
     edid[i + 11..i + 18].copy_from_slice(b"\x0A      ");
 
-    // Checksum
-    let sum: u32 = edid[..127].iter().map(|&b| b as u32).sum();
-    edid[127] = ((256 - (sum % 256)) % 256) as u8;
+    // CTA-861 extensions hold six detailed timings per block. The preferred
+    // mode and the monitor identity remain in the base block.
+    for modes in alternatives.chunks(6) {
+        let mut extension = [0; BLOCK_BYTES];
+        extension[..3].copy_from_slice(&[0x02, 0x03, 0x04]);
+        for (index, &(w, h, hz)) in modes.iter().enumerate() {
+            let timing = detailed_timing(w, h, hz, width_mm, height_mm);
+            let start = 4 + index * TIMING_BYTES;
+            extension[start..start + TIMING_BYTES].copy_from_slice(&timing);
+            max_clock = max_clock.max(u16::from_le_bytes([timing[0], timing[1]]));
+        }
+        checksum(&mut extension);
+        edid.extend_from_slice(&extension);
+    }
+    edid[126] = (edid.len() / BLOCK_BYTES - 1) as u8;
+    edid[i + 9] = u32::from(max_clock).div_ceil(1000) as u8; // 10 MHz units
+    checksum(&mut edid[..BLOCK_BYTES]);
 
     edid
 }
@@ -149,7 +190,7 @@ pub fn make_edid(width: u32, height: u32, refresh: u32) -> Vec<u8> {
 /// Bumped whenever the generator changes. It is part of the cache filename so
 /// that fixing a bug here actually reaches existing installs — without it, a
 /// stale file from a previous version would be reused forever.
-const EDID_GENERATION: u32 = 3;
+const EDID_GENERATION: u32 = 4;
 
 /// Write (or reuse) a generated EDID for this mode and return its path.
 pub fn ensure_edid_sized(
@@ -202,6 +243,26 @@ pub fn ensure_edid(width: u32, height: u32, refresh: u32) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    fn advertised_modes(edid: &[u8]) -> Vec<(u32, u32, u32)> {
+        let decode = |dtd: &[u8]| {
+            let clock = u32::from(u16::from_le_bytes([dtd[0], dtd[1]]));
+            if clock == 0 {
+                return None;
+            }
+            let active = |i: usize| u32::from(dtd[i]) | (u32::from(dtd[i + 2] & 0xf0) << 4);
+            let blank = |i: usize| u32::from(dtd[i + 1]) | (u32::from(dtd[i + 2] & 0xf) << 8);
+            let (w, h) = (active(2), active(5));
+            let pixels = (w + blank(2)) * (h + blank(5));
+            Some((w, h, (clock * 10_000 + pixels / 2) / pixels))
+        };
+        let mut modes: Vec<_> = decode(&edid[54..72]).into_iter().collect();
+        for extension in edid[BLOCK_BYTES..].chunks_exact(BLOCK_BYTES) {
+            assert_eq!(&extension[..4], &[0x02, 0x03, 0x04, 0]);
+            modes.extend(extension[4..127].chunks_exact(TIMING_BYTES).filter_map(decode));
+        }
+        modes
+    }
+
     #[test]
     fn fits_120_hz_at_pad200_resolution_without_overflowing_larger_modes() {
         assert_eq!(max_refresh(1920, 1200), 120);
@@ -228,14 +289,34 @@ mod tests {
     fn edid_checksum_is_valid() {
         for (w, h) in [(2960u32, 1848u32), (2560, 1600), (1920, 1200), (2000, 1200)] {
             let edid = make_edid(w, h, 60);
-            assert_eq!(edid.len(), 128);
-            let sum: u32 = edid.iter().map(|&b| b as u32).sum();
-            assert_eq!(sum % 256, 0, "checksum for {}x{}", w, h);
+            assert_eq!(edid.len(), BLOCK_BYTES * (1 + usize::from(edid[126])));
+            for block in edid.chunks_exact(BLOCK_BYTES) {
+                let sum: u32 = block.iter().map(|&b| b as u32).sum();
+                assert_eq!(sum % 256, 0, "checksum for {}x{}", w, h);
+            }
             // Decode DTD active size back
             let h_act = edid[56] as u32 | (((edid[58] >> 4) as u32) << 8);
             let v_act = edid[59] as u32 | (((edid[61] >> 4) as u32) << 8);
             assert_eq!((h_act, v_act), (w, h));
         }
+    }
+
+    #[test]
+    fn tablet_edid_offers_native_and_smaller_modes_at_multiple_rates() {
+        let modes = advertised_modes(&make_edid(1920, 1200, 120));
+        assert_eq!(modes[0], (1920, 1200, 120));
+        for size in [(1920, 1200), (1920, 1080), (1440, 900), (1280, 800)] {
+            for hz in [30, 60, 90, 120] {
+                assert_eq!(modes.iter().filter(|&&m| m == (size.0, size.1, hz)).count(), 1);
+            }
+        }
+        let large = advertised_modes(&make_edid(2960, 1848, 120));
+        assert_eq!(large[0], (2960, 1848, 111));
+        assert!(large.contains(&(1920, 1200, 120)));
+        let limited = advertised_modes(&make_edid(1024, 600, 66));
+        assert_eq!(limited[0], (1024, 600, 66));
+        assert!(limited.contains(&(800, 600, 60)));
+        assert!(limited.iter().all(|&(w, h, hz)| w <= 1024 && h <= 600 && hz <= 66));
     }
     #[test]
     fn identical_tablet_modes_have_distinct_slot_identities() {

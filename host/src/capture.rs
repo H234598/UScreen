@@ -1714,8 +1714,7 @@ impl CaptureManager {
 
         // Keep the advertised mode stable when the encoder rate changes.
         // An unknown panel starts with headroom for its first capability report.
-        let edid_limit = crate::edid::max_refresh(self.config.width, self.config.height);
-        let edid_fps = self.config.panel_fps.unwrap_or(edid_limit).min(edid_limit);
+        let edid_fps = self.config.panel_fps.unwrap_or(crate::config::MAX_FPS);
         let edid_path = match &self.config.edid_path {
             Some(p) => p.clone(),
             None => crate::edid::ensure_edid_sized(
