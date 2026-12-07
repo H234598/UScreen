@@ -176,6 +176,26 @@ pub struct MediaSessions {
 }
 
 impl MediaSessions {
+    pub(crate) async fn serve_routed(
+        &self,
+        ws: WebSocketStream<TcpStream>,
+        kind: MediaKind,
+        instance: u32,
+        token: Option<&str>,
+        speaker_route: Option<watch::Receiver<SpeakerRoute>>,
+        camera_sync_route: Option<watch::Receiver<Option<crate::CameraSyncRoute>>>,
+    ) -> Result<()> {
+        let Some(mut speaker_route) = speaker_route.filter(|_| kind == MediaKind::Speaker) else {
+            return self.serve(ws, kind, instance, token, SpeakerRoute::Unspecified, camera_sync_route).await;
+        };
+        let route = *speaker_route.borrow_and_update();
+        tokio::select! {
+            biased;
+            _ = speaker_route.changed() => Ok(()),
+            result = self.serve(ws, kind, instance, token, route, camera_sync_route) => result,
+        }
+    }
+
     pub async fn serve(
         &self,
         mut ws: WebSocketStream<TcpStream>,

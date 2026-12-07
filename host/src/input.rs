@@ -348,6 +348,7 @@ pub struct InputConfig {
     /// Session token the client must present first; `None` disables it.
     pub token: Option<String>,
     pub media_token: Option<String>,
+    pub(crate) speaker_route: Option<watch::Receiver<SpeakerRoute>>,
     pub(crate) camera_sync_route: Option<watch::Receiver<Option<crate::CameraSyncRoute>>>,
     /// Bitstream the encoder produces, so connecting clients can be told.
     pub codec: String,
@@ -365,6 +366,7 @@ impl Default for InputConfig {
             instance: 0,
             token: None,
             media_token: None,
+            speaker_route: None,
             camera_sync_route: None,
             codec: "h264".into(),
             virtual_width: 2960,
@@ -1904,8 +1906,8 @@ impl InputServer {
                         return tokio::select! {
                             biased;
                             _ = admission::wait_paused(&mut paused) => Ok(()),
-                            result = media.serve(ws, kind, cfg.instance, cfg.media_token.as_deref(),
-                                SpeakerRoute::Unspecified, camera_sync_route) => result,
+                            result = media.serve_routed(ws, kind, cfg.instance, cfg.media_token.as_deref(),
+                                cfg.speaker_route, camera_sync_route) => result,
                         };
                     }
                     handle_connection(ws, cfg, settings, mode_tx, latency, devices, relaunch, admission).await
@@ -2138,14 +2140,11 @@ pub async fn serve_mirror(
             };
             if media == Some(MediaKind::Speaker) {
                 let Some(_activity) = admission.enter().await else { return Ok(()) };
-                let mut speaker_route = config.speaker_route.clone();
-                let route = *speaker_route.borrow_and_update();
                 return tokio::select! {
                     biased;
                     _ = admission::wait_paused(&mut paused) => Ok(()),
-                    _ = speaker_route.changed() => Ok(()),
-                    result = speakers.serve(ws, MediaKind::Speaker, config.instance,
-                        Some(&config.speaker_token), route, None) => result,
+                    result = speakers.serve_routed(ws, MediaKind::Speaker, config.instance,
+                        Some(&config.speaker_token), Some(config.speaker_route), None) => result,
                 };
             }
             if media.is_some() {

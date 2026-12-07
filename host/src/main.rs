@@ -508,6 +508,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
             .unwrap_or_else(|| input::InputDeviceSlot::new(slot))
     }).collect();
     let camera_sync_routes: Vec<_> = input_slots.iter().map(|_| watch::Sender::new(None)).collect();
+    let (primary_speaker_route, primary_speaker_rx) = watch::channel(SpeakerRoute::Unspecified);
     let (primary_display, primary_capture) = resumed_displays.remove(&0)
         .map_or((None, None), |active| (Some(active.display), Some(active.capture)));
 
@@ -516,6 +517,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         instance: 0,
         token: token.clone(),
         media_token: media_token.clone(),
+        speaker_route: Some(primary_speaker_rx),
         camera_sync_route: Some(camera_sync_routes[0].subscribe()),
         codec: capture::Codec::from_encoder(&encoder).name().to_string(),
         virtual_width: width,
@@ -856,6 +858,7 @@ async fn run_daemon(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result
         evdi_cards,
         input_slots: input_slots.clone(),
         camera_sync_routes,
+        primary_speaker_route,
         admission: admission.clone(),
         pointer_handoff: file_cfg.pointer_handoff,
         mirror_sources,
@@ -1184,6 +1187,7 @@ struct ExtraSessionTemplate {
     evdi_cards: Vec<u32>,
     input_slots: Vec<input::InputDeviceSlot>,
     camera_sync_routes: Vec<watch::Sender<Option<CameraSyncRoute>>>,
+    primary_speaker_route: watch::Sender<SpeakerRoute>,
     admission: admission::Admission,
     pointer_handoff: bool,
     mirror_sources: std::collections::HashMap<String, String>,
@@ -1350,6 +1354,7 @@ struct ExtraSession {
     instance: u32,
     hardware: String,
     card: watch::Receiver<Option<u32>>,
+    speaker_route: watch::Sender<SpeakerRoute>,
     /// This tablet's own settings, so its remembered panel can be applied to
     /// it and whatever it reports can be written back under its serial.
     settings_tx: watch::Sender<capture::EncoderSettings>,
@@ -1554,12 +1559,14 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
         sessions.clone(),
         cap.idr_request_flag(),
     );
+    let (speaker_route, speaker_rx) = watch::channel(SpeakerRoute::Unspecified);
     let input_srv = input::InputServer::new(
         input::InputConfig {
             port: input_port,
             instance,
             token: input_token,
             media_token,
+            speaker_route: Some(speaker_rx),
             camera_sync_route: Some(t.camera_sync_routes.get(instance as usize)?.subscribe()),
             codec: t.codec.clone(),
             virtual_width: cfg.width,
@@ -1635,6 +1642,7 @@ fn start_prepared_extra_session(prepared: PreparedExtraSession<'_>) -> Option<Ex
         card: card_rx,
         instance,
         hardware,
+        speaker_route,
         tablet_tx,
         relaunch_rx,
         relaunch_backoff: RelaunchBackoff::default(),
@@ -2014,6 +2022,11 @@ async fn adb_monitor(
         if lost_server {
             network_transports.clear();
             mirror_routes.clear();
+            for route in std::iter::once(&extra.primary_speaker_route)
+                .chain(extras.values().map(|session| &session.speaker_route))
+            {
+                route.send_if_modified(|current| replace_if_different(current, SpeakerRoute::Unspecified));
+            }
             for control in extra.mirror_controls.values() {
                 control.set_speaker_route(SpeakerRoute::Unspecified);
                 control.clear_video_relay();
@@ -2315,6 +2328,7 @@ async fn adb_monitor(
             retry_forwarding.remove(serial);
             handoff_launches.remove(serial);
             current = None;
+            extra.primary_speaker_route.send_if_modified(|route| replace_if_different(route, SpeakerRoute::Unspecified));
             let _ = serial_tx.send(None);
             let _ = tablet_tx.send(false);
         }
@@ -2463,6 +2477,7 @@ async fn adb_monitor(
             }
             (Some(old), None) => {
                 info!("Tablet disconnected ({})", old);
+                extra.primary_speaker_route.send_if_modified(|route| replace_if_different(route, SpeakerRoute::Unspecified));
                 let _ = serial_tx.send(None);
                 let _ = tablet_tx.send(false);
                 current = None;
@@ -2543,6 +2558,9 @@ async fn adb_monitor(
         }
         let physical_attachments = pending_attachments.iter().filter(|(serial, ..)| !is_fake_serial(serial));
         let default_launch = if auto_launch { AppLaunch::Resume } else { AppLaunch::None };
+        let direct_speaker_route = |serial: &str| {
+            speaker_route_for(serial, bluetooth_routes.get(serial), local_adb, transport_ids.get(serial).copied())
+        };
         let results = futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
             let launch = if standby.keeps_session(hardware_id(serial, &hardware_ids)) {
                 AppLaunch::None
@@ -2550,15 +2568,21 @@ async fn adb_monitor(
                 handoff_launches.get(serial).copied().unwrap_or(default_launch)
             };
             let slot = usize::from((video - video_port) / 2);
-            let owner = if slot == 0 { current.as_ref() } else {
-                extras.get(serial).filter(|session| session.instance as usize == slot).map(|_| serial)
+            let (owner, speaker_route) = if slot == 0 {
+                (current.as_ref(), Some(&extra.primary_speaker_route))
+            } else {
+                let session = extras.get(serial).filter(|session| session.instance as usize == slot);
+                (session.map(|_| serial), session.map(|session| &session.speaker_route))
             };
-            let camera_sync = (owner == Some(serial) && devices.contains(serial)
-                && pending_attachments.iter().filter(|(_, pending_port, ..)| pending_port == video).count() == 1)
+            let owns_forward = owner == Some(serial) && devices.contains(serial)
+                && pending_attachments.iter().filter(|(_, pending_port, ..)| pending_port == video).count() == 1;
+            let camera_sync = owns_forward
                 .then(|| camera_sync_candidate(serial)).flatten()
                 .map(|binding| (&extra.camera_sync_routes[slot], CameraSyncRoute { binding, tracked: tracked_adb.clone() }));
+            let speaker = speaker_route.filter(|_| owns_forward && can_modify_forwarding(serial))
+                .map(|route_tx| (route_tx, direct_speaker_route(serial)));
             on_tablet_connected(serial, *video, *input, capture, launch, token.as_deref(),
-                extra.media_token.as_deref(), app_package, camera_sync)
+                extra.media_token.as_deref(), app_package, camera_sync, speaker)
         })).await;
         for ((serial, ..), forwarded) in physical_attachments.clone().zip(results) {
             if forwarded {
@@ -2570,6 +2594,16 @@ async fn adb_monitor(
         }
         retry_forwarding.retain(|serial| current.as_ref() == Some(serial) || extras.contains_key(serial));
         handoff_launches.retain(|serial, _| retry_forwarding.contains(serial));
+
+        // A resumed daemon can inherit forwards that do not need rebinding.
+        // Publish the policy once their existing owners and transport are visible.
+        for (serial, route_tx) in current.iter().map(|serial| (serial, &extra.primary_speaker_route))
+            .chain(extras.iter().map(|(serial, session)| (serial, &session.speaker_route)))
+        {
+            if devices.contains(serial) && !retry_forwarding.contains(serial) && can_modify_forwarding(serial) {
+                route_tx.send_if_modified(|route| replace_if_different(route, direct_speaker_route(serial)));
+            }
+        }
 
         let camera_sync_proofs: Vec<_> = extra.camera_sync_routes.iter().enumerate().filter_map(|(slot, route)| {
             let owner = if slot == 0 {
@@ -3906,6 +3940,7 @@ async fn on_tablet_connected(
     media_token: Option<&str>,
     app_package: &str,
     camera_sync: Option<(&watch::Sender<Option<CameraSyncRoute>>, CameraSyncRoute)>,
+    speaker: Option<(&watch::Sender<SpeakerRoute>, SpeakerRoute)>,
 ) -> bool {
     // Slot ownership and profile are already committed. Let EVDI and RandR
     // initialize while ADB sets up the forwards and launches the Activity.
@@ -3922,6 +3957,9 @@ async fn on_tablet_connected(
             ) {
                 warn!(%serial, "Could not reopen tablet sessions after Bluetooth ADB handoff");
                 return false;
+            }
+            if let Some((route_tx, selected)) = speaker {
+                route_tx.send_if_modified(|route| replace_if_different(route, selected));
             }
             if let Some((route, candidate)) = camera_sync {
                 // Confirm before the Activity can open its new camera socket.
@@ -5436,6 +5474,7 @@ mod tests {
                 assigned_tablets: watch::channel(vec![1]).0, evdi_cards: vec![108, 109],
                 input_slots: (0..2).map(input::InputDeviceSlot::new).collect(),
                 camera_sync_routes: (0..2).map(|_| watch::channel(None).0).collect(),
+                primary_speaker_route: watch::Sender::new(SpeakerRoute::Unspecified),
                 admission: admission::Admission::default(), pointer_handoff: false,
                 mirror_sources: HashMap::new(), mirror_controls: HashMap::new(), mirror_wake: Arc::default(),
                 primary_card: watch::channel(None).1, mirrors: stream::MirrorViewers::default(),
