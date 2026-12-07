@@ -241,7 +241,7 @@ struct VideoSessionState {
     next_peer: u64,
     reader_epoch: u64,
     readers_changed_at: Option<Instant>,
-    last_viewer_left_at: Option<tokio::time::Instant>,
+    idle_since: Option<tokio::time::Instant>,
     settled: watch::Sender<Option<SettledPicture>>,
     requested: Option<u64>,
     generation: u64,
@@ -423,7 +423,7 @@ impl Drop for VideoSession<'_> {
         let mut state = self.sessions.state.lock().unwrap();
         state.peers.remove(&self.id);
         if state.peers.is_empty() {
-            state.last_viewer_left_at = Some(tokio::time::Instant::now());
+            state.idle_since = Some(tokio::time::Instant::now());
             self.sessions.viewers_changed.notify_one();
         }
         state.readers_changed();
@@ -510,7 +510,7 @@ impl VideoSessions {
         state.peers.insert(id, restart_generation);
         state.readers_changed();
         {
-            state.last_viewer_left_at = None;
+            state.idle_since = None;
             self.viewers_changed.notify_one();
         }
         self.request_if_sole(&mut state);
@@ -554,11 +554,11 @@ impl VideoSessions {
     pub(crate) async fn wait_for_idle(&self, grace: Duration) {
         loop {
             let changed = self.viewers_changed.notified();
-            let left_at = self.state.lock().unwrap().last_viewer_left_at;
-            if let Some(left_at) = left_at {
+            let idle_since = self.state.lock().unwrap().idle_since;
+            if let Some(idle_since) = idle_since {
                 tokio::select! {
                     _ = changed => {},
-                    _ = tokio::time::sleep_until(left_at + grace) => return,
+                    _ = tokio::time::sleep_until(idle_since + grace) => return,
                 }
             } else {
                 changed.await;
@@ -569,11 +569,15 @@ impl VideoSessions {
     pub(crate) fn park_idle_encoder(&self, grace: Duration, rotate_fifo: impl FnOnce() -> Result<()>) -> Result<bool> {
         let mut state = self.state.lock().unwrap();
         // A new reader can have arrived between the deadline and this check.
-        if !state.last_viewer_left_at.is_some_and(|left_at| left_at.elapsed() >= grace) {
+        if !state.idle_since.is_some_and(|idle_since| idle_since.elapsed() >= grace) {
             return Ok(false);
         }
-        state.last_viewer_left_at = None;
-        rotate_fifo()?;
+        if let Err(error) = rotate_fifo() {
+            // Give a failed rotation another grace period before retrying.
+            state.idle_since = Some(tokio::time::Instant::now());
+            return Err(error);
+        }
+        state.idle_since = None;
         state.close_generation();
         Ok(true)
     }
@@ -594,7 +598,10 @@ impl VideoSessions {
             return Ok(false);
         }
         state.peers.insert(requester, None);
-        rotate_fifo()?;
+        if let Err(error) = rotate_fifo() {
+            self.startup_restart_skipped.notify_waiters();
+            return Err(error);
+        }
         state.close_generation();
         Ok(true)
     }
@@ -962,7 +969,9 @@ impl StreamServer {
                 let mut state = session.sessions.state.lock().unwrap();
                 if state.generation != generation {
                     startup_restart_generation = None;
-                } else if state.requested != Some(session.id) && state.peers.len() > 1 {
+                } else if state.requested != Some(session.id)
+                    && (state.peers.len() > 1 || state.peers.get(&session.id) == Some(&None))
+                {
                     if let Some(keyframe) = state.gop.packets.front().filter(|start| {
                         start.is_idr && start.codec_config.is_some() && start.generation == generation
                             && session.accepts_codec(start)
@@ -1572,6 +1581,30 @@ mod tests {
         assert_eq!(sessions.allowed_generation(next.id), Some(first.generation));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn idle_encoder_retries_after_fifo_rotation_fails() {
+        let sessions = VideoSessions::default();
+        let (sender, listener) = broadcast::channel(2);
+        let grace = Duration::from_secs(8);
+        let (viewer, _) = sessions.join(&listener, Viewer::Tablet);
+        sessions.publish_first_vaapi_idr(&sender, first_packet(0));
+        drop(viewer);
+
+        sessions.wait_for_idle(grace).await;
+        assert!(sessions.park_idle_encoder(grace, || anyhow::bail!("fixture FIFO error")).is_err());
+        assert_eq!(sessions.generation(), 0);
+        assert_eq!(sessions.state.lock().unwrap().gop.packets.len(), 1);
+        assert!(!sessions.park_idle_encoder(grace, || panic!("retry must observe the grace period")).unwrap());
+
+        let failed_at = tokio::time::Instant::now();
+        tokio::time::timeout(grace + Duration::from_secs(1), sessions.wait_for_idle(grace)).await
+            .expect("idle parking must retry after a transient FIFO error");
+        assert_eq!(failed_at.elapsed(), grace);
+        assert!(sessions.park_idle_encoder(grace, || Ok(())).unwrap());
+        assert_eq!(sessions.generation(), 1);
+        assert!(sessions.state.lock().unwrap().gop.packets.is_empty());
+    }
+
     #[tokio::test]
     async fn sole_tablet_holds_only_a_mature_presented_revision_and_resets_after_a_skip() {
         check_direct_still(Codec::H264).await;
@@ -1854,6 +1887,33 @@ mod tests {
             second_task.await.unwrap().unwrap();
             assert_eq!(first.read(&mut next).await.unwrap(), 0);
             assert_eq!(second.read(&mut next).await.unwrap(), 0);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn warm_sole_waiter_replays_when_fifo_rotation_fails() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let sessions = Arc::new(VideoSessions::default());
+            let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+            sessions.publish_first_vaapi_idr(&tx, first_packet(0));
+            let token = "a".repeat(64);
+            let config = StreamConfig { token: Some(token.clone()), ..Default::default() };
+            let (mut client, server) = socket_pair().await;
+            client.write_all(token.as_bytes()).await.unwrap();
+            let task = tokio::spawn(StreamServer::handle_client(
+                server, rx, sessions.clone(), config, Arc::default(),
+            ));
+
+            sessions.restart_requested().await;
+            assert!(sessions.restart_if_alone(|| anyhow::bail!("fixture FIFO error")).is_err());
+            assert_eq!(sessions.generation(), 0);
+            let mut wire = [0; 23];
+            tokio::time::timeout(Duration::from_secs(1), client.read_exact(&mut wire)).await
+                .expect("failed FIFO rotation must release the cached startup keyframe").unwrap();
+            assert_eq!(&wire, b"\0\0\0\x07\0config\0\0\0\x08\x01\0\0\0\0idr");
+            assert!(!sessions.restart_if_alone(|| panic!("startup fallback rearmed the restart")).unwrap());
+            drop(tx);
+            task.await.unwrap().unwrap();
         }).await.unwrap();
     }
 
