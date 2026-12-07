@@ -2295,6 +2295,23 @@ impl CaptureManager {
         }
     }
 
+    async fn wait_before_retry(
+        delay: Duration,
+        shutdown: &mut watch::Receiver<bool>,
+        pause: &mut watch::Receiver<bool>,
+        display: &mut watch::Receiver<bool>,
+        settings: &mut watch::Receiver<EncoderSettings>,
+        settings_changed: impl FnMut(&EncoderSettings) -> bool,
+    ) {
+        // A stopped display or a corrected configuration supersedes this retry.
+        // Closing either watch does not make a failed launch safe to repeat.
+        tokio::select! {
+            _ = Self::wait_or_shutdown(delay, shutdown, pause) => {}
+            Ok(()) = async { display.wait_for(|active| !*active).await.map(|_| ()) } => {}
+            Ok(()) = async { settings.wait_for(settings_changed).await.map(|_| ()) } => {}
+        }
+    }
+
     pub async fn stream_frames(
         &mut self,
         tx: broadcast::Sender<VideoPacket>,
@@ -2505,7 +2522,7 @@ impl CaptureManager {
                     .start_helper(&mut shutdown_rx, &mut display_rx, settings_rx.clone())
                     .await
                 {
-                    error!("Failed to start helper: {}. Retrying in {}ms...", e, backoff_ms);
+                    error!("Failed to start helper: {}. Retrying within {}ms...", e, backoff_ms);
                     // Say why, once, instead of repeating an opaque line
                     // forever. Retrying is right for a transient failure and
                     // useless for a permissions problem, and the two look
@@ -2516,7 +2533,10 @@ impl CaptureManager {
                             error!("{}", reason);
                         }
                     }
-                    Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
+                    Self::wait_before_retry(
+                        Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
+                        &mut display_rx, &mut settings_rx, |s| s.changes_capture_mode(&self.config),
+                    ).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
                     continue;
                 }
@@ -2614,7 +2634,10 @@ impl CaptureManager {
                             } else {
                                 backoff_ms = (backoff_ms * 2).min(30_000);
                             }
-                            Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
+                            Self::wait_before_retry(
+                                Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
+                                &mut display_rx, &mut settings_rx, |s| s.changes_capture_mode(&self.config),
+                            ).await;
                             continue 'pipeline;
                         }
                         _ = self.video_sessions.wait_for_viewer() => {}
@@ -2653,7 +2676,7 @@ impl CaptureManager {
                 encoder_mode = match started {
                     Ok(size) => Some(size),
                     Err(e) => {
-                        error!("Failed to start encoder: {}. Retrying in {}ms...", e, backoff_ms);
+                        error!("Failed to start encoder: {}. Retrying within {}ms...", e, backoff_ms);
                         // Keep a connected display through an encoder launch
                         // failure once the helper has a valid output mode.
                         let mode_known = self.stream_rx.borrow().is_some();
@@ -2664,7 +2687,10 @@ impl CaptureManager {
                                 let _ = h.process.start_kill();
                             }
                         }
-                        Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
+                        Self::wait_before_retry(
+                            Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
+                            &mut display_rx, &mut settings_rx, |s| s.changes_encoder(&self.config),
+                        ).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
                         continue;
                     }
@@ -3040,13 +3066,10 @@ impl CaptureManager {
                         backoff_ms = RECONNECT_DELAY_MS;
                         continue 'pipeline;
                     }
-                    tokio::select! {
-                        _ = crate::admission::wait_paused(&mut pause) => {},
-                        _ = shutdown_rx.changed() => {},
-                        _ = display_rx.changed() => {},
-                        _ = settings_rx.changed() => {},
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {},
-                    }
+                    Self::wait_before_retry(
+                        Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
+                        &mut display_rx, &mut settings_rx, |s| s.changes_encoder(&self.config),
+                    ).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
                 }
                 continue 'pipeline;
@@ -3093,7 +3116,10 @@ impl CaptureManager {
             }
             encoder_mode = None;
             if !display_dropped {
-                Self::wait_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause).await;
+                Self::wait_before_retry(
+                    Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
+                    &mut display_rx, &mut settings_rx, |s| s.changes_capture_mode(&self.config),
+                ).await;
             }
         }
     }
@@ -3355,6 +3381,74 @@ impl Drop for CaptureManager {
 mod helper_snapshot_tests {
     use super::*;
     use std::os::{fd::AsFd, unix::ffi::OsStrExt};
+
+    fn retry_fixture_settings(config: &CaptureConfig) -> EncoderSettings {
+        EncoderSettings {
+            encoder: config.encoder.clone(),
+            tablet_software_avc: false,
+            tablet_hevc_vaapi: false,
+            fps: config.fps,
+            fps_choice: config.fps,
+            fps_global_auto: false,
+            panel_fps: config.panel_fps,
+            bitrate: config.bitrate,
+            width: config.width,
+            height: config.height,
+            quality: config.quality,
+            width_mm: config.width_mm,
+            height_mm: config.height_mm,
+            stream_scale: config.stream_scale,
+            requested_fps: RateRequest::default(),
+            requested_bitrate: RateRequest::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_retry_uses_the_settings_for_the_failed_stage() {
+        let config = CaptureConfig::default();
+        for helper_failed in [true, false] {
+            let (_stop, mut shutdown) = watch::channel(false);
+            let (_admission, mut pause) = watch::channel(false);
+            let (_tablet, mut display) = watch::channel(true);
+            let (options, mut settings) = watch::channel(retry_fixture_settings(&config));
+            let mut wait = std::pin::pin!(CaptureManager::wait_before_retry(
+                Duration::from_secs(30), &mut shutdown, &mut pause, &mut display,
+                &mut settings, |settings| {
+                    if helper_failed { settings.changes_capture_mode(&config) }
+                    else { settings.changes_encoder(&config) }
+                },
+            ));
+
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            options.send_modify(|current| current.requested_bitrate.record(config.bitrate));
+            assert!(futures_util::poll!(&mut wait).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            options.send_modify(|current| current.bitrate /= 2);
+            if helper_failed {
+                assert!(futures_util::poll!(&mut wait).is_pending(), "stream rate cannot fix an EVDI startup failure");
+                options.send_modify(|current| current.width /= 2);
+            }
+            assert!(futures_util::poll!(&mut wait).is_ready(), "corrected launch settings must release the retry");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_retry_ignores_closed_settings_and_wakes_on_display_stop() {
+        let (_stop, mut shutdown) = watch::channel(false);
+        let (_admission, mut pause) = watch::channel(false);
+        let initial = retry_fixture_settings(&CaptureConfig::default());
+        let (options, mut settings) = watch::channel(initial);
+        let (tablet, mut display) = watch::channel(true);
+        let mut wait = std::pin::pin!(CaptureManager::wait_before_retry(
+            Duration::from_secs(30), &mut shutdown, &mut pause, &mut display,
+            &mut settings, |_| false,
+        ));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        drop(options);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tablet.send_replace(false);
+        assert!(futures_util::poll!(&mut wait).is_ready(), "a detached tablet must end the retry wait");
+    }
 
     #[tokio::test]
     async fn vaapi_async_depth_probe_retries_transient_failure_then_caches_support() {
