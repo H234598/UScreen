@@ -546,7 +546,7 @@ internal class TabletMediaUpload(
                     if (head != refilling.head || queued >= threshold) {
                         rebuffer = null
                     } else if (queued > 0) {
-                        next = frames.receiveWithin(refilling.packetWaitMillis(System.nanoTime(), frames))
+                        next = frames.receiveWithin(refilling.packetWaitMillis(System.nanoTime(), frames, queued))
                         if (next == null) {
                             // Unlike initial startup, an active track can
                             // restart from a lower threshold without play().
@@ -588,7 +588,7 @@ internal class TabletMediaUpload(
                     val observedNs = if (detail) System.nanoTime() else 0L
                     val head = playback.playbackHeadPosition
                     val newHead = rebuffer?.head != head
-                    val receive = if (detail || (newHead && profile == SpeakerBufferProfile.BLUETOOTH_PAN)) {
+                    val receive = if (detail || (newHead && profile != SpeakerBufferProfile.STANDARD)) {
                         frames.observePending()
                     } else null
                     if (newHead) {
@@ -602,6 +602,7 @@ internal class TabletMediaUpload(
                         // AudioTrack exposes a cumulative count. These values describe this post-write check.
                         val track = SpeakerTrackSnapshot(writtenFrames, head, playback.bufferSizeInFrames)
                         val pending = checkNotNull(receive)
+                        val waitMs = rebuffer?.packetWaitMillis(observedNs, frames, track.queuedFrames ?: 0)
                         Log.i("UScreenMedia", "Tablet speaker post-write underrun observation " +
                             "detail=$speakerUnderrunDetails/$SPEAKER_UNDERRUN_DETAILS trackStartedNs=$trackStartedNs, " +
                             "observedNs=$observedNs receiveSampledNs=${pending.sampledNs}, " +
@@ -610,7 +611,7 @@ internal class TabletMediaUpload(
                             "trackQueuedFrames=${track.queuedFrames ?: -1} trackCapacityFrames=${track.capacityFrames}, " +
                             "trackHeadFrames=$head trackWrittenFrames=$writtenFrames, " +
                             "previousWriteCompletedNs=$previousTrackWriteCompletedNs " +
-                            "rebufferWaitMs=${rebuffer?.packetWaitMillis(observedNs)}, " +
+                            "rebufferWaitMs=$waitMs, " +
                             "lastWriteCompletedNs=$lastTrackWriteCompletedNs underrunsBefore=$previousUnderruns " +
                             "underruns=$currentUnderruns")
                     }

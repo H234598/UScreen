@@ -54,12 +54,13 @@ class SpeakerPcmQueueTest {
         assertEquals(0L, recovery.packetWaitMillis(observed + 894_000_000L))
     }
 
-    @Test fun isolatedClipsAndOtherTransportsKeepTheShortRecoveryWait() {
+    @Test fun isolatedClipsAndTheStandardProfileKeepTheShortRecoveryWait() {
         val observed = 120_000_000_000L
         val pendingBytes = 13_440 * SPEAKER_FRAME_BYTES
         val cases = listOf(
             SpeakerRebuffer(0, SpeakerBufferProfile.STANDARD, observed - 10_000_000L, observed, pendingBytes),
-            SpeakerRebuffer(0, SpeakerBufferProfile.HIGH_JITTER, observed - 10_000_000L, observed, pendingBytes),
+            SpeakerRebuffer(0, SpeakerBufferProfile.HIGH_JITTER, observed - 1_000_000_000L, observed, pendingBytes),
+            SpeakerRebuffer(0, SpeakerBufferProfile.HIGH_JITTER, observed - 10_000_000L, observed, 512 * SPEAKER_FRAME_BYTES),
             SpeakerRebuffer(0, SpeakerBufferProfile.BLUETOOTH_PAN, observed - 110_000_000_000L, observed, pendingBytes),
             SpeakerRebuffer(0, SpeakerBufferProfile.BLUETOOTH_PAN, observed - 10_000_000L, observed, 480 * SPEAKER_FRAME_BYTES),
             SpeakerRebuffer(0, SpeakerBufferProfile.BLUETOOTH_PAN, 0, observed, pendingBytes),
@@ -93,6 +94,53 @@ class SpeakerPcmQueueTest {
         assertEquals(40L, isolated.packetWaitMillis(observed + 25_000_000L, frames))
         val pastWindow = SpeakerRebuffer(0, profile, observed - 605_000_000L, observed, 0)
         assertEquals(40L, pastWindow.packetWaitMillis(finished, frames))
+    }
+
+    @Test fun panRecoveryCountsAudioAlreadyWrittenToTheStoppedTrack() = runBlocking {
+        val observed = 2_000_000_000L
+        val profile = SpeakerBufferProfile.BLUETOOTH_PAN
+        val framesPerPacket = SPEAKER_RATE / 100
+        val frames = SpeakerPcmQueue().apply { configure(profile, framesPerPacket * SPEAKER_FRAME_BYTES) }
+        val packets = (1..4).map { marker ->
+            ByteArray(SpeakerOpusMode.PAN_72.packetBytes) { marker.toByte() }.toByteString()
+        }
+
+        for (inReceiveQueue in 0..1) {
+            val recovery = SpeakerRebuffer(0, profile, observed - 605_000_000L, observed, 0)
+            var written = 0
+            for (packet in packets.take(3)) {
+                frames.offer(packet)
+                assertEquals(packet, frames.receiveWithin(0))
+                written += framesPerPacket
+                assertEquals(40L, recovery.packetWaitMillis(observed, frames, written))
+            }
+            frames.offer(packets.last())
+            if (inReceiveQueue == 0) {
+                assertEquals(packets.last(), frames.receiveWithin(0))
+                written += framesPerPacket
+            }
+
+            assertEquals(655L, recovery.packetWaitMillis(observed + 25_000_000L, frames, written))
+            if (inReceiveQueue == 1) assertEquals(packets.last(), frames.receiveWithin(0))
+            assertEquals(375L, recovery.packetWaitMillis(observed + 305_000_000L, frames, 4 * framesPerPacket))
+            assertEquals(0L, recovery.packetWaitMillis(observed + 680_000_000L, frames, 4 * framesPerPacket))
+        }
+    }
+
+    @Test fun networkRecoveryWaitsForAWlanBurstAcrossAnObservedReceiveGap() {
+        val observed = 2_000_000_000L
+        val receiveGapNs = 543_903_000L
+        val profile = SpeakerBufferProfile.HIGH_JITTER
+        val frames = SpeakerPcmQueue().apply { configure(profile) }
+        val recovery = SpeakerRebuffer(0, profile, observed - receiveGapNs, observed, 0)
+        val packet = ByteArray(512 * SPEAKER_FRAME_BYTES).toByteString()
+
+        repeat(2) { frames.offer(packet) }
+        assertEquals(40L, recovery.packetWaitMillis(observed, frames, 512))
+        frames.offer(packet)
+        assertEquals(655L, recovery.packetWaitMillis(observed + 25_000_000L, frames, 512))
+        assertEquals(137L, recovery.packetWaitMillis(observed + receiveGapNs, frames, 512))
+        assertEquals(0L, recovery.packetWaitMillis(observed + 680_000_000L, frames, 512))
     }
 
     @Test fun pcmWriteStallBacksOffAndEndsAfterTwoSecondsWithoutProgress() = runBlocking {
