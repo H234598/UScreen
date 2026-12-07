@@ -137,6 +137,23 @@ impl Encoder {
                 }
             }
             bind_vaapi_frames(&mut ctx, name, width, height)?;
+        } else if name == "libx264" {
+            let profile = crate::capture::x264_profile(fps, bitrate_kbps, quality, (width, height));
+            ctx.set_gop(profile.gop);
+            ctx.set_color_primaries(ffmpeg_next::color::Primaries::BT709);
+            ctx.set_color_transfer_characteristic(ffmpeg_next::color::TransferCharacteristic::BT709);
+            if let Some(threads) = profile.threads {
+                ctx.set_threading(ffmpeg_next::codec::threading::Config::count(threads));
+            }
+            opts.set("preset", profile.preset);
+            opts.set("tune", "zerolatency");
+            opts.set("crf", &quality.to_string());
+            opts.set("bufsize", &format!("{}k", profile.buffer_kbits));
+            opts.set("x264-params", profile.params);
+            opts.set("forced-idr", "1");
+            if let Some(aq_mode) = profile.aq_mode {
+                opts.set("aq-mode", aq_mode);
+            }
         } else {
             Self::low_latency_options(name, quality, bitrate_kbps, fps, &mut opts);
         }
@@ -748,6 +765,37 @@ mod tests {
         if let Some(codec) = ffmpeg_next::encoder::find_by_name("hevc_nvenc") {
             assert_eq!(codec.id(), ffmpeg_next::codec::Id::HEVC);
             assert_eq!(packetizer_codec_for(codec.id())?, Codec::Hevc);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_x264_applies_the_software_rate_control_profiles() -> Result<()> {
+        ffmpeg_next::init()?;
+        if ffmpeg_next::encoder::find_by_name("libx264").is_none() {
+            return Ok(());
+        }
+        for (fps, bitrate, quality, gop, buffer, aq_mode) in [
+            (30, 4_000, 16, 60, 600_000, Some(3)),
+            (30, 5_000, 16, 60, 550_000, None),
+            (60, 12_000, 22, 60, 400_000, None),
+        ] {
+            let encoder = Encoder::new("libx264", 1920, 1200, fps, bitrate, quality, false)?;
+            // The open encoder owns this context throughout the inspection.
+            let context = unsafe { &*encoder.inner.as_ptr() };
+            assert_eq!(context.rc_buffer_size, buffer, "x264 VBV buffer at {bitrate} kbit/s");
+            assert_eq!(context.rc_max_rate, i64::from(bitrate) * 1000);
+            assert_eq!(context.gop_size, gop);
+            assert_eq!(context.max_b_frames, 0);
+            if fps == 30 {
+                assert_eq!(context.thread_count, 2);
+            }
+            if let Some(expected_mode) = aq_mode {
+                let mut mode = 0;
+                // This queries an integer option on the live libx264 context.
+                unsafe { av_result(ffi::av_opt_get_int(context.priv_data, c"aq-mode".as_ptr(), 0, &mut mode)) }?;
+                assert_eq!(mode, expected_mode, "the 4 Mbit/s text profile uses biased AQ");
+            }
         }
         Ok(())
     }

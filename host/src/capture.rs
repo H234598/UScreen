@@ -193,7 +193,16 @@ fn vaapi_output_args(
     args
 }
 
-fn x264_output_args(fps: u32, bitrate: u32, quality: u32, size: (u32, u32)) -> Vec<String> {
+pub(crate) struct X264Profile {
+    pub(crate) preset: &'static str,
+    pub(crate) buffer_kbits: u32,
+    pub(crate) gop: u32,
+    pub(crate) params: &'static str,
+    pub(crate) threads: Option<usize>,
+    pub(crate) aq_mode: Option<&'static str>,
+}
+
+pub(crate) fn x264_profile(fps: u32, bitrate: u32, quality: u32, size: (u32, u32)) -> X264Profile {
     let gop = fps.max(1);
     let low_rate = low_rate_x264("libx264", fps, bitrate);
     let (preset, buffer, gop, params) = if low_rate {
@@ -208,22 +217,29 @@ fn x264_output_args(fps: u32, bitrate: u32, quality: u32, size: (u32, u32)) -> V
     } else {
         ("ultrafast", (bitrate * 2 / gop).max(200), gop, "scenecut=0")
     };
+    // At this profile, biased AQ preserved more thin glyphs on constrained
+    // keyframes. The 5 Mbit/s superfast profile regressed in the same test.
+    let aq_mode = (size == (1920, 1200) && fps == 30 && bitrate == 4_000 && quality == 16)
+        .then_some("autovariance-biased");
+    X264Profile { preset, buffer_kbits: buffer, gop, params, threads: low_rate.then_some(2), aq_mode }
+}
+
+fn x264_output_args(fps: u32, bitrate: u32, quality: u32, size: (u32, u32)) -> Vec<String> {
+    let profile = x264_profile(fps, bitrate, quality, size);
     let mut args = vec![
-        "-preset".into(), preset.into(),
+        "-preset".into(), profile.preset.into(),
         "-tune".into(), "zerolatency".into(),
         "-crf".into(), quality.to_string(),
         "-maxrate".into(), format!("{bitrate}k"),
-        "-bufsize".into(), format!("{buffer}k"),
-        "-g".into(), gop.to_string(),
-        "-x264-params".into(), params.into(),
+        "-bufsize".into(), format!("{}k", profile.buffer_kbits),
+        "-g".into(), profile.gop.to_string(),
+        "-x264-params".into(), profile.params.into(),
     ];
-    if low_rate {
-        args.extend(["-threads", "2", "-bf", "0"].map(String::from));
+    if let Some(threads) = profile.threads {
+        args.extend(["-threads".into(), threads.to_string(), "-bf".into(), "0".into()]);
     }
-    // At this profile, biased AQ preserved more thin glyphs on constrained
-    // keyframes. The 5 Mbit/s superfast profile regressed in the same test.
-    if size == (1920, 1200) && fps == 30 && bitrate == 4_000 && quality == 16 {
-        args.extend(["-aq-mode", "autovariance-biased"].map(String::from));
+    if let Some(aq_mode) = profile.aq_mode {
+        args.extend(["-aq-mode", aq_mode].map(String::from));
     }
     args
 }
@@ -573,7 +589,7 @@ fn select_encoder_backend(
     let native_codec_supported = match preference {
         EncoderBackendPreference::External => false,
         EncoderBackendPreference::Auto => is_vaapi(encoder),
-        EncoderBackendPreference::Native => is_vaapi(encoder) || matches!(encoder, "h264_nvenc" | "hevc_nvenc"),
+        EncoderBackendPreference::Native => is_vaapi(encoder) || matches!(encoder, "h264_nvenc" | "hevc_nvenc" | "libx264"),
     };
     if feature_available && native_codec_supported && !config.ten_bit {
         EncoderBackend::Native
@@ -2011,8 +2027,10 @@ impl CaptureManager {
                   w, h, self.config.width, self.config.height, n);
         }
         if self.native_backend_active() {
-            // A tablet can select a codec the daemon did not probe at startup.
-            crate::encoders::ensure_configured_vaapi(&self.config.encoder).await;
+            if is_vaapi(&self.config.encoder) {
+                // A tablet can select a VAAPI codec after daemon startup.
+                crate::encoders::ensure_configured_vaapi(&self.config.encoder).await;
+            }
             return Ok((w, h));
         }
         let fifo = fifo_path_for(self.config.instance);
@@ -4201,7 +4219,9 @@ mod tests {
         assert_eq!(select_encoder_backend(Native, true, &main10), EncoderBackend::External);
         let software = CaptureConfig { encoder: "libx264".into(), ..nvenc.clone() };
         assert_eq!(select_encoder_backend(Auto, true, &software), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Native, true, &software), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(External, true, &software), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, false, &software), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, true, &software), EncoderBackend::Native);
     }
 
     #[test]
