@@ -278,15 +278,15 @@ fn android_power(report: &str) -> Option<(bool, u64)> {
 }
 
 fn foreground_uscreen(report: &str, package: &str) -> bool {
-    let component = format!("{package}/com.uscreen.MainActivity");
     report
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("mCurrentFocus="))
-        .next()
-        .is_some_and(|line| {
-            line.split_whitespace()
-                .any(|token| token.trim_end_matches('}') == component)
-        })
+        .find_map(|line| line.trim().strip_prefix("mCurrentFocus="))
+        .and_then(|focus| focus.strip_prefix("Window{"))
+        // Some Android builds append attributes after the window descriptor.
+        .and_then(|focus| focus.split_once('}'))
+        .and_then(|(window, _)| window.split_whitespace().next_back())
+        .and_then(|component| component.split_once('/'))
+        .is_some_and(|(app, activity)| app == package && activity == "com.uscreen.MainActivity")
 }
 
 fn android_key(action: Action, awake: bool, stamp: u64) -> Option<&'static str> {
@@ -411,6 +411,23 @@ mod tests {
         assert!(!foreground_uscreen(
             " mCurrentFocus=null\n Window{201 u0 com.uscreen.media/com.uscreen.MainActivity}",
             "com.uscreen.media"
+        ));
+    }
+
+    #[test]
+    fn reads_pad_foreground_activity_before_vendor_window_attributes() {
+        let package = "com.uscreen.media";
+        assert!(foreground_uscreen(
+            "  mCurrentFocus=Window{201 u0 com.uscreen.media/com.uscreen.MainActivity}, [type=1, isChildWindow=false]-[Surface(name=*Title#12)/@0x14]",
+            package
+        ));
+        assert!(!foreground_uscreen(
+            "  mCurrentFocus=Window{202 u0 com.android.settings/com.android.settings.Settings}, [title=com.uscreen.media/com.uscreen.MainActivity]",
+            package
+        ));
+        assert!(!foreground_uscreen(
+            "  mCurrentFocus=Window{201 u0 com.uscreen.media/com.uscreen.MainActivity",
+            package
         ));
     }
 
