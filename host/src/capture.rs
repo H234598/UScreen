@@ -437,7 +437,11 @@ impl EncoderSettings {
     }
 
     fn changes_encoder(&self, config: &CaptureConfig) -> bool {
-        self.effective_encoder() != config.encoder || self.fps != config.fps
+        self.fps != config.fps || self.changes_encoder_profile(config)
+    }
+
+    fn changes_encoder_profile(&self, config: &CaptureConfig) -> bool {
+        self.effective_encoder() != config.encoder
             || self.bitrate != config.bitrate || self.quality != config.quality
             || self.changes_capture_mode(config)
     }
@@ -1234,6 +1238,22 @@ impl CaptureManager {
         ) {
             warn!("Could not apply the negotiated encoder profile to the capture helper");
         }
+    }
+
+    async fn apply_helper_frame_rate_limit(&mut self, limit: u32) -> bool {
+        if self.config.fps == limit {
+            return true;
+        }
+        let Some(helper) = &mut self.helper_child else { return true };
+        let fps = u8::try_from(limit).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
+        let updated = matches!(
+            tokio::time::timeout(Duration::from_millis(250), helper.control.write_u8(fps)).await,
+            Ok(Ok(()))
+        );
+        if !updated {
+            warn!("Could not update the capture helper's frame-rate limit");
+        }
+        updated
     }
 
     pub(crate) fn adopt_prepared(&mut self, capture: PreparedCapture) -> Result<()> {
@@ -2469,16 +2489,8 @@ impl CaptureManager {
                     if *shutdown_rx.borrow() {
                         continue 'pipeline;
                     }
-                } else if s.fps != self.config.fps {
-                    if let Some(stdin) = self.helper_child.as_mut().map(|helper| &mut helper.control) {
-                        let fps = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
-                        if !matches!(
-                            tokio::time::timeout(Duration::from_millis(250), stdin.write_u8(fps)).await,
-                            Ok(Ok(()))
-                        ) {
-                            warn!("Could not update the capture helper's frame-rate limit");
-                        }
-                    }
+                } else {
+                    self.apply_helper_frame_rate_limit(s.fps).await;
                 }
                 Self::seed_capture_settings(&mut self.config, &s);
             }
@@ -2953,10 +2965,18 @@ impl CaptureManager {
                     }
                 }
                 _ = settings_rx.changed() => {
-                    if settings_rx.borrow().changes_encoder(&self.config) {
+                    let settings = settings_rx.borrow_and_update().clone();
+                    let display = *self.mode_rx.borrow();
+                    let fps = display.map_or(settings.fps, |mode| mode.stream_fps(settings.fps));
+                    if settings.changes_encoder_profile(&self.config) || fps != encoder_fps
+                        || !self.apply_helper_frame_rate_limit(settings.fps).await
+                    {
                         info!("Settings changed — restarting encoder");
                         reconfigure_encoder = true;
                     } else {
+                        // Remember a different limit for the next display mode
+                        // without interrupting an already matching stream.
+                        Self::seed_capture_settings(&mut self.config, &settings);
                         resume_same_encoder = true;
                     }
                 }
@@ -3781,8 +3801,10 @@ while :; do
     exec 3> "$fifo"
     cat "$USCREEN_PRIVATE_ROLE_CAPTURE/synthetic.nv12" >&3
     while [[ "$fifo" -ef /proc/self/fd/3 ]]; do
-        if IFS= read -n 1 -r -t 0.02; then
-            :
+        if IFS= read -n 1 -r -t 0.02 control_byte; then
+            if [[ "$control_byte" == x ]]; then
+                : > "$USCREEN_PRIVATE_ROLE_CAPTURE/fps-limit-120"
+            fi
         elif (( $? <= 128 )); then
             exit 0
         fi
@@ -3892,6 +3914,20 @@ done
 
         let blocker = format!("{fifo}.next");
         let active_fifo = CaptureManager::fifo_identity(&fifo).context("No active capture FIFO")?;
+        control.send_modify(|current| {
+            current.fps = 120;
+            current.fps_choice = 120;
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !root.join("fps-limit-120").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.context("The helper did not receive the new limit above its 90 Hz display mode")?;
+        assert_eq!(lease.current()?, original);
+        assert_eq!(sessions.generation(), before, "A limit above the display rate restarted the stream");
+        assert_eq!(CaptureManager::fifo_identity(&fifo), Some(active_fifo));
+        println!("90 Hz stream preserved when its limit rises to 120 Hz");
+
         std::fs::create_dir(&blocker)?;
         control.send_modify(|current| {
             current.bitrate /= 2;
