@@ -2668,46 +2668,41 @@ impl CaptureManager {
             mode_rx.borrow_and_update();
             stream_rx.borrow_and_update();
 
-            let viewer_gated_encoder = native_backend
-                || cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some();
-            // Start encoder if not running
             if self.encoder_child.is_none() {
-                if viewer_gated_encoder {
-                    // Start only once an admitted reader can receive the
-                    // initial IDR. The display and its preview stay active.
-                    let mut pending_settings = settings_rx.clone();
-                    tokio::select! {
-                        _ = crate::admission::wait_paused(&mut pause) => {
-                            x11_layout.shutdown().await;
-                            recovering_encoder = recovering;
-                            continue 'pipeline;
-                        }
-                        _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
-                        Ok(()) = async { display_rx.wait_for(|active| !*active).await.map(|_| ()) } => continue 'pipeline,
-                        Ok(()) = pending_settings.changed() => {
-                            recovering_encoder = true;
-                            continue 'pipeline;
-                        }
-                        _ = async { let _ = self.fifo_stall_rx.wait_for(|_| false).await; } => {
-                            // While the encoder is parked, only helper EOF matters.
-                            warn!("Capture helper closed its event stream — restarting capture");
-                            x11_layout.shutdown().await;
-                            if let Some(mut helper) = self.take_helper() {
-                                Self::terminate_helper(&mut helper.process).await;
-                            }
-                            if pipeline_started_at.elapsed().as_secs() >= 30 {
-                                backoff_ms = RECONNECT_DELAY_MS;
-                            } else {
-                                backoff_ms = (backoff_ms * 2).min(30_000);
-                            }
-                            Self::wait_before_retry(
-                                Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
-                                &mut display_rx, &mut settings_rx, |s| s.changes_capture_mode(&self.config),
-                            ).await;
-                            continue 'pipeline;
-                        }
-                        _ = self.video_sessions.wait_for_viewer() => {}
+                // Start only once an admitted reader can receive the
+                // initial IDR. The display and its preview stay active.
+                let mut pending_settings = settings_rx.clone();
+                tokio::select! {
+                    _ = crate::admission::wait_paused(&mut pause) => {
+                        x11_layout.shutdown().await;
+                        recovering_encoder = recovering;
+                        continue 'pipeline;
                     }
+                    _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
+                    Ok(()) = async { display_rx.wait_for(|active| !*active).await.map(|_| ()) } => continue 'pipeline,
+                    Ok(()) = pending_settings.changed() => {
+                        recovering_encoder = true;
+                        continue 'pipeline;
+                    }
+                    _ = async { let _ = self.fifo_stall_rx.wait_for(|_| false).await; } => {
+                        // While the encoder is parked, only helper EOF matters.
+                        warn!("Capture helper closed its event stream — restarting capture");
+                        x11_layout.shutdown().await;
+                        if let Some(mut helper) = self.take_helper() {
+                            Self::terminate_helper(&mut helper.process).await;
+                        }
+                        if pipeline_started_at.elapsed().as_secs() >= 30 {
+                            backoff_ms = RECONNECT_DELAY_MS;
+                        } else {
+                            backoff_ms = (backoff_ms * 2).min(30_000);
+                        }
+                        Self::wait_before_retry(
+                            Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
+                            &mut display_rx, &mut settings_rx, |s| s.changes_capture_mode(&self.config),
+                        ).await;
+                        continue 'pipeline;
+                    }
+                    _ = self.video_sessions.wait_for_viewer() => {}
                 }
                 // The app can report its settings while the helper starts.
                 // Apply them before spawning an encoder or replacing a mode.
@@ -2932,12 +2927,7 @@ impl CaptureManager {
                     let _ = ready;
                     resume_same_encoder = true;
                 }
-                _ = async {
-                    if viewer_gated_encoder {
-                        return sessions.wait_for_idle(ENCODER_IDLE_GRACE).await;
-                    }
-                    std::future::pending::<()>().await
-                } => {
+                _ = sessions.wait_for_idle(ENCODER_IDLE_GRACE) => {
                     match sessions.park_idle_encoder(ENCODER_IDLE_GRACE, || self.rotate_capture_fifo()) {
                         Ok(true) => {
                             info!(slot = self.config.instance + 1, "No video viewers — parking encoder");
@@ -3746,6 +3736,7 @@ mod helper_snapshot_tests {
             .args(["--exact", "capture::helper_snapshot_tests::role_capture_stage_child", "--ignored", "--nocapture"])
             .env("XDG_RUNTIME_DIR", directory.path())
             .env("USCREEN_PRIVATE_ROLE_CAPTURE", directory.path())
+            .env(ENCODER_BACKEND_ENV, "external")
             .env("LC_ALL", "C")
             .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY")
             .env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XAUTHORITY")
@@ -3830,6 +3821,22 @@ while IFS= read -n 1 -r; do :; done
         let fifo = fifo_path_for(original.instance);
         let original_fifo = CaptureManager::fifo_identity(&fifo).context("No staged FIFO")?;
         let (sender, mut packets) = broadcast::channel(8);
+        let sessions = capture.video_sessions();
+        let mut size = capture.stream_size_rx();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let token = "a".repeat(64);
+        let server = crate::stream::StreamServer::new(
+            crate::stream::StreamConfig {
+                video_port: port, token: Some(token.clone()), ..Default::default()
+            },
+            sessions.clone(), capture.idr_request_flag(),
+        );
+        let server_packets = sender.subscribe();
+        let (stop_server, server_shutdown) = watch::channel(false);
+        let server_task = tokio::spawn(async move {
+            server.run(server_packets, server_shutdown, Some(listener)).await
+        });
         let task = tokio::spawn(async move {
             capture.stream_frames(sender, settings, display, shutdown, crate::admission::Admission::default()).await
         });
@@ -3842,12 +3849,21 @@ while IFS= read -n 1 -r; do :; done
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             std::fs::write(root.join("primed"), [])?;
+            size.wait_for(Option::is_some).await?;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), packets.recv()).await.is_err(),
+                "Unwatched external encoder produced a frame",
+            );
+            let activated = Instant::now();
+            let viewer = crate::stream::RoleVideoProbe::connect(
+                port, &token, packets.resubscribe(), sessions.clone(),
+            ).await?.ready_after(activated).await?;
             let first = packets.recv().await?;
             anyhow::ensure!(first.is_idr && first.codec_config.is_some(), "The staged FIFO returned no startup IDR");
             assert_eq!(lease.current()?, original);
-            Ok::<_, anyhow::Error>(first.generation)
+            Ok::<_, anyhow::Error>((viewer, first.generation))
         }).await;
-        let before = probe.context("The staged role capture did not deliver a fresh access unit")??;
+        let (_viewer, before) = probe.context("The staged role capture did not deliver a fresh access unit")??;
 
         // A refused publication must leave the exact helper under the staging
         // actor. A later successful publication hands it to ordinary capture.
@@ -3891,6 +3907,22 @@ while IFS= read -n 1 -r; do :; done
                 }
             }
         }).await.context("Reattaching the committed role did not resume capture")??;
+
+        let before_idle = CaptureManager::fifo_identity(&fifo).context("No reattached FIFO")?;
+        let helper = CAPTURE_ENDPOINTS.lock().unwrap().get(&1).and_then(Weak::upgrade)
+            .context("No reattached helper")?.info.helper;
+        stop_server.send_replace(true);
+        server_task.await??;
+        tokio::time::timeout(ENCODER_IDLE_GRACE + Duration::from_secs(3), async {
+            while CaptureManager::fifo_identity(&fifo) == Some(before_idle) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.context("The external encoder did not park after its last viewer left")?;
+        assert_eq!(
+            CAPTURE_ENDPOINTS.lock().unwrap().get(&1).and_then(Weak::upgrade)
+                .context("Parking stopped the display helper")?.info.helper,
+            helper,
+        );
 
         stop.send_replace(true);
         task.await??;
