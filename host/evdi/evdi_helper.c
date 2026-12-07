@@ -141,6 +141,7 @@ struct preview_snapshot {
     int valid;
     bool check_equal_output;
     bool equal_output;
+    bool retry_after_repeat;
 };
 
 /* Integer downscale applied on the way to the encoder. The desktop keeps its
@@ -570,16 +571,24 @@ static int small_preview_dirty_span(const unsigned char *mask, int rows, int *fi
     return end - *first;
 }
 
-static bool same_unscaled_preview_rows(const unsigned char *previous, const unsigned char *current,
-                                       size_t width, int height, const unsigned char *dirty) {
+enum preview_row_match {
+    PREVIEW_ROWS_UNCHECKED,
+    PREVIEW_ROWS_EQUAL,
+    PREVIEW_ROWS_DIFFERENT,
+};
+
+static enum preview_row_match compare_unscaled_preview_rows(const unsigned char *previous,
+        const unsigned char *current, size_t width, int height, const unsigned char *dirty) {
     int first;
     int pairs = small_preview_dirty_span(dirty, height / 2, &first);
-    if (!pairs) return false;
+    if (!pairs) return PREVIEW_ROWS_UNCHECKED;
     size_t y = 2 * width * first;
     size_t uv = width * height + width * first;
     size_t bytes = width * pairs;
-    return memcmp(previous + y, current + y, 2 * bytes) == 0
-        && memcmp(previous + uv, current + uv, bytes) == 0;
+    if (memcmp(previous + y, current + y, 2 * bytes) != 0
+            || memcmp(previous + uv, current + uv, bytes) != 0)
+        return PREVIEW_ROWS_DIFFERENT;
+    return PREVIEW_ROWS_EQUAL;
 }
 
 /* Return a preview or set a finite deadline if pacing or memory pressure
@@ -592,15 +601,18 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     if (!atomic_load(&g_preview_dirty)) return NULL;
     long long now = now_ms();
     long long due = atomic_load(&g_preview_last_ms) + PREVIEW_PERIOD_MS;
-    if (now < due) {
+    bool early = now < due;
+    if (early && !(sample->retry_after_repeat && sample->valid && sample->generation == generation)) {
         *retry_ms = due;
         return NULL;
     }
+    sample->retry_after_repeat = false;
 
     int w, h, dw, dh;
     unsigned char *frame = NULL;
     unsigned char scaled_dirty[(PREVIEW_MAX_H / 2 + 7) / 8] = {0};
     bool reuse_scaled = false;
+    bool equal_unscaled = false;
     for (;;) {
         pthread_mutex_lock(&g_swap_mutex);
         const unsigned char *current = g_latest_valid ? g_latest : g_write;
@@ -619,13 +631,23 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         if (!scaled && previous && previous_size == *frame_size)
             frame = previous;
         bool fits = scaled ? sample->capacity >= size : sample->capacity == size;
+        bool reuse = (scaled || frame) && sample->valid && sample->generation == generation
+            && g_preview_dirty_rows;
+        enum preview_row_match match = PREVIEW_ROWS_UNCHECKED;
+        if (reuse && frame && sample->check_equal_output)
+            match = compare_unscaled_preview_rows(frame, current, w, h, g_preview_dirty_rows);
+        /* A repeat leaves room for one early check. Keep the pending rows
+           and normal deadline unless the small comparison proves a change. */
+        if (early && match != PREVIEW_ROWS_DIFFERENT) {
+            pthread_mutex_unlock(&g_swap_mutex);
+            *retry_ms = due;
+            return NULL;
+        }
         if (frame || fits) {
             unsigned char *snapshot = frame ? frame : sample->data;
-            if ((scaled || frame) && sample->valid && sample->generation == generation && g_preview_dirty_rows) {
-                /* Different RGB pixels can convert to the same packed NV12. */
-                sample->equal_output = frame && sample->check_equal_output
-                    && same_unscaled_preview_rows(frame, current, w, h, g_preview_dirty_rows);
-                if (!sample->equal_output) {
+            if (reuse) {
+                equal_unscaled = match == PREVIEW_ROWS_EQUAL;
+                if (!equal_unscaled) {
                     bool reused_rows = preview_copy_rows(snapshot, current, w, h, g_preview_dirty_rows);
                     if (scaled && reused_rows && previous && previous_size == *frame_size)
                         reuse_scaled = preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh);
@@ -695,6 +717,8 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         if (frame != previous) free(frame);
         return NULL;
     }
+    sample->retry_after_repeat = equal_unscaled;
+    sample->equal_output = equal_unscaled;
     if (uv_bytes) {
         sample->equal_output = memcmp(before, frame + y, 2 * uv_bytes) == 0
             && memcmp(before + 2 * uv_bytes, frame + uv, uv_bytes) == 0;

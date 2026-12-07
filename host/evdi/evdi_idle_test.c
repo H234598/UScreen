@@ -2504,13 +2504,14 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     int visible_row = quiet_row ? quiet_row + 1 : 0;
     unsigned char *visible_pixel = g_framebuffer + (size_t)visible_row * g_mode_stride;
     visible_pixel[g_off_b] = visible_pixel[g_off_g] = visible_pixel[g_off_r] = visible_gray;
+    preview_ms += scaled_preview ? PREVIEW_PERIOD_MS : 1;
+    atomic_store(&preview_fixture_now_ms, preview_ms);
     grab_now();
     assert(g_latest_valid && g_latest[(size_t)visible_row * g_out_w] > quiet_luma);
-    preview_ms += PREVIEW_PERIOD_MS;
-    atomic_store(&preview_fixture_now_ms, preview_ms);
     notify_event(g_preview_event);
     assert(read_preview_tag(reader) == 0 && "visible change must emit a full record");
     check_quantized_preview_pixels(reader, quiet_row ? 2 * 960 : 0, 17);
+    assert(atomic_load(&g_preview_last_ms) == preview_ms);
 
     g_running = 0;
     notify_event(g_preview_event);
@@ -2526,6 +2527,53 @@ static void preview_repeats_quantization_equivalent_scales(void) {
     preview_repeats_quantization_equivalent_scale(1920, 1200, 0, 3);
     preview_repeats_quantization_equivalent_scale(2560, 1600, 4, 12);
     preview_repeats_quantization_equivalent_scale(2960, 1848, 6, 8);
+}
+
+static void preview_equivalent_followup_stays_pending(void) {
+    g_preview_fifo_path = "preview-fixture";
+    mode(20, 8, FOURCC('X','R','2','4'));
+    atomic_store(&g_preview_reader, 1);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    g_framebuffer[g_off_b] = 1;
+    grab_now();
+    g_framebuffer[g_off_b] = 0;
+    grab_now();
+
+    long long stamp = now_ms();
+    use_preview_fixture_clock = true;
+    atomic_store(&preview_fixture_now_ms, stamp);
+    atomic_store(&g_preview_last_ms, 0);
+    struct preview_snapshot sample = {0};
+    unsigned int generation = atomic_load(&g_preview_generation);
+    size_t size = 0;
+    long long retry = -1;
+    unsigned char *previous = preview_sample_latest(generation, &sample, &size, &retry, NULL, 0);
+    assert(previous && size == (size_t)g_packed_size);
+    sample.check_equal_output = true;
+
+    g_framebuffer[g_off_b] = 1;
+    grab_now();
+    stamp += PREVIEW_PERIOD_MS;
+    atomic_store(&preview_fixture_now_ms, stamp);
+    assert(preview_sample_latest(generation, &sample, &size, &retry, previous, size) == previous);
+    assert(sample.equal_output);
+
+    g_framebuffer[g_off_b] = 0;
+    grab_now();
+    atomic_store(&preview_fixture_now_ms, stamp + 1);
+    assert(preview_sample_latest(generation, &sample, &size, &retry, previous, size) == NULL);
+    assert(retry == stamp + PREVIEW_PERIOD_MS && atomic_load(&g_preview_last_ms) == stamp);
+    assert(atomic_load(&g_preview_dirty) && g_preview_dirty_rows[0] == 1);
+    atomic_store(&preview_fixture_now_ms, retry);
+    assert(preview_sample_latest(generation, &sample, &size, &retry, previous, size) == previous);
+    assert(sample.equal_output && !atomic_load(&g_preview_dirty));
+
+    free(previous);
+    use_preview_fixture_clock = false;
+    atomic_store(&g_preview_reader, 0);
+    g_preview_fifo_path = NULL;
+    puts("PASS: an early equivalent change preserves the preview deadline and dirty rows");
 }
 
 static void preview_repeat_fifo_protocol(void) {
@@ -3094,6 +3142,7 @@ int main(int argc, char **argv) {
     }
     if (strcmp(test_mode, "preview-quantized-repeat") == 0) {
         preview_repeats_quantization_equivalent_scales();
+        preview_equivalent_followup_stays_pending();
         close(g_writer_event);
         close(g_preview_event);
         return 0;
@@ -3180,6 +3229,7 @@ int main(int argc, char **argv) {
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
     preview_repeats_quantization_equivalent_scales();
+    preview_equivalent_followup_stays_pending();
     preview_repeat_fifo_protocol();
     preview_writer_rechecks_for_progress_after_deadline();
     preview_expired_write_quarantines_partial_tagged_fifo();
