@@ -39,9 +39,8 @@ pub struct Encoder {
 
 #[derive(Clone, Copy)]
 enum InputFrameMode {
-    Raw,
-    TaggedFull,
-    TaggedRepeat,
+    Full,
+    Repeat,
 }
 
 fn packetizer_codec_for(id: ffmpeg_next::codec::Id) -> Result<Codec> {
@@ -216,17 +215,11 @@ impl Encoder {
     /// `force_idr` requests an intra picture for a reader that needs to resume.
     pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<VideoPacketList> {
         load_packed_nv12(&mut self.frame, nv12)?;
-
-        self.encode_loaded_pixels(force_idr, InputFrameMode::Raw)
+        self.encode_loaded_pixels(force_idr, InputFrameMode::Full)
     }
 
-    fn encode_tagged_full(&mut self, nv12: &[u8], force_idr: bool) -> Result<VideoPacketList> {
-        load_packed_nv12(&mut self.frame, nv12)?;
-        self.encode_loaded_pixels(force_idr, InputFrameMode::TaggedFull)
-    }
-
-    fn encode_tagged_repeat(&mut self, force_idr: bool) -> Result<VideoPacketList> {
-        self.encode_loaded_pixels(force_idr, InputFrameMode::TaggedRepeat)
+    fn repeat_frame(&mut self, force_idr: bool) -> Result<VideoPacketList> {
+        self.encode_loaded_pixels(force_idr, InputFrameMode::Repeat)
     }
 
     fn encode_loaded_pixels(
@@ -243,24 +236,19 @@ impl Encoder {
         }
 
         let is_vaapi = self.inner.format() == ffmpeg_next::format::Pixel::VAAPI;
-        let raw_surface;
         let surface = match (is_vaapi, frame_mode) {
             (false, _) => None,
-            (true, InputFrameMode::Raw) => {
-                raw_surface = self.upload_vaapi()?;
-                Some(&raw_surface)
-            }
-            (true, InputFrameMode::TaggedFull) => {
+            (true, InputFrameMode::Full) => {
                 // Release our prior slot before acquiring; libavcodec refs keep any in-flight use alive.
                 self.repeat_surface = None;
                 self.repeat_surface = Some(self.upload_vaapi()?);
                 self.repeat_surface.as_ref()
             }
-            (true, InputFrameMode::TaggedRepeat) => {
+            (true, InputFrameMode::Repeat) => {
                 let surface = self
                     .repeat_surface
                     .as_mut()
-                    .context("tagged VAAPI repeat has no retained surface")?;
+                    .context("VAAPI frame repeat has no retained surface")?;
                 surface.set_pts(self.frame.pts());
                 surface.set_kind(self.frame.kind());
                 Some(&*surface)
@@ -547,6 +535,7 @@ pub fn run(
     let stop = &wake.stopped;
     let mut wait_readable = |after_eof| wake.wait_readable(fifo_fd, after_eof);
     while !stop.load(Ordering::Acquire) {
+        let idle_idr = allow_idle_idr.then_some(idr_wanted.as_ref());
         let frame_kind = match if repeat_records {
             read_tagged_nv12_frame(
                 &mut fifo,
@@ -554,31 +543,25 @@ pub fn run(
                 &mut have_complete_frame,
                 stop,
                 &mut wait_readable,
-                allow_idle_idr.then_some(idr_wanted.as_ref()),
+                idle_idr,
             )
         } else {
-            read_frame(&mut fifo, &mut buf, stop, &mut wait_readable).map(|ready| {
-                if ready {
-                    TaggedFrameRead::Full
-                } else {
-                    TaggedFrameRead::Stopped
-                }
-            })
+            read_raw_nv12_frame(
+                &mut fifo, &mut buf, &mut have_complete_frame, stop, &mut wait_readable, idle_idr,
+            )
         } {
-            Ok(frame @ (TaggedFrameRead::Full | TaggedFrameRead::Repeat | TaggedFrameRead::RequestedIdr)) => frame,
-            Ok(TaggedFrameRead::Ended | TaggedFrameRead::Stopped) => break,
+            Ok(frame @ (FrameRead::Full | FrameRead::Repeat | FrameRead::RequestedIdr)) => frame,
+            Ok(FrameRead::Ended | FrameRead::Stopped) => break,
             Err(e) => return Err(e).context("read frame from capture FIFO"),
         };
-        let requested_idr = frame_kind == TaggedFrameRead::RequestedIdr;
+        let requested_idr = frame_kind == FrameRead::RequestedIdr;
         // At most one extra IDR between capture records, even with repeated joins.
         allow_idle_idr = !requested_idr;
         let force = requested_idr || idr_wanted.swap(false, Ordering::Relaxed);
         let packets = if let Some(encoder) = &mut enc {
-            if frame_kind != TaggedFrameRead::Full {
+            if frame_kind != FrameRead::Full {
                 // Repeat retains the prior full pixels in the AVFrame; refresh only timing/kind.
-                encoder.encode_tagged_repeat(force)?
-            } else if repeat_records {
-                encoder.encode_tagged_full(&buf, force)?
+                encoder.repeat_frame(force)?
             } else {
                 encoder.encode(&buf, force)?
             }
@@ -586,11 +569,7 @@ pub fn run(
             // Qualify the exact mode with the first real frame before publishing any output.
             let (encoder, packets) = start_hevc_low_power(|low_power| {
                 let mut encoder = open(low_power)?;
-                let packets = if repeat_records {
-                    encoder.encode_tagged_full(&buf, true)?
-                } else {
-                    encoder.encode(&buf, true)?
-                };
+                let packets = encoder.encode(&buf, true)?;
                 Ok((encoder, packets))
             })?;
             enc = Some(encoder);
@@ -608,29 +587,39 @@ pub fn run(
     Ok(())
 }
 
-/// Fill `buf` completely, tolerating a FIFO that has no data yet and a writer
-/// that has not opened it. Returns false if asked to stop before a whole frame
-/// arrived — a partial frame must never reach the encoder, it would be encoded
-/// as garbage.
-fn read_frame(
+/// Read a legacy raw frame, or request an IDR at a complete-frame boundary.
+fn read_raw_nv12_frame(
     fifo: &mut impl std::io::Read,
     buf: &mut [u8],
+    have_complete_frame: &mut bool,
     stop: &std::sync::atomic::AtomicBool,
     wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
-) -> std::io::Result<bool> {
+    idle_idr: Option<&AtomicBool>,
+) -> std::io::Result<FrameRead> {
     let mut filled = 0;
     while filled < buf.len() {
         if stop.load(Ordering::Acquire) {
-            return Ok(false);
+            *have_complete_frame = false;
+            return Ok(FrameRead::Stopped);
         }
         match fifo.read(&mut buf[filled..]) {
             Ok(0) => {
                 // A reopened writer starts at a frame boundary. Discard any
                 // partial frame left by the previous writer.
                 filled = 0;
+                *have_complete_frame = false;
                 wait_readable(true)?;
             }
-            Ok(n) => filled += n,
+            Ok(n) => {
+                *have_complete_frame = false;
+                filled += n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                && *have_complete_frame
+                && idle_idr.is_some_and(|request| request.swap(false, Ordering::Relaxed)) =>
+            {
+                return Ok(FrameRead::RequestedIdr);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 wait_readable(false)?;
             }
@@ -638,11 +627,12 @@ fn read_frame(
             Err(e) => return Err(e),
         }
     }
-    Ok(true)
+    *have_complete_frame = true;
+    Ok(FrameRead::Full)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TaggedFrameRead {
+enum FrameRead {
     Full,
     Repeat,
     RequestedIdr,
@@ -659,18 +649,18 @@ fn read_tagged_nv12_frame(
     stop: &std::sync::atomic::AtomicBool,
     wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
     idle_idr: Option<&AtomicBool>,
-) -> std::io::Result<TaggedFrameRead> {
+) -> std::io::Result<FrameRead> {
     loop {
         if stop.load(Ordering::Acquire) {
             *have_complete_frame = false;
-            return Ok(TaggedFrameRead::Stopped);
+            return Ok(FrameRead::Stopped);
         }
 
         let mut tag = [0u8; 1];
         match fifo.read(&mut tag) {
             Ok(0) if *have_complete_frame => {
                 *have_complete_frame = false;
-                return Ok(TaggedFrameRead::Ended);
+                return Ok(FrameRead::Ended);
             }
             Ok(0) => wait_readable(true)?,
             Ok(1) => match tag[0] {
@@ -679,10 +669,10 @@ fn read_tagged_nv12_frame(
                     let mut filled = 0;
                     while filled < buf.len() {
                         if stop.load(Ordering::Acquire) {
-                            return Ok(TaggedFrameRead::Stopped);
+                            return Ok(FrameRead::Stopped);
                         }
                         match fifo.read(&mut buf[filled..]) {
-                            Ok(0) => return Ok(TaggedFrameRead::Ended),
+                            Ok(0) => return Ok(FrameRead::Ended),
                             Ok(n) => filled += n,
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 wait_readable(false)?;
@@ -692,9 +682,9 @@ fn read_tagged_nv12_frame(
                         }
                     }
                     *have_complete_frame = true;
-                    return Ok(TaggedFrameRead::Full);
+                    return Ok(FrameRead::Full);
                 }
-                1 if *have_complete_frame => return Ok(TaggedFrameRead::Repeat),
+                1 if *have_complete_frame => return Ok(FrameRead::Repeat),
                 1 => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -715,7 +705,7 @@ fn read_tagged_nv12_frame(
                 && idle_idr.is_some_and(|request| request.swap(false, Ordering::Relaxed)) =>
             {
                 // No newer record has started. The previous full pixels remain valid.
-                return Ok(TaggedFrameRead::RequestedIdr);
+                return Ok(FrameRead::RequestedIdr);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 wait_readable(false)?;
@@ -1022,10 +1012,39 @@ mod tests {
         };
         let stop = AtomicBool::new(false);
         let mut frame = [0; 4];
-        assert!(read_frame(&mut fifo, &mut frame, &stop, &mut no_wait())?);
+        let mut have_complete = false;
+        assert_eq!(read_raw_nv12_frame(&mut fifo, &mut frame, &mut have_complete, &stop, &mut no_wait(), None)?, FrameRead::Full);
         assert_eq!(frame, [3, 4, 5, 6]);
-        assert!(read_frame(&mut fifo, &mut frame, &stop, &mut no_wait())?);
+        assert_eq!(read_raw_nv12_frame(&mut fifo, &mut frame, &mut have_complete, &stop, &mut no_wait(), None)?, FrameRead::Full);
         assert_eq!(frame, [7, 8, 9, 10]);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_idle_request_never_reuses_pixels_after_fragment_or_writer_loss() -> std::io::Result<()> {
+        let mut fifo = ScriptedFifo {
+            steps: [
+                FifoStep::Bytes(vec![1, 2]), FifoStep::WouldBlock, FifoStep::Eof,
+                FifoStep::WouldBlock, FifoStep::Bytes(vec![5, 6, 7, 8]),
+            ].into(),
+            current: None,
+        };
+        let stop = AtomicBool::new(false);
+        let request = AtomicBool::new(true);
+        let mut frame = [9; 4];
+        let mut have_complete = true;
+        let mut waits = Vec::new();
+        let result = read_raw_nv12_frame(&mut fifo, &mut frame, &mut have_complete, &stop,
+            &mut |eof| { waits.push(eof); Ok(()) }, Some(&request))?;
+        assert_eq!(result, FrameRead::Full);
+        assert_eq!(waits, [false, true, false]);
+        assert_eq!(frame, [5, 6, 7, 8]);
+        assert!(request.load(Ordering::Relaxed));
+
+        assert_eq!(read_raw_nv12_frame(&mut fifo, &mut frame, &mut have_complete, &stop,
+            &mut no_wait(), Some(&request))?, FrameRead::RequestedIdr);
+        assert_eq!(frame, [5, 6, 7, 8]);
+        assert!(!request.load(Ordering::Relaxed));
         Ok(())
     }
 
@@ -1048,7 +1067,7 @@ mod tests {
                 &mut no_wait(),
                 None,
             )?,
-            TaggedFrameRead::Full
+            FrameRead::Full
         );
         assert!(have_complete_frame);
         assert_eq!(frame, payload);
@@ -1061,7 +1080,7 @@ mod tests {
                 &mut no_wait(),
                 None,
             )?,
-            TaggedFrameRead::Repeat
+            FrameRead::Repeat
         );
         assert_eq!(frame, payload);
         Ok(())
@@ -1097,8 +1116,8 @@ mod tests {
             full, repeat,
             "reader must distinguish a retained repeat from full pixels"
         );
-        assert_eq!(full, TaggedFrameRead::Full);
-        assert_eq!(repeat, TaggedFrameRead::Repeat);
+        assert_eq!(full, FrameRead::Full);
+        assert_eq!(repeat, FrameRead::Repeat);
         Ok(())
     }
 
@@ -1163,7 +1182,7 @@ mod tests {
                 &mut no_wait(),
                 None,
             )?,
-            TaggedFrameRead::Ended
+            FrameRead::Ended
         );
         assert!(!have_complete_frame);
         assert_eq!(
@@ -1175,7 +1194,7 @@ mod tests {
                 &mut no_wait(),
                 None,
             )?,
-            TaggedFrameRead::Full
+            FrameRead::Full
         );
         assert!(have_complete_frame);
         assert_eq!(frame, [0x33, 0x44, 0x55, 0x66]);
@@ -1206,7 +1225,7 @@ mod tests {
                 &mut no_wait(),
                 None,
             )?,
-            TaggedFrameRead::Full
+            FrameRead::Full
         );
         assert!(have_complete_frame);
         assert_eq!(frame, [0x33, 0x44, 0x55, 0x66]);
@@ -1235,7 +1254,7 @@ mod tests {
         };
         assert_eq!(
             read_tagged_nv12_frame(&mut fifo, &mut frame, &mut valid, &stopped, &mut wait, Some(&pending))?,
-            TaggedFrameRead::Full,
+            FrameRead::Full,
         );
         assert!(waited && valid);
         assert_eq!(frame, [5, 6, 7, 8]);
@@ -1252,7 +1271,7 @@ mod tests {
             let expected = [first, 0x22, 0x33];
             let mut fifo = Cursor::new(expected);
             let mut frame = [0; 3];
-            assert!(read_frame(&mut fifo, &mut frame, &stop, &mut no_wait())?);
+            assert_eq!(read_raw_nv12_frame(&mut fifo, &mut frame, &mut false, &stop, &mut no_wait(), None)?, FrameRead::Full);
             assert_eq!(frame, expected);
         }
         Ok(())
@@ -1297,9 +1316,9 @@ mod tests {
                 }
                 wake.wait_readable(reader_fd, after_eof)
             };
-            read_frame(&mut reader, &mut frame, &wake.stopped, &mut wait)?
+            read_raw_nv12_frame(&mut reader, &mut frame, &mut false, &wake.stopped, &mut wait, None)?
         };
-        assert!(ready);
+        assert_eq!(ready, FrameRead::Full);
         tail.join().expect("fragment writer panicked")?;
         assert_eq!(frame, [1, 2, 3, 4]);
         assert!(waits > 0, "fragmented payload must wait for FIFO readiness");
@@ -1336,7 +1355,7 @@ mod tests {
                 None,
             )?
         };
-        assert_eq!(result, TaggedFrameRead::Full);
+        assert_eq!(result, FrameRead::Full);
         tail.join().expect("tagged fragment writer panicked")?;
         assert!(have_complete_frame);
         assert_eq!(frame, [5, 6, 7, 8]);
@@ -1366,34 +1385,40 @@ mod tests {
         assert!(!entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
         let periodic_wake = entered.recv_timeout(std::time::Duration::from_millis(75));
         drop(stop);
-        assert_eq!(idle.join().expect("idle reader panicked")?, TaggedFrameRead::Stopped);
+        assert_eq!(idle.join().expect("idle reader panicked")?, FrameRead::Stopped);
         assert_eq!(periodic_wake, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
         Ok(())
     }
 
     #[tokio::test]
     async fn native_tagged_idle_request_emits_a_keyframe_before_the_next_capture_record() -> Result<()> {
-        check_native_tagged_idle_request("libx264", (32, 32), 30, 4_000, 23).await
+        check_native_idle_request("libx264", (32, 32), 30, 4_000, 23, true).await
+    }
+
+    #[tokio::test]
+    async fn native_raw_idle_request_emits_a_keyframe_before_the_next_capture_record() -> Result<()> {
+        check_native_idle_request("libx264", (32, 32), 30, 4_000, 23, false).await
     }
 
     #[tokio::test]
     #[ignore = "requires a VAAPI AVC render device"]
     async fn vaapi_avc_idle_request_encodes_retained_pixels_before_the_next_capture_record() -> Result<()> {
-        check_native_tagged_idle_request("h264_vaapi", (1_024, 600), 60, 4_000, 16).await
+        check_native_idle_request("h264_vaapi", (1_024, 600), 60, 4_000, 16, true).await
     }
 
     #[tokio::test]
     #[ignore = "requires a VAAPI HEVC Main render device"]
     async fn vaapi_hevc_idle_request_encodes_retained_pixels_before_the_next_capture_record() -> Result<()> {
-        check_native_tagged_idle_request("hevc_vaapi", (1_920, 1_200), 120, 44_000, 16).await
+        check_native_idle_request("hevc_vaapi", (1_920, 1_200), 120, 44_000, 16, true).await
     }
 
-    async fn check_native_tagged_idle_request(
+    async fn check_native_idle_request(
         encoder: &'static str,
         (width, height): (u32, u32),
         fps: u32,
         bitrate: u32,
         quality: u32,
+        repeat_records: bool,
     ) -> Result<()> {
         use std::{io::Write, os::unix::ffi::OsStrExt, time::Duration};
         use tokio::io::AsyncWriteExt;
@@ -1409,9 +1434,12 @@ mod tests {
             .read_write(true).open_sender(&path)?;
         let luma = (width * height) as usize;
         let full = |level| {
-            let mut record = vec![128; 1 + luma * 3 / 2];
-            record[0] = 0;
-            record[1..=luma].fill(level);
+            let prefix = usize::from(repeat_records);
+            let mut record = vec![128; prefix + luma * 3 / 2];
+            if repeat_records {
+                record[0] = 0;
+            }
+            record[prefix..prefix + luma].fill(level);
             record
         };
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
@@ -1422,7 +1450,7 @@ mod tests {
         let worker = tokio::task::spawn_blocking(move || {
             run(path.to_str().context("test FIFO path")?, encoder, width, height, fps, bitrate, quality,
                 false, tx, &crate::stream::VideoSessions::default(), 0, worker_pending, wake,
-                crate::latency::LatencyTracker::new(0), true)
+                crate::latency::LatencyTracker::new(0), repeat_records)
         });
         tokio::time::timeout(Duration::from_secs(2), input.write_all(&full(48))).await??;
         let first = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
@@ -1480,7 +1508,7 @@ mod tests {
                 let _ = waiting.send(after_eof);
                 wake.wait_readable(fd, after_eof)
             };
-            assert!(read_frame(&mut reader, &mut frame, &wake.stopped, &mut wait)?);
+            assert_eq!(read_raw_nv12_frame(&mut reader, &mut frame, &mut false, &wake.stopped, &mut wait, None)?, FrameRead::Full);
             Ok(frame)
         });
         assert!(entered.recv_timeout(Duration::from_secs(2)).unwrap());
@@ -1506,11 +1534,11 @@ mod tests {
         let mut retained = Encoder::new("libx264", width, height, 30, 4_000, 23, false)?;
 
         let reference_first = reloaded.encode(&first, true)?;
-        let retained_first = retained.encode_tagged_full(&first, true)?;
+        let retained_first = retained.encode(&first, true)?;
         let reference_repeat = reloaded.encode(&first, true)?;
-        let retained_repeat = retained.encode_tagged_repeat(true)?;
+        let retained_repeat = retained.repeat_frame(true)?;
         let reference_changed = reloaded.encode(&changed, false)?;
-        let retained_changed = retained.encode_tagged_full(&changed, false)?;
+        let retained_changed = retained.encode(&changed, false)?;
 
         for (reference, actual) in [
             (&reference_first, &retained_first),
@@ -1553,9 +1581,9 @@ mod tests {
         changed[..luma_bytes].fill(208);
         let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16, false)?;
 
-        let initial = encoder.encode_tagged_full(&first, false)?;
-        let repeated = encoder.encode_tagged_repeat(true)?;
-        let successor = encoder.encode_tagged_full(&changed, false)?;
+        let initial = encoder.encode(&first, false)?;
+        let repeated = encoder.repeat_frame(true)?;
+        let successor = encoder.encode(&changed, false)?;
         for packets in [&initial, &repeated, &successor] {
             assert_eq!(packets.len(), 1, "one AVC access unit per input frame");
         }
@@ -1586,9 +1614,9 @@ mod tests {
         changed[..luma_bytes].fill(208);
         let mut encoder = Encoder::new("h264_vaapi", width, height, 60, 4_000, 16, false)?;
 
-        let initial = encoder.encode_tagged_full(&pixels, false)?;
+        let initial = encoder.encode(&pixels, false)?;
         let first_surface = vaapi_surface_address(&encoder);
-        let repeat = encoder.encode_tagged_repeat(false)?;
+        let repeat = encoder.repeat_frame(false)?;
         assert_eq!(
             vaapi_surface_address(&encoder),
             first_surface,
@@ -1602,7 +1630,7 @@ mod tests {
             encoder.repeat_surface.as_ref().unwrap().kind(),
             ffmpeg_next::picture::Type::None
         );
-        let forced_repeat = encoder.encode_tagged_repeat(true)?;
+        let forced_repeat = encoder.repeat_frame(true)?;
         assert_eq!(
             vaapi_surface_address(&encoder),
             first_surface,
@@ -1616,7 +1644,7 @@ mod tests {
             encoder.repeat_surface.as_ref().unwrap().kind(),
             ffmpeg_next::picture::Type::I
         );
-        let successor = encoder.encode_tagged_full(&changed, false)?;
+        let successor = encoder.encode(&changed, false)?;
 
         for packets in [&initial, &repeat, &forced_repeat, &successor] {
             assert_eq!(packets.len(), 1, "one AVC access unit per input frame");
@@ -1677,8 +1705,8 @@ mod tests {
                 }
                 // Require the packet before submitting another frame or EOS.
                 let packets = match index {
-                    5 | 7 => encoder.encode_tagged_full(&nv12, force_idr)?,
-                    6 => encoder.encode_tagged_repeat(force_idr)?,
+                    5 | 7 => encoder.encode(&nv12, force_idr)?,
+                    6 => encoder.repeat_frame(force_idr)?,
                     _ => encoder.encode(&nv12, force_idr)?,
                 };
                 assert_eq!(packets.len(), 1, "access units at picture {index}, {bitrate} kbps");
