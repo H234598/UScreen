@@ -1424,13 +1424,17 @@ impl StreamServer {
                 blocked = result.is_pending();
                 result
             });
-            // Only register a timer if the write has to wait.
-            let written = match tokio::time::timeout_at(write_deadline, write).await {
-                Ok(result) => result?,
-                Err(_) if deadline.is_some() => None,
-                Err(_) => return Err(io::Error::new(
-                    io::ErrorKind::TimedOut, "video socket made no write progress",
-                ).into()),
+            // Ready sockets can finish a frame without constructing a timer.
+            let mut write = std::pin::pin!(write);
+            let written = match futures_util::poll!(write.as_mut()) {
+                Poll::Ready(result) => result?,
+                Poll::Pending => match tokio::time::timeout_at(write_deadline, write).await {
+                    Ok(result) => result?,
+                    Err(_) if deadline.is_some() => None,
+                    Err(_) => return Err(io::Error::new(
+                        io::ErrorKind::TimedOut, "video socket made no write progress",
+                    ).into()),
+                },
             };
             let Some(written) = written else { return Ok(false) };
             if written == 0 {
