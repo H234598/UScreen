@@ -1821,7 +1821,11 @@ async fn app_scan_or_live_change<T>(
     switch_waiting: impl Fn() -> bool,
     standby_changed: impl std::future::Future<Output = ()>,
     scan: impl std::future::Future<Output = T>,
+    finishing_deferred_scan: bool,
 ) -> Option<T> {
+    if finishing_deferred_scan {
+        return Some(scan.await);
+    }
     let wait_for_switch = async {
         while !switch_waiting() {
             wake.notified().await;
@@ -2146,15 +2150,14 @@ async fn adb_monitor(
             .collect();
         let has_probe_targets = !probe_targets.is_empty();
         let standby_can_interrupt = host_power.is_some()
-            && probe_targets.iter().all(|serial| app_states.contains_key(*serial));
+            && (current.is_some() || !extras.is_empty() || !mirror_routes.is_empty()
+                || role_owners.values().any(|owner| owner.active()));
         let probes = probe_targets.into_iter()
             .map(|serial| async move { (serial, app_available(serial, app_package, auto_launch).await) });
         let scan = futures_util::future::join_all(probes);
-        let observations = if scan_due && has_probe_targets && !postponed_app_scan
-            && (standby_can_interrupt || !mirror_routes.is_empty())
-        {
-            // Handle changes for assigned displays during periodic probes.
-            // A new tablet still needs its first app observation.
+        let observations = if has_probe_targets {
+            // Handle changes for assigned displays even during another
+            // tablet's first probe. Devices awaiting a result are ineligible.
             let switch_waiting = || devices.iter().any(|serial| {
                 let Some((owner, route)) = mirror_routes.get(serial) else { return false; };
                 let transport_id = transport_ids.get(serial.as_str()).copied();
@@ -2178,7 +2181,7 @@ async fn adb_monitor(
                     standby_pending = true;
                 }
             };
-            app_scan_or_live_change(&extra.mirror_wake, switch_waiting, standby_changed, scan).await
+            app_scan_or_live_change(&extra.mirror_wake, switch_waiting, standby_changed, scan, postponed_app_scan).await
         } else {
             Some(scan.await)
         };
@@ -5559,7 +5562,7 @@ mod tests {
         let pending_selection = std::cell::Cell::new(false);
         let (send, slow_scan) = tokio::sync::oneshot::channel::<()>();
         let first = app_scan_or_live_change(
-            &wake, || pending_selection.get(), std::future::pending(), slow_scan,
+            &wake, || pending_selection.get(), std::future::pending(), slow_scan, false,
         );
         tokio::pin!(first);
         assert!(futures_util::poll!(&mut first).is_pending());
@@ -5577,8 +5580,8 @@ mod tests {
     async fn app_scan_keeps_results_when_no_mirror_can_switch() {
         let wake = tokio::sync::Notify::new();
         wake.notify_one();
-        assert_eq!(app_scan_or_live_change(&wake, || false, std::future::pending(), async { 7 }).await, Some(7));
-        assert_eq!(app_scan_or_live_change(&wake, || true, std::future::pending(), async { 7 }).await, None);
+        assert_eq!(app_scan_or_live_change(&wake, || false, std::future::pending(), async { 7 }, false).await, Some(7));
+        assert_eq!(app_scan_or_live_change(&wake, || true, std::future::pending(), async { 7 }, false).await, None);
     }
 
     #[tokio::test]
@@ -5587,7 +5590,7 @@ mod tests {
         let (power, mut observed) = watch::channel(false);
         let (send, slow_scan) = tokio::sync::oneshot::channel::<()>();
         let standby_changed = async { observed.changed().await.unwrap() };
-        let result = app_scan_or_live_change(&wake, || false, standby_changed, slow_scan);
+        let result = app_scan_or_live_change(&wake, || false, standby_changed, slow_scan, false);
         tokio::pin!(result);
         assert!(futures_util::poll!(&mut result).is_pending());
 
@@ -5604,9 +5607,34 @@ mod tests {
         let scan = async {
             started.set(true);
         };
-        let result = app_scan_or_live_change(&wake, || false, std::future::ready(()), scan).await;
+        let result = app_scan_or_live_change(&wake, || false, std::future::ready(()), scan, false).await;
         assert!(result.is_none(), "standby did not take precedence over a fresh app scan");
         assert!(!started.get());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_app_probe_yields_for_assigned_tablets_and_runs_on_the_next_pass() {
+        let wake = tokio::sync::Notify::new();
+        let started_at = tokio::time::Instant::now();
+        let known = "assigned-probe-fixture";
+        let new = "new-probe-fixture";
+        let devices = vec![known.to_owned(), new.to_owned()];
+        let mut states = HashMap::from([(known.to_owned(), Some(true))]);
+        let query = || async {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            (new.to_owned(), Some(true))
+        };
+        let change = tokio::time::sleep(Duration::from_millis(15));
+        let result = app_scan_or_live_change(&wake, || false, change, query(), false).await;
+        assert_eq!(result, None);
+        assert_eq!(started_at.elapsed(), Duration::from_millis(15));
+        assert_eq!(eligible_tablets(devices.clone(), &states, |serial| serial == known), [known]);
+
+        let result = app_scan_or_live_change(&wake, || true, std::future::ready(()), query(), true).await;
+        let (serial, observed) = result.expect("the deferred probe must complete despite another event");
+        assert_eq!(started_at.elapsed(), Duration::from_millis(1115));
+        states.insert(serial, observed);
+        assert_eq!(eligible_tablets(devices, &states, |serial| serial == known), [known, new]);
     }
 
     #[test]
