@@ -223,6 +223,9 @@ impl Controller {
         package: &str,
         routes: impl Iterator<Item = Route<'a>>,
     ) {
+        // A host power event can win the race with a completed ADB job.
+        // Apply its result before deciding which tablets can switch power.
+        self.drain_completed();
         let power = host.current();
         if power == Power::Awake {
             self.tablets
@@ -269,10 +272,21 @@ impl Controller {
     }
 
     pub(crate) async fn finished(&mut self) {
-        if self.jobs.is_empty() {
+        let Some(result) = self.jobs.join_next().await else {
             return std::future::pending::<()>().await;
+        };
+        self.record_completion(result);
+        self.drain_completed();
+    }
+
+    fn drain_completed(&mut self) {
+        while let Some(result) = self.jobs.try_join_next() {
+            self.record_completion(result);
         }
-        let Some(Ok(job)) = self.jobs.join_next().await else {
+    }
+
+    fn record_completion(&mut self, result: Result<Completion, tokio::task::JoinError>) {
+        let Ok(job) = result else {
             return;
         };
         let Some(tablet) = self.tablets.get_mut(&job.hardware) else {
@@ -534,6 +548,44 @@ mod tests {
         controller.tablets.insert("pad".into(), tablet);
         assert!(controller.keeps_session("pad"));
         assert!(!controller.keeps_session("other"));
+    }
+
+    #[tokio::test]
+    async fn applies_all_ready_standby_completions_in_one_pass() {
+        for power_event in [false, true] {
+            let mut controller = Controller::default();
+            let mut jobs = Vec::new();
+            for stamp in 1..=8 {
+                let hardware = format!("tablet-{stamp}");
+                controller.tablets.insert(
+                    hardware.clone(),
+                    Tablet { in_flight: true, ..Tablet::default() },
+                );
+                jobs.push(controller.jobs.spawn(async move {
+                    Completion { hardware, action: Action::Sleep, result: Ok(Some(stamp)) }
+                }));
+            }
+            for job in jobs {
+                while !job.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            if power_event {
+                let (_power, observed) = watch::channel(Power::Awake);
+                controller.reconcile(&HostPower(observed), "test.package", std::iter::empty());
+            } else {
+                controller.finished().await;
+            }
+            for stamp in 1..=8 {
+                let tablet = &controller.tablets[&format!("tablet-{stamp}")];
+                assert_eq!(
+                    tablet.action(Power::Awake, true, Instant::now()),
+                    Some(Action::Wake(stamp)),
+                    "job {stamp} still held back after the first pass, power_event={power_event}"
+                );
+            }
+        }
     }
 
     #[test]

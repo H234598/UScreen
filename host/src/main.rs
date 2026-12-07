@@ -2172,16 +2172,19 @@ async fn adb_monitor(
                         && control.selection.lock().unwrap().is_some()
                 })
             });
-            let standby_changed = async {
+            let standby_activity = async {
                 if !standby_can_interrupt {
                     std::future::pending::<()>().await;
                 }
                 if !standby_pending {
-                    display_standby::HostPower::changed(&mut host_power).await;
+                    tokio::select! {
+                        _ = display_standby::HostPower::changed(&mut host_power) => {},
+                        _ = standby.finished() => {},
+                    }
                     standby_pending = true;
                 }
             };
-            app_scan_or_live_change(&extra.mirror_wake, switch_waiting, standby_changed, scan, postponed_app_scan).await
+            app_scan_or_live_change(&extra.mirror_wake, switch_waiting, standby_activity, scan, postponed_app_scan).await
         } else {
             Some(scan.await)
         };
@@ -3077,7 +3080,9 @@ async fn adb_monitor(
             _ = display_standby::HostPower::changed(&mut host_power) => {
                 standby_pending = true;
             },
-            _ = standby.finished() => {},
+            _ = standby.finished() => {
+                standby_pending = true;
+            },
             _ = desktop_changed => {},
             _ = async {
                 // A slow optional read never holds up a handoff, launch or repair.
