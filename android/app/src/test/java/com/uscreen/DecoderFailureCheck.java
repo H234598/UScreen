@@ -9,6 +9,7 @@ import android.media.ImageReader;
 import android.view.Surface;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -16,6 +17,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -43,12 +45,17 @@ public final class DecoderFailureCheck {
 
     /** Use only Android's software AVC decoders; hardware fallback varies by device. */
     private static MediaCodec softwareAvcDecoder() throws Exception {
-        String[] preferred = {"c2.android.avc.decoder", "OMX.google.h264.decoder"};
+        return softwareAvcCodec(false);
+    }
+
+    private static MediaCodec softwareAvcCodec(boolean encoder) throws Exception {
+        String suffix = encoder ? "encoder" : "decoder";
+        String[] preferred = {"c2.android.avc." + suffix, "OMX.google.h264." + suffix};
         MediaCodecInfo[] codecs = new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos();
         Exception firstFailure = null;
         for (String name : preferred) {
             for (MediaCodecInfo info : codecs) {
-                if (info.isEncoder() || !name.equals(info.getName())) continue;
+                if (info.isEncoder() != encoder || !name.equals(info.getName())) continue;
                 boolean supportsAvc = false;
                 for (String type : info.getSupportedTypes()) {
                     if ("video/avc".equalsIgnoreCase(type)) {
@@ -58,7 +65,7 @@ public final class DecoderFailureCheck {
                 }
                 if (!supportsAvc) continue;
                 try {
-                    System.out.println("software_avc_decoder=" + name);
+                    System.out.println("software_avc_" + suffix + "=" + name);
                     return MediaCodec.createByCodecName(name);
                 } catch (Exception e) {
                     if (firstFailure == null) firstFailure = e;
@@ -66,7 +73,7 @@ public final class DecoderFailureCheck {
             }
         }
         IllegalStateException unavailable = new IllegalStateException(
-                "No available C2/OMX Google software AVC decoder");
+                "No available C2/OMX Google software AVC " + suffix);
         if (firstFailure != null) unavailable.initCause(firstFailure);
         throw unavailable;
     }
@@ -86,7 +93,11 @@ public final class DecoderFailureCheck {
         field("socket").set(r, s);
         field("codecAlive").set(r, true);
         field("isRunning").set(r, true);
-        ((MutableStateFlow<Surface>)field("pendingSurface").get(r)).setValue(testSurface);
+        Class<?> surfaceHolder = Class.forName(VideoReceiver.class.getName() + "$VideoSurface");
+        Constructor<?> holder = surfaceHolder.getDeclaredConstructor(Surface.class, VideoSurfaceSize.class);
+        holder.setAccessible(true);
+        ((MutableStateFlow<Object>)field("pendingSurface").get(r))
+                .setValue(holder.newInstance(testSurface, new VideoSurfaceSize(320, 240)));
         return s;
     }
 
@@ -224,6 +235,79 @@ public final class DecoderFailureCheck {
         }
     }
 
+    private static void codecConfigDoesNotCountAsPictureOutput() throws Exception {
+        VideoReceiver r = new VideoReceiver();
+        MediaCodec codec = softwareAvcCodec(true);
+        Method render = method("renderOutput", MediaCodec.class, int.class, int.class, int.class,
+                FrameTimings.class, boolean.class);
+        try (CountingSocket socket = bind(r, codec)) {
+            // A software encoder reliably supplies an actual codec-config buffer.
+            // Exercise the receiver's handling of that output flag and buffer index.
+            MediaFormat format = MediaFormat.createVideoFormat("video/avc", 320, 240);
+            int colorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
+            for (int supported : codec.getCodecInfo().getCapabilitiesForType("video/avc").colorFormats) {
+                if (supported == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) {
+                    colorFormat = supported;
+                    break;
+                }
+            }
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, 30);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 180_000);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            codec.start();
+            AtomicInteger queued = (AtomicInteger)field("queuedSinceOutput").get(r);
+            AtomicInteger rendered = (AtomicInteger)field("frameCounter").get(r);
+            FrameTimings timings = new FrameTimings();
+            long watchdogStart = System.nanoTime();
+            queued.set(4);
+            field("softwareStartupWatchNanos").set(r, watchdogStart);
+            field("outputsSinceStall").setInt(r, 29);
+            field("outputStalls").setInt(r, 1);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            byte[] raw = new byte[320 * 240 * 3 / 2];
+            boolean sawConfig = false;
+            int supplied = 0;
+            long deadline = System.nanoTime() + 3_000_000_000L;
+            while (System.nanoTime() < deadline) {
+                if (supplied < 4) {
+                    int input = codec.dequeueInputBuffer(20_000);
+                    if (input >= 0) {
+                        ByteBuffer buffer = codec.getInputBuffer(input);
+                        buffer.clear();
+                        buffer.put(raw);
+                        codec.queueInputBuffer(input, 0, raw.length, ++supplied * 10_000L, 0);
+                    }
+                }
+                int output = codec.dequeueOutputBuffer(info, 20_000);
+                if (output < 0) continue;
+                boolean config = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                check(config || sawConfig, "software AVC encoder did not output a separate configuration");
+                check((Boolean)render.invoke(r, codec, output, 1, info.flags, timings, false),
+                        "receiver stopped while releasing an output buffer");
+                if (config) {
+                    check(queued.get() == 4 && rendered.get() == 0
+                                    && field("outputsSinceStall").getInt(r) == 29
+                                    && field("outputStalls").getInt(r) == 1
+                                    && Long.valueOf(watchdogStart).equals(field("softwareStartupWatchNanos").get(r)),
+                            "codec configuration counted as picture progress");
+                    sawConfig = true;
+                } else {
+                    check(queued.get() == 0 && rendered.get() == 1
+                                    && field("outputsSinceStall").getInt(r) == 30
+                                    && field("outputStalls").getInt(r) == 0
+                                    && field("softwareStartupWatchNanos").get(r) == null && socket.closes == 0,
+                            "a real picture must clear the watchdog state and count towards recovery");
+                    return;
+                }
+            }
+            throw new AssertionError("timed out obtaining configuration and picture buffers");
+        } finally {
+            codec.release();
+        }
+    }
+
     private static void retryAfterHealthyOutput() throws Exception {
         VideoReceiver r = new VideoReceiver();
         Method finish = method("finishAttempt");
@@ -321,6 +405,11 @@ public final class DecoderFailureCheck {
             }
             ImageReader reader = ImageReader.newInstance(320, 240, ImageFormat.YUV_420_888, 1);
             testSurface = reader.getSurface();
+                if (args.length > 0 && args[0].equals("codec-config-output")) {
+                    codecConfigDoesNotCountAsPictureOutput();
+                    System.out.println("PASS: codec configuration leaves the picture watchdog armed");
+                    return;
+                }
             try {
                 if (args.length > 0 && args[0].equals("quiet-output")) {
                     outputStallInterruptsQuietRead(true);

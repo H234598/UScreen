@@ -480,12 +480,16 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     ): Boolean {
         // surfaceDestroyed() must have exclusive access before it returns.
         if (!codecAlive || mediaCodec !== codec || pendingSurface.value == null) return false
+        if (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+            // Return setup data to the codec without signalling picture progress.
+            codec.releaseOutputBuffer(index, false)
+            return true
+        }
         // The codec PTS still identifies the frame. Give SurfaceView the
         // current time so it can select the newest output when several
         // decoded frames arrive within one refresh interval.
         val displayTime = System.nanoTime()
-        val picture = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
-        val held = picture && !timings.releasing(seq, displayTime)
+        val held = !timings.releasing(seq, displayTime)
         if (held) {
             codec.releaseOutputBuffer(index, false)
         } else {
@@ -499,7 +503,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         if (held) {
             onFrameHeld?.invoke(seq)
         } else {
-            if (picture) onFrameReleased?.invoke(seq)
+            onFrameReleased?.invoke(seq)
             frameCounter.incrementAndGet()
             if (outputsSinceStall <= 2) Log.i(TAG, "Rendered output frame #$outputsSinceStall")
         }
