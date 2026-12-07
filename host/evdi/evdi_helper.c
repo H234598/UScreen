@@ -1501,17 +1501,28 @@ static inline uint32_t rgb_block_difference(const u32a *src, const u32a *ref) {
 }
 
 static inline int rgb_row_changed(const u32a *src, const u32a *ref,
-                                   int width, uint32_t mask) {
+                                   int width, uint32_t mask, int *recent_block) {
     if (width > 0 && ((src[0] ^ ref[0]) & mask)) return 1;
+    const int hint = *recent_block;
+    if (hint >= 0 && hint <= width - 16
+            && (rgb_block_difference(src + hint, ref + hint) & mask))
+        return 1;
     /* A byte comparison has already found a difference. Probe the end of
        the row before scanning so right-edge changes don't make us reread it. */
     if (width >= 16) {
         width -= 16;
-        if (rgb_block_difference(src + width, ref + width) & mask) return 1;
+        if (width != hint && (rgb_block_difference(src + width, ref + width) & mask)) {
+            *recent_block = width;
+            return 1;
+        }
     }
     int x = 0;
-    for (; x + 16 <= width; x += 16)
-        if (rgb_block_difference(src + x, ref + x) & mask) return 1;
+    for (; x + 16 <= width; x += 16) {
+        if (rgb_block_difference(src + x, ref + x) & mask) {
+            *recent_block = x;
+            return 1;
+        }
+    }
     for (; x < width; x++)
         if ((src[x] ^ ref[x]) & mask) return 1;
     return 0;
@@ -1529,6 +1540,7 @@ static int framebuffer_changed(unsigned char *changed_rows) {
     memcpy(&mask, channels, sizeof(mask));
     memset(changed_rows, 0, (size_t)g_dirty_bytes);
     int changed = 0;
+    int recent_block = -1;  /* Changes in adjacent rows often share a column. */
     int width = g_out_w * g_scale;
     if (width > g_mode_w) width = g_mode_w;
     for (int cy = 0; cy < g_chroma_rows; cy++) {
@@ -1540,7 +1552,7 @@ static int framebuffer_changed(unsigned char *changed_rows) {
             const u32a *ref = (const u32a *)(g_reference_frame + (size_t)y * g_mode_stride);
             if (memcmp(src, ref, (size_t)width * 4) == 0)
                 continue;
-            row_changed = rgb_row_changed(src, ref, width, mask);
+            row_changed = rgb_row_changed(src, ref, width, mask, &recent_block);
         }
         if (!row_changed) continue;
         changed = 1;

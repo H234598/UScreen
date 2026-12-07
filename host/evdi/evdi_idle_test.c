@@ -684,6 +684,24 @@ static void older_conversion_rows_leave_the_current_rgb_reference_alone(void) {
     g_scale = 1;
 }
 
+static void rgb_row_hint_keeps_ignored_bytes_and_other_columns_separate(void) {
+    mode(82, 8, FOURCC('X','R','2','4'));
+    black_frame();
+    const size_t stride = (size_t)g_mode_stride;
+    g_framebuffer[32 * 4 + g_off_r] = 255;
+    g_framebuffer[2 * stride + 32 * 4 + g_off_g] = 255;
+    g_framebuffer[4 * stride + 32 * 4 + 3] = 255; /* X byte in the recently changed block */
+    g_framebuffer[6 * stride + 3 * 4 + g_off_b] = 255;
+
+    unsigned char rows[g_dirty_bytes];
+    assert(g_dirty_bytes == 1 && framebuffer_changed(rows));
+    assert(rows[0] == 0x0b);
+    grab_now();
+    consume();
+    assert(g_write[32] == 63 && g_write[2 * g_out_w + 32] == 172);
+    assert(g_write[4 * g_out_w + 32] == 16 && g_write[6 * g_out_w + 3] == 32);
+}
+
 static void buffer_rotation_and_mode(void) {
     mode(4, 4, FOURCC('X','R','2','4'));
     black_frame();
@@ -3279,6 +3297,7 @@ int main(int argc, char **argv) {
         padding_and_unused_channel();
         comparison_boundaries();
         older_conversion_rows_leave_the_current_rgb_reference_alone();
+        rgb_row_hint_keeps_ignored_bytes_and_other_columns_separate();
         buffer_rotation_and_mode();
         scaled_pixels();
         lagging_writer();
