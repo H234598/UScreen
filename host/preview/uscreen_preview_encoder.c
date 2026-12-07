@@ -191,33 +191,33 @@ static void copy_preview_plane(uint8_t *destination, int stride, int rows,
 }
 
 static bool prepare_frame(AVFrame *frame, const uint8_t *pixels, bool unchanged,
-                          AVRegionOfInterest regions[MAX_REGIONS], unsigned count)
+                          const AVRegionOfInterest regions[MAX_REGIONS], unsigned count)
 {
     av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
-    // The encoder reads the submitted pixels. Only changed input needs a writable buffer.
-    if (unchanged)
-        return true;
-    if (!av_ok(av_frame_make_writable(frame), "prepare NV12 frame"))
-        return false;
-    /* Scale across the whole visible surface so normalized mirror input
-       still reaches the same place after the height alignment. */
-    copy_preview_plane(frame->data[0], frame->linesize[0], frame->height, pixels, HEIGHT);
-    copy_preview_plane(frame->data[1], frame->linesize[1], frame->height / 2,
-                       pixels + LUMA_BYTES, HEIGHT / 2);
+    if (!unchanged) {
+        if (!av_ok(av_frame_make_writable(frame), "prepare NV12 frame"))
+            return false;
+        /* Scale across the whole visible surface so normalized mirror input
+           still reaches the same place after the height alignment. */
+        copy_preview_plane(frame->data[0], frame->linesize[0], frame->height, pixels, HEIGHT);
+        copy_preview_plane(frame->data[1], frame->linesize[1], frame->height / 2,
+                           pixels + LUMA_BYTES, HEIGHT / 2);
+    }
 
     if (count == 0)
         return true;
-    for (unsigned i = 0; i < count; ++i) {
-        regions[i].top = regions[i].top * frame->height / HEIGHT;
-        regions[i].bottom = (regions[i].bottom * frame->height + HEIGHT - 1) / HEIGHT;
-    }
     size_t bytes = count * sizeof(*regions);
     AVFrameSideData *side = av_frame_new_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST, bytes);
     if (!side) {
         fputs("preview encoder: cannot allocate regions of interest\n", stderr);
         return false;
     }
-    memcpy(side->data, regions, bytes);
+    AVRegionOfInterest *scaled = (AVRegionOfInterest *)side->data;
+    for (unsigned i = 0; i < count; ++i) {
+        scaled[i] = regions[i];
+        scaled[i].top = regions[i].top * frame->height / HEIGHT;
+        scaled[i].bottom = (regions[i].bottom * frame->height + HEIGHT - 1) / HEIGHT;
+    }
     return true;
 }
 
@@ -269,6 +269,8 @@ static bool encode(AVCodecContext *codec, bool repeat_input)
         goto done;
 
     unsigned same_picture_frames = 0;
+    AVRegionOfInterest regions[MAX_REGIONS];
+    unsigned successor_regions = 0;
     for (int64_t index = 0;; ++index) {
         /* In repeat mode, a zero tag carries a full frame and one reuses the last frame. */
         int kind = repeat_input ? fgetc(stdin) : 0;
@@ -291,11 +293,17 @@ static bool encode(AVCodecContext *codec, bool repeat_input)
             goto done;
         }
         frame->pts = index;
-        AVRegionOfInterest regions[MAX_REGIONS];
         struct picture_changes changes = { .changed = !repeat };
         if (index && !repeat)
             changes = analyze_picture(previous, pixels, regions);
         bool unchanged = !changes.changed;
+        if (unchanged) {
+            changes.regions = successor_regions;
+            successor_regions = 0;
+        } else {
+            // Give the first successor one more chance to refine a local edit.
+            successor_regions = changes.regions;
+        }
         // A viewer may omit a static run after one GOP of refinement. The
         // first changed picture must not depend on any omitted frame.
         frame->pict_type = !unchanged && same_picture_frames >= GOP ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
