@@ -131,7 +131,7 @@ async fn vaapi_async_depth_supported(codec: Codec) -> bool {
     .await
 }
 
-pub(crate) fn warm_vaapi_async_depth(encoder: &str) {
+fn warm_vaapi_async_depth(encoder: &str) {
     if is_vaapi(encoder) {
         let codec = Codec::from_encoder(encoder);
         let (_, supported) = vaapi_async_depth_probe(codec);
@@ -571,6 +571,10 @@ enum EncoderBackendPreference {
 }
 
 impl EncoderBackendPreference {
+    fn configured() -> Self {
+        Self::from_env(std::env::var_os(ENCODER_BACKEND_ENV).as_deref())
+    }
+
     fn from_env(value: Option<&std::ffi::OsStr>) -> Self {
         match value.and_then(std::ffi::OsStr::to_str) {
             Some("auto") => Self::Auto,
@@ -583,18 +587,26 @@ impl EncoderBackendPreference {
 fn select_encoder_backend(
     preference: EncoderBackendPreference,
     feature_available: bool,
-    config: &CaptureConfig,
+    encoder: &str,
+    ten_bit: bool,
 ) -> EncoderBackend {
-    let encoder = config.encoder.as_str();
     let native_codec_supported = match preference {
         EncoderBackendPreference::External => false,
         EncoderBackendPreference::Auto => is_vaapi(encoder),
         EncoderBackendPreference::Native => is_vaapi(encoder) || matches!(encoder, "h264_nvenc" | "hevc_nvenc" | "libx264"),
     };
-    if feature_available && native_codec_supported && !config.ten_bit {
+    if feature_available && native_codec_supported && !ten_bit {
         EncoderBackend::Native
     } else {
         EncoderBackend::External
+    }
+}
+
+pub(crate) fn warm_initial_external_encoder(encoder: &str, ten_bit: bool) {
+    if select_encoder_backend(
+        EncoderBackendPreference::configured(), cfg!(feature = "inproc-encoder"), encoder, ten_bit,
+    ) == EncoderBackend::External {
+        warm_vaapi_async_depth(encoder);
     }
 }
 
@@ -1102,13 +1114,12 @@ impl CaptureManager {
         let (mode_tx, mode_rx) = watch::channel(None);
         let (stream_tx, stream_rx) = watch::channel(None);
         let latency = crate::latency::LatencyTracker::new(config.instance);
-        let encoder_backend_preference = EncoderBackendPreference::from_env(
-            std::env::var_os(ENCODER_BACKEND_ENV).as_deref(),
-        );
+        let encoder_backend_preference = EncoderBackendPreference::configured();
         let native_selected = select_encoder_backend(
             encoder_backend_preference,
             cfg!(feature = "inproc-encoder"),
-            &config,
+            &config.encoder,
+            config.ten_bit,
         ) == EncoderBackend::Native;
         if encoder_backend_preference == EncoderBackendPreference::Native && !native_selected {
             warn!("Native encoder request is unsupported for this build or profile; using external FFmpeg");
@@ -1152,7 +1163,8 @@ impl CaptureManager {
             && select_encoder_backend(
                 self.encoder_backend_preference,
                 cfg!(feature = "inproc-encoder"),
-                &self.config,
+                &self.config.encoder,
+                self.config.ten_bit,
             ) == EncoderBackend::Native
     }
 
@@ -2376,7 +2388,8 @@ impl CaptureManager {
                         && select_encoder_backend(
                             self.encoder_backend_preference,
                             cfg!(feature = "inproc-encoder"),
-                            &next_config,
+                            &next_config.encoder,
+                            next_config.ten_bit,
                         ) == EncoderBackend::Native;
                     if let Some(stdin) = self.helper_child.as_mut().map(|helper| &mut helper.control) {
                         let mut command = [0; 3];
@@ -2469,10 +2482,11 @@ impl CaptureManager {
                 continue;
             }
 
-            // An adopted helper skips creation. Warm HEVC for the effective
-            // slot profile here, while it can still be waiting for a reader.
-            if self.helper_child.is_none()
-                || (self.encoder_child.is_none() && self.config.encoder == "hevc_vaapi")
+            // External FFmpeg uses this option probe. An adopted helper also
+            // needs it when the effective slot profile changes to HEVC.
+            let native_backend = self.native_backend_active();
+            if !native_backend && (self.helper_child.is_none()
+                || (self.encoder_child.is_none() && self.config.encoder == "hevc_vaapi"))
             {
                 warm_vaapi_async_depth(&self.config.encoder);
             }
@@ -2480,7 +2494,7 @@ impl CaptureManager {
             // Start evdi-helper if not running
             if self.helper_child.is_none() {
                 anyhow::ensure!(!self.abandon_role_preparation(), "The role capture cannot replace its staged helper");
-                if track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
+                if !native_backend && track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate) {
                     crate::frame_revision::warm_mux_stats_probe();
                 }
 
@@ -2568,7 +2582,6 @@ impl CaptureManager {
             mode_rx.borrow_and_update();
             stream_rx.borrow_and_update();
 
-            let native_backend = self.native_backend_active();
             let viewer_gated_encoder = native_backend
                 || cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate).is_some();
             // Start encoder if not running
@@ -4199,29 +4212,24 @@ mod tests {
 
     #[test]
     fn auto_uses_native_for_eight_bit_vaapi_only_when_available() {
-        use super::{select_encoder_backend, CaptureConfig, EncoderBackend, EncoderBackendPreference::*};
+        use super::{select_encoder_backend, EncoderBackend, EncoderBackendPreference::*};
 
-        let nvenc = CaptureConfig { encoder: "h264_nvenc".into(), ..CaptureConfig::default() };
-        assert_eq!(select_encoder_backend(External, true, &nvenc), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Auto, true, &nvenc), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Native, false, &nvenc), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Native, true, &nvenc), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(External, true, "h264_nvenc", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, "h264_nvenc", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, false, "h264_nvenc", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, true, "h264_nvenc", false), EncoderBackend::Native);
 
-        let hevc = CaptureConfig { encoder: "hevc_vaapi".into(), ..CaptureConfig::default() };
-        assert_eq!(select_encoder_backend(Auto, true, &hevc), EncoderBackend::Native);
-        assert_eq!(select_encoder_backend(Auto, false, &hevc), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(External, true, &hevc), EncoderBackend::External);
-        let alias = CaptureConfig { encoder: "vaapih264enc".into(), ..CaptureConfig::default() };
-        assert_eq!(select_encoder_backend(Auto, true, &alias), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(Auto, true, "hevc_vaapi", false), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(Auto, false, "hevc_vaapi", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(External, true, "hevc_vaapi", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, "vaapih264enc", false), EncoderBackend::Native);
 
-        let main10 = CaptureConfig { ten_bit: true, ..hevc.clone() };
-        assert_eq!(select_encoder_backend(Auto, true, &main10), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Native, true, &main10), EncoderBackend::External);
-        let software = CaptureConfig { encoder: "libx264".into(), ..nvenc.clone() };
-        assert_eq!(select_encoder_backend(Auto, true, &software), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(External, true, &software), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Native, false, &software), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(Native, true, &software), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(Auto, true, "hevc_vaapi", true), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, true, "hevc_vaapi", true), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, "libx264", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(External, true, "libx264", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, false, "libx264", false), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, true, "libx264", false), EncoderBackend::Native);
     }
 
     #[test]
