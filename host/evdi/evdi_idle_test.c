@@ -2242,8 +2242,9 @@ static void preview_fractional_scale_keeps_thin_strokes_and_chroma() {
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
-static void preview_quarter_scale_matches_area_filter(void) {
-    enum { sw = 32, sh = 24, dw = sw / 4, dh = sh / 4 };
+static void check_preview_integer_scale(int factor) {
+    enum { dw = 8, dh = 6 };
+    const int sw = dw * factor, sh = dh * factor;
     unsigned char source[sw * sh * 3 / 2];
     unsigned char expected[dw * dh * 3 / 2], actual[sizeof(expected)];
     unsigned int row_sums[sw];
@@ -3144,7 +3145,8 @@ int main(int argc, char **argv) {
     no_reference_memory();
     preview_half_scale_averages_luma_and_separate_chroma();
     preview_fractional_scale_keeps_thin_strokes_and_chroma();
-    preview_quarter_scale_matches_area_filter();
+    check_preview_integer_scale(3);
+    check_preview_integer_scale(4);
     check_preview_three_phase_filter(8);
     check_preview_three_phase_filter(16);
     blocked_preview_never_stalls_main_fifo();
