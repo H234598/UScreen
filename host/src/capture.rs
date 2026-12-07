@@ -907,6 +907,11 @@ fn capture_repeat_card(line: &str) -> Option<u32> {
     (suffix == card.to_string()).then_some(card)
 }
 
+fn strip_pipe_line_ending(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
+}
+
 pub(crate) struct PreparedCapture {
     instance: u32,
     card: u32,
@@ -1850,15 +1855,18 @@ impl CaptureManager {
     fn install_helper(
         &mut self,
         mut helper: RunningHelper,
-        mut lines: Lines<BufReader<HelperEvents>>,
+        lines: Lines<BufReader<HelperEvents>>,
         card: u32,
         initial_mode: Option<(DetectedMode, (u32, u32))>,
         preview_repeat_v1: bool,
     ) {
         #[cfg(feature = "inproc-encoder")]
         let _ = preview_repeat_v1;
+        // Startup ended on a complete line. Keep any later events the
+        // buffered reader already pulled from the helper's pipe.
+        let mut reader = lines.into_inner();
         helper.handoff = register_capture_endpoint(
-            &self.config, card, &helper, lines.get_ref().get_ref(), self.stream_rx.clone(),
+            &self.config, card, &helper, reader.get_ref(), self.stream_rx.clone(),
         ).ok();
         // Keep draining stdout for the life of the helper. Dropping the reader
         // here (as this code used to) closes the pipe, so every later
@@ -1891,7 +1899,14 @@ impl CaptureManager {
             (self.preview_producer_tx.clone(), producer)
         };
         self.helper_stdout_task = Some(tokio::spawn(async move {
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut event = String::new();
+            loop {
+                event.clear();
+                match reader.read_line(&mut event).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let line = strip_pipe_line_ending(&event);
                 if let Some(record) = line.strip_prefix("CAPTURE_STATE ") {
                     if let Some((mode, size)) = parse_capture_snapshot(record, card) {
                         mode_tx.send_if_modified(|current| crate::replace_if_different(current, Some(mode)));
@@ -3136,11 +3151,9 @@ impl CaptureManager {
                     match note {
                         Ok(0) if mux_line.is_empty() => mux_notes = None,
                         Ok(_) => {
-                            let bytes = mux_line.strip_suffix(b"\n").map_or(mux_line.as_slice(), |line| {
-                                line.strip_suffix(b"\r").unwrap_or(line)
-                            });
-                            match std::str::from_utf8(bytes) {
+                            match std::str::from_utf8(&mux_line) {
                                 Ok(line) => {
+                                    let line = strip_pipe_line_ending(line);
                                     let note = line.rsplit('\r').next().unwrap_or(line);
                                     if let Some(record) = note.strip_prefix("USCREEN_SLOT ") {
                                         if let Some(revisions) = revisions.as_mut() {
@@ -3735,7 +3748,7 @@ while IFS= read -n 1 -r; do :; done
                         422) printf 'PREVIEW_FIFO_REPEAT_V1 card422\nCAPTURE_FIFO_REPEAT_V1 card422\n' ;;
                         423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\n'; if [[ $2 == preview ]]; then printf 'PREVIEW_FIFO_REPEAT_V1 card423\n'; fi; printf 'CAPTURE_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card423 trailing\n' ;;
                     esac
-                    printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\n' "$1"
+                    printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\r\nCAPTURE_RAW_FRAME 13 29 0 42\r\nCAPTURE_FIFO_PROGRESS_V2 13 29 12345\r\n' "$1"
                 fi
             done
         "#;
@@ -3775,6 +3788,19 @@ while IFS= read -n 1 -r; do :; done
             assert_eq!(manager.helper_child.as_ref().unwrap().process.identity()?, origin);
             assert_eq!(*manager.card_rx().borrow(), Some(card));
             assert_eq!(manager.active_mode(), (960, 600));
+            {
+                // These events followed the snapshot in the same pipe write.
+                let progress = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    manager.fifo_progress_rx.wait_for(|report| report.is_some()),
+                ).await??;
+                let progress = progress.as_ref().unwrap();
+                assert_eq!(progress.identity, (13, 29));
+                assert_eq!(progress.opened_at_ns, Some(12345));
+                let mut revisions = OutputFrameRevisions::new(manager.raw_revisions.clone(), (13, 29), 120);
+                revisions.record("0 0 0 0 1/120");
+                assert_eq!(revisions.resolve_chunk(false), Some(42));
+            }
             let base = fifo_path_for(instance);
             CaptureManager::ensure_fifo(&base)?;
             let raw = format!("{base}.960x600");
