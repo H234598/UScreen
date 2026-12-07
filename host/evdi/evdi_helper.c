@@ -613,6 +613,8 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     unsigned char scaled_dirty[(PREVIEW_MAX_H / 2 + 7) / 8] = {0};
     bool reuse_scaled = false;
     bool equal_unscaled = false;
+    int early_first = 0, early_pairs = 0;
+    int compare_first = 0, compare_pairs = 0;
     for (;;) {
         pthread_mutex_lock(&g_swap_mutex);
         const unsigned char *current = g_latest_valid ? g_latest : g_write;
@@ -636,12 +638,22 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         enum preview_row_match match = PREVIEW_ROWS_UNCHECKED;
         if (reuse && frame && sample->check_equal_output)
             match = compare_unscaled_preview_rows(frame, current, w, h, g_preview_dirty_rows);
-        /* A repeat leaves room for one early check. Keep the pending rows
-           and normal deadline unless the small comparison proves a change. */
-        if (early && match != PREVIEW_ROWS_DIFFERENT) {
-            pthread_mutex_unlock(&g_swap_mutex);
-            *retry_ms = due;
-            return NULL;
+        if (early) {
+            /* Keep speculative scaling bounded in both the source snapshot
+               and the output. The writer already owns the complete output. */
+            if (scaled && reuse && fits && sample->check_equal_output
+                    && previous && previous_size == *frame_size) {
+                early_pairs = small_preview_dirty_span(g_preview_dirty_rows, h / 2, &early_first);
+                if (early_pairs && preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh)) {
+                    compare_pairs = small_preview_dirty_span(scaled_dirty, dh / 2, &compare_first);
+                    reuse_scaled = compare_pairs > 0;
+                }
+            }
+            if (!reuse_scaled && match != PREVIEW_ROWS_DIFFERENT) {
+                pthread_mutex_unlock(&g_swap_mutex);
+                *retry_ms = due;
+                return NULL;
+            }
         }
         if (frame || fits) {
             unsigned char *snapshot = frame ? frame : sample->data;
@@ -649,7 +661,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
                 equal_unscaled = match == PREVIEW_ROWS_EQUAL;
                 if (!equal_unscaled) {
                     bool reused_rows = preview_copy_rows(snapshot, current, w, h, g_preview_dirty_rows);
-                    if (scaled && reused_rows && previous && previous_size == *frame_size)
+                    if (!early && scaled && reused_rows && previous && previous_size == *frame_size)
                         reuse_scaled = preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh);
                 }
             } else {
@@ -687,16 +699,14 @@ static unsigned char *preview_sample_latest(unsigned int generation,
        can intersect two output pairs when the box boundaries do not align. */
     if (!frame) {
         frame = previous && previous_size == *frame_size ? previous : malloc(*frame_size);
-        if (sample->check_equal_output && reuse_scaled) {
-            int first;
-            int pairs = small_preview_dirty_span(scaled_dirty, dh / 2, &first);
-            if (pairs) {
-                y = (size_t)first * 2 * dw;
-                uv = (size_t)dw * dh + (size_t)first * dw;
-                uv_bytes = (size_t)pairs * dw;
-                memcpy(before, frame + y, 2 * uv_bytes);
-                memcpy(before + 2 * uv_bytes, frame + uv, uv_bytes);
-            }
+        if (!early && sample->check_equal_output && reuse_scaled)
+            compare_pairs = small_preview_dirty_span(scaled_dirty, dh / 2, &compare_first);
+        if (compare_pairs) {
+            y = (size_t)compare_first * 2 * dw;
+            uv = (size_t)dw * dh + (size_t)compare_first * dw;
+            uv_bytes = (size_t)compare_pairs * dw;
+            memcpy(before, frame + y, 2 * uv_bytes);
+            memcpy(before + 2 * uv_bytes, frame + uv, uv_bytes);
         }
         /* Fractional scaling allocates its workspace before writing any pixels. */
         if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh,
@@ -709,6 +719,23 @@ static unsigned char *preview_sample_latest(unsigned int generation,
             return NULL;
         }
     }
+    bool equal_output = equal_unscaled || (uv_bytes
+        && memcmp(before, frame + y, 2 * uv_bytes) == 0
+        && memcmp(before + 2 * uv_bytes, frame + uv, uv_bytes) == 0);
+    if (early && equal_output) {
+        /* Scaling left the output alone. Keep the scheduled repeat eligible,
+           merging the sampled rows with any damage received during scaling. */
+        pthread_mutex_lock(&g_swap_mutex);
+        if (g_buffers_ready && generation == atomic_load(&g_preview_generation)) {
+            for (int row = early_first; row < early_first + early_pairs; row++)
+                g_preview_dirty_rows[row >> 3] |= (unsigned char)(1u << (row & 7));
+            atomic_store(&g_preview_dirty, 1);
+        }
+        pthread_mutex_unlock(&g_swap_mutex);
+        *retry_ms = due;
+        return NULL;
+    }
+
     pthread_mutex_lock(&g_preview_mutex);
     int current_generation = generation == atomic_load(&g_preview_generation);
     if (current_generation) atomic_store(&g_preview_last_ms, sampled_ms);
@@ -717,12 +744,8 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         if (frame != previous) free(frame);
         return NULL;
     }
-    sample->retry_after_repeat = equal_unscaled;
-    sample->equal_output = equal_unscaled;
-    if (uv_bytes) {
-        sample->equal_output = memcmp(before, frame + y, 2 * uv_bytes) == 0
-            && memcmp(before + 2 * uv_bytes, frame + uv, uv_bytes) == 0;
-    }
+    sample->retry_after_repeat = equal_output;
+    sample->equal_output = equal_output;
     return frame;
 }
 
