@@ -1816,9 +1816,10 @@ impl RelaunchBackoff {
     }
 }
 
-async fn app_scan_or_mirror_switch<T>(
+async fn app_scan_or_live_change<T>(
     wake: &tokio::sync::Notify,
     switch_waiting: impl Fn() -> bool,
+    standby_changed: impl std::future::Future<Output = ()>,
     scan: impl std::future::Future<Output = T>,
 ) -> Option<T> {
     let wait_for_switch = async {
@@ -1828,6 +1829,7 @@ async fn app_scan_or_mirror_switch<T>(
     };
     tokio::select! {
         biased;
+        _ = standby_changed => None,
         _ = wait_for_switch => None,
         result = scan => Some(result),
     }
@@ -1966,6 +1968,7 @@ async fn adb_monitor(
     let mut app_states = std::collections::HashMap::new();
     let mut last_app_scan = std::time::Instant::now();
     let mut postponed_app_scan = false;
+    let mut standby_pending = false;
     let app_package = extra.app_package.as_str();
     let mut adb_unavailable = false;
     let mut adb_server = adb_server::ServerGuard::default();
@@ -2142,13 +2145,16 @@ async fn adb_monitor(
             })
             .collect();
         let has_probe_targets = !probe_targets.is_empty();
+        let standby_can_interrupt = host_power.is_some()
+            && probe_targets.iter().all(|serial| app_states.contains_key(*serial));
         let probes = probe_targets.into_iter()
             .map(|serial| async move { (serial, app_available(serial, app_package, auto_launch).await) });
         let scan = futures_util::future::join_all(probes);
-        let observations = if scan_due && has_probe_targets && !postponed_app_scan && !mirror_routes.is_empty() {
-            // An authenticated mirror with a confirmed route can act on its
-            // own selection while an unrelated device's app check is slow.
-            // Newly seen routes still need their initial app check.
+        let observations = if scan_due && has_probe_targets && !postponed_app_scan
+            && (standby_can_interrupt || !mirror_routes.is_empty())
+        {
+            // Handle changes for assigned displays during periodic probes.
+            // A new tablet still needs its first app observation.
             let switch_waiting = || devices.iter().any(|serial| {
                 let Some((owner, route)) = mirror_routes.get(serial) else { return false; };
                 let transport_id = transport_ids.get(serial.as_str()).copied();
@@ -2163,7 +2169,16 @@ async fn adb_monitor(
                         && control.selection.lock().unwrap().is_some()
                 })
             });
-            app_scan_or_mirror_switch(&extra.mirror_wake, switch_waiting, scan).await
+            let standby_changed = async {
+                if !standby_can_interrupt {
+                    std::future::pending::<()>().await;
+                }
+                if !standby_pending {
+                    display_standby::HostPower::changed(&mut host_power).await;
+                    standby_pending = true;
+                }
+            };
+            app_scan_or_live_change(&extra.mirror_wake, switch_waiting, standby_changed, scan).await
         } else {
             Some(scan.await)
         };
@@ -2175,7 +2190,7 @@ async fn adb_monitor(
         }
         if postponed_app_scan {
             info!(elapsed_ms = scan_started.elapsed().as_millis() as u64,
-                "Deferred tablet app scan for a pending mirror selection");
+                "Deferred tablet app scan for display standby or mirror selection");
         }
         for (serial, status) in observations.into_iter().flatten() {
             let previous = app_states.entry(serial.clone()).or_default();
@@ -2966,7 +2981,6 @@ async fn adb_monitor(
 
         if let Some(host_power) = host_power.as_ref().filter(|power| standby.wants_routes(power)) {
             let display_mode = !*extra.mode_tx.borrow();
-            // A DPMS change wakes this loop between periodic ADB app scans.
             standby.reconcile(host_power, app_package, available_devices.iter()
                 .filter(|serial| !is_fake_serial(serial) && can_modify_forwarding(serial))
                 .map(|serial| {
@@ -2996,6 +3010,7 @@ async fn adb_monitor(
                     }
                 }));
         }
+        standby_pending = false;
 
         // A restart can assign a different tablet to a slot while ADB still
         // forwards the previous tablet to it. Inspect only canonical devices:
@@ -3014,7 +3029,7 @@ async fn adb_monitor(
         }
 
         if postponed_app_scan {
-            // Run one full maintenance pass before another switch can defer it.
+            // Run one full maintenance pass before deferring another app scan.
             continue;
         }
 
@@ -3056,7 +3071,9 @@ async fn adb_monitor(
             _ = mirror_reconnect.wait_for_job() => {},
             _ = adb_events.changed() => {},
             _ = extra.mirror_wake.notified() => {},
-            _ = display_standby::HostPower::changed(&mut host_power) => {},
+            _ = display_standby::HostPower::changed(&mut host_power) => {
+                standby_pending = true;
+            },
             _ = standby.finished() => {},
             _ = desktop_changed => {},
             _ = async {
@@ -5541,7 +5558,9 @@ mod tests {
         let wake = tokio::sync::Notify::new();
         let pending_selection = std::cell::Cell::new(false);
         let (send, slow_scan) = tokio::sync::oneshot::channel::<()>();
-        let first = app_scan_or_mirror_switch(&wake, || pending_selection.get(), slow_scan);
+        let first = app_scan_or_live_change(
+            &wake, || pending_selection.get(), std::future::pending(), slow_scan,
+        );
         tokio::pin!(first);
         assert!(futures_util::poll!(&mut first).is_pending());
 
@@ -5558,8 +5577,36 @@ mod tests {
     async fn app_scan_keeps_results_when_no_mirror_can_switch() {
         let wake = tokio::sync::Notify::new();
         wake.notify_one();
-        assert_eq!(app_scan_or_mirror_switch(&wake, || false, async { 7 }).await, Some(7));
-        assert_eq!(app_scan_or_mirror_switch(&wake, || true, async { 7 }).await, None);
+        assert_eq!(app_scan_or_live_change(&wake, || false, std::future::pending(), async { 7 }).await, Some(7));
+        assert_eq!(app_scan_or_live_change(&wake, || true, std::future::pending(), async { 7 }).await, None);
+    }
+
+    #[tokio::test]
+    async fn standby_change_interrupts_a_slow_app_scan() {
+        let wake = tokio::sync::Notify::new();
+        let (power, mut observed) = watch::channel(false);
+        let (send, slow_scan) = tokio::sync::oneshot::channel::<()>();
+        let standby_changed = async { observed.changed().await.unwrap() };
+        let result = app_scan_or_live_change(&wake, || false, standby_changed, slow_scan);
+        tokio::pin!(result);
+        assert!(futures_util::poll!(&mut result).is_pending());
+
+        power.send_replace(true);
+        assert!(matches!(futures_util::poll!(&mut result), std::task::Poll::Ready(None)),
+            "standby was held behind a pending app query");
+        assert!(send.send(()).is_err(), "abandoned app queries must be cancelled");
+    }
+
+    #[tokio::test]
+    async fn pending_standby_takes_precedence_over_a_new_app_scan() {
+        let wake = tokio::sync::Notify::new();
+        let started = std::cell::Cell::new(false);
+        let scan = async {
+            started.set(true);
+        };
+        let result = app_scan_or_live_change(&wake, || false, std::future::ready(()), scan).await;
+        assert!(result.is_none(), "standby did not take precedence over a fresh app scan");
+        assert!(!started.get());
     }
 
     #[test]
