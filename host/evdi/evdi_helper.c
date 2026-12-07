@@ -2232,8 +2232,19 @@ static void *writer_thread(void *arg) {
                     stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo, opened_ns);
                 bool opened_repeat_v1 = false;
                 struct stat next_identity;
+                const struct stat *stalled = awaiting_replacement ? &stalled_fifo : NULL;
                 int fd = try_open_fifo(width, height, repeat_requested,
-                        awaiting_replacement ? &stalled_fifo : NULL, &next_identity, &opened_repeat_v1);
+                        stalled, &next_identity, &opened_repeat_v1);
+                int reader_watch = -1;
+                if (fd < 0) {
+                    /* The sized names are hard links to the base FIFO.
+                       Watch its inode, then retry to cover a racing open. */
+                    reader_watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                    if (reader_watch >= 0 && inotify_add_watch(reader_watch, g_fifo_path,
+                            IN_OPEN | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_DONT_FOLLOW) >= 0)
+                        fd = try_open_fifo(width, height, repeat_requested, stalled,
+                                &next_identity, &opened_repeat_v1);
+                }
                 int next_pin = -1;
                 uint64_t next_opened_ns = 0;
                 if (fd >= 0 && status_v2) {
@@ -2246,9 +2257,10 @@ static void *writer_thread(void *arg) {
                     }
                 }
                 if (fd < 0) {
-                    /* The matching reader may not have started yet. */
-                    struct timespec idle = { .tv_sec = 0, .tv_nsec = 50000000L };
-                    nanosleep(&idle, NULL);
+                    /* Recheck the path even after a timeout: a replacement
+                       may have arrived without a matching notification. */
+                    struct pollfd ready = { .fd = reader_watch, .events = POLLIN };
+                    (void)poll(&ready, 1, 50);
                 } else {
                     /* Keep a previous reader open until the replacement is
                        ready. A switch back may have coalesced at the host. */
@@ -2275,6 +2287,7 @@ static void *writer_thread(void *arg) {
                     opened_fifo = 1;
                     next_progress_ms = 0;
                 }
+                if (reader_watch >= 0) close(reader_watch);
                 pthread_mutex_lock(&g_swap_mutex);
                 continue;
             }

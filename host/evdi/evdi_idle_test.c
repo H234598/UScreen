@@ -50,6 +50,7 @@ static atomic_int main_fifo_write_calls;
 static atomic_int main_fifo_writev_calls;
 static atomic_int main_fifo_partial_writev_calls;
 static atomic_int main_fifo_poll_calls;
+static atomic_bool main_fifo_reader_waiting;
 static _Thread_local bool main_fifo_counted_writer;
 static _Thread_local bool main_fifo_first_record_done;
 static _Thread_local size_t main_fifo_first_record_bytes;
@@ -215,6 +216,9 @@ static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
 }
 
 static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
+    if (main_fifo_counted_writer && count == 1 && ms > 0
+            && fds[0].fd >= 0 && fds[0].events == POLLIN)
+        atomic_store(&main_fifo_reader_waiting, true);
     if (main_fifo_counted_writer && !main_fifo_first_record_done
             && main_fifo_first_record_bytes > 0) {
         for (nfds_t i = 0; i < count; i++) {
@@ -941,7 +945,8 @@ static void assert_uniform_main_nv12(const unsigned char *frame, int width, int 
         assert(frame[i] == (i < y_size ? luma : 128));
 }
 
-static void run_main_fifo_repeat_protocol(int width, int height, bool require_partial) {
+static void run_main_fifo_repeat_protocol(int width, int height, bool require_partial,
+                                          bool delayed_reader) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], tagged[PATH_MAX];
     int len = snprintf(dir, sizeof(dir), "%s/uscreen-main-repeat.XXXXXX", tmp ? tmp : "/tmp");
@@ -954,8 +959,11 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
     assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
     assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", "1", 1) == 0);
 
-    int reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    assert(reader >= 0);
+    int reader = -1;
+    if (!delayed_reader) {
+        reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        assert(reader >= 0);
+    }
     g_fifo_path = base;
     g_scale = 1;
     atomic_store(&g_fps, 30);
@@ -967,9 +975,18 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
     reset_main_fifo_counters();
+    atomic_store(&main_fifo_reader_waiting, false);
     g_running = 1;
     pthread_t writer;
     assert(pthread_create(&writer, NULL, main_fifo_counted_writer_thread, NULL) == 0);
+    if (delayed_reader) {
+        const long long deadline = now_ms() + 1000;
+        while (!atomic_load(&main_fifo_reader_waiting) && now_ms() < deadline)
+            usleep(1000);
+        assert(atomic_load(&main_fifo_reader_waiting) && "writer must watch for a reader");
+        reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        assert(reader >= 0);
+    }
 
     assert(read_preview_tag(reader) == 0 && "first main-FIFO repeat record must be full");
     read_main_fifo_payload(reader, frame, frame_size);
@@ -1018,11 +1035,11 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
 }
 
 static void main_fifo_repeat_protocol(void) {
-    run_main_fifo_repeat_protocol(4, 4, false);
+    run_main_fifo_repeat_protocol(4, 4, false, false);
 }
 
 static void main_fifo_repeat_partial_writev_preserves_records(void) {
-    run_main_fifo_repeat_protocol(1024, 700, true);
+    run_main_fifo_repeat_protocol(1024, 700, true, false);
 }
 
 static void main_fifo_repeat_open_selection(void) {
@@ -3268,6 +3285,7 @@ int main(int argc, char **argv) {
         main_fifo_repeat_requires_exact_opt_in();
         main_fifo_repeat_open_selection();
         main_fifo_repeat_protocol();
+        run_main_fifo_repeat_protocol(4, 4, false, true);
         main_fifo_repeat_partial_writev_preserves_records();
         close(g_writer_event);
         close(g_preview_event);
