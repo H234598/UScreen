@@ -50,6 +50,8 @@ internal class OledVideoRenderer(
     private var viewportHeight = 0
     private var bufferDataSpace = -1
     private val transform = FloatArray(16)
+    private val uploadedTransform = FloatArray(16)
+    private var transformUploaded = false
     private val size = IntArray(2)
     private val vertices = ByteBuffer.allocateDirect(16 * Float.SIZE_BYTES)
         .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
@@ -64,7 +66,10 @@ internal class OledVideoRenderer(
 
     suspend fun start(): Surface = withContext(dispatcher) {
         display = eglGetDisplay(EGL_DEFAULT_DISPLAY)
-        check(display != EGL_NO_DISPLAY && eglInitialize(display, null, 0, null, 0)) { "Could not initialize EGL" }
+        // Android 6 requires both output arrays, even when the version is unused.
+        val major = IntArray(1)
+        val minor = IntArray(1)
+        check(display != EGL_NO_DISPLAY && eglInitialize(display, major, 0, minor, 0)) { "Could not initialize EGL" }
         eglInitialized = true
         val options = intArrayOf(
             EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
@@ -98,6 +103,7 @@ internal class OledVideoRenderer(
         glUseProgram(program)
         glUniform1i(glGetUniformLocation(program, "video"), 0)
         matrixUniform = glGetUniformLocation(program, "transform")
+        transformUploaded = false
         val position = glGetAttribLocation(program, "position")
         val uv = glGetAttribLocation(program, "uv")
         glEnableVertexAttribArray(position)
@@ -132,7 +138,13 @@ internal class OledVideoRenderer(
             }
             setOutputDataSpace(frames)
             frames.getTransformMatrix(transform)
-            glUniformMatrix4fv(matrixUniform, 1, false, transform, 0)
+            // Read every buffer's transform so crop and orientation changes
+            // take effect immediately without rewriting a stable GL uniform.
+            if (!transformUploaded || !uploadedTransform.contentEquals(transform)) {
+                glUniformMatrix4fv(matrixUniform, 1, false, transform, 0)
+                transform.copyInto(uploadedTransform)
+                transformUploaded = true
+            }
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
             EGLExt.eglPresentationTimeANDROID(display, target, System.nanoTime())
             check(eglSwapBuffers(display, target)) { "Could not queue the OLED frame on the display" }
