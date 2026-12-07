@@ -14,6 +14,7 @@
 #include <string.h>
 
 enum { DESKTOP_FPS = 30, MAX_DUPLICATE_DROPS = 4 };
+enum { VISIBLE_COMPARE_BLOCK_BYTES = 256 };
 
 struct DesktopGeometry {
     int x, y, width, height, output_width, output_height;
@@ -104,40 +105,54 @@ static bool open_desktop_codec(AVCodecContext **out, const AVCodec *encoder, con
         && av_ok(avcodec_open2(codec, encoder, NULL), "open desktop x264");
 }
 
-/* The fourth byte of BGR0 is unspecified. Compare only the visible bytes. */
-static bool same_visible_pixels(const uint8_t *a, const uint8_t *b, size_t bytes)
+/* Return the first changed block, ignoring the unspecified fourth byte of BGR0. */
+static size_t first_visible_change(const uint8_t *a, const uint8_t *b, size_t start, size_t end)
 {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     const uint32_t mask = UINT32_C(0x00ffffff);
 #else
     const uint32_t mask = UINT32_C(0xffffff00);
 #endif
-    const size_t block = 256;
-    for (size_t start = 0; start < bytes; start += block) {
-        size_t end = bytes - start < block ? bytes : start + block;
+    for (; start < end; start += VISIBLE_COMPARE_BLOCK_BYTES) {
+        size_t block_end = end - start < VISIBLE_COMPARE_BLOCK_BYTES ? end : start + VISIBLE_COMPARE_BLOCK_BYTES;
         uint32_t difference = 0;
-        for (size_t x = start; x < end; x += 4) {
+        for (size_t x = start; x < block_end; x += 4) {
             uint32_t left, right;
             memcpy(&left, a + x, sizeof(left));
             memcpy(&right, b + x, sizeof(right));
             difference |= left ^ right;
         }
-        if (difference & mask) return false;
+        if (difference & mask) return start;
     }
-    return true;
+    return end;
 }
 
-static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes)
+static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes, size_t *recent_change)
 {
+    /* A caret, status counter or video can keep changing the same region.
+     * Only skip the full comparison after finding a visible difference. */
+    const size_t probe = *recent_change;
+    if (probe && probe < bytes) {
+        const size_t end = bytes - probe < VISIBLE_COMPARE_BLOCK_BYTES ? bytes : probe + VISIBLE_COMPARE_BLOCK_BYTES;
+        if (first_visible_change(a, b, probe, end) != end) return false;
+    }
+
     const size_t chunk = 1024;
     for (size_t start = 0; start < bytes; start += chunk) {
         size_t remaining = bytes - start;
         size_t length = remaining < chunk ? remaining : chunk;
         /* Skip equal packed bytes. One mismatch switches the rest of the
          * picture to the visible-byte scan, even if the padding keeps changing. */
-        if (memcmp(a + start, b + start, length) != 0)
-            return same_visible_pixels(a + start, b + start, remaining);
+        if (memcmp(a + start, b + start, length) != 0) {
+            size_t change = first_visible_change(a, b, start, bytes);
+            if (change != bytes) {
+                *recent_change = change;
+                return false;
+            }
+            break;
+        }
     }
+    *recent_change = 0;
     return true;
 }
 
@@ -155,6 +170,7 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
             || !open_conversion(graph, &source, &sink, geometry, clock)) goto done;
 
     int dropped = 0;
+    size_t recent_change = 0;
     int64_t first_arrival = AV_NOPTS_VALUE, last_picture = -1, last_keyframe = -DESKTOP_FPS;
     while (true) {
         int status = av_read_frame(capture, sample);
@@ -171,7 +187,7 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
         const int64_t arrival = av_gettime_relative();
         if (first_arrival == AV_NOPTS_VALUE) first_arrival = arrival;
         /* Match VFR behavior when adjacent capture timestamps round to the same tick. */
-        bool duplicate = previous->buf && same_pixels(sample->data, previous->data, bytes);
+        bool duplicate = previous->buf && same_pixels(sample->data, previous->data, bytes, &recent_change);
         if (duplicate && dropped < MAX_DUPLICATE_DROPS) {
             dropped++;
             av_packet_unref(sample);
