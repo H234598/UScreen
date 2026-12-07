@@ -23,7 +23,8 @@ const MAX_CHUNK_BYTES: usize = 256 << 20;
 pub struct AviDemuxer {
     buffer: Vec<u8>,
     in_movi: bool,
-    consumed: usize,
+    start: usize,
+    incomplete_chunk_bytes: usize,
     frames: Vec<Range<usize>>,
     include_empty_frames: bool,
 }
@@ -36,7 +37,7 @@ impl AviDemuxer {
 
     /// Add bytes from the encoder and borrow each completed frame until the next read.
     pub fn push(&mut self, data: &[u8]) -> Result<impl Iterator<Item = &[u8]> + '_> {
-        self.prepare_read();
+        self.prepare_read(data.len());
         self.buffer.extend_from_slice(data);
         self.scan_frames()
     }
@@ -47,17 +48,28 @@ impl AviDemuxer {
         reader: &mut (impl AsyncRead + Unpin),
         max_read: usize,
     ) -> Result<(usize, impl Iterator<Item = &'avi [u8]> + 'avi)> {
-        self.prepare_read();
+        self.prepare_read(max_read);
         self.buffer.reserve(max_read);
         let count = reader.read_buf(&mut (&mut self.buffer).limit(max_read)).await
             .context("Read error from encoder")?;
         Ok((count, self.scan_frames()?))
     }
 
-    fn prepare_read(&mut self) {
-        // Only discard frames already returned to the caller. A cancelled
-        // read can leave an incomplete chunk here for the next read.
-        self.buffer.drain(..std::mem::take(&mut self.consumed));
+    fn prepare_read(&mut self, incoming: usize) {
+        let retained = self.buffer.len() - self.start;
+        if retained == 0 {
+            self.buffer.clear();
+            self.start = 0;
+        } else if self.start != 0 {
+            // If we will need to reclaim the prefix before this chunk
+            // finishes, move its short tail now, before more data arrives.
+            let chunk_end = self.start + retained.max(self.incomplete_chunk_bytes);
+            let room = self.buffer.capacity().saturating_sub(chunk_end);
+            if retained < CHUNK_HEADER_BYTES || incoming > room {
+                self.buffer.drain(..self.start);
+                self.start = 0;
+            }
+        }
         self.frames.clear();
     }
 
@@ -69,7 +81,8 @@ impl AviDemuxer {
     }
 
     fn scan_chunks(&mut self) -> Result<()> {
-        let mut pos = 0;
+        let mut pos = self.start;
+        self.incomplete_chunk_bytes = 0;
         while let Some(header) = self.buffer.get(pos..pos + CHUNK_HEADER_BYTES) {
             let (tag, size) = header.split_at(4);
             let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
@@ -81,6 +94,7 @@ impl AviDemuxer {
             // AVI pads every chunk to an even length.
             let next = start + size + (size & 1);
             if next > self.buffer.len() {
+                self.incomplete_chunk_bytes = next - pos;
                 break;
             }
             // ffmpeg writes empty chunks for skipped timestamps.
@@ -90,7 +104,7 @@ impl AviDemuxer {
             pos = next;
         }
         // Keep the frame slices stable until the caller finishes packetizing.
-        self.consumed = pos;
+        self.start = pos;
         Ok(())
     }
 
@@ -100,7 +114,7 @@ impl AviDemuxer {
     fn skip_header(&mut self) -> Result<bool> {
         match self.buffer.windows(MOVI.len()).position(|w| w == MOVI) {
             Some(at) => {
-                self.buffer.drain(..at + MOVI.len());
+                self.start = at + MOVI.len();
                 self.in_movi = true;
                 Ok(true)
             }
