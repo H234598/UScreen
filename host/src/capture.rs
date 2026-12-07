@@ -4055,16 +4055,14 @@ impl H264AnnexBPacketizer {
 
     /// Is this slice the first of a new picture?
     ///
-    /// H.264 answers with `first_mb_in_slice == 0`, which needs the
-    /// exp-Golomb reader. HEVC puts `first_slice_segment_in_pic_flag` in the
-    /// very first bit after its two-byte header, so it is just a bit test.
+    /// H.264 encodes `first_mb_in_slice == 0` as the single Exp-Golomb bit 1.
+    /// HEVC puts `first_slice_segment_in_pic_flag` in the first payload bit.
     fn starts_new_picture(&self, nal: &[u8], header_offset: usize) -> bool {
-        match self.codec {
-            Codec::H264 => Self::first_mb_in_slice(nal, header_offset) == Some(0),
-            Codec::Hevc => nal
-                .get(header_offset + 2)
-                .is_some_and(|b| b & 0x80 != 0),
-        }
+        let header_bytes = match self.codec {
+            Codec::H264 => 1,
+            Codec::Hevc => 2,
+        };
+        nal.get(header_offset + header_bytes).is_some_and(|b| b & 0x80 != 0)
     }
 
     fn take_pending_access_unit(&mut self) -> Option<VideoPacket> {
@@ -4086,54 +4084,6 @@ impl H264AnnexBPacketizer {
             raw_revision: None,
             seq: 0,
         })
-    }
-
-    fn first_mb_in_slice(nal: &[u8], header_offset: usize) -> Option<u32> {
-        let payload = nal.get(header_offset + 1..)?;
-        ExpGolombReader::new(payload).read_ue()
-    }
-}
-
-struct ExpGolombReader<'a> {
-    data: &'a [u8],
-    byte: usize,
-    bit: u8,
-}
-
-impl<'a> ExpGolombReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            byte: 0,
-            bit: 0,
-        }
-    }
-
-    fn read_ue(mut self) -> Option<u32> {
-        let mut leading_zero_bits = 0u32;
-        while self.read_bit()? == 0 {
-            leading_zero_bits += 1;
-            if leading_zero_bits > 31 {
-                return None;
-            }
-        }
-
-        let mut value = 1u32.checked_shl(leading_zero_bits)?;
-        for shift in (0..leading_zero_bits).rev() {
-            value |= (self.read_bit()? as u32) << shift;
-        }
-        Some(value - 1)
-    }
-
-    fn read_bit(&mut self) -> Option<u8> {
-        let byte = *self.data.get(self.byte)?;
-        let value = (byte >> (7 - self.bit)) & 1;
-        self.bit += 1;
-        if self.bit == 8 {
-            self.bit = 0;
-            self.byte += 1;
-        }
-        Some(value)
     }
 }
 
