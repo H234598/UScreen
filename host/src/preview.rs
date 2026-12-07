@@ -1454,7 +1454,8 @@ fn preview_wire_bytes(packet: &VideoPacket, config: Option<&bytes::Bytes>, marke
 type PendingPreview = Result<PreviewFrame, broadcast::error::RecvError>;
 
 async fn wait_for_constrained_preview_room(
-    timing: &MirrorVideoTiming, wire_bytes: usize, pending: &mut broadcast::Receiver<PreviewFrame>,
+    timing: &MirrorVideoTiming, wire_bytes: usize, content: Option<u64>,
+    pending: &mut broadcast::Receiver<PreviewFrame>,
     prefetched: &mut VecDeque<PendingPreview>, idr_wire_bytes: impl Fn(&PreviewFrame) -> Option<usize>,
 ) -> Option<usize> {
     loop {
@@ -1462,19 +1463,18 @@ async fn wait_for_constrained_preview_room(
             .filter_map(|frame| idr_wire_bytes(frame.as_ref().ok()?))
             .fold(wire_bytes, usize::min);
         // Wait for enough credit to send at least one candidate. Keep wire
-        // order if the pending packet fits, otherwise use the freshest IDR
-        // that the returned credit can admit.
+        // order when possible, unless a newer picture fits at no extra cost.
         // Buffer at most one queue's worth of frames and preserve any gap
         // notification in its original position.
         tokio::select! {
             biased;
             credit = timing.wait_for_preview_room(required, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES) => {
-                if credit >= wire_bytes {
-                    return None;
-                }
                 return prefetched.iter().enumerate().rev().find_map(|(index, frame)| {
-                    let bytes = idr_wire_bytes(frame.as_ref().ok()?)?;
-                    (bytes <= credit).then_some(index)
+                    let frame = frame.as_ref().ok()?;
+                    let bytes = idr_wire_bytes(frame)?;
+                    let supersedes = content.is_some() && frame.content.is_some() && frame.content != content;
+                    let replaces_pending = credit < wire_bytes || (supersedes && bytes <= wire_bytes);
+                    (bytes <= credit && replaces_pending).then_some(index)
                 });
             }
             frame = pending.recv(),
@@ -1605,7 +1605,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
                 if rendition == Some(EvdiRendition::Constrained)
                     && last_sent_config.is_some() && bootstrap_left.is_none()
                 {
-                    wait_for_constrained_preview_room(&timing, wire_bytes, &mut pending, &mut prefetched, idr_wire_bytes).await
+                    wait_for_constrained_preview_room(&timing, wire_bytes, content, &mut pending, &mut prefetched, idr_wire_bytes).await
                 } else {
                     timing.wait_for_preview_room(wire_bytes, MAX_UNACKNOWLEDGED_FRAMES, max_unacknowledged_bytes).await;
                     None
@@ -2569,22 +2569,27 @@ printf 'static-resume-v1\n'
 
     #[tokio::test(start_paused = true)]
     async fn constrained_preview_uses_a_fitting_idr_without_waiting_for_blocked_packet_expiry() {
-        // An ACK can admit the original, the freshest replacement, or only
-        // an older replacement when the freshest one needs more bytes.
+        // When an ACK admits the original, only a different known picture
+        // with no additional wire cost can take its place.
         for (first, second, blocked, smaller, newest, ack, expected) in [
             (8192, 7168, 2048, 512, None, false, 5u8),
             (2048, 13312, 4096, 1536, None, true, 5),
             (8192, 7168, 2048, 1536, None, true, 3),
-            (2048, 13312, 4096, 1536, Some(2304), true, 6),
-            (2048, 13312, 4096, 1536, Some(3512), true, 5),
-            (2048, 13312, 4096, 1536, Some(1536), true, 6),
+            (2048, 13312, 4096, 1536, Some((2304, Some(1))), true, 6),
+            (2048, 13312, 4096, 1536, Some((3512, Some(1))), true, 5),
+            (2048, 13312, 4096, 1536, Some((1536, Some(1))), true, 6),
+            (8192, 7168, 2048, 1536, Some((1536, Some(2))), true, 6),
+            (8192, 7168, 2048, 1536, Some((2048, Some(2))), true, 6),
+            (8192, 7168, 2048, 1536, Some((3072, Some(2))), true, 3),
+            (8192, 7168, 2048, 1536, Some((1536, Some(1))), true, 3),
+            (8192, 7168, 2048, 1536, Some((1536, None)), true, 3),
         ] {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(32 * 1024);
             let latency = crate::latency::LatencyTracker::for_mirror(0);
             let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
                 Some(EvdiRendition::Constrained), None));
-            let publish = |seq: u32, size, key: bool| {
+            let publish = |seq: u32, size, key: bool, content| {
                 let packet = VideoPacket {
                     codec: Codec::H264,
                     data: bytes::Bytes::from(vec![seq as u8; size]),
@@ -2595,22 +2600,22 @@ printf 'static-resume-v1\n'
                     raw_revision: None,
                     seq,
                 };
-                assert!(frames.send(PreviewFrame { packet, content: None, resumes_with_idr: false }).is_ok());
+                assert!(frames.send(PreviewFrame { packet, content, resumes_with_idr: false }).is_ok());
             };
-            publish(0, 128, true);
+            publish(0, 128, true, Some(1));
             assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
             let initial = read_packet(&mut client).await.unwrap();
             latency.on_rendered(u32::from_be_bytes(initial[1..5].try_into().unwrap()), -1, None, None);
             for (seq, size) in [(1, first), (2, second)] {
-                publish(seq, size, false);
+                publish(seq, size, false, Some(1));
                 assert_eq!(read_packet(&mut client).await.unwrap()[5], seq as u8);
             }
-            publish(3, blocked, true);
+            publish(3, blocked, true, Some(1));
             assert!(tokio::time::timeout(Duration::from_millis(20), read_packet(&mut client)).await.is_err());
-            publish(4, 128, false);
-            publish(5, smaller, true);
-            if let Some(size) = newest {
-                publish(6, size, true);
+            publish(4, 128, false, Some(1));
+            publish(5, smaller, true, Some(1));
+            if let Some((size, content)) = newest {
+                publish(6, size, true, content);
             }
             if ack {
                 assert!(tokio::time::timeout(Duration::from_millis(20), read_packet(&mut client)).await.is_err());
@@ -2622,7 +2627,7 @@ printf 'static-resume-v1\n'
             let size = match expected {
                 3 => blocked,
                 5 => smaller,
-                6 => newest.unwrap(),
+                6 => newest.unwrap().0,
                 _ => unreachable!(),
             };
             assert_eq!(received.len(), size + 5);
