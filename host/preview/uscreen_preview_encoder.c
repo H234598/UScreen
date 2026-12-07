@@ -97,13 +97,18 @@ bool open_avi(AVFormatContext **out, const AVCodecContext *codec)
         && av_ok(avformat_write_header(muxer, NULL), "write AVI header");
 }
 
+struct picture_changes {
+    bool changed;
+    unsigned regions;
+};
+
 /* A local edit can spend more bits on its altered glyph blocks. Skip broad
  * changes and send identical copies at the original rate-control settings. */
-static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
-                            AVRegionOfInterest regions[MAX_REGIONS])
+static struct picture_changes analyze_picture(const uint8_t *previous, const uint8_t *pixels,
+                                              AVRegionOfInterest regions[MAX_REGIONS])
 {
     unsigned changed = 0;
-    unsigned count = 0;
+    struct picture_changes result = {0};
     for (int band = 0; band < BLOCK_ROWS; ++band) {
         int first = band * BLOCK;
         int end = first + BLOCK < HEIGHT ? first + BLOCK : HEIGHT;
@@ -111,6 +116,7 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
         if (memcmp(previous + start, pixels + start, (size_t)(end - first) * WIDTH) == 0)
             continue;
 
+        result.changed = true;
         uint8_t damage[BLOCK_COLUMNS] = {0};
         for (int y = first; y < end; ++y) {
             int row = y * WIDTH;
@@ -125,7 +131,7 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
                     block_damage += abs((int)pixels[left + x] - previous[left + x]) >= MIN_LUMA_CHANGE;
                 changed += block_damage;
                 if (changed > MAX_LUMA_DAMAGE)
-                    return 0;
+                    return (struct picture_changes){ .changed = true };
                 unsigned total = damage[block_x] + block_damage;
                 damage[block_x] = total < MIN_BLOCK_DAMAGE ? total : MIN_BLOCK_DAMAGE;
             }
@@ -136,9 +142,9 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
         for (int x = 0; x < BLOCK_COLUMNS; ++x) {
             if (damage[x] < MIN_BLOCK_DAMAGE)
                 continue;
-            if (count == MAX_REGIONS)
-                return 0;
-            regions[count++] = (AVRegionOfInterest) {
+            if (result.regions == MAX_REGIONS)
+                return (struct picture_changes){ .changed = true };
+            regions[result.regions++] = (AVRegionOfInterest) {
                 .self_size = sizeof(AVRegionOfInterest),
                 .top = first,
                 .bottom = end,
@@ -148,7 +154,10 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
             };
         }
     }
-    return count;
+    /* ROI uses luma only, but chroma can change without any luma damage. */
+    result.changed = result.changed || memcmp(previous + LUMA_BYTES, pixels + LUMA_BYTES,
+                                              FRAME_BYTES - LUMA_BYTES) != 0;
+    return result;
 }
 
 static void copy_preview_plane(uint8_t *destination, int stride, int rows,
@@ -181,7 +190,8 @@ static void copy_preview_plane(uint8_t *destination, int stride, int rows,
     }
 }
 
-static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t *pixels, bool unchanged)
+static bool prepare_frame(AVFrame *frame, const uint8_t *pixels, bool unchanged,
+                          AVRegionOfInterest regions[MAX_REGIONS], unsigned count)
 {
     av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
     // The encoder reads the submitted pixels. Only changed input needs a writable buffer.
@@ -195,10 +205,6 @@ static bool prepare_frame(AVFrame *frame, const uint8_t *previous, const uint8_t
     copy_preview_plane(frame->data[1], frame->linesize[1], frame->height / 2,
                        pixels + LUMA_BYTES, HEIGHT / 2);
 
-    if (!previous)
-        return true;
-    AVRegionOfInterest regions[MAX_REGIONS];
-    unsigned count = new_regions(previous, pixels, regions);
     if (count == 0)
         return true;
     for (unsigned i = 0; i < count; ++i) {
@@ -285,7 +291,11 @@ static bool encode(AVCodecContext *codec, bool repeat_input)
             goto done;
         }
         frame->pts = index;
-        bool unchanged = repeat || (index > 0 && memcmp(previous, pixels, FRAME_BYTES) == 0);
+        AVRegionOfInterest regions[MAX_REGIONS];
+        struct picture_changes changes = { .changed = !repeat };
+        if (index && !repeat)
+            changes = analyze_picture(previous, pixels, regions);
+        bool unchanged = !changes.changed;
         // A viewer may omit a static run after one GOP of refinement. The
         // first changed picture must not depend on any omitted frame.
         frame->pict_type = !unchanged && same_picture_frames >= GOP ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -293,7 +303,7 @@ static bool encode(AVCodecContext *codec, bool repeat_input)
             same_picture_frames = 1;
         else if (same_picture_frames < GOP)
             ++same_picture_frames;
-        if (!prepare_frame(frame, index ? previous : NULL, pixels, unchanged)
+        if (!prepare_frame(frame, pixels, unchanged, regions, changes.regions)
                 || !write_picture(codec, muxer, frame, packet))
             goto done;
         if (!repeat) {

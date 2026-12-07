@@ -65,7 +65,9 @@ def sample_frames():
         for x in range(104, 119):
             if x in (104, 111) or y in (104, 111):
                 changed[y * WIDTH + x] = 179
-    return [base, base, changed, changed, base, base, changed, changed, changed]
+    chroma_only = changed.copy()
+    chroma_only[LUMA_BYTES::2] = bytes([176]) * (LUMA_BYTES // 4)
+    return [base, base, changed, changed, base, base, changed, changed, chroma_only]
 
 
 def check_stream(command, visible_height, repeat_input=False):
@@ -95,6 +97,7 @@ def check_stream(command, visible_height, repeat_input=False):
                         input=packet, timeout=5,
                     )
                     assert geometry.strip() == f"{WIDTH}x{visible_height}".encode(), geometry
+                if index in (0, 8):
                     raw = subprocess.check_output(
                         ["ffmpeg", "-v", "error", "-threads", "1", "-f", "h264", "-i", "pipe:0",
                          "-frames:v", "1", "-threads", "1", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"],
@@ -102,7 +105,8 @@ def check_stream(command, visible_height, repeat_input=False):
                     )
                     assert len(raw) == WIDTH * visible_height * 3 // 2
                     assert abs(raw[WIDTH * (visible_height - 1) + WIDTH // 2] - 42) <= 3
-                if index in (0, 8):
+                    if index == 8:
+                        assert abs(raw[WIDTH * visible_height] - 176) <= 3, "chroma-only change was lost"
                     assert {5, 7, 8} <= nals, f"IDR {index} is missing the decoder parameter sets"
                 else:
                     assert 1 in nals and 5 not in nals, f"unexpected IDR at {index}"
