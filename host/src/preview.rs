@@ -931,19 +931,20 @@ fn native_command(path: &std::path::Path, rendition: EvdiRendition, repeat_input
 
 async fn native_desktop_encoder() -> Option<&'static PathBuf> {
     static CACHE: OnceCell<Option<PathBuf>> = OnceCell::const_new();
-    CACHE.get_or_init(|| async {
-        tokio::time::timeout(NATIVE_DESKTOP_START_TIMEOUT, async {
-            for path in native_preview_paths()? {
-                if !path.is_file() { continue; }
-                let output = Command::new(&path).arg("--check-desktop-full")
-                    .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output().await;
-                if matches!(output, Ok(output) if output.status.success() && output.stdout == b"desktop-packed-v1\n") {
-                    return Some(path);
-                }
+    // A timed-out capability check only affects this attempt. Caching its
+    // fallback would disable the native backend for all later viewers.
+    let probe = CACHE.get_or_init(|| async {
+        for path in native_preview_paths()? {
+            if !path.is_file() { continue; }
+            let output = Command::new(&path).arg("--check-desktop-full")
+                .stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).output().await;
+            if matches!(output, Ok(output) if output.status.success() && output.stdout == b"desktop-packed-v1\n") {
+                return Some(path);
             }
-            None
-        }).await.ok().flatten()
-    }).await.as_ref()
+        }
+        None
+    });
+    tokio::time::timeout(NATIVE_DESKTOP_START_TIMEOUT, probe).await.ok().and_then(Option::as_ref)
 }
 
 async fn native_desktop_start(stdout: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
@@ -1810,6 +1811,7 @@ mod tests {
                 ("native", false, false),
                 ("old", false, false),
                 ("native", false, true),
+                ("slow-once", true, false),
             ] {
                 let fixture = tempfile::tempdir().unwrap();
                 let bin = fixture.path().join("bin");
@@ -1828,18 +1830,24 @@ exec /bin/sleep 60
                 if kind != "missing" {
                     let helper = bin.join("uscreen-preview-encoder");
                     std::fs::write(&helper, r#"#!/bin/sh
+kind=$USCREEN_TEST_DESKTOP_HELPER_KIND
+log=$USCREEN_TEST_DESKTOP_FALLBACK
 if [ "$1" = '--check-desktop-full' ]; then
-    printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/probe"
-    if [ "$USCREEN_TEST_DESKTOP_HELPER_KIND" = 'native' ]; then
-        printf 'desktop-packed-v1\n'
-    else
-        printf 'static-resume-v1\n'
+    if [ "$kind" = 'slow-once' ] && [ ! -f "$log/probe" ]; then
+        printf '%s\n' "$@" > "$log/probe"
+        exec /bin/sleep 15
     fi
+    printf '%s\n' "$@" > "$log/probe"
+    case "$kind" in
+        native|slow-once) printf 'desktop-packed-v1\n' ;;
+        *) printf 'static-resume-v1\n' ;;
+    esac
     exit 0
 fi
-test "$1" = '--desktop-full' && test "$USCREEN_TEST_DESKTOP_HELPER_KIND" = 'native' || exit 1
-printf '%s\n' "$@" > "$USCREEN_TEST_DESKTOP_FALLBACK/native"
-/bin/cat "$USCREEN_TEST_DESKTOP_FALLBACK/startup.avi"
+test "$1" = '--desktop-full' || exit 1
+case "$kind" in native|slow-once) ;; *) exit 1 ;; esac
+printf '%s\n' "$@" > "$log/native"
+/bin/cat "$log/startup.avi"
 exec /bin/sleep 60
 "#).unwrap();
                     std::fs::set_permissions(helper, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1873,20 +1881,29 @@ exec /bin/sleep 60
                    "invalid mirror video credential");
         assert!(["ffmpeg", "probe", "native"].iter().all(|file| !fixture.join(file).exists()));
 
-        let token = mirrors.iter().next().unwrap().1.token.clone();
-        let (mut client, socket) = tokio::io::duplex(8192);
-        let receive = async move {
-            client.write_all(token.as_bytes()).await.unwrap();
-            assert_eq!(read_packet(&mut client).await.unwrap()[0], 0);
-            assert_eq!(read_packet(&mut client).await.unwrap()[0], 1);
+        let open_viewer = || async {
+            let token = mirrors.iter().next().unwrap().1.token.clone();
+            let (mut client, socket) = tokio::io::duplex(8192);
+            let receive = async move {
+                client.write_all(token.as_bytes()).await.unwrap();
+                assert_eq!(read_packet(&mut client).await.unwrap()[0], 0);
+                assert_eq!(read_packet(&mut client).await.unwrap()[0], 1);
+            };
+            tokio::time::timeout(START_TIMEOUT, async {
+                let (served, ()) = tokio::join!(serve(socket, &mirrors, &encoder, shutdown.clone()), receive);
+                served.unwrap();
+                encoder.reap().await;
+            }).await.unwrap();
         };
-        tokio::time::timeout(START_TIMEOUT, async {
-            let (served, ()) = tokio::join!(serve(socket, &mirrors, &encoder, shutdown), receive);
-            served.unwrap();
-            encoder.reap().await;
-        }).await.unwrap();
-        if kind == "native" && !low_rate {
-            assert!(!fixture.join("ffmpeg").exists(), "working native helper must not depend on CLI deduplication");
+        open_viewer().await;
+        if kind == "slow-once" {
+            assert!(fixture.join("ffmpeg").exists(), "the timed-out viewer must fall back promptly");
+            assert!(!fixture.join("native").exists());
+            std::fs::remove_file(fixture.join("ffmpeg")).unwrap();
+            open_viewer().await;
+        }
+        if matches!(kind.as_str(), "native" | "slow-once") && !low_rate {
+            assert!(!fixture.join("ffmpeg").exists(), "a working native helper must be used after a transient timeout");
             let args = std::fs::read_to_string(fixture.join("native")).unwrap();
             assert_eq!(args, "--desktop-full\n:test-only\n7\n9\n96\n64\n96\n64\n");
         } else {
