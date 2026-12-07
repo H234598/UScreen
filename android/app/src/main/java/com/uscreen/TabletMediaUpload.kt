@@ -484,10 +484,8 @@ internal class TabletMediaUpload(
                 val event = SpeakerPaddingEvent(System.nanoTime(), writtenBefore, bytes / SPEAKER_FRAME_BYTES)
                 val headBefore = playback.playbackHeadPosition
                 val thresholdBefore = speakerStartFrames(playback)
-                frames.reserveTrackPadding(bytes)
                 writeTrack(ByteArray(bytes))
                 val completedNs = lastTrackWriteCompletedNs
-                frames.completeTrackWrite()
                 paddingFrames += event.frames
                 pendingPadding = event
                 val routedType = runCatching { playback.routedDevice?.type }.getOrNull()
@@ -513,18 +511,23 @@ internal class TabletMediaUpload(
                 startShortClip = { queued -> shortClip?.lower(queued, playback.playbackHeadPosition) == true },
                 writePadding = { bytes -> writePadding(bytes, startFrames - bytes / SPEAKER_FRAME_BYTES, "startup-direct") },
             ) / SPEAKER_FRAME_BYTES
-            suspend fun padToThreshold(expectedHead: Int, phase: String) {
-                if (playback.playbackHeadPosition != expectedHead) return
+            // Return false when a real packet takes priority over padding.
+            suspend fun tryPadToThreshold(expectedHead: Int, phase: String): Boolean {
+                if (playback.playbackHeadPosition != expectedHead) return true
                 val queued = writtenFrames - expectedHead
                 val threshold = speakerStartFrames(playback)
                 if (queued in 1 until threshold) {
                     val missing = threshold - queued
-                    writePadding(missing * SPEAKER_FRAME_BYTES, writtenFrames, phase)
+                    val bytes = missing * SPEAKER_FRAME_BYTES
+                    if (!frames.reserveTrackPaddingIfEmpty(bytes)) return false
+                    writePadding(bytes, writtenFrames, phase)
+                    frames.completeTrackWrite()
                     writtenFrames += missing
                 }
+                return true
             }
             var timeoutPhase = "startup-threshold-timeout"
-            val padAfterThresholdTimeout: suspend (Int) -> Unit = { head -> padToThreshold(head, timeoutPhase) }
+            val padAfterThresholdTimeout: suspend (Int) -> Unit = { head -> tryPadToThreshold(head, timeoutPhase) }
             val underruns = SpeakerUnderruns(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0)
             var rebuffer: SpeakerRebuffer? = null
             frames.takeArrivalStats()
@@ -559,8 +562,9 @@ internal class TabletMediaUpload(
                                 if (shortClip?.lower(queued, head) == true) {
                                     timeoutPhase = "rebuffer-threshold-timeout"
                                 } else {
-                                    next = frames.receiveWithin(0L)
-                                    if (next == null) padToThreshold(head, "rebuffer-direct")
+                                    if (!tryPadToThreshold(head, "rebuffer-direct")) {
+                                        next = frames.receive()
+                                    }
                                 }
                             }
                             if (next == null) rebuffer = null

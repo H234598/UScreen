@@ -564,7 +564,7 @@ class SpeakerPcmQueueTest {
         }
     }
 
-    @Test fun dequeuedPacketAndPaddingConsumeTheSameTrackSpace() = runBlocking {
+    @Test fun readyPacketsWinBeforeSilenceCanReserveTrackSpace() = runBlocking {
         val queue = highJitterQueue(opus = true)
         val first = async(start = CoroutineStart.UNDISPATCHED) {
             queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(0, 0, 32_640) }
@@ -576,10 +576,9 @@ class SpeakerPcmQueueTest {
         // The first packet has left software storage but is not written yet.
         queue.offer(packets[158])
         queue.completeTrackWrite()
-        queue.reserveTrackPadding(1920)
-        assertEquals(2L * 1920, queue.takeArrivalStats().discardedPcmBytes)
-        queue.completeTrackWrite()
-        assertEquals(packets[3], queue.receiveWithin(0))
+        assertEquals(false, queue.reserveTrackPaddingIfEmpty(1920))
+        assertEquals(1920L, queue.takeArrivalStats().discardedPcmBytes)
+        assertEquals(packets[2], queue.receiveWithin(0))
     }
 
     @Test fun partialTrackCreditStillAccountsForTheFullPacketInFlight() = runBlocking {
@@ -599,31 +598,36 @@ class SpeakerPcmQueueTest {
         assertEquals(packets[2], queue.receiveWithin(0))
     }
 
-    @Test fun paddingRetainsTheSuffixOfAnOversizedInternalPacketAndLeavesTheNextWakeValid() = runBlocking {
+    @Test fun packetsArrivingDuringReservedPaddingRespectTheRemainingTrackSpace() = runBlocking {
         val queue = highJitterQueue(opus = false)
         val first = async(start = CoroutineStart.UNDISPATCHED) {
-            queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(31_680, 0, 32_640) }
+            queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(30_720, 0, 32_640) }
         }
         val normalPacket = ByteArray(SPEAKER_PACKET_BYTES) { 7 }.toByteString()
         queue.offer(normalPacket)
         assertEquals(normalPacket, first.await())
+        queue.completeTrackWrite()
 
-        // The socket accepts at most 20 ms. Use a larger internal packet to
-        // model reclaiming space from a queue that contains only one entry.
-        val oversized = ByteArray(SpeakerBufferProfile.HIGH_JITTER.receiveBytes) { (it % 29).toByte() }
-            .toByteString()
-        queue.offer(oversized)
+        // The initial packet used 20 ms of the 40 ms loan. Committing 40 ms
+        // of padding now reserves the remaining 20 ms from the receive queue.
+        assertTrue(queue.reserveTrackPaddingIfEmpty(2 * SPEAKER_PACKET_BYTES))
+        val packets = (0 until 45).map { id ->
+            ByteArray(SPEAKER_PACKET_BYTES) { id.toByte() }.toByteString()
+        }
+        packets.forEach(queue::offer)
+        assertEquals(SPEAKER_PACKET_BYTES.toLong(), queue.takeArrivalStats().discardedPcmBytes)
         queue.completeTrackWrite()
-        val padding = 32_640 * SPEAKER_FRAME_BYTES
-        queue.reserveTrackPadding(padding)
-        queue.offer(oversized)
-        assertEquals(padding + oversized.size.toLong(), queue.takeArrivalStats().discardedPcmBytes)
-        queue.completeTrackWrite()
-        assertEquals(oversized.substring(padding), queue.receiveWithin(0))
-        queue.completeTrackWrite()
+        for (packet in packets.drop(1)) assertEquals(packet, queue.receiveWithin(0))
         assertNull(queue.receiveWithin(0))
-        queue.offer(normalPacket)
-        assertEquals(normalPacket, queue.receiveWithin(0))
+    }
+
+    @Test fun aClosedQueueDoesNotCommitSilencePadding() {
+        val queue = standardQueue()
+        val stopped = IllegalStateException("speaker connection closed")
+        queue.close(stopped)
+        assertSame(stopped, assertThrows(IllegalStateException::class.java) {
+            queue.reserveTrackPaddingIfEmpty(SPEAKER_PACKET_BYTES)
+        })
     }
 
     @Test fun readyAudioNeverWaitsForAnIdleTrackSnapshot() = runBlocking {

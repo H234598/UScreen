@@ -168,18 +168,16 @@ internal class SpeakerPcmQueue {
     }
 
     @Synchronized
-    fun reserveTrackPadding(bytes: Int) {
-        val balance = borrowedBytes?.minus(bytes) ?: return
-        val config = checkNotNull(configuration)
+    fun reserveTrackPaddingIfEmpty(bytes: Int): Boolean {
+        // The socket may have queued real audio after a receive timeout.
+        // Give it priority before committing space to silence.
+        if (packets.isNotEmpty()) return false
+        failure?.let { throw it }
+        val balance = borrowedBytes?.minus(bytes) ?: return true
+        val profile = checkNotNull(configuration).profile
         // A larger native buffer after rerouting can require larger padding. Its old loan is invalid.
-        borrowedBytes = balance.takeIf { it >= -config.profile.trackFrames * SPEAKER_FRAME_BYTES }
-        val receiveLimit = config.profile.receiveBytes + (borrowedBytes ?: 0)
-        while (bufferedBytes > receiveLimit) discardOldest(config, bufferedBytes - receiveLimit)
-        if (packets.isEmpty()) {
-            // Only the playback owner can pad, so no receiver holds this wake-up.
-            ready.tryReceive()
-            failure?.let { ready.close(it) }
-        }
+        borrowedBytes = balance.takeIf { it >= -profile.trackFrames * SPEAKER_FRAME_BYTES }
+        return true
     }
 
     @Synchronized
@@ -500,13 +498,13 @@ internal suspend fun primeSpeakerBuffer(
                 play()
                 return written
             }
-            // More PCM may have arrived while changing the start threshold.
-            next = frames.receiveWithin(0L)
-            if (next == null) {
+            if (frames.reserveTrackPaddingIfEmpty(startBytes - written)) {
                 writePadding(startBytes - written)
+                frames.completeTrackWrite()
                 play()
                 return startBytes
             }
+            next = frames.receive()
         }
         pending = decode(next)
     }
