@@ -479,14 +479,38 @@ static bool preview_copy_rows(unsigned char *dst, const unsigned char *src, size
 
 /* A destination chroma row covers the same vertical interval as its two luma
    rows. Mark every output interval intersecting a dirty source row pair. */
+static int preview_project_fragmented_rows(unsigned char *scaled, const unsigned char *source,
+                                           int start, int input_rows, int output_rows) {
+    int marked = 0;
+    for (int cy = start; cy < input_rows; cy++) {
+        if (!row_is_dirty(source, cy)) continue;
+        int first = (int)((long long)cy * output_rows / input_rows);
+        int last = (int)(((long long)(cy + 1) * output_rows - 1) / input_rows);
+        for (int row = first; row <= last; row++) {
+            if (!row_is_dirty(scaled, row)) marked++;
+            scaled[row >> 3] |= (unsigned char)(1u << (row & 7));
+        }
+    }
+    return marked;
+}
+
 static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char *source,
                                       int sh, int dh) {
     const int input_rows = sh / 2, output_rows = dh / 2;
     int marked = 0;
     int output_end = 0;
+    int source_end = 0;
+    int isolated = 0;
     int start = preview_next_mask_row(source, 0, input_rows, true);
     while (start < input_rows) {
         int end = preview_next_mask_row(source, start, input_rows, false);
+        /* Successive isolated rows gain nothing from finding runs twice.
+           Keep the grouped scan for gaps and for ordinary spans of damage. */
+        isolated = end - start == 1 && start - source_end <= 2 ? isolated + 1 : 0;
+        if (isolated == 8) {
+            marked += preview_project_fragmented_rows(scaled, source, start, input_rows, output_rows);
+            break;
+        }
         int first = (int)((long long)start * output_rows / input_rows);
         int next_end = (int)(((long long)end * output_rows - 1) / input_rows) + 1;
         // Separate source runs may touch the same scaled row.
@@ -496,6 +520,7 @@ static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char
             scaled[row >> 3] |= (unsigned char)(1u << (row & 7));
         }
         output_end = next_end;
+        source_end = end;
         start = preview_next_mask_row(source, end, input_rows, true);
     }
     return marked < output_rows;

@@ -2861,6 +2861,15 @@ static void preview_scaled_rows_ignore_padding_and_merge_overlapping_runs(void) 
     source[0] |= 1u << 4;
     assert(!preview_scaled_dirty_rows(&scaled, source, 18, 6));
     assert(scaled == 0x07);
+
+    unsigned char fragmented[] = {0x55, 0x55, 0x55};
+    unsigned char reduced[3] = {0};
+    assert(!preview_scaled_dirty_rows(reduced, fragmented, 48, 36));
+    assert(reduced[0] == 0xff && reduced[1] == 0xff && reduced[2] == 0x03);
+    memset(reduced, 0, sizeof(reduced));
+    fragmented[2] = 0x15;
+    assert(preview_scaled_dirty_rows(reduced, fragmented, 48, 36));
+    assert(reduced[0] == 0xff && reduced[1] == 0xff && reduced[2] == 0);
 }
 
 static void preview_scaled_rows_match_full_frames(void) {
