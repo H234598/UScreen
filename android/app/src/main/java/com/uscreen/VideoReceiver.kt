@@ -40,6 +40,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         private const val STABLE_OUTPUT_FRAMES = 30
         private const val OUTPUT_STALL_MIN_FRAMES = 4
         private const val DECODER_STALL_NANOS = 1_500_000_000L
+        private const val OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US = 40_000L
         private const val OUTPUT_IDLE_WAIT_US = 20_000L
         private const val OUTPUT_ACTIVE_WAIT_US = 10_000L
         const val PACKET_TYPE_CONFIG = 0
@@ -61,8 +62,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             return "OMX.google.h264.decoder".takeIf { galaxyS3 || tb3Extended }
         }
 
-        internal fun decoderOutputWaitUs(queued: Int, firstQueuedNanos: Long, now: Long): Long {
-            if (queued == 0) return OUTPUT_IDLE_WAIT_US
+        internal fun decoderOutputWaitUs(
+            queued: Int, firstQueuedNanos: Long, now: Long, codec2Avc: Boolean = false,
+        ): Long {
+            if (queued == 0) return if (codec2Avc) OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US else OUTPUT_IDLE_WAIT_US
             if (firstQueuedNanos == 0L) return OUTPUT_ACTIVE_WAIT_US
             // The first queued frame is the earliest possible watchdog start.
             // Some software decoders get extra time from the fourth frame.
@@ -452,6 +455,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
      * what keeps the display latency at "one frame", not "one network stall".
      */
     private fun startOutputThread(codec: MediaCodec, timings: FrameTimings, oled: Boolean) {
+        val codec2Avc = mimeType == MIME_TYPE && codec.name.startsWith("c2.")
         outputThread = Thread({
             val info = MediaCodec.BufferInfo()
             while (codecAlive && mediaCodec === codec) {
@@ -461,7 +465,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     // Sample time before the count so a later input that
                     // arms the watchdog checks at least as recent a time.
                     val now = System.nanoTime()
-                    val timeoutUs = decoderOutputWaitUs(queuedSinceOutput.get(), firstQueuedNanos, now)
+                    val timeoutUs = decoderOutputWaitUs(queuedSinceOutput.get(), firstQueuedNanos, now, codec2Avc)
                     val index = codec.dequeueOutputBuffer(info, timeoutUs)
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)

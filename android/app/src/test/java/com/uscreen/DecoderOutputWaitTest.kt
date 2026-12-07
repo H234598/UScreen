@@ -5,6 +5,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DecoderOutputWaitTest {
+    @Test fun pollsLessOftenWithAnEmptyCodec2AvcQueue() {
+        val first = 5_000_000_000L
+        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(0, 0, first))
+        assertEquals(40_000L, VideoReceiver.decoderOutputWaitUs(0, 0, first, codec2Avc = true))
+        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(1, first, first, codec2Avc = true))
+        assertEquals(10_000L, VideoReceiver.decoderOutputWaitUs(4, first, first + 1_500_000_000, codec2Avc = true))
+    }
+
     @Test fun doublesTheWaitWhenTheWatchdogCannotFireYet() {
         val first = 5_000_000_000L
         assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(0, 0, first))
