@@ -570,6 +570,18 @@ static int small_preview_dirty_span(const unsigned char *mask, int rows, int *fi
     return end - *first;
 }
 
+static bool same_unscaled_preview_rows(const unsigned char *previous, const unsigned char *current,
+                                       size_t width, int height, const unsigned char *dirty) {
+    int first;
+    int pairs = small_preview_dirty_span(dirty, height / 2, &first);
+    if (!pairs) return false;
+    size_t y = 2 * width * first;
+    size_t uv = width * height + width * first;
+    size_t bytes = width * pairs;
+    return memcmp(previous + y, current + y, 2 * bytes) == 0
+        && memcmp(previous + uv, current + uv, bytes) == 0;
+}
+
 /* Return a preview or set a finite deadline if pacing or memory pressure
    deferred the sample. Only the writer owns the previous output, so unchanged
    rows may stay in place after its last write. */
@@ -610,9 +622,14 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         if (frame || fits) {
             unsigned char *snapshot = frame ? frame : sample->data;
             if ((scaled || frame) && sample->valid && sample->generation == generation && g_preview_dirty_rows) {
-                bool reused_rows = preview_copy_rows(snapshot, current, w, h, g_preview_dirty_rows);
-                if (scaled && reused_rows && previous && previous_size == *frame_size)
-                    reuse_scaled = preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh);
+                /* Different RGB pixels can convert to the same packed NV12. */
+                sample->equal_output = frame && sample->check_equal_output
+                    && same_unscaled_preview_rows(frame, current, w, h, g_preview_dirty_rows);
+                if (!sample->equal_output) {
+                    bool reused_rows = preview_copy_rows(snapshot, current, w, h, g_preview_dirty_rows);
+                    if (scaled && reused_rows && previous && previous_size == *frame_size)
+                        reuse_scaled = preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh);
+                }
             } else {
                 memcpy(snapshot, current, size);
             }
@@ -678,8 +695,10 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         if (frame != previous) free(frame);
         return NULL;
     }
-    sample->equal_output = uv_bytes && memcmp(before, frame + y, 2 * uv_bytes) == 0
-        && memcmp(before + 2 * uv_bytes, frame + uv, uv_bytes) == 0;
+    if (uv_bytes) {
+        sample->equal_output = memcmp(before, frame + y, 2 * uv_bytes) == 0
+            && memcmp(before + 2 * uv_bytes, frame + uv, uv_bytes) == 0;
+    }
     return frame;
 }
 

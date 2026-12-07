@@ -2442,6 +2442,7 @@ static void check_quantized_preview_pixels(int fd, size_t changed_at, unsigned c
 
 static void preview_repeats_quantization_equivalent_scale(int width, int height, int quiet_row,
                                                          unsigned char visible_gray) {
+    bool scaled_preview = width != 960 || height != 600;
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/uscreen-preview-quantized.XXXXXX", tmp ? tmp : "/tmp");
@@ -2459,7 +2460,8 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     grab_now();
     /* Warm both rotating conversion buffers before the preview attaches.
        The first post-mode fill can still owe every row of the old seed. */
-    quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 1;
+    quiet_pixel[g_off_b] = 1;
+    quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = scaled_preview;
     grab_now();
     quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 0;
     grab_now();
@@ -2472,11 +2474,14 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     check_quantized_preview_pixels(reader, 0, 16);
     assert(atomic_load(&g_preview_last_ms) == preview_ms);
 
-    /* A real packed-source delta of one rounds back to black. For fractional
-       scaling, place it where one source pair covers two output pairs. */
-    quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 1;
+    /* A delta of one blue level rounds back to black in RGB-to-NV12.
+       For scaled previews, use gray so it survives conversion and rounds
+       away in the scaler. A fractional box spans both output row pairs. */
+    quiet_pixel[g_off_b] = 1;
+    quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = scaled_preview;
     grab_now();
-    assert(g_latest_valid && g_latest[(size_t)quiet_row * g_out_w] == 17);
+    unsigned char quiet_luma = scaled_preview ? 17 : 16;
+    assert(g_latest_valid && g_latest[(size_t)quiet_row * g_out_w] == quiet_luma);
     pthread_mutex_lock(&g_swap_mutex);
     assert(g_preview_dirty_rows);
     for (int i = 0; i < g_dirty_bytes; i++)
@@ -2500,7 +2505,7 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     unsigned char *visible_pixel = g_framebuffer + (size_t)visible_row * g_mode_stride;
     visible_pixel[g_off_b] = visible_pixel[g_off_g] = visible_pixel[g_off_r] = visible_gray;
     grab_now();
-    assert(g_latest_valid && g_latest[(size_t)visible_row * g_out_w] > 17);
+    assert(g_latest_valid && g_latest[(size_t)visible_row * g_out_w] > quiet_luma);
     preview_ms += PREVIEW_PERIOD_MS;
     atomic_store(&preview_fixture_now_ms, preview_ms);
     notify_event(g_preview_event);
@@ -2517,6 +2522,7 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
 }
 
 static void preview_repeats_quantization_equivalent_scales(void) {
+    preview_repeats_quantization_equivalent_scale(960, 600, 0, 1);
     preview_repeats_quantization_equivalent_scale(1920, 1200, 0, 3);
     preview_repeats_quantization_equivalent_scale(2560, 1600, 4, 12);
     preview_repeats_quantization_equivalent_scale(2960, 1848, 6, 8);
