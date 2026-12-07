@@ -2840,6 +2840,8 @@ impl CaptureManager {
             let mut settled = quiet_fifo.map(|_| sessions.settled_pictures());
             let mut settled_pending = false;
             let encoder_started_at = Instant::now();
+            let mut fifo_retry_at = None;
+            let mut encode_task_joined = false;
 
             // Events that need no restart at all send us back here without
             // rebuilding the encoder, which now owns the stream and must not be
@@ -2850,7 +2852,6 @@ impl CaptureManager {
             let mut replace_encoder = false;
             let mut reconfigure_encoder = false;
             let mut delay_encoder_retry = false;
-            let mut encode_task_joined = false;
             tokio::select! {
                 _ = crate::admission::wait_paused(&mut pause) => {
                     // Release admission with the old reader stopped but the
@@ -2861,7 +2862,7 @@ impl CaptureManager {
                     rotate_after_handover = true;
                     replace_encoder = true;
                 }
-                joined = &mut encode_task => {
+                joined = &mut encode_task, if !encode_task_joined => {
                     encode_task_joined = true;
                     let native_failed = native_backend && native_task_failed(&joined);
                     match joined {
@@ -3015,6 +3016,16 @@ impl CaptureManager {
                         resume_same_encoder = true;
                     }
                 }
+                _ = async {
+                    if let Some(deadline) = fifo_retry_at {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    fifo_retry_at = None;
+                    reconfigure_encoder = true;
+                }
                 _ = stream_rx.changed() => {
                     let format = self.active_encoder_format();
                     if Some(format.size) == encoder_mode && format.fps == encoder_fps {
@@ -3097,15 +3108,23 @@ impl CaptureManager {
                 if settings_rx.borrow().changes_capture_mode(&self.config) {
                     self.abandon_role_preparation();
                 }
-                // The old FIFO may still hold part of a raw frame. Isolate it
-                // before starting the next reader.
-                match self.rotate_capture_fifo() {
-                    Ok(()) => {
-                        sessions.close_generation();
-                        replace_encoder = true;
+                if fifo_retry_at.is_none() {
+                    // The old FIFO may still hold part of a raw frame. Isolate
+                    // it before starting the next reader.
+                    match self.rotate_capture_fifo() {
+                        Ok(()) => {
+                            sessions.close_generation();
+                            replace_encoder = true;
+                        }
+                        Err(error) => {
+                            warn!("Could not replace capture FIFO for reconfiguration: {error}");
+                            fifo_retry_at = Some(tokio::time::Instant::now()
+                                + Duration::from_millis(backoff_ms));
+                        }
                     }
-                    Err(error) => warn!("Could not replace capture FIFO for reconfiguration: {error}"),
                 }
+                // Keep the display attached until a fresh FIFO is available.
+                resume_same_encoder = fifo_retry_at.is_some();
             }
 
             if replace_encoder {
@@ -3773,9 +3792,18 @@ printf 'EVDI_CONNECTED card%s\n' "$card"
 IFS= read -n 1 -r
 while [[ ! -e "$USCREEN_PRIVATE_ROLE_CAPTURE/primed" ]]; do sleep 0.02; done
 printf 'MODE_CHANGED 320 240 90\nSTREAM_SIZE 320 240\n'
-exec 3> "$fifo"
-cat "$USCREEN_PRIVATE_ROLE_CAPTURE/synthetic.nv12" >&3
-while IFS= read -n 1 -r; do :; done
+while :; do
+    exec 3> "$fifo"
+    cat "$USCREEN_PRIVATE_ROLE_CAPTURE/synthetic.nv12" >&3
+    while [[ "$fifo" -ef /proc/self/fd/3 ]]; do
+        if IFS= read -n 1 -r -t 0.02; then
+            :
+        elif (( $? <= 128 )); then
+            exit 0
+        fi
+    done
+    exec 3>&-
+done
 "#)?;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
         let edid = root.join("fixture-edid");
@@ -3877,11 +3905,36 @@ while IFS= read -n 1 -r; do :; done
         assert!(lease.commit_and_promote(1, || -> Result<()> { panic!("repeated commit was called") }).is_err());
         assert_eq!(lease.current()?, original);
 
+        let blocker = format!("{fifo}.next");
+        let active_fifo = CaptureManager::fifo_identity(&fifo).context("No active capture FIFO")?;
+        std::fs::create_dir(&blocker)?;
+        control.send_modify(|current| {
+            current.bitrate /= 2;
+            current.fps = 60;
+            current.fps_choice = 60;
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(lease.current().ok(), Some(original),
+            "Encoder settings dropped the capture helper while the FIFO was blocked");
+        assert_eq!(sessions.generation(), before);
+        assert_eq!(CaptureManager::fifo_identity(&fifo), Some(active_fifo));
+        std::fs::remove_dir(&blocker)?;
+        let after_settings = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let packet = packets.recv().await?;
+                if packet.generation > before && packet.is_idr && packet.codec_config.is_some() {
+                    break Ok::<_, anyhow::Error>(packet.generation);
+                }
+            }
+        }).await.context("Encoder settings did not retry after the FIFO became available")??;
+        assert_eq!(lease.current()?, original);
+        assert_ne!(CaptureManager::fifo_identity(&fifo), Some(active_fifo));
+
         control.send_modify(|current| current.width_mm += 10);
         let changed = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let packet = packets.recv().await?;
-                if packet.generation > before && packet.is_idr {
+                if packet.generation > after_settings && packet.is_idr {
                     break Ok::<_, anyhow::Error>(packet.generation);
                 }
             }
