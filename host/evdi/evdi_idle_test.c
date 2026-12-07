@@ -86,6 +86,7 @@ static _Thread_local bool use_preview_deadline_fixture_clock;
 static bool expire_inside_poll;
 static _Thread_local bool inside_fixture_poll;
 static atomic_uint preview_initial_polls;
+static atomic_uint preview_reader_waits;
 static int event_loop_drm = -1;
 static int event_loop_control = -1;
 static unsigned int event_loop_polls;
@@ -273,6 +274,9 @@ static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
     if (count == 1 && ms == 0 && fds[0].fd >= 0
             && (fds[0].events & POLLOUT) && fds[0].fd == atomic_load(&quantized_fifo_to_count))
         atomic_fetch_add(&quantized_fifo_polls, 1);
+    if (count == 2 && ms == -1 && fds[0].fd == g_preview_event
+            && fds[1].fd >= 0 && fds[1].events == POLLIN)
+        atomic_fetch_add(&preview_reader_waits, 1);
     if (count == 1 && ms > 0 && (fds[0].events & POLLOUT)) {
         const bool capture = use_capture_fixture_clock && fds[0].fd == g_capture_fifo_fd;
         const bool preview = use_preview_deadline_fixture_clock && fds[0].fd == g_preview_fifo_fd;
@@ -2722,6 +2726,54 @@ static void *measure_idle_preview(void *arg) {
     return NULL;
 }
 
+static void preview_reader_ignores_unrelated_opens(void) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX], other[PATH_MAX];
+    int n = snprintf(dir, sizeof(dir), "%s/uscreen-preview-events.XXXXXX", tmp ? tmp : "/tmp");
+    assert(n > 0 && (size_t)n < sizeof(dir) && mkdtemp(dir));
+    n = snprintf(base, sizeof(base), "%s/preview.fifo", dir);
+    assert(n > 0 && (size_t)n < sizeof(base));
+    n = snprintf(path, sizeof(path), "%s.4x4", base);
+    assert(n > 0 && (size_t)n < sizeof(path) && mkfifo(path, 0600) == 0);
+    n = snprintf(other, sizeof(other), "%s/other", dir);
+    assert(n > 0 && (size_t)n < sizeof(other));
+    int file = open(other, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    assert(file >= 0 && close(file) == 0);
+
+    mode(4, 4, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(g_latest_valid);
+    eventfd_t wake;
+    assert(eventfd_read(g_preview_event, &wake) == 0 || errno == EAGAIN);
+    atomic_store(&preview_reader_waits, 0);
+    g_preview_fifo_path = base;
+    g_running = 1;
+    pthread_t preview;
+    assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
+    long long deadline = now_ms() + 1000;
+    while (atomic_load(&preview_reader_waits) == 0 && now_ms() < deadline) usleep(1000);
+    assert(atomic_load(&preview_reader_waits) == 1 && "preview must be waiting for a reader");
+
+    for (unsigned int i = 0; i < 40; i++) {
+        file = open(other, O_RDONLY | O_CLOEXEC);
+        assert(file >= 0 && close(file) == 0);
+        usleep(3000);
+    }
+    unsigned int extra_waits = atomic_load(&preview_reader_waits) - 1;
+    fprintf(stderr, "Parked preview: %u additional waits for 40 unrelated opens\n", extra_waits);
+    assert(extra_waits == 0 && "unrelated opens must not wake the parked preview");
+
+    int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(reader >= 0 && read_test_frame(reader) == 16);
+    g_running = 0;
+    notify_event(g_preview_event);
+    assert(pthread_join(preview, NULL) == 0);
+    close(reader);
+    g_preview_fifo_path = NULL;
+    assert(unlink(other) == 0 && unlink(path) == 0 && rmdir(dir) == 0);
+}
+
 static void preview_only_reader_gets_static_frame(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
@@ -3565,6 +3617,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(test_mode, "preview-wake-coalescing") == 0) {
         paced_preview_coalesces_notifications();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "preview-reader-events") == 0) {
+        preview_reader_ignores_unrelated_opens();
+        preview_only_reader_gets_static_frame();
         close(g_writer_event);
         close(g_preview_event);
         return 0;

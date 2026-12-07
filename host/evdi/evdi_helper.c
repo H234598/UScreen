@@ -785,7 +785,7 @@ static int preview_wait(long long deadline) {
     return ready > 0 && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL));
 }
 
-static int watch_preview_directory(const char *fifo) {
+static int watch_preview_fifos(const char *fifo, const char *tagged_fifo) {
     char directory[PATH_MAX];
     const char *slash = strrchr(fifo, '/');
     const char *parent = ".";
@@ -797,10 +797,23 @@ static int watch_preview_directory(const char *fifo) {
     }
 
     int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (watch >= 0 && inotify_add_watch(watch, parent,
-            IN_ONLYDIR | IN_OPEN | IN_MOVED_TO | IN_MOVE_SELF | IN_DELETE_SELF) < 0) {
+    if (watch < 0) return -1;
+    if (inotify_add_watch(watch, parent,
+            IN_ONLYDIR | IN_CREATE | IN_MOVED_TO | IN_MOVE_SELF | IN_DELETE_SELF) < 0) {
         close(watch);
         return -1;
+    }
+    /* A directory-wide IN_OPEN wakes every parked preview for unrelated
+       readers. Watch opens on the two expected paths instead. A newly
+       created or replaced path wakes the directory watch. */
+    const char *paths[] = { fifo, tagged_fifo };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        if (paths[i] && inotify_add_watch(watch, paths[i],
+                IN_OPEN | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_DONT_FOLLOW) < 0
+                && errno != ENOENT) {
+            close(watch);
+            return -1;
+        }
     }
     return watch;
 }
@@ -825,15 +838,19 @@ static void wait_for_preview_reader(int *watch, const char *fifo, const char *ta
         if (size < 0 && (errno == EAGAIN || errno == EINTR)
                 && !(fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)))
             continue;
-        bool invalidated = size <= 0;
+        bool invalidated = size <= 0 || (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL));
         bool retry_open = false;
         for (ssize_t offset = 0; offset < size;) {
             const struct inotify_event *event = (const struct inotify_event *)(events + offset);
             offset += sizeof(*event) + event->len;
             /* An overflow can hide a directory removal as well as an open. */
             invalidated |= (event->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_MOVE_SELF | IN_DELETE_SELF)) != 0;
-            retry_open |= event->len && (!strcmp(event->name, name)
-                    || (tagged_name && !strcmp(event->name, tagged_name)));
+            if (event->len) {
+                retry_open |= !strcmp(event->name, name)
+                    || (tagged_name && !strcmp(event->name, tagged_name));
+            } else {
+                retry_open |= (event->mask & (IN_OPEN | IN_ATTRIB)) != 0;
+            }
         }
         if (invalidated) {
             close(*watch);
@@ -947,7 +964,7 @@ static void *preview_writer_thread(void *arg) {
                 /* An active reader gets the descriptor before the watcher.
                    Probe again after installing it to catch a reader that
                    opened before inotify could observe it. */
-                int reader_watch = watch_preview_directory(path);
+                int reader_watch = watch_preview_fifos(path, tagged_fifo);
                 if (reader_watch >= 0)
                     fd = try_open_preview_output(path, tagged_fifo, stalled, &tagged, &retry);
                 if (fd < 0 && !retry)
