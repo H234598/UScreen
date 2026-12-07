@@ -127,14 +127,22 @@ static size_t first_visible_change(const uint8_t *a, const uint8_t *b, size_t st
     return end;
 }
 
-static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes, size_t *recent_change)
+static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes, size_t recent_changes[2])
 {
-    /* A caret, status counter or video can keep changing the same region.
-     * Only skip the full comparison after finding a visible difference. */
-    const size_t probe = *recent_change;
-    if (probe && probe < bytes) {
+    /* A caret and a status counter can take turns changing separate regions.
+     * Keep their hints across identical pictures, but require a visible
+     * difference in the current picture before skipping the full comparison. */
+    for (size_t i = 0; i < 2; i++) {
+        const size_t probe = recent_changes[i];
+        if (probe >= bytes) continue;
         const size_t end = bytes - probe < VISIBLE_COMPARE_BLOCK_BYTES ? bytes : probe + VISIBLE_COMPARE_BLOCK_BYTES;
-        if (first_visible_change(a, b, probe, end) != end) return false;
+        if (first_visible_change(a, b, probe, end) != end) {
+            if (i != 0) {
+                recent_changes[1] = recent_changes[0];
+                recent_changes[0] = probe;
+            }
+            return false;
+        }
     }
 
     const size_t chunk = 1024;
@@ -146,13 +154,13 @@ static bool same_pixels(const uint8_t *a, const uint8_t *b, size_t bytes, size_t
         if (memcmp(a + start, b + start, length) != 0) {
             size_t change = first_visible_change(a, b, start, bytes);
             if (change != bytes) {
-                *recent_change = change;
+                recent_changes[1] = recent_changes[0];
+                recent_changes[0] = change;
                 return false;
             }
             break;
         }
     }
-    *recent_change = 0;
     return true;
 }
 
@@ -170,7 +178,7 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
             || !open_conversion(graph, &source, &sink, geometry, clock)) goto done;
 
     int dropped = 0;
-    size_t recent_change = 0;
+    size_t recent_changes[2] = {SIZE_MAX, SIZE_MAX};
     int64_t first_arrival = AV_NOPTS_VALUE, last_picture = -1, last_keyframe = -DESKTOP_FPS;
     while (true) {
         int status = av_read_frame(capture, sample);
@@ -187,7 +195,7 @@ static bool stream_desktop(AVFormatContext *capture, AVCodecContext *codec,
         const int64_t arrival = av_gettime_relative();
         if (first_arrival == AV_NOPTS_VALUE) first_arrival = arrival;
         /* Match VFR behavior when adjacent capture timestamps round to the same tick. */
-        bool duplicate = previous->buf && same_pixels(sample->data, previous->data, bytes, &recent_change);
+        bool duplicate = previous->buf && same_pixels(sample->data, previous->data, bytes, recent_changes);
         if (duplicate && dropped < MAX_DUPLICATE_DROPS) {
             dropped++;
             av_packet_unref(sample);
