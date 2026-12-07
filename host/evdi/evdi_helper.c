@@ -18,6 +18,9 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <limits.h>
+#ifdef __SSE2__
+#include <immintrin.h>
+#endif
 /* Only the public client API. The headers are upstream libevdi 1.15's, kept
    in sync with the library: the previous copies predated the
    ddcci_data_handler member of evdi_event_context, so a struct one pointer
@@ -1325,14 +1328,102 @@ static inline void scaled_row_means(const unsigned char *src, int stride, int ow
 static __thread unsigned char t_mean0[MEAN_MAX_OW * 4];
 static __thread unsigned char t_mean1[MEAN_MAX_OW * 4];
 
+#ifdef __SSE2__
+__attribute__((target("avx2")))
+static inline __m256i bgra_channel(__m256i first, __m256i second, int byte) {
+    const __m256i indices = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(byte, -1, byte + 4, -1, byte + 8, -1, byte + 12, -1,
+                      -1, -1, -1, -1, -1, -1, -1, -1));
+    return _mm256_unpacklo_epi64(_mm256_shuffle_epi8(first, indices), _mm256_shuffle_epi8(second, indices));
+}
+
+__attribute__((target("avx2")))
+static inline __m256i bgra_luma(__m256i r, __m256i g, __m256i b) {
+    __m256i y = _mm256_add_epi16(_mm256_mullo_epi16(r, _mm256_set1_epi16(47)),
+                             _mm256_mullo_epi16(g, _mm256_set1_epi16(157)));
+    y = _mm256_add_epi16(y, _mm256_slli_epi16(b, 4));
+    y = _mm256_srli_epi16(_mm256_add_epi16(y, _mm256_set1_epi16(128)), 8);
+    return _mm256_add_epi16(y, _mm256_set1_epi16(16));
+}
+
+__attribute__((target("avx2")))
+static inline __m256i bgra_chroma_mean(__m256i top, __m256i bottom) {
+    const __m256i sum = _mm256_madd_epi16(_mm256_add_epi16(top, bottom), _mm256_set1_epi16(1));
+    return _mm256_packs_epi32(_mm256_srli_epi32(sum, 2), _mm256_setzero_si256());
+}
+
+__attribute__((target("avx2")))
+static inline __m128i bgra_pack_row(__m256i pixels) {
+    // AVX2 shuffles separately within each 128-bit lane. Restore column order.
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 0, 0, 0, 0);
+    const __m256i packed = _mm256_packus_epi16(pixels, _mm256_setzero_si256());
+    return _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(packed, order));
+}
+
+/* A vector covers 16 columns and produces eight interleaved chroma pairs.
+   The unsigned luma and biased chroma sums fit in 16 bits before shifting. */
+__attribute__((target("avx2")))
+static int convert_bgra_rows_avx2(const unsigned char *row0, const unsigned char *row1,
+                                   unsigned char *yo0, unsigned char *yo1, unsigned char *uv,
+                                   int w, unsigned char *ref0, unsigned char *ref1) {
+    const __m256i chroma_center = _mm256_set1_epi16(INT16_MIN + 128); /* unsigned 32896 */
+    const __m256i chroma_scale = _mm256_set1_epi16(112);
+    int x = 0;
+    for (; x + 16 <= w; x += 16) {
+        const size_t offset = (size_t)x * 4;
+        const __m256i top_left = _mm256_loadu_si256((const __m256i_u *)(row0 + offset));
+        const __m256i top_right = _mm256_loadu_si256((const __m256i_u *)(row0 + offset + 32));
+        const __m256i bottom_left = _mm256_loadu_si256((const __m256i_u *)(row1 + offset));
+        const __m256i bottom_right = _mm256_loadu_si256((const __m256i_u *)(row1 + offset + 32));
+        const __m256i r0 = bgra_channel(top_left, top_right, 2);
+        const __m256i g0 = bgra_channel(top_left, top_right, 1);
+        const __m256i b0 = bgra_channel(top_left, top_right, 0);
+        const __m256i r1 = bgra_channel(bottom_left, bottom_right, 2);
+        const __m256i g1 = bgra_channel(bottom_left, bottom_right, 1);
+        const __m256i b1 = bgra_channel(bottom_left, bottom_right, 0);
+        const __m256i y0 = bgra_luma(r0, g0, b0);
+        const __m256i y1 = bgra_luma(r1, g1, b1);
+        _mm_storeu_si128((__m128i_u *)(yo0 + x), bgra_pack_row(y0));
+        _mm_storeu_si128((__m128i_u *)(yo1 + x), bgra_pack_row(y1));
+
+        const __m256i avg_g = bgra_chroma_mean(g0, g1);
+        const __m256i red = _mm256_sub_epi16(bgra_chroma_mean(r0, r1), avg_g);
+        const __m256i blue = _mm256_sub_epi16(bgra_chroma_mean(b0, b1), avg_g);
+        __m256i cb = _mm256_sub_epi16(_mm256_mullo_epi16(blue, chroma_scale),
+                                  _mm256_mullo_epi16(red, _mm256_set1_epi16(25)));
+        __m256i cr = _mm256_sub_epi16(_mm256_mullo_epi16(red, chroma_scale),
+                                  _mm256_mullo_epi16(blue, _mm256_set1_epi16(10)));
+        cb = _mm256_srli_epi16(_mm256_add_epi16(cb, chroma_center), 8);
+        cr = _mm256_srli_epi16(_mm256_add_epi16(cr, chroma_center), 8);
+        _mm_storeu_si128((__m128i_u *)(uv + x), bgra_pack_row(_mm256_unpacklo_epi16(cb, cr)));
+
+        if (ref0) {
+            _mm256_storeu_si256((__m256i_u *)(ref0 + offset), top_left);
+            _mm256_storeu_si256((__m256i_u *)(ref0 + offset + 32), top_right);
+            _mm256_storeu_si256((__m256i_u *)(ref1 + offset), bottom_left);
+            _mm256_storeu_si256((__m256i_u *)(ref1 + offset + 32), bottom_right);
+        }
+    }
+    return x;
+}
+#endif
+
 static inline void convert_rows(const unsigned char *row0, const unsigned char *row1,
                                 unsigned char *yo0, unsigned char *yo1,
                                 unsigned char *uv, int w, int or_, int og, int ob,
-                                unsigned char *restrict ref0, unsigned char *restrict ref1) {
+                                unsigned char *restrict ref0, unsigned char *restrict ref1,
+                                bool allow_avx2) {
     const int chroma_center = (128 << 8) + 128;
+    int x = 0;
+#ifdef __SSE2__
+    if (allow_avx2 && or_ == 2 && og == 1 && ob == 0 && __builtin_cpu_supports("avx2"))
+        x = convert_bgra_rows_avx2(row0, row1, yo0, yo1, uv, w, ref0, ref1);
+#else
+    (void)allow_avx2;
+#endif
     /* Source and NV12 planes never overlap; iterations own disjoint pixels. */
     #pragma GCC ivdep
-    for (int x = 0; x < w; x += 2) {
+    for (; x < w; x += 2) {
         const unsigned char *p;
         int b, g, r, sb, sg, sr;
         p = row0 + (size_t)x * 4;       b = p[ob]; g = p[og]; r = p[or_];
@@ -1375,7 +1466,7 @@ static inline void convert_strip_scaled(const conv_job_t *j) {
         /* The two output luma rows this chroma row covers. */
         scaled_row_means(j->src, stride, ow, n, (cy * 2) * n, ob, og, or_, t_mean0);
         scaled_row_means(j->src, stride, ow, n, (cy * 2 + 1) * n, ob, og, or_, t_mean1);
-        convert_rows(t_mean0, t_mean1, yo0, yo1, uv, ow, 2, 1, 0, NULL, NULL);
+        convert_rows(t_mean0, t_mean1, yo0, yo1, uv, ow, 2, 1, 0, NULL, NULL, false);
     }
 }
 
@@ -1393,7 +1484,7 @@ static inline void convert_strip_layout(const conv_job_t *j, int or_, int og, in
         unsigned char *ref0 = g_reference_frame && g_mode_bpp == 4 && row_is_dirty(j->reference_dirty, cy)
             ? g_reference_frame + (size_t)y0 * stride : NULL;
         unsigned char *ref1 = ref0 ? ref0 + stride : NULL;
-        convert_rows(row0, row1, yo0, yo1, uv, ow, or_, og, ob, ref0, ref1);
+        convert_rows(row0, row1, yo0, yo1, uv, ow, or_, og, ob, ref0, ref1, true);
     }
 }
 
