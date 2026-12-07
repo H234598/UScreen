@@ -141,12 +141,19 @@ struct preview_snapshot {
        last snapshot in the output buffer owned by the FIFO writer. */
     unsigned char *data;
     size_t capacity;
+    struct preview_area_workspace *area;
     unsigned int generation;
     int valid;
     bool check_equal_output;
     bool equal_output;
     bool retry_after_repeat;
 };
+
+static void clear_preview_snapshot(struct preview_snapshot *sample) {
+    free(sample->data);
+    free(sample->area);
+    *sample = (struct preview_snapshot){0};
+}
 
 /* Integer downscale applied on the way to the encoder. The desktop keeps its
    native mode — window layout and scaling are unaffected — while the stream
@@ -387,6 +394,13 @@ struct preview_span {
     unsigned int head, tail;
 };
 
+struct preview_area_workspace {
+    int source_width, target_width;
+    struct preview_span luma[PREVIEW_MAX_W];
+    struct preview_span chroma[PREVIEW_MAX_W / 2];
+    unsigned int row_sums[];
+};
+
 /* Destination pixel boundaries in units of 1/dst source pixels. The edge
    weights count only the covered fractions of the first and last samples. */
 static struct preview_span preview_span_for(int index, int src, int dst) {
@@ -402,16 +416,19 @@ static struct preview_span preview_span_for(int index, int src, int dst) {
     };
 }
 
+static void preview_columns(struct preview_span *columns, int sw, int dw) {
+    for (int x = 0; x < dw; x++)
+        columns[x] = preview_span_for(x, sw, dw);
+}
+
 /* Preserve thin strokes even at fractional scale factors: every source
    sample contributes according to its coverage. Widths are samples per
    component, and step separates U and V in the interleaved plane. */
 static void preview_area_plane(const unsigned char *src, int sw, int sh,
                                unsigned char *dst, int dw, int dh, int step,
-                               unsigned int *row_sums, const unsigned char *dirty) {
-    struct preview_span columns[PREVIEW_MAX_W];
+                               unsigned int *row_sums, const unsigned char *dirty,
+                               const struct preview_span *columns) {
     int input_stride = sw * step;
-    for (int x = 0; x < dw; x++)
-        columns[x] = preview_span_for(x, sw, dw);
     uint64_t area = (uint64_t)sw * sh;
     for (int y = 0; y < dh; y++) {
         if (!row_is_dirty(dirty, step == 1 ? y / 2 : y)) continue;
@@ -443,7 +460,8 @@ static void preview_area_plane(const unsigned char *src, int sw, int sh,
 
 static int preview_scale_nv12(const unsigned char *src, int sw, int sh,
                                unsigned char *dst, int dw, int dh,
-                               const unsigned char *dirty) {
+                               const unsigned char *dirty,
+                               struct preview_area_workspace **workspace) {
     if (sw == dw && sh == dh) {
         memcpy(dst, src, (size_t)sw * sh * 3 / 2);
         return 1;
@@ -478,12 +496,21 @@ static int preview_scale_nv12(const unsigned char *src, int sw, int sh,
                                     dst + (size_t)dw * dh, dw / 2, dh / 2, 2, dirty);
         return 1;
     }
-    unsigned int *row_sums = malloc((size_t)sw * sizeof(*row_sums));
-    if (!row_sums) return 0;
-    preview_area_plane(src, sw, sh, dst, dw, dh, 1, row_sums, dirty);
+    /* Fractional previews share the same horizontal coverage between
+       pictures. Rebuild it only when the source or preview width changes. */
+    struct preview_area_workspace *area = *workspace;
+    if (!area || area->source_width != sw || area->target_width != dw) {
+        area = realloc(area, sizeof(*area) + (size_t)sw * sizeof(*area->row_sums));
+        if (!area) return 0;
+        *workspace = area;
+        area->source_width = sw;
+        area->target_width = dw;
+        preview_columns(area->luma, sw, dw);
+        preview_columns(area->chroma, sw / 2, dw / 2);
+    }
+    preview_area_plane(src, sw, sh, dst, dw, dh, 1, area->row_sums, dirty, area->luma);
     preview_area_plane(src + (size_t)sw * sh, sw / 2, sh / 2,
-                       dst + (size_t)dw * dh, dw / 2, dh / 2, 2, row_sums, dirty);
-    free(row_sums);
+                       dst + (size_t)dw * dh, dw / 2, dh / 2, 2, area->row_sums, dirty, area->chroma);
     return 1;
 }
 
@@ -729,7 +756,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         }
         /* Fractional scaling allocates its workspace before writing any pixels. */
         if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh,
-                                         reuse_scaled ? scaled_dirty : NULL)) {
+                                         reuse_scaled ? scaled_dirty : NULL, &sample->area)) {
             if (frame != previous) free(frame);
             /* Our source snapshot advanced but the caller still owns the older output. */
             sample->valid = 0;
@@ -950,8 +977,7 @@ static void *preview_writer_thread(void *arg) {
             }
         }
         if (g_preview_fifo_fd < 0) {
-            free(sample.data);
-            sample = (struct preview_snapshot){0};
+            clear_preview_snapshot(&sample);
             if (w < 2 || h < 2) { preview_wait(-1); continue; }
             char path[PATH_MAX], tagged_path[PATH_MAX];
             if (snprintf(path, sizeof(path), "%s.%dx%d", g_preview_fifo_path, w, h)
@@ -1098,7 +1124,7 @@ static void *preview_writer_thread(void *arg) {
     if (g_preview_fifo_fd >= 0) close(g_preview_fifo_fd);
     g_preview_fifo_fd = -1;
     free(last_frame);
-    free(sample.data);
+    clear_preview_snapshot(&sample);
     atomic_store(&g_preview_reader, 0);
     return NULL;
 }

@@ -274,8 +274,7 @@ static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
     if (count == 1 && ms == 0 && fds[0].fd >= 0
             && (fds[0].events & POLLOUT) && fds[0].fd == atomic_load(&quantized_fifo_to_count))
         atomic_fetch_add(&quantized_fifo_polls, 1);
-    if (count == 2 && ms == -1 && fds[0].fd == g_preview_event
-            && fds[1].fd >= 0 && fds[1].events == POLLIN)
+    if (count == 2 && fds[0].fd == g_preview_event)
         atomic_fetch_add(&preview_reader_waits, 1);
     if (count == 1 && ms > 0 && (fds[0].events & POLLOUT)) {
         const bool capture = use_capture_fixture_clock && fds[0].fd == g_capture_fifo_fd;
@@ -2587,6 +2586,23 @@ static bool fifo_uses_latest_frame_when_first_byte_can_start(int width, int heig
     return newest_first;
 }
 
+static int scale_preview_once(const unsigned char *src, int sw, int sh,
+                              unsigned char *dst, int dw, int dh,
+                              const unsigned char *dirty) {
+    struct preview_area_workspace *workspace = NULL;
+    int ok = preview_scale_nv12(src, sw, sh, dst, dw, dh, dirty, &workspace);
+    free(workspace);
+    return ok;
+}
+
+static void preview_area_reference(const unsigned char *src, int sw, int sh,
+                                   unsigned char *dst, int dw, int dh, int step,
+                                   unsigned int *sums, const unsigned char *dirty) {
+    struct preview_span columns[PREVIEW_MAX_W];
+    preview_columns(columns, sw, dw);
+    preview_area_plane(src, sw, sh, dst, dw, dh, step, sums, dirty, columns);
+}
+
 static void preview_half_scale_averages_luma_and_separate_chroma() {
     const unsigned char source[] = {
         0, 1, 2, 3, 4, 5, 6, 7,
@@ -2595,7 +2611,7 @@ static void preview_half_scale_averages_luma_and_separate_chroma() {
     };
     const unsigned char expected[] = {3, 5, 11, 13, 40, 50};
     unsigned char actual[sizeof(expected)] = {0};
-    assert(preview_scale_nv12(source, 4, 4, actual, 2, 2, NULL));
+    assert(scale_preview_once(source, 4, 4, actual, 2, 2, NULL));
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
@@ -2615,8 +2631,30 @@ static void preview_fractional_scale_keeps_thin_strokes_and_chroma() {
     source[36 + 2 * 6 + 5] = 38;
     expected[16 + 4 + 2] = 168;
     expected[16 + 4 + 3] = 88;
-    assert(preview_scale_nv12(source, 6, 6, actual, 4, 4, NULL));
+    assert(scale_preview_once(source, 6, 6, actual, 4, 4, NULL));
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
+}
+
+static void fractional_preview_keeps_correct_coverage_across_modes(void) {
+    struct preview_area_workspace *workspace = NULL;
+    const int sizes[][4] = {{6, 6, 4, 4}, {6, 8, 4, 6}, {10, 8, 6, 4}, {10, 8, 8, 4}};
+    unsigned char source[10 * 8 * 3 / 2], expected[8 * 6 * 3 / 2], actual[sizeof(expected)];
+    for (size_t i = 0; i < sizeof(source); i++)
+        source[i] = (i * 13 + i / 5) % 256;
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        int sw = sizes[i][0], sh = sizes[i][1], dw = sizes[i][2], dh = sizes[i][3];
+        const unsigned char dirty = 0x02;
+        const unsigned char *masks[] = { NULL, &dirty };
+        for (size_t mask = 0; mask < sizeof(masks) / sizeof(masks[0]); mask++) {
+            memset(expected, 0x61, sizeof(expected));
+            memset(actual, 0x61, sizeof(actual));
+            assert(scale_preview_once(source, sw, sh, expected, dw, dh, masks[mask]));
+            assert(preview_scale_nv12(source, sw, sh, actual, dw, dh, masks[mask], &workspace));
+            assert(memcmp(expected, actual, sizeof(expected)) == 0);
+        }
+    }
+    free(workspace);
 }
 
 static void check_preview_integer_scale(int factor) {
@@ -2632,10 +2670,10 @@ static void check_preview_integer_scale(int factor) {
     for (size_t i = 0; i < sizeof(masks) / sizeof(*masks); i++) {
         memset(expected, 0x61, sizeof(expected));
         memset(actual, 0x61, sizeof(actual));
-        preview_area_plane(source, sw, sh, expected, dw, dh, 1, row_sums, masks[i]);
-        preview_area_plane(source + sw * sh, sw / 2, sh / 2,
+        preview_area_reference(source, sw, sh, expected, dw, dh, 1, row_sums, masks[i]);
+        preview_area_reference(source + sw * sh, sw / 2, sh / 2,
                            expected + dw * dh, dw / 2, dh / 2, 2, row_sums, masks[i]);
-        assert(preview_scale_nv12(source, sw, sh, actual, dw, dh, masks[i]));
+        assert(scale_preview_once(source, sw, sh, actual, dw, dh, masks[i]));
         assert(memcmp(expected, actual, sizeof(expected)) == 0);
     }
 }
@@ -2651,10 +2689,10 @@ static void check_preview_three_phase_filter(int size) {
     for (size_t i = 0; i < sizeof(damage) / sizeof(*damage); i++) {
         memset(expected, 0x61, sizeof(expected));
         memset(actual, 0x61, sizeof(actual));
-        preview_area_plane(source, size, size, expected, 6, 6, 1, row_sums, damage[i]);
-        preview_area_plane(source + size * size, size / 2, size / 2,
+        preview_area_reference(source, size, size, expected, 6, 6, 1, row_sums, damage[i]);
+        preview_area_reference(source + size * size, size / 2, size / 2,
                            expected + 36, 3, 3, 2, row_sums, damage[i]);
-        assert(preview_scale_nv12(source, size, size, actual, 6, 6, damage[i]));
+        assert(scale_preview_once(source, size, size, actual, 6, 6, damage[i]));
         assert(memcmp(expected, actual, sizeof(expected)) == 0);
     }
 }
@@ -2715,15 +2753,6 @@ static void blocked_preview_never_stalls_main_fifo(void) {
     unlink(path); rmdir(dir);
     fprintf(stderr, "Preview: blocked reader retired %u times; main FIFO delivered red\n",
             atomic_load(&g_preview_stalls));
-}
-
-static void *measure_idle_preview(void *arg) {
-    struct rusage before, after;
-    assert(getrusage(RUSAGE_THREAD, &before) == 0);
-    preview_writer_thread(NULL);
-    assert(getrusage(RUSAGE_THREAD, &after) == 0);
-    *(long *)arg = after.ru_nvcsw - before.ru_nvcsw;
-    return NULL;
 }
 
 static void preview_reader_ignores_unrelated_opens(void) {
@@ -2789,20 +2818,27 @@ static void preview_only_reader_gets_static_frame(void) {
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     grab_now();
     assert(g_latest_valid);
+    eventfd_t wake;
+    assert(eventfd_read(g_preview_event, &wake) == 0 || errno == EAGAIN);
+    atomic_store(&preview_reader_waits, 0);
     g_preview_fifo_path = base;
     g_running = 1;
     pthread_t preview;
-    long sleeps = 0;
-    assert(pthread_create(&preview, NULL, measure_idle_preview, &sleeps) == 0);
-    usleep(100000);
+    assert(pthread_create(&preview, NULL, preview_writer_thread, NULL) == 0);
+    long long deadline = now_ms() + 1000;
+    while (atomic_load(&preview_reader_waits) == 0 && now_ms() < deadline) usleep(1000);
+    assert(atomic_load(&preview_reader_waits) == 1 && "preview must be waiting for a reader");
+    usleep(700000);
+    /* Check the quiet interval before replacing the path, which correctly
+       generates inotify events of its own. */
+    assert(atomic_load(&preview_reader_waits) == 1 && "a readerless preview must not poll for a new FIFO");
     struct pollfd foreign_open = { .fd = opened, .events = POLLIN };
     assert(poll(&foreign_open, 1, 0) == 0 && "preview writer must never open a foreign file");
     assert(close(opened) == 0 && unlink(path) == 0);
-    usleep(700000);
     assert(mkfifo(path, 0600) == 0);
     int reader = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(reader >= 0);
-    long long deadline = now_ms() + 1000;
+    deadline = now_ms() + 1000;
     while (!atomic_load(&g_preview_reader) && now_ms() < deadline) usleep(1000);
     assert(atomic_load(&g_preview_reader));
     assert(read_test_frame(reader) == 16);
@@ -2833,8 +2869,7 @@ static void preview_only_reader_gets_static_frame(void) {
     g_preview_fifo_fd = -1;
     g_preview_fifo_path = NULL;
     unlink(path); rmdir(dir);
-    fprintf(stderr, "Preview: %ld voluntary waits through readerless startup and reopen\n", sleeps);
-    assert(sleeps < 12 && "a readerless preview must not poll for a new FIFO");
+    fputs("Preview: event-only startup and first current image after reopen\n", stderr);
 }
 
 static unsigned char read_preview_tag(int fd) {
@@ -2997,7 +3032,7 @@ static void preview_equivalent_followup_stays_pending(int width, int height) {
     assert(sample.equal_output && !atomic_load(&g_preview_dirty));
 
     free(previous);
-    free(sample.data);
+    clear_preview_snapshot(&sample);
     use_preview_fixture_clock = false;
     atomic_store(&g_preview_reader, 0);
     g_preview_fifo_path = NULL;
@@ -3443,7 +3478,7 @@ static void preview_scaled_rows_match_full_frames(void) {
                     &sample, &size, &retry, previous, previous_size);
             unsigned char *expected = malloc(size);
             assert(frame && expected && size == (size_t)g_preview_w * g_preview_h * 3 / 2);
-            assert(preview_scale_nv12(sample.data, g_out_w, g_out_h,
+            assert(scale_preview_once(sample.data, g_out_w, g_out_h,
                     expected, g_preview_w, g_preview_h, NULL));
             assert(memcmp(frame, expected, size) == 0);
             if (previous)
@@ -3456,7 +3491,7 @@ static void preview_scaled_rows_match_full_frames(void) {
         assert(saw_reusable_rows);
     }
     free(previous);
-    free(sample.data);
+    clear_preview_snapshot(&sample);
     atomic_store(&g_preview_reader, 0);
     g_preview_fifo_path = NULL;
 }
@@ -3552,12 +3587,12 @@ static void preview_ignores_rows_reconverted_only_to_catch_up(void) {
     assert(dirty == 1 && !sample.equal_output);
     assert(memcmp(sample.data, g_latest, (size_t)g_packed_size) == 0);
     unsigned char *expected = malloc(size);
-    assert(expected && preview_scale_nv12(g_latest, g_out_w, g_out_h, expected, 960, 600, NULL));
+    assert(expected && scale_preview_once(g_latest, g_out_w, g_out_h, expected, 960, 600, NULL));
     assert(memcmp(frame, expected, size) == 0);
 
     free(expected);
     free(previous);
-    free(sample.data);
+    clear_preview_snapshot(&sample);
     use_preview_fixture_clock = false;
     atomic_store(&g_preview_reader, 0);
     g_preview_fifo_path = NULL;
@@ -3624,6 +3659,13 @@ int main(int argc, char **argv) {
     if (strcmp(test_mode, "preview-reader-events") == 0) {
         preview_reader_ignores_unrelated_opens();
         preview_only_reader_gets_static_frame();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "preview-fractional-workspace") == 0) {
+        preview_fractional_scale_keeps_thin_strokes_and_chroma();
+        fractional_preview_keeps_correct_coverage_across_modes();
         close(g_writer_event);
         close(g_preview_event);
         return 0;
