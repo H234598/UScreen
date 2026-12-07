@@ -162,20 +162,7 @@ impl Encoder {
             .open_with(opts)
             .with_context(|| format!("configure {}", name))?;
 
-        let mut frame = if vaapi {
-            let mut frame = ffmpeg_next::frame::Video::empty();
-            unsafe {
-                anyhow::ensure!(!frame.as_ptr().is_null(), "allocate NV12 frame");
-            }
-            frame.set_format(ffmpeg_next::format::Pixel::NV12);
-            frame.set_width(width);
-            frame.set_height(height);
-            unsafe { av_result(ffi::av_frame_get_buffer(frame.as_mut_ptr(), 32)) }
-                .context("allocate NV12 planes")?;
-            frame
-        } else {
-            ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::NV12, width, height)
-        };
+        let mut frame = allocate_nv12_frame(width, height, 32)?;
         frame.set_color_range(ffmpeg_next::color::Range::MPEG);
 
         Ok(Self {
@@ -381,15 +368,31 @@ fn av_result(code: i32) -> std::result::Result<(), ffmpeg_next::Error> {
     }
 }
 
+fn allocate_nv12_frame(width: u32, height: u32, alignment: i32) -> Result<ffmpeg_next::frame::Video> {
+    let mut frame = ffmpeg_next::frame::Video::empty();
+    anyhow::ensure!(!unsafe { frame.as_ptr() }.is_null(), "allocate NV12 frame");
+    frame.set_format(ffmpeg_next::format::Pixel::NV12);
+    frame.set_width(width);
+    frame.set_height(height);
+    unsafe { av_result(ffi::av_frame_get_buffer(frame.as_mut_ptr(), alignment)) }
+        .context("allocate NV12 planes")?;
+    Ok(frame)
+}
+
 fn load_packed_nv12(frame: &mut ffmpeg_next::frame::Video, nv12: &[u8]) -> Result<()> {
     let (w, h) = (frame.width() as usize, frame.height() as usize);
     if nv12.len() < w * h * 3 / 2 {
         anyhow::bail!("short NV12 frame: {} bytes for {}x{}", nv12.len(), w, h);
     }
 
-    // The encoder may still hold references to the previous input frame.
-    unsafe { av_result(ffi::av_frame_make_writable(frame.as_mut_ptr())) }
-        .context("make NV12 frame writable")?;
+    if unsafe { ffi::av_frame_is_writable(frame.as_mut_ptr()) } == 0 {
+        // The encoder can retain the old pixels. Allocate new planes because
+        // the complete replacement below supersedes every visible byte.
+        let mut next = allocate_nv12_frame(frame.width(), frame.height(), 0)?;
+        unsafe { av_result(ffi::av_frame_copy_props(next.as_mut_ptr(), frame.as_ptr())) }
+            .context("copy NV12 frame properties")?;
+        *frame = next;
+    }
 
     // The helper packs rows tightly. Libavcodec may add padding to either plane.
     let (y_stride, uv_stride) = (frame.stride(0), frame.stride(1));
@@ -955,6 +958,8 @@ mod tests {
         );
         frame.data_mut(0).fill(0x11);
         frame.data_mut(1).fill(0x22);
+        frame.set_color_range(ffmpeg_next::color::Range::MPEG);
+        frame.set_pts(Some(42));
 
         let mut retained = ffmpeg_next::frame::Video::empty();
         unsafe {
@@ -963,6 +968,8 @@ mod tests {
 
         let next = vec![0x33; width * height * 3 / 2];
         load_packed_nv12(&mut frame, &next)?;
+        assert_eq!(frame.color_range(), ffmpeg_next::color::Range::MPEG);
+        assert_eq!(frame.pts(), Some(42));
 
         for row in 0..height {
             assert!(retained.data(0)[row * retained.stride(0)..row * retained.stride(0) + width]
@@ -981,6 +988,9 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == 0x33));
         }
+        let writable = frame.data(0).as_ptr();
+        load_packed_nv12(&mut frame, &next)?;
+        assert_eq!(frame.data(0).as_ptr(), writable);
         Ok(())
     }
 
