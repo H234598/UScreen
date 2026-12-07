@@ -144,6 +144,55 @@ class SpeakerPcmQueueTest {
         assertEquals(0L, recovery.packetWaitMillis(observed + 680_000_000L, frames, 512))
     }
 
+    @Test fun networkPcmRefillCombinesTheBurstReadyAfterAnUnderrun() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val packetFrames = 512
+        val packetBytes = packetFrames * SPEAKER_FRAME_BYTES
+        val track = SpeakerTrackSnapshot(25_600, 25_088, 32_640)
+        val output = ByteArray(track.capacityFrames * SPEAKER_FRAME_BYTES)
+        val packets = (1..23).map { marker -> ByteArray(packetBytes) { marker.toByte() }.toByteString() }
+        packets.forEach(queue::offer)
+        val first = queue.receive()
+        assertEquals(packets.first(), first)
+
+        assertEquals(packets.size * packetBytes, queue.copyPcmRefill(first, output, track.availableFrames))
+        val expected = ByteArray(packets.size * packetBytes) { offset -> (offset / packetBytes + 1).toByte() }
+        assertArrayEquals(expected, output.copyOf(expected.size))
+        assertNull(queue.receiveWithin(0))
+        queue.offer(packets.last())
+        assertEquals(packets.last(), queue.receiveWithin(0))
+    }
+
+    @Test fun networkPcmRefillLeavesTheNextPacketReadyWhenItWouldExceedNativeCapacity() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val fragments = listOf(512, 480, 960, 512).mapIndexed { index, frames ->
+            ByteArray(frames * SPEAKER_FRAME_BYTES) { (index + 1).toByte() }.toByteString()
+        }
+        fragments.forEach(queue::offer)
+        val output = ByteArray(2_000 * SPEAKER_FRAME_BYTES)
+        val first = queue.receive()
+        val written = queue.copyPcmRefill(first, output, 2_000)
+
+        assertEquals((512 + 480 + 960) * SPEAKER_FRAME_BYTES, written)
+        val expected = fragments[0].toByteArray() + fragments[1].toByteArray() + fragments[2].toByteArray()
+        assertArrayEquals(expected, output.copyOf(written))
+        assertEquals(fragments.last(), queue.receiveWithin(0))
+        assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun networkPcmRefillLeavesSparseSamplesOnTheNormalPlaybackPath() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val first = ByteArray(2_048) { 1 }.toByteString()
+        val second = ByteArray(2_048) { 2 }.toByteString()
+        val output = ByteArray(8_192) { 3 }
+        queue.offer(first)
+        queue.offer(second)
+
+        assertEquals(0, queue.copyPcmRefill(queue.receive(), output, 2_048))
+        assertArrayEquals(ByteArray(8_192) { 3 }, output)
+        assertEquals(second, queue.receiveWithin(0))
+    }
+
     @Test fun pcmWriteStallBacksOffAndEndsAfterTwoSecondsWithoutProgress() = runBlocking {
         var now = 0L
         var writes = 0

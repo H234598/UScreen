@@ -46,6 +46,7 @@ internal enum class SpeakerBufferProfile(
 internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int) {
     // Both positions wrap at 32 bits. The queued span must fit the current track.
     val queuedFrames: Int? get() = (writtenFrames - playbackHead).takeIf { it in 0..capacityFrames }
+    val availableFrames: Int get() = capacityFrames - (queuedFrames ?: capacityFrames)
 }
 
 /** Count newly observed underruns even when Android resets its native counter. */
@@ -186,6 +187,28 @@ internal class SpeakerPcmQueue {
         // A sparse prefix can empty the receive queue before the rest of a burst arrives.
         // Preserve the measured space left after this write until it is spent or resampled.
         borrowedBytes = if (packets.isEmpty()) balance.takeIf { it > 0 } else balance.coerceAtLeast(0)
+    }
+
+    /** Combine a ready PCM burst without taking a packet that cannot fit in the track. */
+    @Synchronized
+    fun copyPcmRefill(first: ByteString, output: ByteArray, availableFrames: Int): Int {
+        val capacity = minOf(availableFrames, output.size / SPEAKER_FRAME_BYTES) * SPEAKER_FRAME_BYTES
+        val minimum = SPEAKER_REFILL_BURST_FRAMES * SPEAKER_FRAME_BYTES
+        if (capacity < minimum || bufferedBytes < minimum - first.size) return 0
+        check(checkNotNull(configuration).decodedPacketBytes == null)
+
+        var written = first.size
+        while (true) {
+            val packet = packets.firstOrNull() ?: break
+            if (packet.size - firstPacketOffset > capacity - written) break
+            if (written == first.size) first.copyInto(target = output, byteCount = first.size)
+            // The same playback coroutine owns receives and frame reservations.
+            check(ready.tryReceive().isSuccess)
+            val next = dequeue()
+            next.copyInto(target = output, targetOffset = written, byteCount = next.size)
+            written += next.size
+        }
+        return if (written == first.size) 0 else written
     }
 
     private fun discardOldest(config: Configuration, excessBytes: Int = Int.MAX_VALUE) {

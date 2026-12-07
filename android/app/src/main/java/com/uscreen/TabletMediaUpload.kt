@@ -472,6 +472,7 @@ internal class TabletMediaUpload(
                 else -> IntRange.EMPTY
             }
             val directPcm by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect(SPEAKER_PACKET_BYTES) }
+            val refillPcm by lazy(LazyThreadSafetyMode.NONE) { ByteArray(profile.trackFrames * SPEAKER_FRAME_BYTES) }
             var paddingFrames = 0L
             var pendingPadding: SpeakerPaddingEvent? = null
             var lastTrackWriteCompletedNs = 0L
@@ -531,6 +532,7 @@ internal class TabletMediaUpload(
             val padAfterThresholdTimeout: suspend (Int) -> Unit = { head -> tryPadToThreshold(head, timeoutPhase) }
             val underruns = SpeakerUnderruns(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0)
             var rebuffer: SpeakerRebuffer? = null
+            var refillFrames = 0
             frames.takeArrivalStats()
             val trackStartedNs = System.nanoTime()
             var lastBufferReportNs = trackStartedNs
@@ -575,21 +577,29 @@ internal class TabletMediaUpload(
                 val packet = next ?: shortClip?.receive(frames, receiveSpeakerPacket, padAfterThresholdTimeout)
                     ?: receiveSpeakerPacket()
                 val previousTrackWriteCompletedNs = lastTrackWriteCompletedNs
-                val pcm = decode(packet)
+                // Once the mixer resumes it can consume a small packet before
+                // the next write. Give it the real PCM that's already ready.
+                val refillBytes = if (refilling != null && profile.sharesTrackSpace && opus == null) {
+                    val available = snapshotTrack()?.availableFrames ?: 0
+                    frames.copyPcmRefill(packet, refillPcm, available)
+                } else 0
+                val pcm = if (refillBytes > 0) refillPcm else decode(packet)
+                val pcmBytes = if (refillBytes > 0) refillBytes else pcm.size
                 val padding = pendingPadding
                 if (padding == null) {
-                    writeTrack(pcm)
+                    writeTrack(pcm, count = pcmBytes)
                 } else {
                     pendingPadding = null
                     val nextWriteNs = System.nanoTime()
                     val headBefore = playback.playbackHeadPosition
-                    writeTrack(pcm)
+                    writeTrack(pcm, count = pcmBytes)
                     val routedType = runCatching { playback.routedDevice?.type }.getOrNull()
                     Log.i("UScreenMedia", "Tablet speaker following PCM: eventNs=${padding.startedNs}, " +
                         "sincePaddingUs=${(nextWriteNs - padding.startedNs) / 1000}, headBefore=$headBefore, " +
                         "padAheadFrames=${padding.remainingAt(headBefore)}, routedType=${routedType ?: "unknown"}")
                 }
-                writtenFrames += pcm.size / SPEAKER_FRAME_BYTES
+                writtenFrames += pcmBytes / SPEAKER_FRAME_BYTES
+                refillFrames += refillBytes / SPEAKER_FRAME_BYTES
                 frames.completeTrackWrite()
                 val previousUnderruns = underruns.count
                 val currentUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) playback.underrunCount else 0
@@ -635,11 +645,13 @@ internal class TabletMediaUpload(
                         "receivedPackets=${stats.packets}, receivedFrames=${stats.pcmBytes / SPEAKER_FRAME_BYTES}, " +
                         "maxReceiveGapUs=${stats.maxGapNs / 1_000}, underruns=${underruns.count}, " +
                         "discardedFrames=${stats.discardedPcmBytes / SPEAKER_FRAME_BYTES}, paddingFrames=$paddingFrames, " +
+                        "refillFrames=$refillFrames, " +
                         "underrunsDelta=${underruns.takeWindowCount()}, trackStartedNs=$trackStartedNs, " +
                         "sampleMonotonicNs=$now, " +
                         "receiveQueuedFrames=${stats.queuedPcmBytes / SPEAKER_FRAME_BYTES}, " +
                         "trackQueuedFrames=${track?.queuedFrames ?: -1}, trackCapacityFrames=${track?.capacityFrames ?: -1}")
                     lastBufferReportNs = now
+                    refillFrames = 0
                 }
             }
         } finally {
