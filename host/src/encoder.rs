@@ -13,7 +13,7 @@
 //!
 //! Built only with the `inproc-encoder` feature; see host/Cargo.toml for why.
 
-use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket};
+use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket, VideoPacketList};
 use anyhow::{Context, Result};
 use ffmpeg_next::ffi;
 use std::{
@@ -227,18 +227,18 @@ impl Encoder {
     /// Feed one packed NV12 frame and collect whatever access units come out.
     ///
     /// `force_idr` requests an intra picture for a reader that needs to resume.
-    pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<VideoPacket>> {
+    pub fn encode(&mut self, nv12: &[u8], force_idr: bool) -> Result<VideoPacketList> {
         load_packed_nv12(&mut self.frame, nv12)?;
 
         self.encode_loaded_pixels(force_idr, InputFrameMode::Raw)
     }
 
-    fn encode_tagged_full(&mut self, nv12: &[u8], force_idr: bool) -> Result<Vec<VideoPacket>> {
+    fn encode_tagged_full(&mut self, nv12: &[u8], force_idr: bool) -> Result<VideoPacketList> {
         load_packed_nv12(&mut self.frame, nv12)?;
         self.encode_loaded_pixels(force_idr, InputFrameMode::TaggedFull)
     }
 
-    fn encode_tagged_repeat(&mut self, force_idr: bool) -> Result<Vec<VideoPacket>> {
+    fn encode_tagged_repeat(&mut self, force_idr: bool) -> Result<VideoPacketList> {
         self.encode_loaded_pixels(force_idr, InputFrameMode::TaggedRepeat)
     }
 
@@ -246,7 +246,7 @@ impl Encoder {
         &mut self,
         force_idr: bool,
         frame_mode: InputFrameMode,
-    ) -> Result<Vec<VideoPacket>> {
+    ) -> Result<VideoPacketList> {
         self.frame.set_pts(Some(self.pts));
         self.pts += 1;
         if force_idr {
@@ -306,8 +306,8 @@ impl Encoder {
         Ok(surface)
     }
 
-    fn drain(&mut self) -> Result<Vec<VideoPacket>> {
-        let mut out = Vec::new();
+    fn drain(&mut self) -> Result<VideoPacketList> {
+        let mut out = VideoPacketList::new();
         let mut packet = ffmpeg_next::Packet::empty();
         loop {
             match self.inner.receive_packet(&mut packet) {
@@ -421,8 +421,8 @@ fn copy_plane(dst: &mut [u8], stride: usize, src: &[u8], row_bytes: usize, rows:
 }
 
 fn start_hevc_low_power<T>(
-    mut encode_first: impl FnMut(bool) -> Result<(T, Vec<VideoPacket>)>,
-) -> Result<(T, Vec<VideoPacket>)> {
+    mut encode_first: impl FnMut(bool) -> Result<(T, VideoPacketList)>,
+) -> Result<(T, VideoPacketList)> {
     let preferred = encode_first(true).and_then(|(encoder, packets)| {
         anyhow::ensure!(
             packets.first().is_some_and(|packet| packet.is_idr && packet.codec_config.is_some()),
@@ -897,15 +897,15 @@ mod tests {
 
         let (_, initial) = start_hevc_low_power(|low_power| {
             assert!(low_power, "a working low-power start must stay selected");
-            Ok(((), vec![packet(b"low-power IDR", true, true)]))
+            Ok(((), smallvec::smallvec![packet(b"low-power IDR", true, true)]))
         })?;
         assert_eq!(initial[0].data.as_ref(), b"low-power IDR");
 
         for output in [
             None,
-            Some(vec![]),
-            Some(vec![packet(b"dependent fragment", false, false)]),
-            Some(vec![packet(b"IDR without parameter sets", true, false)]),
+            Some(VideoPacketList::new()),
+            Some(smallvec::smallvec![packet(b"dependent fragment", false, false)]),
+            Some(smallvec::smallvec![packet(b"IDR without parameter sets", true, false)]),
         ] {
             let dropped = Cell::new(false);
             let mut attempts = Vec::new();
@@ -916,7 +916,7 @@ mod tests {
                     return Ok((Some(candidate), output.clone().context("encode failed")?));
                 }
                 assert!(dropped.get(), "release the candidate before retrying");
-                Ok((None, vec![packet(b"regular IDR", true, true)]))
+                Ok((None, smallvec::smallvec![packet(b"regular IDR", true, true)]))
             })?;
             assert_eq!(attempts, [true, false]);
             assert_eq!(initial.len(), 1);
