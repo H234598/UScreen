@@ -283,6 +283,10 @@ pub enum InputEvent {
     MirrorVideoPaused { request: u64, ready: bool },
     #[serde(rename = "mirror_video_ready")]
     MirrorVideoReady { request: u64, ready: bool },
+    /// A preview frame entered the output surface queue. Presentation is
+    /// reported independently because Android can batch its render callbacks.
+    #[serde(rename = "preview_decoder_output")]
+    PreviewDecoderOutput { seq: u32 },
     /// The tablet acknowledged a presented frame or decoded a frame while
     /// retaining the current preview image.
     #[serde(rename = "rendered")]
@@ -2171,6 +2175,11 @@ pub async fn serve_mirror(
                 greeting["text_input"] = true.into();
                 greeting["text_monitor_picker"] = text_monitor_picker.into();
                 greeting["display_standby"] = crate::display_standby::supported().into();
+                if auth.mirror_video_restart && codec == crate::capture::Codec::H264
+                    && config.speaker_route.borrow().is_pan()
+                {
+                    greeting["preview_decoder_output"] = true.into();
+                }
             }
             ws.send(Message::Text(greeting.to_string())).await?;
             if privileged {
@@ -2366,6 +2375,10 @@ where
                 acknowledge_mirror_video(&mut pending_video, request, true, ready),
             InputEvent::MirrorVideoReady { request, ready } =>
                 acknowledge_mirror_video(&mut pending_video, request, false, ready),
+            InputEvent::PreviewDecoderOutput { seq } => {
+                let Some(_current) = session.lock_current() else { return Ok(()) };
+                preview_control.release_preview_credit(seq);
+            }
             InputEvent::Rendered { seq, decode_us, surface_us, release_us, presented } => {
                 let Some(_current) = session.lock_current() else { return Ok(()) };
                 preview_control.acknowledge(seq, decode_us, surface_us, release_us, presented != Some(false));
@@ -3202,6 +3215,7 @@ fn handle_event(
         InputEvent::Auth { .. } | InputEvent::Resolution { .. } | InputEvent::ExternalControl { .. }
         | InputEvent::MirrorInput { .. } | InputEvent::DisplayStandby { .. } | InputEvent::MirrorNext | InputEvent::MirrorMonitors
         | InputEvent::MirrorSelect { .. } | InputEvent::MirrorVideoPaused { .. } | InputEvent::MirrorVideoReady { .. }
+        | InputEvent::PreviewDecoderOutput { .. }
         | InputEvent::TextInput { .. } | InputEvent::TextMonitors | InputEvent::TextMonitorSelect { .. } => {}
 
         InputEvent::ExternalEvent { event } => {
@@ -3450,6 +3464,7 @@ mod tests {
                 let hello = client.next().await.unwrap().unwrap();
                 let hello: serde_json::Value = serde_json::from_str(hello.to_text().unwrap()).unwrap();
                 assert_eq!(hello["mirror_control"].as_bool().unwrap_or(false), privileged);
+                assert_eq!(hello["preview_decoder_output"].as_bool().unwrap_or(false), privileged);
                 if privileged {
                     // This reply can only arrive after control registration.
                     client.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
@@ -3458,6 +3473,9 @@ mod tests {
                 client
             };
             let ack = |seq| Message::Text(serde_json::json!({"type":"rendered", "seq":seq}).to_string());
+            let decoder_output = |seq| Message::Text(serde_json::json!({
+                "type": "preview_decoder_output", "seq": seq,
+            }).to_string());
             let first_epoch = "01".repeat(16);
             let next_epoch = "02".repeat(16);
             let mut legacy = connect(&config.token, &first_epoch, false).await;
@@ -3486,11 +3504,11 @@ mod tests {
             let preview = latency.begin_constrained_preview();
             let seq = preview.frame_sequence_for_preview(std::time::Instant::now(), 1024);
             assert!(!preview.has_bounded_bootstrap());
-            old.send(ack(seq)).await.unwrap();
+            old.send(decoder_output(seq)).await.unwrap();
             assert!(!matches!(old.next().await, Some(Ok(message)) if !message.is_close()));
             assert!(!latency.begin_constrained_preview().has_bounded_bootstrap());
 
-            current.send(ack(seq)).await.unwrap();
+            current.send(decoder_output(seq)).await.unwrap();
             current.send(Message::Text(r#"{"type":"mirror_monitors"}"#.into())).await.unwrap();
             assert!(current.next().await.unwrap().unwrap().is_text());
             assert!(latency.begin_constrained_preview().has_bounded_bootstrap());

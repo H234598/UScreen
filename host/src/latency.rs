@@ -631,6 +631,26 @@ pub(crate) struct MirrorControlTiming {
 }
 
 impl MirrorControlTiming {
+    /// Release transport credit at decoder output while keeping the frame's
+    /// history and refinement pending until the presentation callback.
+    pub(crate) fn release_preview_credit(&self, seq: u32) {
+        let Ok(mut g) = self.tracker.inner.lock() else { return };
+        if !g.preview_control.as_ref().is_some_and(|active| {
+            active.generation == self.generation && !active.failed && active.is_current()
+        }) {
+            return;
+        }
+        for window in g.preview_windows.values_mut().filter(|w| w.control == Some(self.generation)) {
+            if let Some(position) = window.sent.iter().position(|&(pending, _)| pending == seq) {
+                window.acknowledge(position);
+                if let Some(active) = g.preview_control.as_mut() {
+                    active.proven = true;
+                }
+                return;
+            }
+        }
+    }
+
     pub(crate) fn acknowledge(&self, seq: u32, callback_us: i64, codec_us: Option<i64>, release_us: Option<i64>,
         presented: bool) {
         self.tracker.acknowledge_frame(seq, presented.then_some((callback_us, codec_us, release_us)),
@@ -894,6 +914,72 @@ fn percentile_ms(sorted: &[u32], percent: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn preview_decoder_output_releases_credit_before_a_batched_render_callback() {
+        use std::{pin::pin, time::Duration};
+
+        for early_credit in [false, true] {
+            let tracker = LatencyTracker::for_mirror(0);
+            let (_route, route) = watch::channel(SpeakerRoute::BluetoothPan);
+            let (_codec, codec) = watch::channel(Some(Codec::H264));
+            let stale = tracker.begin_mirror_control(route.clone(), codec.clone(), true);
+            let owner = tracker.begin_mirror_control(route, codec, true);
+            let preview = tracker.begin_constrained_preview();
+            let bootstrap = preview.frame_sequence_for_preview(Instant::now(), 4_096);
+            owner.acknowledge(bootstrap, 0, None, None, true);
+
+            let refinement = preview.reserve_sequence();
+            assert!(matches!(preview.poll_preview_write(
+                refinement, Some(Instant::now()), 4_096, Some(PreviewRefinementTarget::Constrained(7)),
+                tokio::time::Instant::now() + Duration::from_secs(1), || Poll::Ready(Ok(4_096)),
+            ), Poll::Ready(Ok(Some(4_096)))));
+            for _ in 0..3 {
+                preview.frame_sequence_for_preview(Instant::now(), 4_096);
+            }
+            let started = tokio::time::Instant::now();
+            let mut room = pin!(preview.wait_for_preview_room(4_096, 4, 16_384));
+            assert!(futures_util::poll!(room.as_mut()).is_pending());
+            stale.release_preview_credit(refinement);
+            owner.release_preview_credit(refinement.wrapping_add(100));
+            assert!(futures_util::poll!(room.as_mut()).is_pending());
+
+            tokio::time::advance(Duration::from_millis(12)).await;
+            if early_credit {
+                owner.release_preview_credit(refinement);
+                assert!(futures_util::poll!(room.as_mut()).is_ready());
+                assert_eq!(started.elapsed(), Duration::from_millis(12));
+                assert!(tracker.inner.lock().unwrap().sent.iter().any(|frame| frame.seq == refinement));
+            } else {
+                assert!(futures_util::poll!(room.as_mut()).is_pending());
+            }
+            assert!(!preview.preview_refinement_presented());
+
+            tokio::time::advance(Duration::from_millis(488)).await;
+            owner.acknowledge(refinement, 0, None, None, true);
+            if !early_credit {
+                assert!(futures_util::poll!(room.as_mut()).is_ready());
+                assert_eq!(started.elapsed(), Duration::from_millis(500));
+            }
+            assert!(preview.preview_refinement_presented());
+            assert!(!tracker.inner.lock().unwrap().sent.iter().any(|frame| frame.seq == refinement));
+        }
+    }
+
+    #[test]
+    fn preview_decoder_output_is_ignored_after_the_transport_changes() {
+        let tracker = LatencyTracker::for_mirror(0);
+        let (route, route_rx) = watch::channel(SpeakerRoute::BluetoothPan);
+        let (_codec, codec_rx) = watch::channel(Some(Codec::H264));
+        let owner = tracker.begin_mirror_control(route_rx, codec_rx, true);
+        let preview = tracker.begin_constrained_preview();
+        let seq = preview.frame_sequence_for_preview(Instant::now(), 4_096);
+        route.send_replace(SpeakerRoute::ConfirmedNetwork);
+        owner.release_preview_credit(seq);
+        let state = tracker.inner.lock().unwrap();
+        assert_eq!(state.preview_windows[&preview.generation].tracked_wire_bytes, 4_096);
+        assert!(!state.preview_control.as_ref().unwrap().proven);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn preview_credit_report_separates_blocked_wait_from_unacknowledged_startup() {

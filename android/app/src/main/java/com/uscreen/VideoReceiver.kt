@@ -131,6 +131,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     internal var onFrameRendered: ((seq: Int, timing: FrameTimings.Sample?) -> Unit)? = null
     /** A decoded picture whose output buffer was released without presentation. */
     var onFrameHeld: ((seq: Int) -> Unit)? = null
+    internal var onFrameReleased: ((seq: Int) -> Unit)? = null
     var onOledFilterUnavailable: (() -> Unit)? = null
 
     /** First presented frame of a decoder, tagged with the owning start() run. */
@@ -494,7 +495,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         // current time so it can select the newest output when several
         // decoded frames arrive within one refresh interval.
         val displayTime = System.nanoTime()
-        val held = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && !timings.releasing(seq, displayTime)
+        val picture = flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0
+        val held = picture && !timings.releasing(seq, displayTime)
         if (held) {
             codec.releaseOutputBuffer(index, false)
         } else {
@@ -508,6 +510,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         if (held) {
             onFrameHeld?.invoke(seq)
         } else {
+            if (picture) onFrameReleased?.invoke(seq)
             frameCounter.incrementAndGet()
             if (outputsSinceStall <= 2) Log.i(TAG, "Rendered output frame #$outputsSinceStall")
         }

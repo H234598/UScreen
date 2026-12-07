@@ -44,6 +44,7 @@ internal data class HostControls(
     val mirrorPicker: Boolean = false,
     val textMonitorPicker: Boolean = false,
     val displayStandby: Boolean = false,
+    val previewDecoderOutput: Boolean = false,
     val displayRole: HostDisplayRole = HostDisplayRole.UNKNOWN,
 )
 
@@ -247,6 +248,7 @@ class TouchCapture internal constructor(
                                 mirrorPicker = o.optBoolean("mirror_monitor_picker"),
                                 textMonitorPicker = o.optBoolean("text_monitor_picker"),
                                 displayStandby = o.optBoolean("display_standby"),
+                                previewDecoderOutput = o.optBoolean("preview_decoder_output"),
                                 displayRole = HostDisplayRole.fromHost(mirror, o.opt("pen_only") as? Boolean),
                             )
                             if (hostControls.switchMirror) sendMirrorInput(webSocket)
@@ -1020,6 +1022,12 @@ class TouchCapture internal constructor(
         if (!isConnected) return
         val msg = renderedAcknowledgement(seq, timing, presented)
         webSocket?.send(msg)
+    }
+
+    internal fun sendPreviewDecoderOutput(seq: Int) {
+        if (!isConnected || !hostControls.previewDecoderOutput) return
+        val wireSequence = seq.toLong() and 0xFFFFFFFFL
+        webSocket?.send("{\"type\":\"preview_decoder_output\",\"seq\":$wireSequence}")
     }
 
     /**
