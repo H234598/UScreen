@@ -5,11 +5,13 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <sys/inotify.h>
 #include <time.h>
 #include <sys/uio.h>
 #include <unistd.h>
 static int create_test_thread(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 static int observe_writer_poll(struct pollfd *, nfds_t, int);
+static int observe_inotify_init(int);
 static int observe_writer_ppoll(struct pollfd *, nfds_t, const struct timespec *, const sigset_t *);
 static int preview_fixture_clock_gettime(clockid_t, struct timespec *);
 static ssize_t capture_fixture_write(int, const void *, size_t);
@@ -17,6 +19,7 @@ static ssize_t preview_deadline_fixture_writev(int, const struct iovec *, int);
 #define writev preview_deadline_fixture_writev
 #define pthread_create create_test_thread
 #define poll observe_writer_poll
+#define inotify_init1 observe_inotify_init
 #define ppoll observe_writer_ppoll
 #define clock_gettime preview_fixture_clock_gettime
 #define write capture_fixture_write
@@ -27,11 +30,11 @@ static ssize_t preview_deadline_fixture_writev(int, const struct iovec *, int);
 #undef writev
 #undef clock_gettime
 #undef ppoll
+#undef inotify_init1
 #undef poll
 #undef pthread_create
 #include <assert.h>
 #include <limits.h>
-#include <sys/inotify.h>
 #include <sys/resource.h>
 
 static int grabs;
@@ -52,7 +55,8 @@ static atomic_int main_fifo_partial_writev_calls;
 static atomic_int main_fifo_poll_calls;
 static atomic_int quantized_fifo_to_count = -1;
 static atomic_int quantized_fifo_polls;
-static atomic_bool main_fifo_reader_waiting;
+static atomic_uint main_fifo_reader_polls;
+static atomic_uint main_fifo_watch_opens;
 static _Thread_local bool main_fifo_counted_writer;
 static _Thread_local bool main_fifo_first_record_done;
 static _Thread_local size_t main_fifo_first_record_bytes;
@@ -232,6 +236,13 @@ static void *signal_capture_shutdown(void *unused) {
     return NULL;
 }
 
+static int observe_inotify_init(int flags) {
+    int watch = inotify_init1(flags);
+    if (main_fifo_counted_writer && watch >= 0)
+        atomic_fetch_add(&main_fifo_watch_opens, 1);
+    return watch;
+}
+
 static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
     if (event_loop_drm >= 0 && fds[0].fd == event_loop_drm) {
         assert(ms == -1 && "idle capture must wait for an event");
@@ -281,7 +292,7 @@ static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
     }
     if (main_fifo_counted_writer && count == 1 && ms > 0
             && fds[0].fd >= 0 && fds[0].events == POLLIN)
-        atomic_store(&main_fifo_reader_waiting, true);
+        atomic_fetch_add(&main_fifo_reader_polls, 1);
     if (main_fifo_counted_writer && !main_fifo_first_record_done
             && main_fifo_first_record_bytes > 0) {
         for (nfds_t i = 0; i < count; i++) {
@@ -998,6 +1009,8 @@ static void reset_main_fifo_counters(void) {
     atomic_store(&main_fifo_writev_calls, 0);
     atomic_store(&main_fifo_partial_writev_calls, 0);
     atomic_store(&main_fifo_poll_calls, 0);
+    atomic_store(&main_fifo_reader_polls, 0);
+    atomic_store(&main_fifo_watch_opens, 0);
 }
 
 static void *main_fifo_counted_writer_thread(void *arg) {
@@ -1057,15 +1070,27 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
     reset_main_fifo_counters();
-    atomic_store(&main_fifo_reader_waiting, false);
     g_running = 1;
     pthread_t writer;
     assert(pthread_create(&writer, NULL, main_fifo_counted_writer_thread, NULL) == 0);
     if (delayed_reader) {
-        const long long deadline = now_ms() + 1000;
-        while (!atomic_load(&main_fifo_reader_waiting) && now_ms() < deadline)
+        long long deadline = now_ms() + 1000;
+        while (atomic_load(&main_fifo_reader_polls) < 4 && now_ms() < deadline)
             usleep(1000);
-        assert(atomic_load(&main_fifo_reader_waiting) && "writer must watch for a reader");
+        unsigned int polls = atomic_load(&main_fifo_reader_polls);
+        unsigned int watches = atomic_load(&main_fifo_watch_opens);
+        fprintf(stderr, "Capture reader wait: polls=%u watches=%u\n", polls, watches);
+        assert(polls >= 4 && watches == 1 && "reader wait must reuse the FIFO watch");
+
+        /* Replace the base while the old size link still refers to its inode. */
+        char next[PATH_MAX];
+        len = snprintf(next, sizeof(next), "%s/next.fifo", dir);
+        assert(len > 0 && (size_t)len < sizeof(next) && mkfifo(next, 0600) == 0);
+        assert(rename(next, base) == 0 && unlink(tagged) == 0 && link(base, tagged) == 0);
+        deadline = now_ms() + 1000;
+        while (atomic_load(&main_fifo_watch_opens) == watches && now_ms() < deadline)
+            usleep(1000);
+        assert(atomic_load(&main_fifo_watch_opens) > watches && "reader wait must rebind the replaced FIFO");
         reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         assert(reader >= 0);
     }

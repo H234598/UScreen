@@ -2104,6 +2104,31 @@ static int try_open_fifo(int width, int height, bool repeat_requested,
     return fd;
 }
 
+static void wait_for_capture_reader(int *watch) {
+    /* A reader with a blocking open can still need the periodic open
+       attempt: IN_OPEN is emitted only after its open completes. */
+    struct pollfd ready = { .fd = *watch, .events = POLLIN };
+    if (poll(&ready, 1, 50) <= 0) return;
+
+    _Alignas(struct inotify_event) unsigned char events[256];
+    ssize_t size = read(*watch, events, sizeof(events));
+    if (size < 0 && (errno == EAGAIN || errno == EINTR)
+            && !(ready.revents & (POLLERR | POLLHUP | POLLNVAL)))
+        return;
+    bool invalidated = size <= 0 || (ready.revents & (POLLERR | POLLHUP | POLLNVAL));
+    for (ssize_t offset = 0; offset < size;) {
+        const struct inotify_event *event = (const struct inotify_event *)(events + offset);
+        offset += sizeof(*event) + event->len;
+        /* Rebind after an alias changes link count or the base inode moves. */
+        invalidated |= (event->mask & (IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF
+                                      | IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT)) != 0;
+    }
+    if (invalidated) {
+        close(*watch);
+        *watch = -1;
+    }
+}
+
 /* Called with the swap mutex held. A running reader adds no poll events:
    POLLERR, even without POLLOUT requested, signals that it went away. */
 static void wait_for_writer_event(long long ns, short fifo_events) {
@@ -2229,6 +2254,7 @@ static void *writer_thread(void *arg) {
     bool repeat_v1 = false;
     bool have_repeat_frame = false;
     int fifo_w = 0, fifo_h = 0;
+    int reader_watch = -1;
 
     while (g_running) {
         int opened_fifo = 0;
@@ -2276,15 +2302,20 @@ static void *writer_thread(void *arg) {
                 const struct stat *stalled = awaiting_replacement ? &stalled_fifo : NULL;
                 int fd = try_open_fifo(width, height, repeat_requested,
                         stalled, &next_identity, &opened_repeat_v1);
-                int reader_watch = -1;
-                if (fd < 0) {
+                if (fd < 0 && reader_watch < 0) {
                     /* The sized names are hard links to the base FIFO.
                        Watch its inode, then retry to cover a racing open. */
                     reader_watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-                    if (reader_watch >= 0 && inotify_add_watch(reader_watch, g_fifo_path,
-                            IN_OPEN | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_DONT_FOLLOW) >= 0)
-                        fd = try_open_fifo(width, height, repeat_requested, stalled,
-                                &next_identity, &opened_repeat_v1);
+                    if (reader_watch >= 0) {
+                        if (inotify_add_watch(reader_watch, g_fifo_path,
+                                IN_OPEN | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_DONT_FOLLOW) >= 0) {
+                            fd = try_open_fifo(width, height, repeat_requested, stalled,
+                                    &next_identity, &opened_repeat_v1);
+                        } else {
+                            close(reader_watch);
+                            reader_watch = -1;
+                        }
+                    }
                 }
                 int next_pin = -1;
                 uint64_t next_opened_ns = 0;
@@ -2298,11 +2329,12 @@ static void *writer_thread(void *arg) {
                     }
                 }
                 if (fd < 0) {
-                    /* Recheck the path even after a timeout: a replacement
-                       may have arrived without a matching notification. */
-                    struct pollfd ready = { .fd = reader_watch, .events = POLLIN };
-                    (void)poll(&ready, 1, 50);
+                    wait_for_capture_reader(&reader_watch);
                 } else {
+                    if (reader_watch >= 0) {
+                        close(reader_watch);
+                        reader_watch = -1;
+                    }
                     /* Keep a previous reader open until the replacement is
                        ready. A switch back may have coalesced at the host. */
                     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
@@ -2328,7 +2360,6 @@ static void *writer_thread(void *arg) {
                     opened_fifo = 1;
                     next_progress_ms = 0;
                 }
-                if (reader_watch >= 0) close(reader_watch);
                 pthread_mutex_lock(&g_swap_mutex);
                 continue;
             }
@@ -2577,6 +2608,7 @@ static void *writer_thread(void *arg) {
             }
         }
     }
+    if (reader_watch >= 0) close(reader_watch);
     if (fifo_pin >= 0) close(fifo_pin);
     if (output.fd >= 0) close(output.fd);
     return NULL;
