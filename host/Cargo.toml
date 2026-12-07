@@ -24,6 +24,7 @@ serde_json = "1"
 quick-xml = { version = "0.39", features = ["serialize"] }
 bytes = "1"
 memchr = "2"
+smallvec = "1"
 hmac = "0.12"
 sha2 = "0.10"
 futures-util = { version = "0.3", features = ["sink"] }

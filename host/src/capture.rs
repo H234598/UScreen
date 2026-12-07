@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use smallvec::SmallVec;
 use crate::helper_process::{HelperIdentity, HelperProcess};
 use crate::frame_revision::{OutputFrameRevisions, SharedRawRevisions, MUX_STATS_DESTINATION, MUX_STATS_FORMAT};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -3849,11 +3850,14 @@ while IFS= read -n 1 -r; do :; done
     }
 }
 
+pub(crate) type VideoPacketList = SmallVec<[VideoPacket; 1]>;
+
 pub(crate) struct H264AnnexBPacketizer {
     pending_access_unit: Vec<u8>,
     pending_has_vcl: bool,
     pending_has_idr: bool,
     pending_codec_config: Option<Bytes>,
+    cached_codec_config: Option<Bytes>,
     vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
@@ -3877,6 +3881,7 @@ impl H264AnnexBPacketizer {
             pending_has_vcl: false,
             pending_has_idr: false,
             pending_codec_config: None,
+            cached_codec_config: None,
             vps: Vec::new(),
             sps: Vec::new(),
             pps: Vec::new(),
@@ -3887,17 +3892,17 @@ impl H264AnnexBPacketizer {
 
     /// Parse a complete Annex B payload from the demuxer or codec.
     /// The caller has already assembled the payload, so emit its final picture here.
-    pub(crate) fn push_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
+    pub(crate) fn push_frame(&mut self, frame: &[u8]) -> VideoPacketList {
         self.push_frame_with_capacity(frame, None)
     }
 
-    fn push_direct_frame(&mut self, frame: &[u8]) -> Vec<VideoPacket> {
+    fn push_direct_frame(&mut self, frame: &[u8]) -> VideoPacketList {
         // Direct AVC encoders can put several slices of one picture in the AVI chunk.
         self.push_frame_with_capacity(frame, (self.codec == Codec::H264).then_some(frame.len()))
     }
 
-    fn push_frame_with_capacity(&mut self, frame: &[u8], mut capacity: Option<usize>) -> Vec<VideoPacket> {
-        let mut out = Vec::new();
+    fn push_frame_with_capacity(&mut self, frame: &[u8], mut capacity: Option<usize>) -> VideoPacketList {
+        let mut out = VideoPacketList::new();
         let mut starts = CaptureManager::find_start_codes(frame).peekable();
         while let Some(start) = starts.next() {
             let end = starts.peek().copied().unwrap_or(frame.len());
@@ -3907,18 +3912,20 @@ impl H264AnnexBPacketizer {
         out
     }
 
-    fn codec_config(&self) -> Option<Bytes> {
+    fn codec_config(&mut self) -> Option<Bytes> {
+        if let Some(config) = &self.cached_codec_config {
+            return Some(config.clone());
+        }
         if self.require_vps && self.codec == Codec::Hevc && self.vps.is_empty() {
             return None;
         }
         if !self.sps.is_empty() && !self.pps.is_empty() {
-            Some(Bytes::from([&self.vps[..], &self.sps[..], &self.pps[..]].concat()))
-        } else {
-            None
+            self.cached_codec_config = Some(Bytes::from([&self.vps[..], &self.sps[..], &self.pps[..]].concat()));
         }
+        self.cached_codec_config.clone()
     }
 
-    fn process_nal(&mut self, nal: &[u8], out: &mut Vec<VideoPacket>, capacity: &mut Option<usize>) {
+    fn process_nal(&mut self, nal: &[u8], out: &mut VideoPacketList, capacity: &mut Option<usize>) {
         let Some(header_offset) = CaptureManager::nal_header_offset(nal, 0) else {
             return;
         };
@@ -3964,16 +3971,18 @@ impl H264AnnexBPacketizer {
                 if self.pending_has_vcl {
                     out.extend(self.take_pending_access_unit());
                 }
-                // FFmpeg's encoders repeat their current parameter sets at
-                // random-access points. Replace the previous copy rather
-                // than growing the decoder config on every GOP.
                 let parameter = match kind {
                     NalKind::Vps => &mut self.vps,
                     NalKind::Sps => &mut self.sps,
                     _ => &mut self.pps,
                 };
-                parameter.clear();
-                parameter.extend_from_slice(nal);
+                // Encoders often repeat the same parameter sets at every
+                // keyframe. Only rebuild the combined config when one changes.
+                if parameter.as_slice() != nal {
+                    parameter.clear();
+                    parameter.extend_from_slice(nal);
+                    self.cached_codec_config = None;
+                }
             }
             NalKind::Aud => {
                 if let Some(access_unit) = self.take_pending_access_unit() {
@@ -4655,6 +4664,7 @@ mod tests {
 
         let first = packetizer.push_frame(&idr);
         assert_eq!(first.len(), 1);
+        assert!(!first.spilled());
         assert!(first[0].is_idr);
 
         let second = packetizer.push_frame(&nal(NAL_TYPE_NON_IDR, &[0x80]));
@@ -4698,7 +4708,7 @@ mod tests {
         ] {
             let mut packetizer = H264AnnexBPacketizer::new(codec);
             assert!(packetizer.push_frame(&parameters.concat()).is_empty());
-            let mut out = Vec::new();
+            let mut out = VideoPacketList::new();
             let mut capacity = Some(prefix.iter().chain(&slices).map(Vec::len).sum());
             for nal in prefix.iter().chain(&slices) {
                 packetizer.process_nal(nal, &mut out, &mut capacity);
@@ -4721,7 +4731,7 @@ mod tests {
         let first = nal(NAL_TYPE_NON_IDR, &[0x80; 16]);
         let next = nal(NAL_TYPE_NON_IDR, &vec![0x80; 1 << 20]);
         let mut hint = Some(first.len() + next.len());
-        let mut packets = Vec::new();
+        let mut packets = VideoPacketList::new();
         packetizer.process_nal(&first, &mut packets, &mut hint);
         assert!(hint.is_none());
         assert!(packetizer.pending_access_unit.capacity() <= 2 * first.len());
@@ -4760,6 +4770,7 @@ mod tests {
 
         let out = packetizer.push_frame(&data);
         assert_eq!(out.len(), 2);
+        assert!(out.spilled());
         // No SPS/PPS seen, so IDR AU emitted as-is
         assert_eq!(
             &out[0].data[..],
@@ -4858,6 +4869,41 @@ mod tests {
         let packets = next.push_frame(&idr);
         assert!(packets[0].is_idr);
         assert!(packets[0].codec_config.is_none());
+    }
+
+    #[test]
+    fn identical_parameter_sets_keep_one_configuration_until_a_parameter_changes() {
+        for (codec, parameters, replacement_pps, keyframe) in [
+            (
+                Codec::H264,
+                vec![nal(NAL_TYPE_SPS, &[1]), nal(NAL_TYPE_PPS, &[2])],
+                nal(NAL_TYPE_PPS, &[3]),
+                nal(NAL_TYPE_IDR, &[0x80]),
+            ),
+            (
+                Codec::Hevc,
+                vec![hevc_nal(HEVC_NAL_VPS, &[1]), hevc_nal(HEVC_NAL_SPS, &[2]), hevc_nal(HEVC_NAL_PPS, &[3])],
+                hevc_nal(HEVC_NAL_PPS, &[4]),
+                hevc_slice(19, true),
+            ),
+        ] {
+            let mut packetizer = H264AnnexBPacketizer::new(codec);
+            let config = parameters.concat();
+            let original = [config.as_slice(), keyframe.as_slice()].concat();
+            let first = packetizer.push_frame(&original).pop().unwrap();
+            let repeated = packetizer.push_frame(&original).pop().unwrap();
+            let first_config = first.codec_config.as_ref().unwrap();
+            assert_eq!(repeated.codec_config.as_ref().unwrap().as_ptr(), first_config.as_ptr(),
+                "repeating the same parameters must reuse the config allocation");
+            assert_eq!(repeated.data, first.data);
+
+            let changed = packetizer.push_frame(&[replacement_pps.as_slice(), keyframe.as_slice()].concat()).pop().unwrap();
+            let updated_config = [parameters[..parameters.len() - 1].concat(), replacement_pps].concat();
+            assert_eq!(changed.codec_config.as_deref(), Some(updated_config.as_slice()));
+            assert_eq!(changed.data.as_ref(), [updated_config, keyframe].concat());
+            assert_eq!(first_config.as_ref(), config);
+            assert_eq!(first.data.as_ref(), original);
+        }
     }
 
     #[test]
