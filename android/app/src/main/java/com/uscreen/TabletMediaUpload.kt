@@ -504,7 +504,10 @@ internal class TabletMediaUpload(
                 startFrames * SPEAKER_FRAME_BYTES,
                 decode,
                 ::writeTrack,
-                playback::play,
+                {
+                    playback.play()
+                    shortClip?.playbackStarted()
+                },
                 startShortClip = { queued -> shortClip?.lower(queued, playback.playbackHeadPosition) == true },
                 writePadding = { bytes -> writePadding(bytes, startFrames - bytes / SPEAKER_FRAME_BYTES, "startup-direct") },
             ) / SPEAKER_FRAME_BYTES

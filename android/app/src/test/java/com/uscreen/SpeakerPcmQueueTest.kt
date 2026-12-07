@@ -856,6 +856,38 @@ class SpeakerPcmQueueTest {
         assertEquals(80, threshold)
     }
 
+    @Test fun slowNativePlayLeavesTimeForTheMixerBeforeStartupPadding() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val fullThreshold = SpeakerBufferProfile.HIGH_JITTER.trackFrames
+        val firstPcm = ByteArray(8192 * SPEAKER_FRAME_BYTES) { 7 }.toByteString()
+        val following = ByteArray(512 * SPEAKER_FRAME_BYTES) { 8 }.toByteString()
+        var now = 0L
+        var head = 0
+        var threshold = fullThreshold
+        val clip = SpeakerShortClipThreshold({ head }, { threshold }, { threshold = it; it }, { now })
+        queue.offer(firstPcm)
+
+        assertEquals(firstPcm.size, primeSpeakerBuffer(
+            queue, fullThreshold * SPEAKER_FRAME_BYTES, { it.toByteArray() },
+            { _, _, _ -> },
+            {
+                now += 60_000_000L
+                clip.playbackStarted()
+            },
+            startShortClip = { clip.lower(it, head) },
+            writePadding = { error("Initial PCM fits the lowered threshold") },
+        ))
+
+        val receive = async(start = CoroutineStart.UNDISPATCHED) {
+            clip.receive(queue) { error("The mixer still has time to start") }
+        }
+        assertEquals(8192, threshold)
+        head = 480
+        queue.offer(following)
+        assertEquals(following, receive.await())
+        assertEquals(fullThreshold, threshold)
+    }
+
     @Test fun pcmArrivingDuringThresholdRestorationWinsOverRebufferPadding() = runBlocking {
         val queue = highJitterQueue(opus = true)
         val packet = ByteArray(SpeakerOpusMode.PAN_72.packetBytes) { 7 }.toByteString()

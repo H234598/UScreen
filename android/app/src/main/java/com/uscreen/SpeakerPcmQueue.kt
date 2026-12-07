@@ -338,6 +338,11 @@ internal class SpeakerShortClipThreshold(
         return true
     }
 
+    fun playbackStarted() {
+        // AudioTrack.play() can block before the mixer can consume any PCM.
+        temporary = temporary?.copy(deadlineNs = nowNanos() + SPEAKER_SHORT_CLIP_WAIT_MS * 1_000_000L)
+    }
+
     suspend fun receive(
         frames: SpeakerPcmQueue,
         receiveAfterRestore: (suspend () -> ByteString)? = null,
