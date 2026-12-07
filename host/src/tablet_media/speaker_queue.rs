@@ -1,4 +1,4 @@
-use super::speaker_opus;
+use super::{speaker_opus, SpeakerRoute};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -9,9 +9,7 @@ use tokio::time::Instant;
 pub(super) const PCM_FRAME_BYTES: usize = 4;
 pub(super) const PCM_PACKET_BYTES: usize = 3840;
 pub(super) const PCM_RATE: usize = 48_000;
-const BACKLOG_MS: usize = 240;
-const BACKLOG_FRAMES: usize = PCM_RATE * BACKLOG_MS / 1000;
-const BACKLOG_AGE: Duration = Duration::from_millis(BACKLOG_MS as u64);
+const STANDARD_BACKLOG_MS: u64 = 240;
 const PCM_PACKET_DURATION: Duration = Duration::from_millis(20);
 const LOSS_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -22,8 +20,9 @@ pub(super) struct Packet {
     pcm: bool,
 }
 
-#[derive(Default)]
 struct Backlog {
+    max_frames: usize,
+    max_age: Duration,
     packets: VecDeque<Packet>,
     frames: usize,
     unreported_loss: usize,
@@ -31,6 +30,17 @@ struct Backlog {
 }
 
 impl Backlog {
+    fn new(max_ms: u64) -> Self {
+        Self {
+            max_frames: PCM_RATE * max_ms as usize / 1000,
+            max_age: Duration::from_millis(max_ms),
+            packets: VecDeque::new(),
+            frames: 0,
+            unreported_loss: 0,
+            last_loss_report: None,
+        }
+    }
+
     fn discard_front(&mut self) {
         if let Some(packet) = self.packets.pop_front() {
             self.frames -= packet.frames;
@@ -42,7 +52,7 @@ impl Backlog {
         while self
             .packets
             .front()
-            .is_some_and(|packet| now.saturating_duration_since(packet.queued) >= BACKLOG_AGE)
+            .is_some_and(|packet| now.saturating_duration_since(packet.queued) >= self.max_age)
         {
             self.discard_front();
         }
@@ -50,7 +60,7 @@ impl Backlog {
 
     fn push(&mut self, bytes: Cow<'_, [u8]>, frames: usize, pcm: bool, now: Instant) {
         self.discard_expired(now);
-        while self.frames + frames > BACKLOG_FRAMES {
+        while self.frames + frames > self.max_frames {
             self.discard_front();
         }
         self.frames += frames;
@@ -97,10 +107,13 @@ pub(super) struct SpeakerQueue {
 }
 
 impl SpeakerQueue {
-    pub(super) fn new(instance: u32) -> Self {
+    pub(super) fn new(instance: u32, route: SpeakerRoute) -> Self {
+        // A confirmed network receiver can absorb the backlog when its link
+        // recovers. This cap never waits to fill before sending ready packets.
+        let backlog_ms = route.buffer_ms().unwrap_or(STANDARD_BACKLOG_MS);
         Self {
             instance,
-            backlog: Mutex::default(),
+            backlog: Mutex::new(Backlog::new(backlog_ms)),
             available: Notify::new(),
         }
     }
@@ -170,7 +183,7 @@ mod tests {
     #[test]
     fn short_pcm_reads_coalesce_without_reordering_or_splitting_frames() {
         let now = Instant::now();
-        let mut backlog = Backlog::default();
+        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS);
         for marker in 0..100u8 {
             let queued = now + Duration::from_micros(u64::from(marker) * 100);
             push_pcm(&mut backlog, 3, marker, queued);
@@ -187,11 +200,11 @@ mod tests {
     #[test]
     fn an_overflow_keeps_the_newest_bounded_source_audio() {
         let now = Instant::now();
-        let mut backlog = Backlog::default();
+        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS);
         for marker in 0..15u8 {
             push_pcm(&mut backlog, 960, marker, now);
         }
-        assert_eq!(backlog.frames, BACKLOG_FRAMES);
+        assert_eq!(backlog.frames, 12 * 960);
         assert_eq!(backlog.loss_report(now), Some(3 * 960));
         for marker in 3..15u8 {
             assert_eq!(backlog.pop(now).unwrap().bytes, vec![marker; PCM_PACKET_BYTES]);
@@ -202,7 +215,7 @@ mod tests {
     #[test]
     fn a_quiet_capture_does_not_replay_stale_audio_after_a_long_stall() {
         let start = Instant::now();
-        let mut backlog = Backlog::default();
+        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS);
         push_pcm(&mut backlog, 32, 1, start);
         let current = start + Duration::from_millis(225);
         push_pcm(&mut backlog, 32, 2, current);
@@ -210,5 +223,19 @@ mod tests {
         assert_eq!(backlog.pop(resumed).unwrap().bytes, vec![2; 128]);
         assert_eq!(backlog.loss_report(resumed), Some(32));
         assert!(backlog.pop(resumed).is_none());
+    }
+
+    #[test]
+    fn wireless_backlog_is_limited_by_both_audio_duration_and_age() {
+        let now = Instant::now();
+        let audio = SpeakerQueue::new(0, SpeakerRoute::ConfirmedNetwork);
+        let mut backlog = audio.backlog.lock().unwrap();
+        for marker in 0..35u8 {
+            push_pcm(&mut backlog, 960, marker, now);
+        }
+        assert_eq!(backlog.frames, 34 * 960);
+        assert_eq!(backlog.loss_report(now), Some(960));
+        assert_eq!(backlog.pop(now + Duration::from_millis(679)).unwrap().bytes[0], 1);
+        assert!(backlog.pop(now + Duration::from_millis(680)).is_none());
     }
 }
