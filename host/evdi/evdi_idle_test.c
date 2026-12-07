@@ -74,12 +74,16 @@ static int preview_deadline_fixture_reader = -1;
 static unsigned char *preview_deadline_fixture_bytes;
 static size_t preview_deadline_fixture_capacity;
 static _Thread_local bool use_preview_deadline_fixture_clock;
+static bool expire_inside_poll;
+static _Thread_local bool inside_fixture_poll;
+static atomic_uint preview_initial_polls;
 
 static int preview_fixture_clock_gettime(clockid_t clock, struct timespec *time) {
     if (use_preview_deadline_fixture_clock && clock == CLOCK_MONOTONIC) {
         long long ms = atomic_load(&preview_deadline_fixture_now_ms);
         bool rebasing = atomic_exchange(&preview_deadline_fixture_rebase, false);
-        if (!rebasing && atomic_load(&preview_deadline_fixture_writes) > 0
+        if ((!expire_inside_poll || inside_fixture_poll)
+                && !rebasing && atomic_load(&preview_deadline_fixture_writes) > 0
                 && !atomic_load(&preview_deadline_fixture_expiry_fired)) {
             ms += PREVIEW_WRITE_STALL_MS + 1;
             atomic_store(&preview_deadline_fixture_expiry_fired, true);
@@ -106,7 +110,8 @@ static int preview_fixture_clock_gettime(clockid_t clock, struct timespec *time)
         if (atomic_load(&capture_fixture_write_count) > 0) {
             if (!capture_fixture_after_first_write) {
                 capture_fixture_after_first_write = true;
-            } else if (!atomic_load(&capture_fixture_rescue_done)) {
+            } else if ((!expire_inside_poll || inside_fixture_poll)
+                    && !atomic_load(&capture_fixture_rescue_done)) {
                 size_t used = 0;
                 if (atomic_load(&capture_fixture_drain_on_expiry)) {
                     while (used < (size_t)g_packed_size) {
@@ -216,6 +221,26 @@ static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
 }
 
 static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
+    if (count == 1 && ms > 0 && (fds[0].events & POLLOUT)) {
+        const bool capture = use_capture_fixture_clock && fds[0].fd == g_capture_fifo_fd;
+        const bool preview = use_preview_deadline_fixture_clock && fds[0].fd == g_preview_fifo_fd;
+        if (preview && atomic_load(&preview_deadline_fixture_writes) == 0)
+            atomic_fetch_add(&preview_initial_polls, 1);
+        if (expire_inside_poll
+                && ((capture && atomic_load(&capture_fixture_write_count) > 0
+                     && !atomic_load(&capture_fixture_rescue_done))
+                    || (preview && atomic_load(&preview_deadline_fixture_writes) > 0
+                        && !atomic_load(&preview_deadline_fixture_expiry_fired)))) {
+            /* The reader can drain after the kernel decides on a timeout,
+               but before the writer starts running again in user space. */
+            struct timespec time;
+            inside_fixture_poll = true;
+            preview_fixture_clock_gettime(CLOCK_MONOTONIC, &time);
+            inside_fixture_poll = false;
+            fds[0].revents = 0;
+            return 0;
+        }
+    }
     if (main_fifo_counted_writer && count == 1 && ms > 0
             && fds[0].fd >= 0 && fds[0].events == POLLIN)
         atomic_store(&main_fifo_reader_waiting, true);
@@ -2796,6 +2821,7 @@ static void run_preview_late_writer_deadline_case(bool drain_after_expiry) {
     preview_deadline_fixture_capacity = record_size;
     atomic_store(&preview_deadline_fixture_now_ms, 10000);
     atomic_store(&preview_deadline_fixture_writes, 0);
+    atomic_store(&preview_initial_polls, 0);
     atomic_store(&preview_deadline_fixture_expired_attempts, 0);
     atomic_store(&preview_deadline_fixture_first_write, 0);
     atomic_store(&preview_deadline_fixture_captured, 0);
@@ -3233,6 +3259,14 @@ int main(int argc, char **argv) {
         close(g_preview_event);
         return 0;
     }
+    if (strcmp(test_mode, "writer-poll-timeout") == 0) {
+        expire_inside_poll = true;
+        late_writer_rechecks_for_progress_after_deadline();
+        expired_final_write_quarantines_partial_fifo();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "writer-stall") == 0 || strcmp(test_mode, "writer-stall-v2") == 0
             || strcmp(test_mode, "writer-stall-tagged-v2") == 0) {
         stalled_fifo_releases_the_writer(strcmp(test_mode, "writer-stall") != 0,
@@ -3249,6 +3283,21 @@ int main(int argc, char **argv) {
     }
     if (strcmp(test_mode, "preview-expired-eagain") == 0) {
         preview_expired_write_quarantines_partial_tagged_fifo();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "preview-poll-timeout") == 0) {
+        expire_inside_poll = true;
+        preview_writer_rechecks_for_progress_after_deadline();
+        preview_expired_write_quarantines_partial_tagged_fifo();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "preview-first-write") == 0) {
+        preview_writer_rechecks_for_progress_after_deadline();
+        assert(atomic_load(&preview_initial_polls) == 0 && "preview should try a writable FIFO before polling");
         close(g_writer_event);
         close(g_preview_event);
         return 0;

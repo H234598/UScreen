@@ -1002,6 +1002,7 @@ static void *preview_writer_thread(void *arg) {
         bool stale_repeat = false;
         if (repeat) remaining = 0;
         long long deadline = now_ms() + PREVIEW_WRITE_STALL_MS;
+        bool first_write = true;
         while ((tag_pending || remaining) && g_running) {
             if (frame_generation != atomic_load(&g_preview_generation)) {
                 pthread_mutex_lock(&g_preview_mutex);
@@ -1010,14 +1011,16 @@ static void *preview_writer_thread(void *arg) {
                 if (changed_size) break;
             }
             struct pollfd pfd = { .fd = g_preview_fifo_fd, .events = POLLOUT };
-            long long wait = deadline - now_ms();
+            long long wait = first_write ? 0 : deadline - now_ms();
             /* A descheduled writer gets one progress attempt after the reader drains. */
-            bool expired_write_attempt = wait <= 0;
+            bool expired_write_attempt = !first_write && wait <= 0;
             if (wait > 0) {
                 int ready = poll(&pfd, 1, (int)wait);
                 if (ready < 0 && errno == EINTR) continue;
-                if (ready <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+                if (ready < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+                expired_write_attempt = ready == 0;
             }
+            first_write = false;
             ssize_t n;
             if (repeat) {
                 /* Poll may have slept through a mode change. Serialize the
@@ -1032,7 +1035,7 @@ static void *preview_writer_thread(void *arg) {
             } else {
                 n = write(g_preview_fifo_fd, ptr, remaining);
             }
-            if (n < 0 && errno == EINTR && !expired_write_attempt) continue;
+            if (n < 0 && (errno == EINTR || errno == EAGAIN) && !expired_write_attempt) continue;
             if (n <= 0) break;
             if (tag_pending) {
                 tag_pending = false;
@@ -2435,17 +2438,13 @@ static void *writer_thread(void *arg) {
                 struct pollfd wfd = { .fd = g_capture_fifo_fd, .events = POLLOUT };
                 int pr = poll(&wfd, 1, (int)wait_ms);
                 if (pr < 0 && errno == EINTR) continue;
-                if (pr <= 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                    if (pr == 0 && have_fifo_identity) {
-                        stalled_fifo = fifo_identity;
-                        awaiting_replacement = 1;
-                        stall_report_pending = true;
-                    }
+                if (pr < 0 || (wfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
                     fprintf(stderr, "[evdi-helper] Encoder not reading — closing FIFO\n");
                     close(g_capture_fifo_fd);
                     g_capture_fifo_fd = -1;
                     break;
                 }
+                expired_write_attempt = pr == 0;
             }
             if (first_write) {
                 first_write = false;
