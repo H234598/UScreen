@@ -311,7 +311,7 @@ impl Encoder {
             match self.inner.receive_packet(&mut packet) {
                 Ok(()) => {
                     if let Some(data) = packet.data() {
-                        let frames = self.packetizer.push_frame(data);
+                        let frames = self.packetizer.push_native_frame(data);
                         // Missing or delayed timestamps cannot identify the retained pixels.
                         let revision = self.tagged_revision.filter(|_| {
                             packet.pts() == Some(submitted_pts) && frames.len() == 1

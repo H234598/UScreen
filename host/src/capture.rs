@@ -4295,6 +4295,11 @@ impl H264AnnexBPacketizer {
         self.push_frame_with_capacity(frame, None)
     }
 
+    #[cfg(feature = "inproc-encoder")]
+    pub(crate) fn push_native_frame(&mut self, frame: &[u8]) -> VideoPacketList {
+        self.push_frame_with_capacity(frame, Some(frame.len()))
+    }
+
     fn push_direct_frame(&mut self, frame: &[u8]) -> VideoPacketList {
         // Direct AVC encoders can put several slices of one picture in the AVI chunk.
         self.push_frame_with_capacity(frame, (self.codec == Codec::H264).then_some(frame.len()))
@@ -5157,6 +5162,37 @@ mod tests {
             let expected = [config, prefix.concat(), slices.concat()].concat();
             assert_eq!(packet.data.as_ref(), expected);
             assert_eq!(packet.data.as_ptr(), allocation, "copying the completed keyframe changes its allocation");
+        }
+    }
+
+    #[cfg(feature = "inproc-encoder")]
+    #[test]
+    fn native_capacity_hint_preserves_avc_and_hevc_picture_boundaries() {
+        for (codec, parameters, slices, next) in [
+            (
+                Codec::H264,
+                vec![nal(NAL_TYPE_SPS, &[1]), nal(NAL_TYPE_PPS, &[2])],
+                vec![nal(NAL_TYPE_IDR, &[0x80; 8192]), nal(NAL_TYPE_IDR, &[0x40; 8192])],
+                nal(NAL_TYPE_NON_IDR, &[0x80]),
+            ),
+            (
+                Codec::Hevc,
+                vec![hevc_nal(HEVC_NAL_VPS, &[1]), hevc_nal(HEVC_NAL_SPS, &[2]), hevc_nal(HEVC_NAL_PPS, &[3])],
+                vec![hevc_nal(19, &[0x80; 8192]), hevc_nal(19, &[0x40; 8192])],
+                hevc_slice(1, true),
+            ),
+        ] {
+            let config = parameters.concat();
+            let picture = slices.concat();
+            let mut packetizer = H264AnnexBPacketizer::new_native(codec);
+            assert!(packetizer.push_native_frame(&config).is_empty());
+            let packets = packetizer.push_native_frame(&[picture.clone(), next.clone()].concat());
+            assert_eq!(packets.len(), 2);
+            assert!(packets[0].is_idr);
+            assert_eq!(packets[0].codec_config.as_deref(), Some(config.as_slice()));
+            assert_eq!(packets[0].data.as_ref(), [config, picture].concat());
+            assert!(!packets[1].is_idr);
+            assert_eq!(packets[1].data.as_ref(), next);
         }
     }
 
