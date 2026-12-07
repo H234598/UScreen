@@ -79,6 +79,8 @@ static pthread_mutex_t g_swap_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* Pollable alongside the FIFO so either a new frame or a departed reader
    can wake the writer. */
 static int g_writer_event = -1;
+/* A parked writer needs mode and shutdown events without waking for frames. */
+static int g_capture_rebind_event = -1;
 static unsigned char *g_fill = NULL;
 static unsigned char *g_latest = NULL;
 static unsigned char *g_write = NULL;
@@ -1631,6 +1633,14 @@ static void notify_writer(void) {
     notify_event(g_writer_event);
 }
 
+static void stop_writer(void) {
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    notify_writer();
+    notify_event(g_capture_rebind_event);
+    pthread_mutex_unlock(&g_swap_mutex);
+}
+
 /* With g_swap_mutex held, unchanged rows are shared in content by the last
    written and latest complete pictures. The writer's mask travels with its
    buffer and includes every change after selection, even an in-flight grab.
@@ -1860,6 +1870,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     pthread_mutex_lock(&g_swap_mutex);
     g_buffers_ready = 1;
     notify_writer();
+    notify_event(g_capture_rebind_event);
     pthread_mutex_unlock(&g_swap_mutex);
     publish_frame(0);
 
@@ -2115,18 +2126,27 @@ static int try_open_fifo(int width, int height, bool repeat_requested,
 
 static void wait_for_capture_reader(int *watch, bool waiting_for_link) {
     /* A reader with a blocking open can still need the periodic open
-       attempt: IN_OPEN is emitted only after its open completes. A missing
-       size alias needs a link-count change on the watched base inode first. */
-    const int timeout = *watch >= 0 && waiting_for_link ? 250 : 50;
-    struct pollfd ready = { .fd = *watch, .events = POLLIN };
-    if (poll(&ready, 1, timeout) <= 0) return;
+       attempt: IN_OPEN is emitted only after its open completes. When there
+       is no alias yet, the host's hard link wakes the base inode watch. */
+    const int timeout = *watch >= 0 && waiting_for_link
+        ? (g_capture_rebind_event >= 0 ? -1 : 250) : 50;
+    struct pollfd ready[] = {
+        { .fd = *watch, .events = POLLIN },
+        { .fd = g_capture_rebind_event, .events = POLLIN },
+    };
+    if (poll(ready, 2, timeout) <= 0) return;
+    if (ready[1].revents & POLLIN) {
+        eventfd_t count;
+        (void)eventfd_read(g_capture_rebind_event, &count);
+    }
+    if (!ready[0].revents) return;
 
     _Alignas(struct inotify_event) unsigned char events[256];
     ssize_t size = read(*watch, events, sizeof(events));
     if (size < 0 && (errno == EAGAIN || errno == EINTR)
-            && !(ready.revents & (POLLERR | POLLHUP | POLLNVAL)))
+            && !(ready[0].revents & (POLLERR | POLLHUP | POLLNVAL)))
         return;
-    bool invalidated = size <= 0 || (ready.revents & (POLLERR | POLLHUP | POLLNVAL));
+    bool invalidated = size <= 0 || (ready[0].revents & (POLLERR | POLLHUP | POLLNVAL));
     for (ssize_t offset = 0; offset < size;) {
         const struct inotify_event *event = (const struct inotify_event *)(events + offset);
         offset += sizeof(*event) + event->len;
@@ -2950,6 +2970,9 @@ int main(int argc, char *argv[]) {
             perror("[evdi-helper] Create writer event");
             return 1;
         }
+        g_capture_rebind_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (g_capture_rebind_event < 0)
+            perror("[evdi-helper] Create capture rebind event");
         if (preview_fifo_path) {
             g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (g_preview_event < 0) {
@@ -3074,10 +3097,7 @@ int main(int argc, char *argv[]) {
             g_preview_fifo_path = preview_fifo_path;
             if (pthread_create(&preview_writer, NULL, preview_writer_thread, NULL) != 0) {
                 fprintf(stderr, "[evdi-helper] Failed to start preview writer thread\n");
-                g_running = 0;
-                pthread_mutex_lock(&g_swap_mutex);
-                notify_writer();
-                pthread_mutex_unlock(&g_swap_mutex);
+                stop_writer();
                 pthread_join(writer, NULL);
                 return 1;
             }
@@ -3087,15 +3107,12 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "[evdi-helper] Connected. Capture at %u fps. Entering event loop.\n", atomic_load(&g_fps));
     run_event_loop(handle, dev_idx);
 
-    g_running = 0;
-    /* Wake the writer even if no new frame or keepalive is due. */
-    pthread_mutex_lock(&g_swap_mutex);
-    notify_writer();
-    pthread_mutex_unlock(&g_swap_mutex);
+    stop_writer();
     if (writer) pthread_join(writer, NULL);
     notify_event(g_preview_event);
     if (preview_writer) pthread_join(preview_writer, NULL);
     if (g_writer_event >= 0) close(g_writer_event);
+    if (g_capture_rebind_event >= 0) close(g_capture_rebind_event);
     if (g_preview_event >= 0) close(g_preview_event);
     if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
     free(g_framebuffer);
