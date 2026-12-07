@@ -23,6 +23,7 @@ pub(super) struct Packet {
 struct Backlog {
     max_frames: usize,
     max_age: Duration,
+    pcm_chunks: bool,
     packets: VecDeque<Packet>,
     frames: usize,
     unreported_loss: usize,
@@ -30,10 +31,11 @@ struct Backlog {
 }
 
 impl Backlog {
-    fn new(max_ms: u64) -> Self {
+    fn new(max_ms: u64, pcm_chunks: bool) -> Self {
         Self {
             max_frames: PCM_RATE * max_ms as usize / 1000,
             max_age: Duration::from_millis(max_ms),
+            pcm_chunks,
             packets: VecDeque::new(),
             frames: 0,
             unreported_loss: 0,
@@ -61,6 +63,18 @@ impl Backlog {
     fn push(&mut self, bytes: Cow<'_, [u8]>, frames: usize, pcm: bool, now: Instant) {
         self.discard_expired(now);
         while self.frames + frames > self.max_frames {
+            let excess = self.frames + frames - self.max_frames;
+            if let Some(front) = self.packets.front_mut()
+                .filter(|front| self.pcm_chunks && front.pcm && excess < front.frames)
+            {
+                // Only PCM receivers that allow short chunks can play a
+                // packet suffix. Keep its original age bound.
+                drop(front.bytes.drain(..excess * PCM_FRAME_BYTES));
+                front.frames -= excess;
+                self.frames -= excess;
+                self.unreported_loss += excess;
+                break;
+            }
             self.discard_front();
         }
         self.frames += frames;
@@ -107,13 +121,13 @@ pub(super) struct SpeakerQueue {
 }
 
 impl SpeakerQueue {
-    pub(super) fn new(instance: u32, route: SpeakerRoute) -> Self {
+    pub(super) fn new(instance: u32, route: SpeakerRoute, pcm_chunks: bool) -> Self {
         // A confirmed network receiver can absorb the backlog when its link
         // recovers. This cap never waits to fill before sending ready packets.
         let backlog_ms = route.buffer_ms().unwrap_or(STANDARD_BACKLOG_MS);
         Self {
             instance,
-            backlog: Mutex::new(Backlog::new(backlog_ms)),
+            backlog: Mutex::new(Backlog::new(backlog_ms, pcm_chunks)),
             available: Notify::new(),
         }
     }
@@ -183,7 +197,7 @@ mod tests {
     #[test]
     fn short_pcm_reads_coalesce_without_reordering_or_splitting_frames() {
         let now = Instant::now();
-        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS);
+        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS, true);
         for marker in 0..100u8 {
             let queued = now + Duration::from_micros(u64::from(marker) * 100);
             push_pcm(&mut backlog, 3, marker, queued);
@@ -200,7 +214,7 @@ mod tests {
     #[test]
     fn an_overflow_keeps_the_newest_bounded_source_audio() {
         let now = Instant::now();
-        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS);
+        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS, false);
         for marker in 0..15u8 {
             push_pcm(&mut backlog, 960, marker, now);
         }
@@ -215,7 +229,7 @@ mod tests {
     #[test]
     fn a_quiet_capture_does_not_replay_stale_audio_after_a_long_stall() {
         let start = Instant::now();
-        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS);
+        let mut backlog = Backlog::new(STANDARD_BACKLOG_MS, true);
         push_pcm(&mut backlog, 32, 1, start);
         let current = start + Duration::from_millis(225);
         push_pcm(&mut backlog, 32, 2, current);
@@ -228,7 +242,7 @@ mod tests {
     #[test]
     fn wireless_backlog_is_limited_by_both_audio_duration_and_age() {
         let now = Instant::now();
-        let audio = SpeakerQueue::new(0, SpeakerRoute::ConfirmedNetwork);
+        let audio = SpeakerQueue::new(0, SpeakerRoute::ConfirmedNetwork, false);
         let mut backlog = audio.backlog.lock().unwrap();
         for marker in 0..35u8 {
             push_pcm(&mut backlog, 960, marker, now);
@@ -237,5 +251,30 @@ mod tests {
         assert_eq!(backlog.loss_report(now), Some(960));
         assert_eq!(backlog.pop(now + Duration::from_millis(679)).unwrap().bytes[0], 1);
         assert!(backlog.pop(now + Duration::from_millis(680)).is_none());
+    }
+
+    #[test]
+    fn pcm_chunk_overflow_discards_only_the_excess_stereo_frames() {
+        let start = Instant::now();
+        let timestamp = start + Duration::from_millis(5);
+        for max_ms in [STANDARD_BACKLOG_MS, 680] {
+            let mut queue = Backlog::new(max_ms, true);
+            let max_frames = queue.max_frames;
+            let pcm: Vec<_> = (0..=max_frames as u32).flat_map(u32::to_le_bytes).collect();
+            for packet in pcm[..max_frames * PCM_FRAME_BYTES].chunks(PCM_PACKET_BYTES) {
+                queue.push(Cow::Borrowed(packet), packet.len() / PCM_FRAME_BYTES, true, start);
+            }
+            queue.push(Cow::Borrowed(&pcm[max_frames * PCM_FRAME_BYTES..]), 1, true, timestamp);
+
+            assert_eq!(queue.loss_report(timestamp), Some(1), "chunked PCM overflow lost more than one stereo frame");
+            let first = queue.pop(timestamp).unwrap();
+            assert_eq!(first.queued, start);
+            assert_eq!(first.frames, PCM_PACKET_BYTES / PCM_FRAME_BYTES - 1);
+            let mut recovered = first.bytes;
+            while let Some(packet) = queue.pop(timestamp) {
+                recovered.extend_from_slice(&packet.bytes);
+            }
+            assert_eq!(recovered, pcm[PCM_FRAME_BYTES..]);
+        }
     }
 }
