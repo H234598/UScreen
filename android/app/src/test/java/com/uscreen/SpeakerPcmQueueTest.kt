@@ -95,11 +95,15 @@ class SpeakerPcmQueueTest {
         assertEquals(40L, pastWindow.packetWaitMillis(finished, frames))
     }
 
-    @Test fun pcmWriteStallEndsAfterTwoSecondsWithoutProgress() = runBlocking {
+    @Test fun pcmWriteStallBacksOffAndEndsAfterTwoSecondsWithoutProgress() = runBlocking {
         var now = 0L
         var writes = 0
+        val delays = mutableListOf<Long>()
         val result = writeSpeakerPcmFully(
-            offset = 4, count = 8, nowNanos = { now }, waitForSpace = { now += 5_000_000L },
+            offset = 4, count = 8, nowNanos = { now }, waitForSpace = {
+                delays.add(it)
+                now += it * 1_000_000L
+            },
         ) { offset, count ->
             assertEquals(4, offset)
             assertEquals(8, count)
@@ -108,7 +112,32 @@ class SpeakerPcmQueueTest {
         }
         assertNull(result)
         assertEquals(2_000_000_000L, now)
-        assertEquals(401, writes)
+        assertEquals(List(20) { 5L } + List(190) { 10L }, delays)
+        assertEquals(211, writes)
+    }
+
+    @Test fun pcmWriteBackoffRestartsAfterPartialProgress() = runBlocking {
+        var now = 0L
+        val replies = listOf(0, 0, 4, 0, 4).iterator()
+        val delays = mutableListOf<Long>()
+        val result = writeSpeakerPcmFully(4, 8, nowNanos = { now }, waitForSpace = { delay ->
+            delays.add(delay)
+            now += 101_000_000L
+        }) { _, _ -> replies.next() }
+        assertEquals(0, result)
+        assertEquals(listOf(5L, 10L, 5L), delays)
+    }
+
+    @Test fun pcmWriteBackoffWaitStopsAtTheStallDeadline() = runBlocking {
+        var now = 0L
+        val delays = mutableListOf<Long>()
+        val result = writeSpeakerPcmFully(4, 8, nowNanos = { now }, waitForSpace = { delay ->
+            delays.add(delay)
+            now = if (now == 0L) 1_991_000_000L else now + delay * 1_000_000L
+        }) { _, _ -> 0 }
+        assertNull(result)
+        assertEquals(2_000_000_000L, now)
+        assertEquals(listOf(5L, 9L), delays)
     }
 
     @Test fun pcmWriteProbesTheTrackAfterAnOverdueWakeup() = runBlocking {

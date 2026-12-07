@@ -391,13 +391,16 @@ internal fun prepareSpeakerTrackPcm(
 }
 
 private const val SPEAKER_WRITE_STALL_NS = 2_000_000_000L
+private const val SPEAKER_WRITE_BACKOFF_NS = 100_000_000L
+private const val SPEAKER_WRITE_RETRY_MS = 5L
+private const val SPEAKER_WRITE_BACKOFF_MS = 10L
 
 /** Return zero on completion, the native error code on failure, or null after a stall. */
 internal suspend inline fun writeSpeakerPcmFully(
     offset: Int,
     count: Int,
     nowNanos: () -> Long = System::nanoTime,
-    waitForSpace: () -> Unit,
+    waitForSpace: (delayMs: Long) -> Unit,
     write: (offset: Int, count: Int) -> Int,
 ): Int? {
     val context = currentCoroutineContext()
@@ -410,12 +413,16 @@ internal suspend inline fun writeSpeakerPcmFully(
         if (size < 0) return size
         if (size == 0) {
             val now = nowNanos()
-            val previousStall = stalledAt
+            val firstStall = stalledAt ?: now.also { stalledAt = it }
             // A late coroutine wake can outlast the timer while the native
             // track drains normally. Recover only if it still makes no progress.
-            if (previousStall == null) stalledAt = now
-            else if (now - previousStall >= SPEAKER_WRITE_STALL_NS) return null
-            waitForSpace()
+            val elapsed = now - firstStall
+            if (elapsed >= SPEAKER_WRITE_STALL_NS) return null
+            val delayMs = if (elapsed < SPEAKER_WRITE_BACKOFF_NS) SPEAKER_WRITE_RETRY_MS else {
+                val remainingMs = (SPEAKER_WRITE_STALL_NS - elapsed + 999_999L) / 1_000_000L
+                minOf(SPEAKER_WRITE_BACKOFF_MS, remainingMs)
+            }
+            waitForSpace(delayMs)
         } else {
             written += size
             stalledAt = null

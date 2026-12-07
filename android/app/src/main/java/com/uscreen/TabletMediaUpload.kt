@@ -651,7 +651,7 @@ internal class TabletMediaUpload(
         count: Int,
     ) {
         val direct = prepareSpeakerTrackPcm(scratch, pcm, offset, count)
-        val result = writeSpeakerPcmFully(offset, count, waitForSpace = { delay(5) }) { start, remaining ->
+        val result = writeSpeakerPcmFully(offset, count, waitForSpace = { delay(it) }) { start, remaining ->
             if (direct == null) {
                 playback.write(pcm, start, remaining, AudioTrack.WRITE_NON_BLOCKING)
             } else {
