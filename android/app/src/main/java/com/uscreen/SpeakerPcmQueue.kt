@@ -85,6 +85,7 @@ internal class SpeakerPcmQueue {
 
     private val packets = ArrayDeque<ByteString>()
     private val ready = Channel<Unit>(Channel.CONFLATED)
+    private var firstPacketOffset = 0
     private var bufferedBytes = 0
     // A negative balance reserves the portion of a current write beyond measured spare capacity.
     private var borrowedBytes: Int? = null
@@ -122,8 +123,10 @@ internal class SpeakerPcmQueue {
             discardedBytes += decodedBytes
             return
         }
-        while (bufferedBytes + decodedBytes > receiveLimit || packets.size >= profile.packetLimit)
+        while (packets.size >= profile.packetLimit)
             discardOldest(config)
+        while (bufferedBytes + decodedBytes > receiveLimit)
+            discardOldest(config, bufferedBytes + decodedBytes - receiveLimit)
         packets.addLast(packet)
         bufferedBytes += decodedBytes
         if (wasEmpty) ready.trySend(Unit)
@@ -165,7 +168,7 @@ internal class SpeakerPcmQueue {
         // A larger native buffer after rerouting can require larger padding. Its old loan is invalid.
         borrowedBytes = balance.takeIf { it >= -config.profile.trackFrames * SPEAKER_FRAME_BYTES }
         val receiveLimit = config.profile.receiveBytes + (borrowedBytes ?: 0)
-        while (bufferedBytes > receiveLimit) discardOldest(config)
+        while (bufferedBytes > receiveLimit) discardOldest(config, bufferedBytes - receiveLimit)
         if (packets.isEmpty()) {
             // Only the playback owner can pad, so no receiver holds this wake-up.
             ready.tryReceive()
@@ -181,8 +184,23 @@ internal class SpeakerPcmQueue {
         borrowedBytes = if (packets.isEmpty()) balance.takeIf { it > 0 } else balance.coerceAtLeast(0)
     }
 
-    private fun discardOldest(config: Configuration) {
-        val removed = config.decodedSize(packets.removeFirst())
+    private fun discardOldest(config: Configuration, excessBytes: Int = Int.MAX_VALUE) {
+        val remaining = config.decodedSize(packets.first()) - firstPacketOffset
+        val removed = if (
+            config.decodedPacketBytes == null && remaining % SPEAKER_FRAME_BYTES == 0 &&
+            excessBytes < remaining
+        ) {
+            ((excessBytes + SPEAKER_FRAME_BYTES - 1) / SPEAKER_FRAME_BYTES) * SPEAKER_FRAME_BYTES
+        } else remaining
+
+        if (removed == remaining) {
+            packets.removeFirst()
+            firstPacketOffset = 0
+        } else {
+            // Repeated short arrivals can trim the same PCM packet. Copy
+            // its remaining samples only when the playback owner dequeues it.
+            firstPacketOffset += removed
+        }
         bufferedBytes -= removed
         discardedBytes += removed
     }
@@ -221,13 +239,15 @@ internal class SpeakerPcmQueue {
     @Synchronized
     private fun dequeue(): ByteString {
         val packet = packets.removeFirstOrNull() ?: throw checkNotNull(failure)
-        val decodedBytes = checkNotNull(configuration).decodedSize(packet)
+        val offset = firstPacketOffset
+        firstPacketOffset = 0
+        val decodedBytes = checkNotNull(configuration).decodedSize(packet) - offset
         bufferedBytes -= decodedBytes
         // Reserve the entire packet before releasing the lock for decode or a partial track write.
         borrowedBytes = borrowedBytes?.minus(decodedBytes)
         if (packets.isNotEmpty()) ready.trySend(Unit)
         else failure?.let { ready.close(it) }
-        return packet
+        return if (offset == 0) packet else packet.substring(offset)
     }
 
     @Synchronized
@@ -241,6 +261,7 @@ internal class SpeakerPcmQueue {
     fun cancel() {
         failure = failure ?: CancellationException()
         packets.clear()
+        firstPacketOffset = 0
         bufferedBytes = 0
         borrowedBytes = null
         ready.cancel()

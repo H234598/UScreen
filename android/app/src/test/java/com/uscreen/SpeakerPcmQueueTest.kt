@@ -331,6 +331,47 @@ class SpeakerPcmQueueTest {
         assertNull(queue.receiveWithin(0))
     }
 
+    @Test fun pcmOverflowRetainsTheCompleteSampleSuffix() = runBlocking {
+        for (profile in listOf(SpeakerBufferProfile.STANDARD, SpeakerBufferProfile.HIGH_JITTER)) {
+            val queue = SpeakerPcmQueue().apply { configure(profile) }
+            val overflowBytes = 8 * SPEAKER_FRAME_BYTES
+            val input = ByteBuffer.allocate(profile.receiveBytes + overflowBytes)
+            for (frame in 0 until input.capacity() / SPEAKER_FRAME_BYTES) input.putInt(frame)
+            val bytes = input.array()
+            for (offset in 0 until profile.receiveBytes step SPEAKER_PACKET_BYTES) {
+                queue.offer(bytes.toByteString(offset, minOf(SPEAKER_PACKET_BYTES, profile.receiveBytes - offset)))
+            }
+            for (offset in profile.receiveBytes until bytes.size step SPEAKER_FRAME_BYTES) {
+                queue.offer(bytes.toByteString(offset, SPEAKER_FRAME_BYTES))
+            }
+
+            val stats = queue.takeArrivalStats()
+            assertEquals(overflowBytes.toLong(), stats.discardedPcmBytes)
+            assertEquals(profile.receiveBytes, stats.queuedPcmBytes)
+            val recovered = ByteArrayOutputStream()
+            while (true) {
+                val packet = queue.receiveWithin(0) ?: break
+                assertEquals(0, packet.size % SPEAKER_FRAME_BYTES)
+                recovered.write(packet.toByteArray())
+            }
+            assertArrayEquals(bytes.copyOfRange(overflowBytes, bytes.size), recovered.toByteArray())
+        }
+    }
+
+    @Test fun fragmentedPcmStillRespectsThePacketLimit() = runBlocking {
+        val profile = SpeakerBufferProfile.STANDARD
+        val queue = SpeakerPcmQueue().apply { configure(profile) }
+        val input = (0..profile.packetLimit).map { frame ->
+            ByteBuffer.allocate(SPEAKER_FRAME_BYTES).putInt(frame).array().toByteString()
+        }
+        input.forEach(queue::offer)
+        val stats = queue.takeArrivalStats()
+        assertEquals(SPEAKER_FRAME_BYTES.toLong(), stats.discardedPcmBytes)
+        assertEquals(profile.packetLimit * SPEAKER_FRAME_BYTES, stats.queuedPcmBytes)
+        for (packet in input.drop(1)) assertEquals(packet, queue.receiveWithin(0))
+        assertNull(queue.receiveWithin(0))
+    }
+
     @Test fun connectionErrorArrivesAfterBufferedAudio() = runBlocking {
         val queue = standardQueue()
         val packet = ByteArray(1024).toByteString()
@@ -522,19 +563,19 @@ class SpeakerPcmQueueTest {
         val first = async(start = CoroutineStart.UNDISPATCHED) {
             queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(32_400, 0, 32_640) }
         }
-        val packets = (0..47).map { id -> ByteArray(SPEAKER_PACKET_BYTES) { id.toByte() }.toByteString() }
-        packets.take(46).forEach(queue::offer)
-        assertEquals(packets[1], first.await())
+        val packets = (0..46).map { id -> ByteArray(SPEAKER_PACKET_BYTES) { id.toByte() }.toByteString() }
+        packets.take(45).forEach(queue::offer)
+        assertEquals(packets[0], first.await())
         // The track had 5 ms free and can still be writing this 20 ms packet.
-        queue.offer(packets[46])
-        assertEquals(2L * SPEAKER_PACKET_BYTES, queue.takeArrivalStats().discardedPcmBytes)
+        queue.offer(packets[45])
+        assertEquals(2880L, queue.takeArrivalStats().discardedPcmBytes)
         queue.completeTrackWrite()
-        queue.offer(packets[47])
-        assertEquals(2L * SPEAKER_PACKET_BYTES, queue.takeArrivalStats().discardedPcmBytes)
-        assertEquals(packets[3], queue.receiveWithin(0))
+        queue.offer(packets[46])
+        assertEquals(SPEAKER_PACKET_BYTES.toLong(), queue.takeArrivalStats().discardedPcmBytes)
+        assertEquals(packets[2], queue.receiveWithin(0))
     }
 
-    @Test fun paddingCanClearAnOversizedInternalPacketAndLeaveTheNextWakeValid() = runBlocking {
+    @Test fun paddingRetainsTheSuffixOfAnOversizedInternalPacketAndLeavesTheNextWakeValid() = runBlocking {
         val queue = highJitterQueue(opus = false)
         val first = async(start = CoroutineStart.UNDISPATCHED) {
             queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(31_680, 0, 32_640) }
@@ -543,18 +584,21 @@ class SpeakerPcmQueueTest {
         queue.offer(normalPacket)
         assertEquals(normalPacket, first.await())
 
-        // The socket validates at most 20 ms per packet. Exercise the queue's
-        // larger internal API limit too, including a trim of the last entry.
-        val oversized = ByteArray(SpeakerBufferProfile.HIGH_JITTER.receiveBytes).toByteString()
+        // The socket accepts at most 20 ms. Use a larger internal packet to
+        // model reclaiming space from a queue that contains only one entry.
+        val oversized = ByteArray(SpeakerBufferProfile.HIGH_JITTER.receiveBytes) { (it % 29).toByte() }
+            .toByteString()
         queue.offer(oversized)
         queue.completeTrackWrite()
-        queue.reserveTrackPadding(32_640 * SPEAKER_FRAME_BYTES)
-        assertNull(queue.receiveWithin(0))
+        val padding = 32_640 * SPEAKER_FRAME_BYTES
+        queue.reserveTrackPadding(padding)
         queue.offer(oversized)
+        assertEquals(padding + oversized.size.toLong(), queue.takeArrivalStats().discardedPcmBytes)
+        queue.completeTrackWrite()
+        assertEquals(oversized.substring(padding), queue.receiveWithin(0))
+        queue.completeTrackWrite()
         assertNull(queue.receiveWithin(0))
         queue.offer(normalPacket)
-        assertEquals(2L * oversized.size, queue.takeArrivalStats().discardedPcmBytes)
-        queue.completeTrackWrite()
         assertEquals(normalPacket, queue.receiveWithin(0))
     }
 
