@@ -1215,14 +1215,14 @@ impl CaptureManager {
         self.capture_repeat_requested = false;
     }
 
-    async fn enable_external_helper_controls(&mut self) {
+    async fn apply_encoder_helper_controls(&mut self, format: EncoderFormat, native: bool) {
         let Some(helper) = &mut self.helper_child else { return };
         let controls = capture_helper_controls(
-            false,
+            native,
             &self.config.encoder,
-            self.config.fps,
+            format.fps,
             self.config.bitrate,
-            (self.config.width, self.config.height),
+            format.size,
         );
         if !matches!(
             tokio::time::timeout(
@@ -1232,7 +1232,7 @@ impl CaptureManager {
             .await,
             Ok(Ok(()))
         ) {
-            warn!("Could not enable external-encoder capture controls");
+            warn!("Could not apply the negotiated encoder profile to the capture helper");
         }
     }
 
@@ -2046,7 +2046,6 @@ impl CaptureManager {
     }
 
     async fn start_encoder(&mut self, format: EncoderFormat) -> Result<Option<EncoderFormat>> {
-        let (w, h) = format.size;
         let native = self.native_backend_active();
         let config = &self.config;
         let hevc_low_power = &mut self.hevc_low_power;
@@ -2058,11 +2057,11 @@ impl CaptureManager {
                 }
                 return Ok(None);
             }
-            let track_frames = track_raw_revision(&config.encoder, config.fps, config.bitrate)
-                && crate::frame_revision::mux_stats_supported().await;
             let fifo = fifo_path_for(config.instance);
             let mut effective = config.clone();
             effective.fps = format.fps;
+            let track_frames = track_raw_revision(&effective.encoder, effective.fps, effective.bitrate)
+                && crate::frame_revision::mux_stats_supported().await;
             Self::external_encoder_command(&effective, format.size, fifo, hevc_low_power, track_frames)
                 .await.map(Some)
         };
@@ -2071,12 +2070,19 @@ impl CaptureManager {
             _ = format.changed(config, self.mode_rx.clone(), self.stream_rx.clone()) => return Ok(None),
             result = prepare => result,
         };
-        // A report can arrive during the poll that finished preparation.
-        // Recheck before publishing a FIFO alias or spawning a reader.
         if self.active_encoder_format() != format {
             return Ok(None);
         }
         let command = command?;
+        // The helper may outlive several encoders and mode changes. Match its
+        // metadata and still repeats to the input of this encoder generation.
+        self.apply_encoder_helper_controls(format, native).await;
+        // A report can arrive while updating the helper.
+        // Recheck before publishing a FIFO alias or spawning a reader.
+        if self.active_encoder_format() != format {
+            return Ok(None);
+        }
+        let (w, h) = format.size;
         self.bind_fifo_size((w, h))?;
         let n = self.config.stream_scale.max(1);
         let expected = (
@@ -2463,71 +2469,14 @@ impl CaptureManager {
                     if *shutdown_rx.borrow() {
                         continue 'pipeline;
                     }
-                } else {
-                    let before_native = self.native_backend_active();
-                    let mut next_config = self.config.clone();
-                    Self::seed_capture_settings(&mut next_config, &s);
-                    let after_native = !self.native_backend_disabled
-                        && select_encoder_backend(
-                            self.encoder_backend_preference,
-                            cfg!(feature = "inproc-encoder"),
-                            &next_config.encoder,
-                            next_config.ten_bit,
-                        ) == EncoderBackend::Native;
+                } else if s.fps != self.config.fps {
                     if let Some(stdin) = self.helper_child.as_mut().map(|helper| &mut helper.control) {
-                        let mut command = [0; 3];
-                        let mut count = 0;
-                        if s.fps != self.config.fps {
-                            command[count] = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
-                            count += 1;
-                        }
-                        if before_native != after_native {
-                            let controls = capture_helper_controls(
-                                after_native,
-                                s.effective_encoder(),
-                                s.fps,
-                                s.bitrate,
-                                (s.width, s.height),
-                            );
-                            command[count..count + controls.len()].copy_from_slice(&controls);
-                            count += controls.len();
-                        } else {
-                            if !after_native {
-                                let before = track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate);
-                                let after = track_raw_revision(s.effective_encoder(), s.fps, s.bitrate);
-                                if before != after {
-                                    command[count] = if after { 241 } else { 242 };
-                                    count += 1;
-                                }
-                            }
-                            let before = early_still_repeats(&self.config.encoder, self.config.fps,
-                                self.config.bitrate, (self.config.width, self.config.height));
-                            let after = capture_helper_controls(
-                                after_native,
-                                s.effective_encoder(),
-                                s.fps,
-                                s.bitrate,
-                                (s.width, s.height),
-                            )[1];
-                            let after = match after {
-                                CAPTURE_EARLY_REPEAT_ENABLE => 1,
-                                CAPTURE_EARLY_REPEAT_TWO => 2,
-                                _ => 0,
-                            };
-                            if before != after {
-                                command[count] = match after {
-                                    1 => CAPTURE_EARLY_REPEAT_ENABLE,
-                                    2 => CAPTURE_EARLY_REPEAT_TWO,
-                                    _ => CAPTURE_EARLY_REPEAT_DISABLE,
-                                };
-                                count += 1;
-                            }
-                        }
-                        if count != 0 && !matches!(
-                            tokio::time::timeout(Duration::from_millis(250), stdin.write_all(&command[..count])).await,
+                        let fps = u8::try_from(s.fps).ok().filter(|fps| (1..=240).contains(fps)).unwrap_or(60);
+                        if !matches!(
+                            tokio::time::timeout(Duration::from_millis(250), stdin.write_u8(fps)).await,
                             Ok(Ok(()))
                         ) {
-                            warn!("Could not update the capture helper's stream settings");
+                            warn!("Could not update the capture helper's frame-rate limit");
                         }
                     }
                 }
@@ -2776,6 +2725,7 @@ impl CaptureManager {
             let output_ready = Arc::new(AtomicBool::new(native_backend));
             let mut raw_progress = None;
             let encoder_fifo = (!native_backend).then(|| Self::fifo_identity(&fifo_path_for(self.config.instance))).flatten();
+            let cached_keyframe = cached_keyframe_encoder(&self.config.encoder, encoder_fps, self.config.bitrate);
             #[cfg(feature = "inproc-encoder")]
             let native_task = if native_backend {
                     let (w, h) = encoder_mode.expect("encoder dimensions selected before encoding");
@@ -2821,9 +2771,6 @@ impl CaptureManager {
                     let (tx2, sessions, lat) =
                         (tx.clone(), self.video_sessions.clone(), self.latency.clone());
                     let codec = Codec::from_encoder(&self.config.encoder);
-                    let cached_keyframe = cached_keyframe_encoder(
-                        &self.config.encoder, self.config.fps, self.config.bitrate,
-                    );
                     let output_ready = output_ready.clone();
                     tokio::spawn(async move {
                         Self::read_loop(stdout, tx2, sessions, lat, codec, generation, cached_keyframe, output_ready, tracked).await
@@ -2835,7 +2782,7 @@ impl CaptureManager {
             let mut display_dropped = false;
             let card = self.helper_card;
             let sessions = self.video_sessions.clone();
-            let quiet_fifo = encoder_fifo.filter(|_| track_raw_revision(&self.config.encoder, self.config.fps, self.config.bitrate));
+            let quiet_fifo = encoder_fifo.filter(|_| track_raw_revision(&self.config.encoder, encoder_fps, self.config.bitrate));
             let mut settled = quiet_fifo.map(|_| sessions.settled_pictures());
             let mut settled_pending = false;
             let encoder_started_at = Instant::now();
@@ -2872,7 +2819,6 @@ impl CaptureManager {
                     if native_failed {
                         warn!("Native encoder stopped; switching this capture to external FFmpeg");
                         self.disable_native_backend();
-                        self.enable_external_helper_controls().await;
                         reconfigure_encoder = true;
                     }
                     if self.reject_failed_hevc_start(encoder_mode, encoder_fps, output_ready.load(Ordering::Acquire)) {
@@ -2880,8 +2826,7 @@ impl CaptureManager {
                     }
                 }
                 _ = sessions.restart_requested() => {
-                    let encoder = cached_keyframe_encoder(&self.config.encoder, self.config.fps, self.config.bitrate)
-                        .unwrap_or("external");
+                    let encoder = cached_keyframe.unwrap_or("external");
                     match sessions.restart_if_alone(|| self.rotate_capture_fifo()) {
                         Ok(true) => {
                             info!("Sole video receiver requested a fresh {encoder} IDR — restarting ffmpeg");
@@ -3763,6 +3708,44 @@ mod helper_snapshot_tests {
         Ok(())
     }
 
+    async fn check_negotiated_x264_profile() -> Result<()> {
+        let config = CaptureConfig {
+            encoder: "libx264".into(), fps: 90, bitrate: 4_000,
+            width: 1920, height: 1200, ..CaptureConfig::default()
+        };
+        let fifo = fifo_path_for(config.instance);
+        CaptureManager::ensure_fifo(&fifo)?;
+        let mut capture = CaptureManager::new(config, watch::channel(Vec::new()).1);
+        let (control, mut helper) = tokio::net::unix::pipe::pipe()?;
+        let process = HelperProcess::from_spawned(
+            Command::new("sleep").arg("15").kill_on_drop(true).spawn()?,
+        )?;
+        capture.helper_child = Some(RunningHelper {
+            process, control, handoff: None, capture_repeat_v1: false,
+        });
+        for (refresh, metadata, repeats) in [
+            (30, true, CAPTURE_EARLY_REPEAT_ENABLE),
+            (60, false, CAPTURE_EARLY_REPEAT_DISABLE),
+        ] {
+            capture.mode_tx.send_replace(Some(DetectedMode { width: 1920, height: 1200, refresh }));
+            let format = capture.active_encoder_format();
+            assert_eq!(format.fps, refresh);
+            assert!(capture.start_encoder(format).await?.is_some());
+            let mut encoder = capture.encoder_child.take().context("missing negotiated encoder")?;
+            let tracked = encoder.stderr.is_some();
+            encoder.kill().await?;
+            assert_eq!(tracked, metadata, "FFmpeg metadata must use the negotiated {refresh} Hz");
+            let mut controls = [0; 2];
+            tokio::time::timeout(Duration::from_secs(2), helper.read_exact(&mut controls)).await??;
+            assert_eq!(controls, [if metadata { 241 } else { 242 }, repeats]);
+            assert_eq!(capture.config.fps, 90);
+            capture.rotate_capture_fifo()?;
+        }
+        capture.shutdown().await;
+        println!("Negotiated 30/60 Hz x264 metadata and still-repeat controls verified");
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "only run through the private runtime and synthetic helper fixture"]
     async fn role_capture_stage_child() -> Result<()> {
@@ -3776,6 +3759,9 @@ mod helper_snapshot_tests {
         if !crate::preview::x264_available().await {
             eprintln!("Skipping the private capture fixture without x264 support");
             return Ok(());
+        }
+        if crate::frame_revision::mux_stats_supported().await {
+            check_negotiated_x264_profile().await?;
         }
         let helper = root.join("fixture-helper");
         std::fs::write(&helper, r#"#!/bin/bash
