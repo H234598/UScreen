@@ -36,4 +36,16 @@ class DecoderOutputWaitTest {
             assertTrue("unnecessary codec polls at phase ${phase}ns: $calls", calls <= 77)
         }
     }
+
+    @Test fun sparseDecoderUsesTheIdleWaitAfterTheFirstDeadline() {
+        val first = 5_000_000_000L
+        val expired = first + 1_500_000_001L
+        for (elapsedAfterDeadline in listOf(0L, 500_000_000L, 30_000_000_000L)) {
+            val now = expired + elapsedAfterDeadline
+            for (queued in 1..3) {
+                assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(queued, first, now))
+            }
+            assertEquals(10_000L, VideoReceiver.decoderOutputWaitUs(4, first, now))
+        }
+    }
 }

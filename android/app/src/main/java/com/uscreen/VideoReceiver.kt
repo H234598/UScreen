@@ -63,11 +63,16 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
         internal fun decoderOutputWaitUs(queued: Int, firstQueuedNanos: Long, now: Long): Long {
             if (queued == 0) return OUTPUT_IDLE_WAIT_US
+            if (firstQueuedNanos == 0L) return OUTPUT_ACTIVE_WAIT_US
             // The first queued frame is the earliest possible watchdog start.
             // Some software decoders get extra time from the fourth frame.
-            val beforeDeadline = firstQueuedNanos != 0L &&
-                now - firstQueuedNanos <= DECODER_STALL_NANOS - OUTPUT_IDLE_WAIT_US * 1_000
-            return if (beforeDeadline) OUTPUT_IDLE_WAIT_US else OUTPUT_ACTIVE_WAIT_US
+            val elapsed = now - firstQueuedNanos
+            if (elapsed <= DECODER_STALL_NANOS - OUTPUT_IDLE_WAIT_US * 1_000) return OUTPUT_IDLE_WAIT_US
+            // Once the first deadline has passed, a sparse stream cannot
+            // trip the watchdog until queueing the fourth frame. That input
+            // already checks for a stall, or starts the software grace period.
+            if (queued < OUTPUT_STALL_MIN_FRAMES && elapsed > DECODER_STALL_NANOS) return OUTPUT_IDLE_WAIT_US
+            return OUTPUT_ACTIVE_WAIT_US
         }
 
         internal suspend fun awaitLegacyDisplayRole(
@@ -452,7 +457,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 try {
                     // A ready buffer ends the wait immediately. Keep the
                     // shorter wait only when the watchdog could become due.
-                    val timeoutUs = decoderOutputWaitUs(queuedSinceOutput.get(), firstQueuedNanos, System.nanoTime())
+                    // Sample time before the count so a later input that
+                    // arms the watchdog checks at least as recent a time.
+                    val now = System.nanoTime()
+                    val timeoutUs = decoderOutputWaitUs(queuedSinceOutput.get(), firstQueuedNanos, now)
                     val index = codec.dequeueOutputBuffer(info, timeoutUs)
                     if (index >= 0) {
                         val seq = seqFromPts(info.presentationTimeUs)
