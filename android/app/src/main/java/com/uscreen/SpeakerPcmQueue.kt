@@ -46,7 +46,14 @@ internal enum class SpeakerBufferProfile(
 internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHead: Int, val capacityFrames: Int) {
     // Both positions wrap at 32 bits. The queued span must fit the current track.
     val queuedFrames: Int? get() = (writtenFrames - playbackHead).takeIf { it in 0..capacityFrames }
-    val availableFrames: Int get() = capacityFrames - (queuedFrames ?: capacityFrames)
+
+    fun pcmRefillCapacity(afterUnderrun: Boolean): Int {
+        val queued = queuedFrames ?: return 0
+        // A ready burst can refill the mixer before the next nominal PCM
+        // packet ends, including on Android versions without underrun counts.
+        if (!afterUnderrun && queued > SPEAKER_PACKET_BYTES / SPEAKER_FRAME_BYTES) return 0
+        return capacityFrames - queued
+    }
 }
 
 /** Count newly observed underruns even when Android resets its native counter. */

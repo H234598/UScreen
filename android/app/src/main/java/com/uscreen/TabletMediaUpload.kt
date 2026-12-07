@@ -577,15 +577,14 @@ internal class TabletMediaUpload(
                 val packet = next ?: shortClip?.receive(frames, receiveSpeakerPacket, padAfterThresholdTimeout)
                     ?: receiveSpeakerPacket()
                 val previousTrackWriteCompletedNs = lastTrackWriteCompletedNs
-                // Once the mixer resumes it can consume a small packet before
-                // the next write. If a burst is ready, check for an underrun
-                // that occurred while waiting for the first packet of that burst.
-                val refillBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
-                    profile.sharesTrackSpace && opus == null && frames.hasPcmRefill(packet) &&
-                    (refilling != null || playback.underrunCount > underruns.count)
-                ) {
-                    val available = snapshotTrack()?.availableFrames ?: 0
-                    frames.copyPcmRefill(packet, refillPcm, available)
+                // Give a nearly empty mixer the PCM that is already here.
+                // Android can report the underrun after the first short write.
+                val refillBytes = if (profile.sharesTrackSpace && opus == null && frames.hasPcmRefill(packet)) {
+                    val available = snapshotTrack()?.pcmRefillCapacity(
+                        refilling != null || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+                            playback.underrunCount > underruns.count),
+                    ) ?: 0
+                    if (available > 0) frames.copyPcmRefill(packet, refillPcm, available) else 0
                 } else 0
                 val pcm = if (refillBytes > 0) refillPcm else decode(packet)
                 val pcmBytes = if (refillBytes > 0) refillBytes else pcm.size

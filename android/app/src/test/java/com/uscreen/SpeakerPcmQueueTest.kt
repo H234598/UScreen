@@ -156,7 +156,8 @@ class SpeakerPcmQueueTest {
         val first = queue.receive()
         assertEquals(packets.first(), first)
 
-        assertEquals(packets.size * packetBytes, queue.copyPcmRefill(first, output, track.availableFrames))
+        val available = track.pcmRefillCapacity(afterUnderrun = true)
+        assertEquals(packets.size * packetBytes, queue.copyPcmRefill(first, output, available))
         val expected = ByteArray(packets.size * packetBytes) { offset -> (offset / packetBytes + 1).toByte() }
         assertArrayEquals(expected, output.copyOf(expected.size))
         assertNull(queue.receiveWithin(0))
@@ -208,6 +209,25 @@ class SpeakerPcmQueueTest {
         val output = ByteArray(1_920 * SPEAKER_FRAME_BYTES)
         assertEquals(output.size, queue.copyPcmRefill(first, output, 1_920))
         assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun pcmRefillCanUseAlmostEmptyTrackSpaceWithoutAnUnderrunCounter() {
+        val capacity = 32_640
+        val lastPacket = SPEAKER_PACKET_BYTES / SPEAKER_FRAME_BYTES
+        for (queued in listOf(0, 512, lastPacket)) {
+            val track = SpeakerTrackSnapshot(4_000 + queued, 4_000, capacity)
+            assertEquals(capacity - queued, track.pcmRefillCapacity(afterUnderrun = false))
+        }
+    }
+
+    @Test fun pcmRefillWaitsForLowWaterOrAnUnderrunAndRequiresValidTrackCounters() {
+        val capacity = 32_640
+        val queued = SPEAKER_PACKET_BYTES / SPEAKER_FRAME_BYTES + 1
+        val healthy = SpeakerTrackSnapshot(4_000 + queued, 4_000, capacity)
+        assertEquals(0, healthy.pcmRefillCapacity(afterUnderrun = false))
+        assertEquals(capacity - queued, healthy.pcmRefillCapacity(afterUnderrun = true))
+        assertEquals(0, SpeakerTrackSnapshot(2_000, 4_000, capacity).pcmRefillCapacity(afterUnderrun = true))
+        assertEquals(0, SpeakerTrackSnapshot(4_000 + capacity, 4_000, capacity).pcmRefillCapacity(afterUnderrun = true))
     }
 
     @Test fun pcmWriteStallBacksOffAndEndsAfterTwoSecondsWithoutProgress() = runBlocking {
