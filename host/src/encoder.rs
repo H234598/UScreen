@@ -416,7 +416,7 @@ fn start_hevc_low_power<T>(
 
 pub(crate) struct EncoderStop {
     stopped: Arc<AtomicBool>,
-    _signal: Option<UnixStream>,
+    signal: Option<Arc<UnixStream>>,
 }
 
 pub(crate) struct EncoderWake {
@@ -426,29 +426,46 @@ pub(crate) struct EncoderWake {
 
 impl EncoderStop {
     pub(crate) fn channel() -> (Self, EncoderWake) {
-        let (tx, rx) = match UnixStream::pair() {
-            Ok((tx, rx)) => (Some(tx), Some(rx)),
+        let pair = UnixStream::pair().and_then(|(tx, rx)| {
+            tx.set_nonblocking(true)?;
+            rx.set_nonblocking(true)?;
+            Ok((tx, rx))
+        });
+        let (tx, rx) = match pair {
+            Ok((tx, rx)) => (Some(Arc::new(tx)), Some(rx)),
             Err(error) => {
                 tracing::warn!(%error, "Using timed native encoder waits");
                 (None, None)
             }
         };
         let stopped = Arc::new(AtomicBool::new(false));
-        (Self { stopped: stopped.clone(), _signal: tx }, EncoderWake { stopped, signal: rx })
+        (Self { stopped: stopped.clone(), signal: tx }, EncoderWake { stopped, signal: rx })
+    }
+
+    pub(crate) fn keyframe_signal(&self) -> Option<Arc<UnixStream>> {
+        self.signal.clone()
     }
 }
 
 impl Drop for EncoderStop {
     fn drop(&mut self) {
-        // The peer becomes readable on close, including when the capture
-        // task is dropped before it can join the blocking encoder.
+        // Wake the reader even when its generation still holds the sender.
         self.stopped.store(true, Ordering::Release);
+        if let Some(signal) = &self.signal {
+            let _ = signal.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
 impl EncoderWake {
     fn wait_readable(&self, fifo: RawFd, after_eof: bool) -> std::io::Result<()> {
-        wait_fifo_readable(fifo, self.signal.as_ref().map(AsRawFd::as_raw_fd), after_eof)
+        let signal_ready = wait_fifo_readable(fifo, self.signal.as_ref().map(AsRawFd::as_raw_fd), after_eof)?;
+        if signal_ready {
+            if let Some(mut signal) = self.signal.as_ref() {
+                let _ = std::io::Read::read(&mut signal, &mut [0; 64]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -500,6 +517,7 @@ pub fn run(
 
     let mut buf = vec![0u8; frame_size];
     let mut have_complete_frame = false;
+    let mut allow_idle_idr = true;
     let stop = &wake.stopped;
     let mut wait_readable = |after_eof| wake.wait_readable(fifo_fd, after_eof);
     while !stop.load(Ordering::Acquire) {
@@ -510,6 +528,7 @@ pub fn run(
                 &mut have_complete_frame,
                 stop,
                 &mut wait_readable,
+                allow_idle_idr.then_some(idr_wanted.as_ref()),
             )
         } else {
             read_frame(&mut fifo, &mut buf, stop, &mut wait_readable).map(|ready| {
@@ -520,15 +539,16 @@ pub fn run(
                 }
             })
         } {
-            Ok(frame @ (TaggedFrameRead::Full | TaggedFrameRead::Repeat)) => frame,
+            Ok(frame @ (TaggedFrameRead::Full | TaggedFrameRead::Repeat | TaggedFrameRead::RequestedIdr)) => frame,
             Ok(TaggedFrameRead::Ended | TaggedFrameRead::Stopped) => break,
             Err(e) => return Err(e).context("read frame from capture FIFO"),
         };
-        let repeated = frame_kind == TaggedFrameRead::Repeat;
-
-        let force = idr_wanted.swap(false, Ordering::Relaxed);
+        let requested_idr = frame_kind == TaggedFrameRead::RequestedIdr;
+        // At most one extra IDR between capture records, even with repeated joins.
+        allow_idle_idr = !requested_idr;
+        let force = requested_idr || idr_wanted.swap(false, Ordering::Relaxed);
         let packets = if let Some(encoder) = &mut enc {
-            if repeated {
+            if frame_kind != TaggedFrameRead::Full {
                 // Repeat retains the prior full pixels in the AVFrame; refresh only timing/kind.
                 encoder.encode_tagged_repeat(force)?
             } else if repeat_records {
@@ -599,6 +619,7 @@ fn read_frame(
 enum TaggedFrameRead {
     Full,
     Repeat,
+    RequestedIdr,
     Ended,
     Stopped,
 }
@@ -611,6 +632,7 @@ fn read_tagged_nv12_frame(
     have_complete_frame: &mut bool,
     stop: &std::sync::atomic::AtomicBool,
     wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
+    idle_idr: Option<&AtomicBool>,
 ) -> std::io::Result<TaggedFrameRead> {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -662,6 +684,13 @@ fn read_tagged_nv12_frame(
                 }
             },
             Ok(_) => unreachable!("one-byte tag buffer cannot read more than one byte"),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                && *have_complete_frame
+                && idle_idr.is_some_and(|request| request.swap(false, Ordering::Relaxed)) =>
+            {
+                // No newer record has started. The previous full pixels remain valid.
+                return Ok(TaggedFrameRead::RequestedIdr);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 wait_readable(false)?;
             }
@@ -671,12 +700,12 @@ fn read_tagged_nv12_frame(
     }
 }
 
-fn wait_fifo_readable(fd: RawFd, stop_fd: Option<RawFd>, after_eof: bool) -> std::io::Result<()> {
+fn wait_fifo_readable(fd: RawFd, signal_fd: Option<RawFd>, after_eof: bool) -> std::io::Result<bool> {
     let mut descriptors = [
         libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
-        libc::pollfd { fd: stop_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: signal_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
     ];
-    poll_encoder_input(&mut descriptors, if stop_fd.is_some() { -1 } else { 5 })?;
+    poll_encoder_input(&mut descriptors, if signal_fd.is_some() { -1 } else { 5 })?;
     // A named FIFO keeps reporting HUP after its writer disconnects. During
     // an allowed reopen, back off until another writer attaches or stop fires.
     let fifo_events = descriptors[0].revents;
@@ -685,7 +714,7 @@ fn wait_fifo_readable(fd: RawFd, stop_fd: Option<RawFd>, after_eof: bool) -> std
     {
         poll_encoder_input(&mut descriptors[1..], 5)?;
     }
-    Ok(())
+    Ok(descriptors[1].revents != 0)
 }
 
 fn poll_encoder_input(descriptors: &mut [libc::pollfd], timeout_ms: libc::c_int) -> std::io::Result<()> {
@@ -757,6 +786,7 @@ mod tests {
     enum FifoStep {
         Bytes(Vec<u8>),
         Eof,
+        WouldBlock,
     }
 
     struct ScriptedFifo {
@@ -779,7 +809,7 @@ mod tests {
                         self.current = Some(std::io::Cursor::new(bytes));
                     }
                     Some(FifoStep::Eof) => return Ok(0),
-                    None => return Err(std::io::ErrorKind::WouldBlock.into()),
+                    Some(FifoStep::WouldBlock) | None => return Err(std::io::ErrorKind::WouldBlock.into()),
                 }
             }
         }
@@ -936,6 +966,7 @@ mod tests {
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
+                None,
             )?,
             TaggedFrameRead::Full
         );
@@ -948,6 +979,7 @@ mod tests {
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
+                None,
             )?,
             TaggedFrameRead::Repeat
         );
@@ -970,6 +1002,7 @@ mod tests {
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
+            None,
         )?;
         let repeat = read_tagged_nv12_frame(
             &mut fifo,
@@ -977,6 +1010,7 @@ mod tests {
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
+            None,
         )?;
 
         assert_ne!(
@@ -1002,6 +1036,7 @@ mod tests {
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
+            None,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -1016,6 +1051,7 @@ mod tests {
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
+            None,
         )
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -1045,6 +1081,7 @@ mod tests {
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
+                None,
             )?,
             TaggedFrameRead::Ended
         );
@@ -1056,6 +1093,7 @@ mod tests {
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
+                None,
             )?,
             TaggedFrameRead::Full
         );
@@ -1086,11 +1124,42 @@ mod tests {
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
+                None,
             )?,
             TaggedFrameRead::Full
         );
         assert!(have_complete_frame);
         assert_eq!(frame, [0x33, 0x44, 0x55, 0x66]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_partial_new_picture_has_priority_over_an_idle_idr() -> std::io::Result<()> {
+        let mut fifo = ScriptedFifo {
+            steps: [
+                FifoStep::Bytes(vec![0, 5, 6]),
+                FifoStep::WouldBlock,
+                FifoStep::Bytes(vec![7, 8]),
+            ].into(),
+            current: None,
+        };
+        let mut frame = [1, 2, 3, 4];
+        let mut valid = true;
+        let pending = AtomicBool::new(true);
+        let stopped = AtomicBool::new(false);
+        let mut waited = false;
+        let mut wait = |after_eof: bool| {
+            assert!(!after_eof);
+            waited = true;
+            Ok(())
+        };
+        assert_eq!(
+            read_tagged_nv12_frame(&mut fifo, &mut frame, &mut valid, &stopped, &mut wait, Some(&pending))?,
+            TaggedFrameRead::Full,
+        );
+        assert!(waited && valid);
+        assert_eq!(frame, [5, 6, 7, 8]);
+        assert!(pending.load(Ordering::Relaxed), "the caller will force the new picture to an IDR");
         Ok(())
     }
 
@@ -1184,6 +1253,7 @@ mod tests {
                 &mut have_complete_frame,
                 &wake.stopped,
                 &mut wait,
+                None,
             )?
         };
         assert_eq!(result, TaggedFrameRead::Full);
@@ -1194,6 +1264,7 @@ mod tests {
 
         let (mut reader, _writer) = pipe()?;
         let (stop, wake) = EncoderStop::channel();
+        let _retained_sender = stop.keyframe_signal().expect("native wake socket");
         assert!(wake.signal.is_some());
         let (polling, entered) = std::sync::mpsc::channel();
         let idle = std::thread::spawn(move || {
@@ -1209,6 +1280,7 @@ mod tests {
                 &mut have_complete_frame,
                 &wake.stopped,
                 &mut wait,
+                None,
             )
         });
         assert!(!entered.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
@@ -1216,6 +1288,64 @@ mod tests {
         drop(stop);
         assert_eq!(idle.join().expect("idle reader panicked")?, TaggedFrameRead::Stopped);
         assert_eq!(periodic_wake, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_tagged_idle_request_emits_a_keyframe_before_the_next_capture_record() -> Result<()> {
+        use std::{fs::OpenOptions, io::Write, os::unix::ffi::OsStrExt, time::Duration};
+
+        let private = tempfile::tempdir()?;
+        let path = private.path().join("capture.fifo");
+        let name = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: name is NUL-terminated and lives through mkfifo.
+        if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut input = OpenOptions::new().read(true).write(true).open(&path)?;
+        let (width, height) = (32, 32);
+        let luma = (width * height) as usize;
+        let full = |level| {
+            let mut record = vec![128; 1 + luma * 3 / 2];
+            record[0] = 0;
+            record[1..=luma].fill(level);
+            record
+        };
+        input.write_all(&full(48))?;
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let pending = Arc::new(AtomicBool::new(false));
+        let worker_pending = pending.clone();
+        let (stop, wake) = EncoderStop::channel();
+        let signal = stop.keyframe_signal();
+        let worker = tokio::task::spawn_blocking(move || {
+            run(path.to_str().context("test FIFO path")?, "libx264", width, height, 30, 4000, 23,
+                false, tx, 0, worker_pending, wake, crate::latency::LatencyTracker::new(0), true)
+        });
+        let first = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
+        let request = || -> Result<()> {
+            pending.store(true, Ordering::Relaxed);
+            if let Some(mut signal) = signal.as_deref() {
+                signal.write_all(&[1])?;
+            }
+            Ok(())
+        };
+
+        request()?;
+        let repeat = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            .context("idle keyframe waited for another capture record")??;
+        assert!(repeat.is_idr && repeat.codec_config.is_some());
+        request()?;
+        assert!(tokio::time::timeout(Duration::from_millis(60), rx.recv()).await.is_err(),
+            "only one extra IDR may be generated between capture records");
+        input.write_all(&full(208))?;
+        let changed = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
+        assert!(changed.is_idr && changed.codec_config.is_some());
+        let pixels = decode_h264_luma_sequence(&[first, repeat, changed], width, height)?;
+        assert!(pixels[0].abs_diff(pixels[1]) <= 2);
+        assert!(pixels[1].abs_diff(pixels[2]) >= 80);
+
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(2), worker).await???;
         Ok(())
     }
 

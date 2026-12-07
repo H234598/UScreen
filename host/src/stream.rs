@@ -5,6 +5,7 @@ use bytes::Bytes;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -244,8 +245,24 @@ struct VideoSessionState {
     requested: Option<u64>,
     generation: u64,
     vaapi_ready: bool,
-    native_keyframe_request: Option<Arc<AtomicBool>>,
+    native_keyframe_request: Option<NativeKeyframeRequest>,
     gop: JoinReplay,
+}
+
+struct NativeKeyframeRequest {
+    pending: Arc<AtomicBool>,
+    signal: Option<Arc<UnixStream>>,
+}
+
+impl NativeKeyframeRequest {
+    fn request(&self) {
+        if !self.pending.swap(true, Ordering::Relaxed) {
+            if let Some(mut signal) = self.signal.as_deref() {
+                // The socket is nonblocking. If it is full, a wake is already queued.
+                let _ = std::io::Write::write_all(&mut signal, &[1]);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -360,7 +377,7 @@ impl VideoSession<'_> {
             return false;
         }
         if let Some(request) = &state.native_keyframe_request {
-            request.store(true, Ordering::Relaxed);
+            request.request();
             return true;
         }
         if !allow_restart || !state.vaapi_ready {
@@ -591,11 +608,21 @@ impl VideoSessions {
     }
 
     #[cfg(any(feature = "inproc-encoder", test))]
-    pub(crate) fn set_native_keyframe_request(&self, generation: u64, request: Arc<AtomicBool>) {
+    pub(crate) fn set_native_keyframe_request(
+        &self, generation: u64, pending: Arc<AtomicBool>, signal: Option<Arc<UnixStream>>,
+    ) {
         let mut state = self.state.lock().unwrap();
         if state.generation == generation {
-            state.native_keyframe_request = Some(request);
+            state.native_keyframe_request = Some(NativeKeyframeRequest { pending, signal });
         }
+    }
+
+    fn request_native_keyframe(&self) -> bool {
+        if let Some(request) = &self.state.lock().unwrap().native_keyframe_request {
+            request.request();
+            return true;
+        }
+        false
     }
 
     pub fn publish_first_vaapi_idr(
@@ -821,7 +848,7 @@ impl StreamServer {
         }
         session.mirror = mirror;
         // The in-process encoder handles its own keyframe requests.
-        if viewer != Viewer::Mirror {
+        if viewer != Viewer::Mirror && !sessions.request_native_keyframe() {
             idr_wanted.store(true, Ordering::SeqCst);
         }
 
@@ -2458,7 +2485,7 @@ mod tests {
         let latency = LatencyTracker::new(0);
         let sessions = VideoSessions::with_latency(latency.clone());
         let native_keyframe = Arc::new(AtomicBool::new(false));
-        sessions.set_native_keyframe_request(0, native_keyframe.clone());
+        sessions.set_native_keyframe_request(0, native_keyframe.clone(), None);
         let (tx, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
         let (session, rx) = sessions.join(&rx, Viewer::Tablet);
         let (mut wire, mut writer) = tokio::io::duplex(12);
@@ -2518,7 +2545,10 @@ mod tests {
         let sessions = VideoSessions::default();
         let (_, rx) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
         let old_keyframe = Arc::new(AtomicBool::new(false));
-        sessions.set_native_keyframe_request(0, old_keyframe.clone());
+        let (sender, mut wake) = UnixStream::pair().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        wake.set_nonblocking(true).unwrap();
+        sessions.set_native_keyframe_request(0, old_keyframe.clone(), Some(Arc::new(sender)));
         let (mirror, _) = sessions.join(&rx, Viewer::Mirror);
         assert!(!mirror.request_resync(0, false));
         let (direct, _) = sessions.join(&rx, Viewer::Tablet);
@@ -2526,15 +2556,19 @@ mod tests {
         assert!(!old_keyframe.load(Ordering::Relaxed));
         drop(mirror);
         assert!(direct.request_resync(0, false));
+        assert!(direct.request_resync(0, false));
+        let mut bytes = [0; 2];
+        assert_eq!(std::io::Read::read(&mut wake, &mut bytes).unwrap(), 1);
+        assert_eq!(bytes[0], 1, "concurrent requests share one wake");
         assert!(old_keyframe.swap(false, Ordering::Relaxed));
 
         sessions.close_generation();
-        sessions.set_native_keyframe_request(0, old_keyframe.clone());
+        sessions.set_native_keyframe_request(0, old_keyframe.clone(), None);
         assert!(!direct.request_resync(0, false));
         assert!(!direct.request_resync(1, false));
         assert!(!old_keyframe.load(Ordering::Relaxed));
         let new_keyframe = Arc::new(AtomicBool::new(false));
-        sessions.set_native_keyframe_request(1, new_keyframe.clone());
+        sessions.set_native_keyframe_request(1, new_keyframe.clone(), None);
         assert!(direct.request_resync(1, false));
         assert!(new_keyframe.load(Ordering::Relaxed));
     }

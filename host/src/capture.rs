@@ -2618,8 +2618,9 @@ impl CaptureManager {
                     let fifo = self.fifo_size_link.clone().context("No size-bound capture FIFO")?;
                     let repeat_records = self.capture_repeat_enabled();
                     let (stop, wake) = crate::encoder::EncoderStop::channel();
+                    let idle_signal = if repeat_records { stop.keyframe_signal() } else { None };
+                    self.video_sessions.set_native_keyframe_request(generation, idr.clone(), idle_signal);
                     stop_encode = Some(stop);
-                    self.video_sessions.set_native_keyframe_request(generation, idr.clone());
                     Some(tokio::task::spawn_blocking(move || {
                         crate::encoder::run(
                             &fifo, &name, w, h, fps, bitrate, quality, ten_bit, tx2, generation, idr, wake,
