@@ -3103,15 +3103,16 @@ impl CaptureManager {
         generation: u64,
         cached_keyframe: Option<&str>,
         output_ready: Arc<AtomicBool>,
-        tracked: Option<(tokio::process::ChildStderr, Option<OutputFrameRevisions>)>,
+        tracked: Option<(impl tokio::io::AsyncRead + Unpin, Option<OutputFrameRevisions>)>,
     ) -> Result<()> {
         let report_rate = tracing::enabled!(tracing::Level::DEBUG);
         let mut total: u64 = 0;
         let mut frames: u64 = 0;
         let mut last_log = Instant::now();
         let (mut mux_notes, mut revisions) = tracked.map_or((None, None), |(stderr, revisions)| {
-            (Some(BufReader::new(stderr).lines()), revisions)
+            (Some(BufReader::new(stderr)), revisions)
         });
+        let mut mux_line = Vec::new();
         let mut avi = if revisions.is_some() {
             crate::avi::AviDemuxer::with_empty_frames()
         } else {
@@ -3128,28 +3129,39 @@ impl CaptureManager {
                 biased;
                 note = async {
                     match mux_notes.as_mut() {
-                        Some(lines) => lines.next_line().await,
+                        Some(stderr) => stderr.read_until(b'\n', &mut mux_line).await,
                         None => std::future::pending().await,
                     }
                 } => {
                     match note {
-                        Ok(Some(line)) => {
-                            let note = line.rsplit('\r').next().unwrap_or(&line);
-                            if let Some(record) = note.strip_prefix("USCREEN_SLOT ") {
-                                if let Some(revisions) = revisions.as_mut() {
-                                    revisions.record(record);
+                        Ok(0) if mux_line.is_empty() => mux_notes = None,
+                        Ok(_) => {
+                            let bytes = mux_line.strip_suffix(b"\n").map_or(mux_line.as_slice(), |line| {
+                                line.strip_suffix(b"\r").unwrap_or(line)
+                            });
+                            match std::str::from_utf8(bytes) {
+                                Ok(line) => {
+                                    let note = line.rsplit('\r').next().unwrap_or(line);
+                                    if let Some(record) = note.strip_prefix("USCREEN_SLOT ") {
+                                        if let Some(revisions) = revisions.as_mut() {
+                                            revisions.record(record);
+                                        }
+                                    } else {
+                                        eprintln!("{line}");
+                                    }
                                 }
-                            } else {
-                                eprintln!("{line}");
+                                // Keep draining driver logs even when a line is malformed.
+                                Err(_) => revisions = None,
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                            // Keep FFmpeg's log pipe open even if a driver
-                            // prints a line that cannot be decoded as UTF-8.
                             revisions = None;
                         }
                         _ => mux_notes = None,
                     }
+                    // A video read may interrupt a partially read stderr line.
+                    // Clear it only after this branch has consumed the result.
+                    mux_line.clear();
                     continue;
                 }
                 result = avi.read_frames(&mut stdout, 512 * 1024) => result?,
@@ -4440,7 +4452,7 @@ mod tests {
             let ready = Arc::new(AtomicBool::new(false));
             tokio::time::timeout(Duration::from_secs(10), CaptureManager::read_loop(
                 stdout, tx, sessions, crate::latency::LatencyTracker::new(0), Codec::Hevc, 0, Some("VAAPI"),
-                ready.clone(), None,
+                ready.clone(), None::<(tokio::process::ChildStderr, _)>,
             )).await??;
             assert!(child.wait().await?.success());
             assert!(ready.load(Ordering::Acquire));
@@ -4467,6 +4479,57 @@ mod tests {
         check_capture_revisions("h264_vaapi", 60, 44_000).await?;
         check_capture_revisions("hevc_vaapi", 120, 12_000).await?;
         check_capture_revisions("hevc_vaapi", 120, 60_000).await
+    }
+
+    #[tokio::test]
+    async fn mux_notes_keep_partial_lines_across_video_reads_and_recover_from_invalid_utf8() -> Result<()> {
+        for invalid_utf8 in [false, true] {
+            let (stderr, mut notes) = tokio::io::duplex(128);
+            let (stdout, mut video) = tokio::io::duplex(128);
+            let raw = SharedRawRevisions::default();
+            for record in ["1 12 0 7", "1 12 1 8", "1 12 2 9"] {
+                raw.lock().unwrap().record(record);
+            }
+            let revisions = OutputFrameRevisions::new(raw, (1, 12), 30);
+            let (tx, mut rx) = broadcast::channel(8);
+            let run = CaptureManager::read_loop(
+                stdout, tx, Arc::new(crate::stream::VideoSessions::default()),
+                crate::latency::LatencyTracker::new(0), Codec::H264, 0, None,
+                Arc::new(AtomicBool::new(false)), Some((stderr, Some(revisions))),
+            );
+            tokio::pin!(run);
+
+            // A ready AVI header interrupts the first read of this mux note.
+            notes.write_all(b"driver progress\rUSCREEN_SLOT 0 0 ").await?;
+            video.write_all(b"LIST\0\0\0\0movi").await?;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert!(rx.is_empty());
+
+            let avi_frame = b"00dc\x06\0\0\0\0\0\0\x01\x61\x80";
+            notes.write_all(b"0 0 1/30\r\n").await?;
+            video.write_all(avi_frame).await?;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(rx.try_recv()?.raw_revision, Some(7));
+
+            if invalid_utf8 {
+                notes.write_all(b"driver error \xff\n").await?;
+            }
+            // Preserve the last unterminated line when stderr reaches EOF.
+            notes.write_all(b"USCREEN_SLOT 1 1 1 1 1/30").await?;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            drop(notes);
+            video.write_all(avi_frame).await?;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(rx.try_recv()?.raw_revision, (!invalid_utf8).then_some(8));
+
+            // AVI frames are still sent after the logging pipe closes.
+            video.write_all(avi_frame).await?;
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert_eq!(rx.try_recv()?.raw_revision, None);
+            drop(video);
+            run.await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]
