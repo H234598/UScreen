@@ -1107,6 +1107,32 @@ fn spawn_encoder(command: &mut Command, raw: bool) -> std::io::Result<tokio::pro
         .kill_on_drop(true).spawn()
 }
 
+#[cfg(target_os = "linux")]
+const PREVIEW_ENCODER_PIPE_CAPACITY: libc::c_int = 128 * 1024;
+
+#[cfg(target_os = "linux")]
+fn grow_preview_encoder_input(stdin: &tokio::process::ChildStdin, size: FrameSize) {
+    use std::os::fd::AsRawFd;
+
+    let (width, height) = dimensions(size);
+    // Match the capture helper's threshold for large NV12 preview transfers.
+    // The resized pipe still holds less than one picture.
+    let bytes = u64::from(width) * u64::from(height) * 3 / 2;
+    if bytes < 6 * PREVIEW_ENCODER_PIPE_CAPACITY as u64 {
+        return;
+    }
+
+    let fd = stdin.as_raw_fd();
+    // The ChildStdin owns the descriptor for both synchronous fcntl calls.
+    // A kernel limit can prevent growth, so use whatever capacity is available.
+    unsafe {
+        let current = libc::fcntl(fd, libc::F_GETPIPE_SZ);
+        if current > 0 && current < PREVIEW_ENCODER_PIPE_CAPACITY {
+            let _ = libc::fcntl(fd, libc::F_SETPIPE_SZ, PREVIEW_ENCODER_PIPE_CAPACITY);
+        }
+    }
+}
+
 async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, EvdiRendition)>,
     mut size_watch: Option<SizeWatch>, raw: Option<Arc<RawPreviewLease>>,
     mut idle: watch::Receiver<()>, frames: PreviewOutput, ready: &watch::Sender<bool>,
@@ -1162,6 +1188,8 @@ async fn run_encoder(args: Vec<String>, native: Option<(&NativePreviewEncoder, E
         result = async {
             if let Some(raw) = raw {
                 let stdin = stdin.context("preview encoder stdin")?;
+                #[cfg(target_os = "linux")]
+                grow_preview_encoder_input(&stdin, raw.size);
                 let (content_tx, content_rx) = mpsc::channel(2);
                 let source = Arc::downgrade(&raw);
                 let input = forward_raw_preview(raw, stdin, content_tx, advance_still, repeat_input);
@@ -3569,6 +3597,38 @@ printf 'static-resume-v1\n'
         let raw = Arc::new(RawPreviewLease { size: (2, 2), producer: None, producer_watch: None, mode, frames: source,
             error: Arc::new(OnceLock::new()), _lifetime: lifetime });
         (frames, raw)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn preview_encoder_pipe_grows_only_for_large_input_when_available() {
+        use std::os::fd::AsRawFd;
+
+        fn capacity(stdin: &tokio::process::ChildStdin) -> libc::c_int {
+            unsafe { libc::fcntl(stdin.as_raw_fd(), libc::F_GETPIPE_SZ) }
+        }
+
+        let mut encoder = spawn_encoder(&mut Command::new("cat"), true).unwrap();
+        let stdin = encoder.stdin.as_ref().unwrap();
+        let before = capacity(stdin);
+        assert!(before > 0);
+        grow_preview_encoder_input(stdin, (320, 240));
+        assert_eq!(capacity(stdin), before);
+
+        let mut probe = spawn_encoder(&mut Command::new("cat"), true).unwrap();
+        let fd = probe.stdin.as_ref().unwrap().as_raw_fd();
+        let kernel_capacity = if before < PREVIEW_ENCODER_PIPE_CAPACITY {
+            unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, PREVIEW_ENCODER_PIPE_CAPACITY) }
+        } else {
+            before
+        };
+        probe.kill().await.unwrap();
+
+        grow_preview_encoder_input(stdin, (960, 600));
+        let after = capacity(stdin);
+        assert_eq!(after, before.max(kernel_capacity));
+        eprintln!("preview encoder pipe: {before} -> {after} bytes");
+        encoder.kill().await.unwrap();
     }
 
     #[test]
