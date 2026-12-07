@@ -79,6 +79,9 @@ static _Thread_local bool use_preview_deadline_fixture_clock;
 static bool expire_inside_poll;
 static _Thread_local bool inside_fixture_poll;
 static atomic_uint preview_initial_polls;
+static int event_loop_drm = -1;
+static int event_loop_control = -1;
+static unsigned int event_loop_polls;
 
 static int preview_fixture_clock_gettime(clockid_t clock, struct timespec *time) {
     if (use_preview_deadline_fixture_clock && clock == CLOCK_MONOTONIC) {
@@ -222,7 +225,37 @@ static void observe_full_fifo_wait(const struct pollfd *fds, nfds_t count) {
     }
 }
 
+static void *signal_capture_shutdown(void *unused) {
+    (void)unused;
+    /* Deliver SIGTERM to this thread before the capture thread enters poll. */
+    assert(raise(SIGTERM) == 0);
+    return NULL;
+}
+
 static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
+    if (event_loop_drm >= 0 && fds[0].fd == event_loop_drm) {
+        assert(ms == -1 && "idle capture must wait for an event");
+        switch (event_loop_polls++) {
+        case 0:
+        case 2:
+            assert(eventfd_write(event_loop_drm, 1) == 0);
+            break;
+        case 1: {
+            unsigned char fps = 90;
+            assert(write(event_loop_control, &fps, 1) == 1);
+            break;
+        }
+        case 3: {
+            assert(grabs == 1 && update_requests == 2);
+            pthread_t signal_thread;
+            assert(pthread_create(&signal_thread, NULL, signal_capture_shutdown, NULL) == 0);
+            assert(pthread_join(signal_thread, NULL) == 0);
+            break;
+        }
+        default:
+            assert(false && "unexpected capture poll");
+        }
+    }
     if (count == 1 && ms == 0 && fds[0].fd >= 0
             && (fds[0].events & POLLOUT) && fds[0].fd == atomic_load(&quantized_fifo_to_count))
         atomic_fetch_add(&quantized_fifo_polls, 1);
@@ -304,6 +337,25 @@ bool evdi_request_update(evdi_handle handle, int buffer_id) {
     }
     update_requests++;
     return update_ready_immediately;
+}
+
+evdi_selectable evdi_get_event_ready(evdi_handle handle) {
+    (void)handle;
+    return event_loop_drm;
+}
+
+void evdi_handle_events(evdi_handle handle, struct evdi_event_context *context) {
+    (void)handle;
+    eventfd_t wake;
+    assert(eventfd_read(event_loop_drm, &wake) == 0);
+    if (!g_have_mode) {
+        context->mode_changed_handler((struct evdi_mode){
+            .width = 16, .height = 8, .refresh_rate = 60,
+            .bits_per_pixel = 32, .pixel_format = FOURCC('X', 'R', '2', '4'),
+        }, context->user_data);
+    } else {
+        context->update_ready_handler(0, context->user_data);
+    }
 }
 
 static void mode(int w, int h, unsigned fmt) {
@@ -3228,6 +3280,24 @@ static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) 
     free(previous);
 }
 
+static void capture_event_loop_waits_without_timer(void) {
+    int controls[2];
+    assert(pipe(controls) == 0);
+    assert(dup2(controls[0], STDIN_FILENO) == STDIN_FILENO);
+    close(controls[0]);
+    event_loop_control = controls[1];
+    event_loop_drm = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(event_loop_drm >= 0);
+    assert(setup_shutdown_signals());
+    assert(setenv("USCREEN_FRAME_RATE_CONTROL", "1", 1) == 0);
+    run_event_loop(g_handle, 0);
+    assert(event_loop_polls == 4 && g_have_mode && g_update_state == UPDATE_WAITING);
+    assert(atomic_load(&g_fps) == 90 && g_latest_valid);
+    close(event_loop_drm);
+    close(event_loop_control);
+    puts("CAPTURE_EVENT_LOOP_WAKES_ON_EVENTS");
+}
+
 int main(int argc, char **argv) {
     int preview_w, preview_h;
     preview_dimensions(2960, 1848, &preview_w, &preview_h);
@@ -3244,6 +3314,12 @@ int main(int argc, char **argv) {
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
     const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "capture-event-loop") == 0) {
+        capture_event_loop_waits_without_timer();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "early-successor-damage") == 0) {
         fifo_advances_two_still_repeats_after_idle();
         close(g_writer_event);

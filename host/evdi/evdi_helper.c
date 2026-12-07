@@ -26,7 +26,9 @@
 
 static evdi_handle g_handle = EVDI_INVALID_HANDLE;
 static int g_device_index = -1;
-static volatile int g_running = 1;
+static atomic_bool g_running = true;
+/* Keep the descriptor valid until process exit, including during cleanup. */
+static int g_shutdown_event = -1;
 
 static int g_capture_fifo_fd = -1;
 static const char *g_fifo_path = NULL;
@@ -224,7 +226,21 @@ static volatile long long g_last_request_ms = 0;
 
 static void handle_signal(int sig) {
     (void)sig;
-    g_running = 0;
+    /* A signal can reach a worker or arrive just before the event thread
+       blocks. Leave a readable event in either case. */
+    int saved_errno = errno;
+    uint64_t wake = 1;
+    while (write(g_shutdown_event, &wake, sizeof(wake)) < 0 && errno == EINTR) {}
+    errno = saved_errno;
+}
+
+static bool setup_shutdown_signals(void) {
+    g_shutdown_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (g_shutdown_event < 0)
+        return false;
+    struct sigaction action = { .sa_handler = handle_signal };
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGINT, &action, NULL) == 0 && sigaction(SIGTERM, &action, NULL) == 0;
 }
 
 static long long now_ms(void) {
@@ -2678,6 +2694,7 @@ static void run_event_loop(evdi_handle handle, int card) {
     struct pollfd fds[] = {
         { .fd = evdi_get_event_ready(handle), .events = POLLIN },
         { .fd = getenv("USCREEN_FRAME_RATE_CONTROL") ? STDIN_FILENO : -1, .events = POLLIN },
+        { .fd = g_shutdown_event, .events = POLLIN },
     };
 
     long long last_stats_ms = now_ms();
@@ -2695,21 +2712,14 @@ static void run_event_loop(evdi_handle handle, int card) {
            the loop would spin at 100% of a core. Wait on events only. */
         int timeout_ms;
         if (!g_have_mode) {
-            timeout_ms = 100;
+            timeout_ms = -1;
         } else if (g_update_state == UPDATE_READY) {
             timeout_ms = 0;
         } else if (g_update_state == UPDATE_WAITING) {
-            /* Waiting for update_ready. The capture deadline below has
-               already passed and cannot advance until the request
-               completes, so deriving a timeout from it yields 0 forever and
-               poll returns instantly — the loop then burns a whole core.
-               This is not a rare state: a still desktop, or a disabled
-               virtual output (the tablet unplugged or switched to
-               pen-only), leaves a request pending for as long as it lasts.
-               update_ready wakes poll the moment it arrives, so a fixed
-               sleep delays nothing; it only bounds how often the loop does
-               its housekeeping (statistics, the fallback grab). */
-            timeout_ms = 1000;
+            /* A still desktop can leave a request pending indefinitely.
+               Only the driver's update_ready event advances it. Retain the
+               timer in diagnostic mode so capture statistics keep reporting. */
+            timeout_ms = g_capture_stats ? 1000 : -1;
         } else {
             /* DRM and frame-rate changes can wake poll before this deadline. */
             long long due = g_last_request_ms + capture_request_period_ms();
@@ -2717,12 +2727,15 @@ static void run_event_loop(evdi_handle handle, int card) {
             if (timeout_ms < 0) timeout_ms = 0;
         }
 
-        int ret = poll(fds, 2, timeout_ms);
+        int ret = poll(fds, sizeof(fds) / sizeof(fds[0]), timeout_ms);
         if (ret < 0) {
             if (errno == EINTR) continue;
             fprintf(stderr, "[evdi-helper] poll() error: %s\n", strerror(errno));
             break;
         }
+
+        if (fds[2].revents)
+            break;
 
         if (ret > 0 && (fds[0].revents & POLLIN)) {
             /* update_ready / mode_changed handlers fire from here */
@@ -2900,11 +2913,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = handle_signal;
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
+    if (!setup_shutdown_signals()) {
+        perror("[evdi-helper] Set up shutdown signals");
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
 
     /* Reuse an existing EVDI device if one is free (e.g. from a previous
