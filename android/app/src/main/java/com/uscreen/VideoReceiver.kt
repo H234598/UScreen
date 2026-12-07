@@ -148,6 +148,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     // attempt-local array so they cannot grow the retained scratch space.
     private val sizeHeader = ByteArray(4)
     private val receivePacketBuffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(512 * 1024) }
+    private val readAheadBuffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(4 * 1024) }
 
     /**
      * Output watchdog. The input-side check below catches a decoder that
@@ -662,7 +663,13 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 val idleIdrMs = 2 * streamFps.coerceIn(1, Prefs.MAX_FPS) * 200
                 val startupTimeoutMs = STREAM_TIMEOUT_MS + if (mimeType == MIME_TYPE) idleIdrMs else 0
                 val connectedNanos = openedAhead ?: openVideoConnection(connection, token)
-                val inputStream = connection.getInputStream()
+                val socketInput = connection.getInputStream()
+                // Older measured runtimes lost more time copying than they
+                // gained by combining the header and payload reads.
+                val readAhead = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    VideoReadAhead(socketInput, readAheadBuffer)
+                } else null
+                val inputStream = readAhead ?: socketInput
                 val startupDeadline = System.nanoTime() + startupTimeoutMs * 1_000_000L
 
                 var packetBuf = receivePacketBuffer
@@ -682,6 +689,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                         Log.w(TAG, "Invalid packet size: $frameSize, reconnecting")
                         break // Reconnect
                     }
+                    readAhead?.packetSizeKnown(frameSize)
 
                     if (packetBuf.size < frameSize) {
                         packetBuf = ByteArray(frameSize + frameSize / 2)
