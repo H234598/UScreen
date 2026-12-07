@@ -1458,18 +1458,24 @@ async fn wait_for_constrained_preview_room(
     prefetched: &mut VecDeque<PendingPreview>, idr_wire_bytes: impl Fn(&PreviewFrame) -> Option<usize>,
 ) -> Option<usize> {
     loop {
-        let replacement = prefetched.iter().enumerate().filter_map(|(index, frame)| {
-            let bytes = idr_wire_bytes(frame.as_ref().ok()?)?;
-            (bytes < wire_bytes).then_some((index, bytes))
-        }).min_by_key(|&(_, bytes)| bytes);
-        let required = replacement.map_or(wire_bytes, |(_, bytes)| bytes);
-        // Wait for either packet's credit. If both fit, preserve wire order.
+        let required = prefetched.iter()
+            .filter_map(|frame| idr_wire_bytes(frame.as_ref().ok()?))
+            .fold(wire_bytes, usize::min);
+        // Wait for enough credit to send at least one candidate. Keep wire
+        // order if the pending packet fits, otherwise use the freshest IDR
+        // that the returned credit can admit.
         // Buffer at most one queue's worth of frames and preserve any gap
         // notification in its original position.
         tokio::select! {
             biased;
             credit = timing.wait_for_preview_room(required, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES) => {
-                return replacement.filter(|_| credit < wire_bytes).map(|(index, _)| index);
+                if credit >= wire_bytes {
+                    return None;
+                }
+                return prefetched.iter().enumerate().rev().find_map(|(index, frame)| {
+                    let bytes = idr_wire_bytes(frame.as_ref().ok()?)?;
+                    (bytes <= credit).then_some(index)
+                });
             }
             frame = pending.recv(),
                 if prefetched.len() < PREVIEW_QUEUE && prefetched.back().is_none_or(Result::is_ok) =>
@@ -2563,12 +2569,15 @@ printf 'static-resume-v1\n'
 
     #[tokio::test(start_paused = true)]
     async fn constrained_preview_uses_a_fitting_idr_without_waiting_for_blocked_packet_expiry() {
-        // A successor can fit immediately or only after one ACK. If that ACK
-        // also admits the original picture, preserve the original order.
-        for (first, second, blocked, smaller, ack, expected) in [
-            (8192, 7168, 2048, 512, false, 5u8),
-            (2048, 13312, 4096, 1536, true, 5),
-            (8192, 7168, 2048, 1536, true, 3),
+        // An ACK can admit the original, the freshest replacement, or only
+        // an older replacement when the freshest one needs more bytes.
+        for (first, second, blocked, smaller, newest, ack, expected) in [
+            (8192, 7168, 2048, 512, None, false, 5u8),
+            (2048, 13312, 4096, 1536, None, true, 5),
+            (8192, 7168, 2048, 1536, None, true, 3),
+            (2048, 13312, 4096, 1536, Some(2304), true, 6),
+            (2048, 13312, 4096, 1536, Some(3512), true, 5),
+            (2048, 13312, 4096, 1536, Some(1536), true, 6),
         ] {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(32 * 1024);
@@ -2600,6 +2609,9 @@ printf 'static-resume-v1\n'
             assert!(tokio::time::timeout(Duration::from_millis(20), read_packet(&mut client)).await.is_err());
             publish(4, 128, false);
             publish(5, smaller, true);
+            if let Some(size) = newest {
+                publish(6, size, true);
+            }
             if ack {
                 assert!(tokio::time::timeout(Duration::from_millis(20), read_packet(&mut client)).await.is_err());
                 latency.on_decoded(1);
@@ -2607,7 +2619,12 @@ printf 'static-resume-v1\n'
             let received = tokio::time::timeout(Duration::from_millis(100), read_packet(&mut client)).await
                 .expect("a fitting IDR is already available within the byte budget").unwrap();
             assert_eq!(&received[..5], b"\x01\0\0\0\x03");
-            let size = if expected == 5 { smaller } else { blocked };
+            let size = match expected {
+                3 => blocked,
+                5 => smaller,
+                6 => newest.unwrap(),
+                _ => unreachable!(),
+            };
             assert_eq!(received.len(), size + 5);
             assert!(received[5..].iter().all(|&byte| byte == expected));
             if expected == 3 {
