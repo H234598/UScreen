@@ -1464,10 +1464,16 @@ async fn wait_for_constrained_preview_room(
             .fold(wire_bytes, usize::min);
         // Wait for enough credit to send at least one candidate. Keep wire
         // order when possible, unless a newer picture fits at no extra cost.
-        // Buffer at most one queue's worth of frames and preserve any gap
-        // notification in its original position.
+        // Check already available frames before using credit. A keyframe and
+        // an ACK can both wake this writer before it runs again. Bound how
+        // many frames are examined and preserve any gap in its original place.
         tokio::select! {
             biased;
+            frame = pending.recv(),
+                if prefetched.len() < PREVIEW_QUEUE && prefetched.back().is_none_or(Result::is_ok) =>
+            {
+                prefetched.push_back(frame);
+            }
             credit = timing.wait_for_preview_room(required, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES) => {
                 return prefetched.iter().enumerate().rev().find_map(|(index, frame)| {
                     let frame = frame.as_ref().ok()?;
@@ -1476,11 +1482,6 @@ async fn wait_for_constrained_preview_room(
                     let replaces_pending = credit < wire_bytes || (supersedes && bytes <= wire_bytes);
                     (bytes <= credit && replaces_pending).then_some(index)
                 });
-            }
-            frame = pending.recv(),
-                if prefetched.len() < PREVIEW_QUEUE && prefetched.back().is_none_or(Result::is_ok) =>
-            {
-                prefetched.push_back(frame);
             }
         }
     }
@@ -2571,18 +2572,22 @@ printf 'static-resume-v1\n'
     async fn constrained_preview_uses_a_fitting_idr_without_waiting_for_blocked_packet_expiry() {
         // When an ACK admits the original, only a different known picture
         // with no additional wire cost can take its place.
-        for (first, second, blocked, smaller, newest, ack, expected) in [
-            (8192, 7168, 2048, 512, None, false, 5u8),
-            (2048, 13312, 4096, 1536, None, true, 5),
-            (8192, 7168, 2048, 1536, None, true, 3),
-            (2048, 13312, 4096, 1536, Some((2304, Some(1))), true, 6),
-            (2048, 13312, 4096, 1536, Some((3512, Some(1))), true, 5),
-            (2048, 13312, 4096, 1536, Some((1536, Some(1))), true, 6),
-            (8192, 7168, 2048, 1536, Some((1536, Some(2))), true, 6),
-            (8192, 7168, 2048, 1536, Some((2048, Some(2))), true, 6),
-            (8192, 7168, 2048, 1536, Some((3072, Some(2))), true, 3),
-            (8192, 7168, 2048, 1536, Some((1536, Some(1))), true, 3),
-            (8192, 7168, 2048, 1536, Some((1536, None)), true, 3),
+        let prefetched = Some(Duration::from_millis(20));
+        let same_wakeup = Some(Duration::ZERO);
+        for (first, second, blocked, smaller, newest, ack_after, expected) in [
+            (8192, 7168, 2048, 512, None, None, 5u8),
+            (2048, 13312, 4096, 1536, None, prefetched, 5),
+            (8192, 7168, 2048, 1536, None, prefetched, 3),
+            (2048, 13312, 4096, 1536, Some((2304, Some(1))), prefetched, 6),
+            (2048, 13312, 4096, 1536, Some((3512, Some(1))), prefetched, 5),
+            (2048, 13312, 4096, 1536, Some((1536, Some(1))), prefetched, 6),
+            (8192, 7168, 2048, 1536, Some((1536, Some(2))), prefetched, 6),
+            (8192, 7168, 2048, 1536, Some((2048, Some(2))), prefetched, 6),
+            (8192, 7168, 2048, 1536, Some((3072, Some(2))), prefetched, 3),
+            (8192, 7168, 2048, 1536, Some((1536, Some(1))), prefetched, 3),
+            (8192, 7168, 2048, 1536, Some((1536, None)), prefetched, 3),
+            (8192, 7168, 2048, 1536, Some((1536, Some(2))), same_wakeup, 6),
+            (8192, 7168, 2048, 1536, Some((3072, Some(2))), same_wakeup, 3),
         ] {
             let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
             let (mut client, server) = tokio::io::duplex(32 * 1024);
@@ -2617,8 +2622,10 @@ printf 'static-resume-v1\n'
             if let Some((size, content)) = newest {
                 publish(6, size, true, content);
             }
-            if ack {
-                assert!(tokio::time::timeout(Duration::from_millis(20), read_packet(&mut client)).await.is_err());
+            if let Some(delay) = ack_after {
+                if !delay.is_zero() {
+                    assert!(tokio::time::timeout(delay, read_packet(&mut client)).await.is_err());
+                }
                 latency.on_decoded(1);
             }
             let received = tokio::time::timeout(Duration::from_millis(100), read_packet(&mut client)).await
