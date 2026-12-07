@@ -107,10 +107,12 @@ cargo build --release --manifest-path host/Cargo.toml --features inproc-encoder
 ```
 
 The feature adds an optional libavcodec backend and keeps the FFmpeg child as
-the default. Set `USCREEN_ENCODER_BACKEND=native` in the daemon's environment
-to try in-process encoding for eligible 8-bit VAAPI or NVENC streams. Main10
-and profiles such as the low-bitrate `libx264` path still use FFmpeg. If the
-native encoder reports a failure, the stream restarts with FFmpeg using a new
+the default. Set `USCREEN_ENCODER_BACKEND=auto` in the daemon's environment
+to try in-process encoding for eligible 8-bit VAAPI streams. The
+`USCREEN_ENCODER_BACKEND=native` setting also enables eligible NVENC streams.
+Set `USCREEN_ENCODER_BACKEND=external` to select the FFmpeg child for every
+profile. Main10 and profiles such as the low-bitrate `libx264` path use FFmpeg.
+If the native encoder reports a failure, the stream restarts with FFmpeg using a new
 raw FIFO without disconnecting the display. Preview and mirroring remain
 available.
 
@@ -128,6 +130,11 @@ The feature needs FFmpeg development headers (`ffmpeg-devel` from RPM Fusion
 on Fedora, or `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev` on
 Debian) and compatible shared libraries at runtime. The portable build does
 not enable this feature by default.
+
+For a distribution-specific RPM, stage a daemon built with `inproc-encoder`
+and pass `--define 'with_native_backend 1'` to `rpmbuild`. The RPM build checks
+that the daemon links to libavcodec. The package sets `auto` for the systemd user
+service and RPM records the shared library dependencies.
 
 ## Release APK
 

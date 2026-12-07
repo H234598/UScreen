@@ -546,20 +546,35 @@ enum EncoderBackend {
     Native,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EncoderBackendPreference {
+    External,
+    Auto,
+    Native,
+}
+
+impl EncoderBackendPreference {
+    fn from_env(value: Option<&std::ffi::OsStr>) -> Self {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            Some("auto") => Self::Auto,
+            Some("native") => Self::Native,
+            _ => Self::External,
+        }
+    }
+}
+
 fn select_encoder_backend(
-    requested: bool,
+    preference: EncoderBackendPreference,
     feature_available: bool,
     config: &CaptureConfig,
 ) -> EncoderBackend {
-    let encoder = match config.encoder.as_str() {
-        "vaapih264enc" => "h264_vaapi",
-        name => name,
+    let encoder = config.encoder.as_str();
+    let native_codec_supported = match preference {
+        EncoderBackendPreference::External => false,
+        EncoderBackendPreference::Auto => is_vaapi(encoder),
+        EncoderBackendPreference::Native => is_vaapi(encoder) || matches!(encoder, "h264_nvenc" | "hevc_nvenc"),
     };
-    let native_codec_supported = matches!(
-        encoder,
-        "h264_nvenc" | "hevc_nvenc" | "h264_vaapi" | "hevc_vaapi"
-    );
-    if requested && feature_available && native_codec_supported && !config.ten_bit {
+    if feature_available && native_codec_supported && !config.ten_bit {
         EncoderBackend::Native
     } else {
         EncoderBackend::External
@@ -1005,7 +1020,7 @@ fn parse_capture_snapshot(record: &str, card: u32) -> Option<(DetectedMode, (u32
 
 pub struct CaptureManager {
     config: CaptureConfig,
-    native_backend_requested: bool,
+    encoder_backend_preference: EncoderBackendPreference,
     native_backend_disabled: bool,
     assigned_tablets: watch::Receiver<Vec<u32>>,
     helper_child: Option<RunningHelper>,
@@ -1059,19 +1074,20 @@ impl CaptureManager {
         let (mode_tx, mode_rx) = watch::channel(None);
         let (stream_tx, stream_rx) = watch::channel(None);
         let latency = crate::latency::LatencyTracker::new(config.instance);
-        let native_backend_requested = std::env::var_os(ENCODER_BACKEND_ENV).as_deref()
-            == Some(std::ffi::OsStr::new("native"));
+        let encoder_backend_preference = EncoderBackendPreference::from_env(
+            std::env::var_os(ENCODER_BACKEND_ENV).as_deref(),
+        );
         let native_selected = select_encoder_backend(
-            native_backend_requested,
+            encoder_backend_preference,
             cfg!(feature = "inproc-encoder"),
             &config,
         ) == EncoderBackend::Native;
-        if native_backend_requested && !native_selected {
+        if encoder_backend_preference == EncoderBackendPreference::Native && !native_selected {
             warn!("Native encoder request is unsupported for this build or profile; using external FFmpeg");
         }
         Self {
             config,
-            native_backend_requested,
+            encoder_backend_preference,
             native_backend_disabled: false,
             assigned_tablets,
             helper_child: None,
@@ -1081,7 +1097,7 @@ impl CaptureManager {
             fifo_size_link: None,
             fifo_published_after_ns: 0,
             capture_repeat_requested: capture_repeat_requested(
-                native_backend_requested,
+                encoder_backend_preference != EncoderBackendPreference::External,
                 cfg!(feature = "inproc-encoder"),
                 std::env::var_os(CAPTURE_FIFO_REPEAT_ENV).as_deref(),
             ),
@@ -1106,7 +1122,7 @@ impl CaptureManager {
     fn native_backend_active(&self) -> bool {
         !self.native_backend_disabled
             && select_encoder_backend(
-                self.native_backend_requested,
+                self.encoder_backend_preference,
                 cfg!(feature = "inproc-encoder"),
                 &self.config,
             ) == EncoderBackend::Native
@@ -1970,6 +1986,8 @@ impl CaptureManager {
                   w, h, self.config.width, self.config.height, n);
         }
         if self.native_backend_active() {
+            // A tablet can select a codec the daemon did not probe at startup.
+            crate::encoders::ensure_configured_vaapi(&self.config.encoder).await;
             return Ok((w, h));
         }
         let fifo = fifo_path_for(self.config.instance);
@@ -2306,7 +2324,7 @@ impl CaptureManager {
                     Self::seed_capture_settings(&mut next_config, &s);
                     let after_native = !self.native_backend_disabled
                         && select_encoder_backend(
-                            self.native_backend_requested,
+                            self.encoder_backend_preference,
                             cfg!(feature = "inproc-encoder"),
                             &next_config,
                         ) == EncoderBackend::Native;
@@ -3635,12 +3653,13 @@ while IFS= read -n 1 -r; do :; done
     #[test]
     fn adopt_three_capture_slots_only_after_every_helper_is_verified() -> Result<()> {
         let private = tempfile::tempdir()?;
-        for (native, repeat) in [
-            (true, None),
-            (true, Some("1")),
-            (true, Some("0")),
-            (false, Some("1")),
-            (false, None),
+        for (backend, repeat) in [
+            (Some("auto"), None),
+            (Some("native"), None),
+            (Some("native"), Some("1")),
+            (Some("auto"), Some("0")),
+            (Some("external"), Some("1")),
+            (None, None),
         ] {
             let runtime = tempfile::tempdir_in(private.path())?;
             let mut child = std::process::Command::new(std::env::current_exe()?);
@@ -3652,13 +3671,13 @@ while IFS= read -n 1 -r; do :; done
                 .env_remove("DBUS_SESSION_BUS_ADDRESS").env_remove("XAUTHORITY")
                 .env_remove(CAPTURE_FIFO_REPEAT_ENV)
                 .env_remove(ENCODER_BACKEND_ENV);
-            if native {
-                child.env(ENCODER_BACKEND_ENV, "native");
+            if let Some(value) = backend {
+                child.env(ENCODER_BACKEND_ENV, value);
             }
             if let Some(value) = repeat {
                 child.env(CAPTURE_FIFO_REPEAT_ENV, value);
             }
-            anyhow::ensure!(child.status()?.success(), "Private capture FIFO handover failed: native={native}, repeat={repeat:?}");
+            anyhow::ensure!(child.status()?.success(), "Private capture FIFO handover failed: backend={backend:?}, repeat={repeat:?}");
         }
         Ok(())
     }
@@ -3669,7 +3688,8 @@ while IFS= read -n 1 -r; do :; done
         let runtime = std::env::var_os("USCREEN_PRIVATE_FIFO_HANDOVER").context("No private FIFO fixture")?;
         anyhow::ensure!(Path::new(&runtime).is_dir() && std::env::var_os("XDG_RUNTIME_DIR") == Some(runtime),
             "The FIFO fixture requires a private runtime directory");
-        let native = std::env::var(ENCODER_BACKEND_ENV).as_deref() == Ok("native");
+        let backend = std::env::var(ENCODER_BACKEND_ENV);
+        let native = matches!(backend.as_deref(), Ok("auto" | "native"));
         let repeat = std::env::var_os(CAPTURE_FIFO_REPEAT_ENV);
         let requested = native && repeat.as_deref() != Some(std::ffi::OsStr::new("0"));
         let bash = std::path::Path::new("/bin/bash");
@@ -3712,7 +3732,9 @@ while IFS= read -n 1 -r; do :; done
         let prepared = PreparedCapture::prepare_batch(&slots, build_entries()?, bash).await?;
         let mut managers = Vec::new();
         for (resumed, ((instance, card), origin)) in prepared.into_iter().zip(slots.into_iter().zip(origins)) {
-            let cap = CaptureConfig { instance, card: Some(card), ..Default::default() };
+            let cap = CaptureConfig {
+                instance, card: Some(card), encoder: "h264_vaapi".into(), ..Default::default()
+            };
             let mut manager = CaptureManager::new(cap, watch::channel(Vec::new()).1);
             let producer = manager.preview_producer_rx();
             assert_eq!(*producer.borrow(), None);
@@ -4126,23 +4148,28 @@ fn native_hevc_irap_needs_all_parameter_sets_for_a_new_reader() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn native_backend_selection_is_explicit_and_rejects_main10() {
-        use super::{select_encoder_backend, CaptureConfig, EncoderBackend};
+    fn auto_uses_native_for_eight_bit_vaapi_only_when_available() {
+        use super::{select_encoder_backend, CaptureConfig, EncoderBackend, EncoderBackendPreference::*};
 
         let nvenc = CaptureConfig { encoder: "h264_nvenc".into(), ..CaptureConfig::default() };
-        assert_eq!(select_encoder_backend(false, true, &nvenc), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(true, false, &nvenc), EncoderBackend::External);
-        assert_eq!(select_encoder_backend(true, true, &nvenc), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(External, true, &nvenc), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, &nvenc), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, false, &nvenc), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, true, &nvenc), EncoderBackend::Native);
 
         let hevc = CaptureConfig { encoder: "hevc_vaapi".into(), ..CaptureConfig::default() };
-        assert_eq!(select_encoder_backend(true, true, &hevc), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(Auto, true, &hevc), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(Auto, false, &hevc), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(External, true, &hevc), EncoderBackend::External);
         let alias = CaptureConfig { encoder: "vaapih264enc".into(), ..CaptureConfig::default() };
-        assert_eq!(select_encoder_backend(true, true, &alias), EncoderBackend::Native);
+        assert_eq!(select_encoder_backend(Auto, true, &alias), EncoderBackend::Native);
 
         let main10 = CaptureConfig { ten_bit: true, ..hevc.clone() };
-        assert_eq!(select_encoder_backend(true, true, &main10), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, &main10), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, true, &main10), EncoderBackend::External);
         let software = CaptureConfig { encoder: "libx264".into(), ..nvenc.clone() };
-        assert_eq!(select_encoder_backend(true, true, &software), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Auto, true, &software), EncoderBackend::External);
+        assert_eq!(select_encoder_backend(Native, true, &software), EncoderBackend::External);
     }
 
     #[test]
