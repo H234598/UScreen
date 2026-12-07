@@ -354,7 +354,7 @@ static void small_conversions_do_not_wake_the_pool(void) {
     dirty[last / 8] |= 1u << (last % 8);
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     g_framebuffer[g_off_g] = 255;
-    int generation = g_pool_gen;
+    unsigned int generation = g_pool_gen;
 
     bgra_to_nv12(g_framebuffer, output, dirty, NULL);
     assert(g_pool_gen == generation);
@@ -406,15 +406,25 @@ static void small_scaled_conversions_do_not_wake_the_pool(void) {
     memset(dirty, 0, sizeof(dirty));
     dirty[0] = 1;
     dirty[sizeof(dirty) - 1] = 0x80;
-    int generation = g_pool_gen;
+    unsigned int generation = g_pool_gen;
     bgra_to_nv12(g_framebuffer, output, dirty, NULL);
     assert(g_pool_gen == generation);
     assert(output[0] == 172);
     assert(output[2 * g_out_w] == 0xff);
     assert(output[(g_out_h - 1) * g_out_w] == 16);
 
-    bgra_to_nv12(g_framebuffer, output, NULL, NULL);
+    /* A scaled update just over the local budget needs one extra strip. */
+    memset(g_jobs, 0, sizeof(g_jobs));
+    dirty[0] = 0x7f;  /* seven contiguous pairs, plus the single pair at the end */
+    bgra_to_nv12(g_framebuffer, output, dirty, NULL);
     assert(g_pool_gen == generation + 1);
+    assert(g_jobs[2].cy1 == 0 && "medium scaled damage must only dispatch two strips");
+    assert(g_jobs[0].cy1 == 4 && g_jobs[1].cy0 == 4 && g_jobs[1].cy1 == g_chroma_rows);
+    assert(output[(2 * 7 - 1) * g_out_w] == 16);
+    assert(output[2 * 7 * g_out_w] == 0xff);
+
+    bgra_to_nv12(g_framebuffer, output, NULL, NULL);
+    assert(g_pool_gen == generation + 2);
     assert(output[0] == 172 && output[2 * g_out_w] == 16);
     free(output);
     g_scale = 1;

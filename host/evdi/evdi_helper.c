@@ -1331,23 +1331,27 @@ static conv_job_t g_jobs[MAX_CONV_THREADS];
 static pthread_mutex_t g_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pool_go = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_pool_done = PTHREAD_COND_INITIALIZER;
-static int g_pool_gen = 0;       /* bumped to dispatch a frame */
+static unsigned int g_pool_gen = 0; /* bumped to dispatch a frame */
 static int g_pool_active = 0;    /* worker jobs still running this gen */
+static int g_pool_next_job = 0;  /* next unclaimed job under g_pool_mtx */
+static int g_pool_job_count = 0; /* zero uses each worker's fixed strip */
 static int g_pool_shutdown = 0;
 
 static void *conv_worker(void *arg) {
     int id = (int)(intptr_t)arg;
-    int last_gen = 0;
+    unsigned int last_gen = 0;
     for (;;) {
         pthread_mutex_lock(&g_pool_mtx);
-        while (g_pool_gen == last_gen && !g_pool_shutdown)
+        while (!g_pool_shutdown && (g_pool_gen == last_gen
+                || (g_pool_job_count && g_pool_next_job >= g_pool_job_count)))
             pthread_cond_wait(&g_pool_go, &g_pool_mtx);
         if (g_pool_shutdown) { pthread_mutex_unlock(&g_pool_mtx); break; }
         last_gen = g_pool_gen;
+        const conv_job_t *job = &g_jobs[g_pool_job_count ? g_pool_next_job++ : id];
         pthread_mutex_unlock(&g_pool_mtx);
 
-        if (g_jobs[id].scale > 1) convert_strip_scaled(&g_jobs[id]);
-        else convert_strip(&g_jobs[id]);
+        if (job->scale > 1) convert_strip_scaled(job);
+        else convert_strip(job);
 
         pthread_mutex_lock(&g_pool_mtx);
         if (--g_pool_active == 0)
@@ -1391,9 +1395,14 @@ static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
     int rows = g_nthreads > 1 ? count_dirty_rows(dirty, ch) : ch;
     /* Each dirty chroma row covers two output rows of scale-by-scale
        source blocks. Use a smaller local budget when averaging those blocks. */
-    const size_t pixels_per_pair = (size_t)2 * g_out_w * g_scale * g_scale;
+    const size_t work = (size_t)rows * 2 * g_out_w * g_scale * g_scale;
     const size_t local_budget = g_scale > 1 ? 64 * 1024 : 256 * 1024;
-    int threads = (size_t)rows > local_budget / pixels_per_pair ? g_nthreads : 1;
+    int threads = 1;
+    if (g_nthreads > 1 && work > local_budget) {
+        size_t wanted = g_scale > 1 ? 1 + (work - 1) / local_budget : (size_t)g_nthreads;
+        threads = wanted < (size_t)g_nthreads ? (int)wanted : g_nthreads;
+        if (threads > rows) threads = rows;
+    }
     unsigned char *ydst = dst;
     unsigned char *uvdst = dst + (size_t)g_out_w * g_out_h;
     int cy0 = 0;
@@ -1416,8 +1425,14 @@ static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
     if (threads > 1) {
         pthread_mutex_lock(&g_pool_mtx);
         g_pool_active = threads - 1;
+        g_pool_next_job = 1;    /* the caller handles the first strip */
+        /* Reuse each worker's cached strip when dispatching the whole pool. */
+        g_pool_job_count = threads == g_nthreads ? 0 : threads;
         g_pool_gen++;
-        pthread_cond_broadcast(&g_pool_go);
+        if (threads == g_nthreads)
+            pthread_cond_broadcast(&g_pool_go);
+        else
+            for (int i = 1; i < threads; i++) pthread_cond_signal(&g_pool_go);
         pthread_mutex_unlock(&g_pool_mtx);
     }
     if (g_jobs[0].scale > 1) convert_strip_scaled(&g_jobs[0]);
