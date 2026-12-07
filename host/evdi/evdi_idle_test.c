@@ -57,6 +57,8 @@ static atomic_int quantized_fifo_to_count = -1;
 static atomic_int quantized_fifo_polls;
 static atomic_uint main_fifo_reader_polls;
 static atomic_uint main_fifo_watch_opens;
+static atomic_int main_fifo_reader_timeout;
+static atomic_uint main_fifo_link_wakes;
 static _Thread_local bool main_fifo_counted_writer;
 static _Thread_local bool main_fifo_first_record_done;
 static _Thread_local size_t main_fifo_first_record_bytes;
@@ -290,9 +292,12 @@ static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
             return 0;
         }
     }
-    if (main_fifo_counted_writer && count == 1 && ms > 0
-            && fds[0].fd >= 0 && fds[0].events == POLLIN)
+    const bool waiting_for_reader = main_fifo_counted_writer && count == 1 && ms > 0
+        && fds[0].fd >= 0 && fds[0].events == POLLIN;
+    if (waiting_for_reader) {
+        atomic_store(&main_fifo_reader_timeout, ms);
         atomic_fetch_add(&main_fifo_reader_polls, 1);
+    }
     if (main_fifo_counted_writer && !main_fifo_first_record_done
             && main_fifo_first_record_bytes > 0) {
         for (nfds_t i = 0; i < count; i++) {
@@ -303,7 +308,10 @@ static int observe_writer_poll(struct pollfd *fds, nfds_t count, int ms) {
         }
     }
     if (ms > 0) observe_full_fifo_wait(fds, count);
-    return poll(fds, count, ms);
+    int result = poll(fds, count, ms);
+    if (waiting_for_reader && ms == 250 && result > 0 && (fds[0].revents & POLLIN))
+        atomic_fetch_add(&main_fifo_link_wakes, 1);
+    return result;
 }
 
 static int observe_writer_ppoll(struct pollfd *fds, nfds_t count,
@@ -1011,6 +1019,8 @@ static void reset_main_fifo_counters(void) {
     atomic_store(&main_fifo_poll_calls, 0);
     atomic_store(&main_fifo_reader_polls, 0);
     atomic_store(&main_fifo_watch_opens, 0);
+    atomic_store(&main_fifo_reader_timeout, 0);
+    atomic_store(&main_fifo_link_wakes, 0);
 }
 
 static void *main_fifo_counted_writer_thread(void *arg) {
@@ -1149,6 +1159,87 @@ static void main_fifo_repeat_partial_writev_preserves_records(void) {
     run_main_fifo_repeat_protocol(1024, 700, true, false);
 }
 
+struct blocking_fifo_reader {
+    const char *path;
+    int fd;
+};
+
+static void *open_blocking_fifo_reader(void *arg) {
+    struct blocking_fifo_reader *reader = arg;
+    reader->fd = open(reader->path, O_RDONLY | O_CLOEXEC);
+    return NULL;
+}
+
+static void parked_capture_waits_for_current_size_link(bool repeat) {
+    const char *tmp = getenv("TMPDIR");
+    char dir[PATH_MAX], base[PATH_MAX], next[PATH_MAX], alias[PATH_MAX];
+    int len = snprintf(dir, sizeof(dir), "%s/uscreen-parked-fifo.XXXXXX", tmp ? tmp : "/tmp");
+    assert(len > 0 && (size_t)len < sizeof(dir) && mkdtemp(dir));
+    len = snprintf(base, sizeof(base), "%s/capture.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(base) && mkfifo(base, 0600) == 0);
+    len = snprintf(alias, sizeof(alias), "%s.8x4%s", base, repeat ? FIFO_REPEAT_SUFFIX : "");
+    assert(len > 0 && (size_t)len < sizeof(alias) && link(base, alias) == 0);
+    len = snprintf(next, sizeof(next), "%s/next.fifo", dir);
+    assert(len > 0 && (size_t)len < sizeof(next) && mkfifo(next, 0600) == 0 && rename(next, base) == 0);
+    assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
+    assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", repeat ? "1" : "0", 1) == 0);
+
+    g_fifo_path = base;
+    g_scale = 1;
+    mode(8, 4, FOURCC('X','R','2','4'));
+    memset(g_framebuffer, repeat ? 0 : 255, (size_t)g_fb_size);
+    grab_now();
+    reset_main_fifo_counters();
+    g_running = 1;
+    pthread_t writer;
+    assert(pthread_create(&writer, NULL, main_fifo_counted_writer_thread, NULL) == 0);
+    long long deadline = now_ms() + 1000;
+    while (atomic_load(&main_fifo_reader_polls) == 0 && now_ms() < deadline) usleep(1000);
+    int parked_timeout = atomic_load(&main_fifo_reader_timeout);
+    unsigned int start_polls = atomic_load(&main_fifo_reader_polls);
+    usleep(600000);
+    unsigned int idle_polls = atomic_load(&main_fifo_reader_polls) - start_polls;
+    fprintf(stderr, "Parked capture %s: poll timeout=%d ms, retries=%u in 600 ms\n",
+            repeat ? "tagged" : "raw", parked_timeout, idle_polls);
+    assert(parked_timeout == 250 && "the stale size link must use the parked wait");
+
+    assert(unlink(alias) == 0 && link(base, alias) == 0);
+    int fd;
+    if (repeat) {
+        fd = open(alias, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        assert(fd >= 0 && read_preview_tag(fd) == 0);
+    } else {
+        deadline = now_ms() + 1000;
+        while (atomic_load(&main_fifo_reader_timeout) != 50 && now_ms() < deadline) usleep(1000);
+        assert(atomic_load(&main_fifo_reader_timeout) == 50 && "a bound legacy FIFO needs the short retry");
+        struct blocking_fifo_reader reader = { .path = alias, .fd = -1 };
+        pthread_t opening;
+        assert(pthread_create(&opening, NULL, open_blocking_fifo_reader, &reader) == 0);
+        struct timespec until;
+        assert(clock_gettime(CLOCK_REALTIME, &until) == 0);
+        until.tv_sec++;
+        assert(pthread_timedjoin_np(opening, NULL, &until) == 0 && reader.fd >= 0);
+        fd = reader.fd;
+    }
+    unsigned char frame[8 * 4 * 3 / 2];
+    read_main_fifo_payload(fd, frame, sizeof(frame));
+    assert_uniform_main_nv12(frame, 8, 4, repeat ? 16 : 235);
+    assert(atomic_load(&main_fifo_link_wakes) > 0 && "the current size link must wake the parked writer");
+
+    g_running = 0;
+    pthread_mutex_lock(&g_swap_mutex);
+    notify_writer();
+    pthread_mutex_unlock(&g_swap_mutex);
+    assert(pthread_join(writer, NULL) == 0);
+    if (g_capture_fifo_fd >= 0) close(g_capture_fifo_fd);
+    g_capture_fifo_fd = -1;
+    close(fd);
+    g_fifo_path = NULL;
+    assert(unsetenv("USCREEN_CAPTURE_FIFO_REPEAT_V1") == 0);
+    assert(unsetenv("USCREEN_SIZE_BOUND_FIFO") == 0);
+    assert(unlink(alias) == 0 && unlink(base) == 0 && rmdir(dir) == 0);
+}
+
 static void main_fifo_repeat_open_selection(void) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], raw[PATH_MAX], tagged[PATH_MAX];
@@ -1167,22 +1258,24 @@ static void main_fifo_repeat_open_selection(void) {
     assert(raw_reader >= 0 && stale_tagged_reader >= 0);
     struct stat identity;
     bool selected_tagged = true;
-    int fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged);
+    bool waiting_for_link;
+    int fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged, &waiting_for_link);
     struct stat base_identity, opened_identity;
     assert(fd >= 0 && !selected_tagged && "stale tagged alias must fall back to current raw alias");
+    assert(!waiting_for_link);
     assert(lstat(base, &base_identity) == 0 && fstat(fd, &opened_identity) == 0);
     assert(same_fifo_inode(&base_identity, &opened_identity));
     close(fd);
 
     assert(unlink(tagged) == 0 && link(base, tagged) == 0);
-    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged);
-    assert(fd < 0 && "two current aliases make protocol ambiguous");
+    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged, &waiting_for_link);
+    assert(fd < 0 && !waiting_for_link && "two current aliases make protocol ambiguous");
 
     assert(close(raw_reader) == 0 && close(stale_tagged_reader) == 0);
     assert(unlink(raw) == 0 && mkfifo(raw, 0600) == 0);
     int stale_raw_reader = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(stale_raw_reader >= 0);
-    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged);
+    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged, &waiting_for_link);
     assert(fd < 0 && "valid tagged FIFO without reader must not fall through to stale raw FIFO");
     unsigned char byte;
     ssize_t n = read(stale_raw_reader, &byte, 1);
@@ -3512,6 +3605,13 @@ int main(int argc, char **argv) {
     }
     if (strcmp(test_mode, "settled-fifo") == 0) {
         settled_fifo_waits_longer_only_for_the_current_picture();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "parked-capture-fifo") == 0) {
+        parked_capture_waits_for_current_size_link(true);
+        parked_capture_waits_for_current_size_link(false);
         close(g_writer_event);
         close(g_preview_event);
         return 0;

@@ -2011,10 +2011,11 @@ static uint64_t capture_fifo_opened_ns(void) {
    helpers prefer the tagged alias but can follow a handover to a raw host. */
 static int try_open_fifo(int width, int height, bool repeat_requested,
                          const struct stat *stalled, struct stat *identity,
-                         bool *repeat_v1) {
+                         bool *repeat_v1, bool *waiting_for_link) {
     char raw_path[PATH_MAX], tagged_path[PATH_MAX];
     const char *path = g_fifo_path;
     *repeat_v1 = false;
+    *waiting_for_link = false;
     if (width) {
         int len = snprintf(raw_path, sizeof(raw_path), "%s.%dx%d", path, width, height);
         if (len < 0 || (size_t)len >= sizeof(raw_path))
@@ -2037,8 +2038,10 @@ static int try_open_fifo(int width, int height, bool repeat_requested,
                 if (raw_current && tagged_current)
                     return -1; /* ambiguous names reach the same FIFO */
                 bool use_tagged = tagged_current;
-                if (!use_tagged && !raw_current)
+                if (!use_tagged && !raw_current) {
+                    *waiting_for_link = true;
                     return -1;
+                }
                 path = use_tagged ? tagged_path : raw_path;
                 struct stat candidate;
                 if (lstat(path, &candidate) < 0 || !S_ISFIFO(candidate.st_mode) ||
@@ -2074,6 +2077,12 @@ static int try_open_fifo(int width, int height, bool repeat_requested,
             }
             return -1;
         }
+        struct stat base_info;
+        if (lstat(g_fifo_path, &base_info) == 0 && S_ISFIFO(base_info.st_mode)
+                && !path_is_fifo_inode(path, &base_info)) {
+            *waiting_for_link = true;
+            return -1;
+        }
     }
 
     struct stat info;
@@ -2104,11 +2113,13 @@ static int try_open_fifo(int width, int height, bool repeat_requested,
     return fd;
 }
 
-static void wait_for_capture_reader(int *watch) {
+static void wait_for_capture_reader(int *watch, bool waiting_for_link) {
     /* A reader with a blocking open can still need the periodic open
-       attempt: IN_OPEN is emitted only after its open completes. */
+       attempt: IN_OPEN is emitted only after its open completes. A missing
+       size alias needs a link-count change on the watched base inode first. */
+    const int timeout = *watch >= 0 && waiting_for_link ? 250 : 50;
     struct pollfd ready = { .fd = *watch, .events = POLLIN };
-    if (poll(&ready, 1, 50) <= 0) return;
+    if (poll(&ready, 1, timeout) <= 0) return;
 
     _Alignas(struct inotify_event) unsigned char events[256];
     ssize_t size = read(*watch, events, sizeof(events));
@@ -2298,10 +2309,11 @@ static void *writer_thread(void *arg) {
                 if (awaiting_replacement && stall_report_pending)
                     stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo, opened_ns);
                 bool opened_repeat_v1 = false;
+                bool waiting_for_link = false;
                 struct stat next_identity;
                 const struct stat *stalled = awaiting_replacement ? &stalled_fifo : NULL;
                 int fd = try_open_fifo(width, height, repeat_requested,
-                        stalled, &next_identity, &opened_repeat_v1);
+                        stalled, &next_identity, &opened_repeat_v1, &waiting_for_link);
                 if (fd < 0 && reader_watch < 0) {
                     /* The sized names are hard links to the base FIFO.
                        Watch its inode, then retry to cover a racing open. */
@@ -2310,7 +2322,7 @@ static void *writer_thread(void *arg) {
                         if (inotify_add_watch(reader_watch, g_fifo_path,
                                 IN_OPEN | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF | IN_DONT_FOLLOW) >= 0) {
                             fd = try_open_fifo(width, height, repeat_requested, stalled,
-                                    &next_identity, &opened_repeat_v1);
+                                    &next_identity, &opened_repeat_v1, &waiting_for_link);
                         } else {
                             close(reader_watch);
                             reader_watch = -1;
@@ -2329,7 +2341,7 @@ static void *writer_thread(void *arg) {
                     }
                 }
                 if (fd < 0) {
-                    wait_for_capture_reader(&reader_watch);
+                    wait_for_capture_reader(&reader_watch, waiting_for_link);
                 } else {
                     if (reader_watch >= 0) {
                         close(reader_watch);
