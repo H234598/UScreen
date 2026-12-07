@@ -3280,6 +3280,60 @@ static void preview_tracks_committed_rows_across_skipped_frames_and_modes(void) 
     free(previous);
 }
 
+static void preview_ignores_rows_reconverted_only_to_catch_up(void) {
+    g_preview_fifo_path = "preview-fixture";
+    atomic_store(&g_preview_reader, 1);
+    mode(1920, 1200, FOURCC('X','R','2','4'));
+    black_frame();
+    use_preview_fixture_clock = true;
+    long long stamp = 10000;
+    atomic_store(&preview_fixture_now_ms, stamp);
+    atomic_store(&g_preview_last_ms, 0);
+
+    struct preview_snapshot sample = {0};
+    unsigned int generation = atomic_load(&g_preview_generation);
+    size_t size = 0;
+    long long retry = -1;
+    unsigned char *previous = preview_sample_latest(generation, &sample, &size, &retry, NULL, 0);
+    assert(previous && size == 960 * 600 * 3 / 2);
+
+    /* A band is already visible in the preview, but a different rotation
+       of the three NV12 buffers still needs to convert it. */
+    for (int y = 300; y < 340; y++)
+        memset(g_framebuffer + (size_t)y * g_mode_stride, 0x99, (size_t)g_mode_w * 4);
+    grab_now();
+    consume();
+    stamp += PREVIEW_PERIOD_MS;
+    atomic_store(&preview_fixture_now_ms, stamp);
+    assert(preview_sample_latest(generation, &sample, &size, &retry, previous, size) == previous);
+    assert(row_is_dirty(g_dirty_fill, 150));
+
+    sample.check_equal_output = true;
+    sample.retry_after_repeat = true;
+    atomic_store(&preview_fixture_now_ms, stamp + 1);
+    memset(g_framebuffer, 0xff, (size_t)g_mode_w * 4);
+    grab_now();
+    assert(g_latest_valid);
+    int dirty = count_dirty_rows(g_preview_dirty_rows, g_chroma_rows);
+    retry = -1;
+    unsigned char *frame = preview_sample_latest(generation, &sample, &size, &retry, previous, size);
+    fprintf(stderr, "PREVIEW_CATCHUP rows=%d elapsed_ms=1 next_due_ms=%lld sampled=%d\n",
+            dirty, retry < 0 ? -1 : retry - stamp, frame != NULL);
+    assert(frame == previous && "older NV12 rows hid a new visible change from the early preview");
+    assert(dirty == 1 && !sample.equal_output);
+    assert(memcmp(sample.data, g_latest, (size_t)g_packed_size) == 0);
+    unsigned char *expected = malloc(size);
+    assert(expected && preview_scale_nv12(g_latest, g_out_w, g_out_h, expected, 960, 600, NULL));
+    assert(memcmp(frame, expected, size) == 0);
+
+    free(expected);
+    free(previous);
+    free(sample.data);
+    use_preview_fixture_clock = false;
+    atomic_store(&g_preview_reader, 0);
+    g_preview_fifo_path = NULL;
+}
+
 static void capture_event_loop_waits_without_timer(void) {
     int controls[2];
     assert(pipe(controls) == 0);
@@ -3314,6 +3368,12 @@ int main(int argc, char **argv) {
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
     const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "preview-catchup-rows") == 0) {
+        preview_ignores_rows_reconverted_only_to_catch_up();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "capture-event-loop") == 0) {
         capture_event_loop_waits_without_timer();
         close(g_writer_event);

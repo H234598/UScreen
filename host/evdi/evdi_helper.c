@@ -1703,7 +1703,9 @@ static void publish_frame(long long grab_us) {
     g_dirty_latest = g_dirty_fill;
     g_dirty_fill = dtmp;
     g_latest_grab_us = grab_us;
-    if (grab_us) preview_commit_frame(g_dirty_latest);
+    // The preview already tracks changes across publications. Rows added
+    // only to catch up a rotated NV12 buffer need no new preview work.
+    if (grab_us) preview_commit_frame(reference_ready ? changed_rows : g_dirty_latest);
     memset(g_dirty_latest, 0, (size_t)g_dirty_bytes);
     if (!g_latest_valid || first_capture) {
         g_latest_valid = 1;
