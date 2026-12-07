@@ -407,6 +407,7 @@ async fn play_on_tablet(
 }
 
 const SPEAKER_CAPTURE_IDLE: Duration = Duration::from_millis(40);
+const SPEAKER_CAPTURE_BLOCK_FRAMES: usize = 4096;
 const PAN_OPUS_BATCH_PACKETS: usize = 4;
 
 #[derive(Default)]
@@ -421,7 +422,7 @@ impl SpeakerCaptureIdle {
         let duration = Duration::from_nanos(bytes as u64 * 1_000_000_000 / (PCM_FRAME_BYTES * PCM_RATE) as u64);
         // Cover a 4096-frame graph block without indefinitely deferring the
         // final samples when the pipe delivers a backlog all at once.
-        let max_lead = Duration::from_nanos(4096 * 1_000_000_000 / PCM_RATE as u64);
+        let max_lead = Duration::from_nanos(SPEAKER_CAPTURE_BLOCK_FRAMES as u64 * 1_000_000_000 / PCM_RATE as u64);
         self.audio_until = Some((start + duration).min(now + max_lead));
     }
 
@@ -462,11 +463,14 @@ fn pad_speaker_packet(pcm: &mut [u8], buffered: usize) -> ([u8; PCM_FRAME_BYTES 
 }
 
 async fn capture_speaker_opus(
-    mut stdout: impl AsyncRead + Unpin,
+    stdout: impl AsyncRead + Unpin,
     audio: &SpeakerQueue,
     mut encoder: SpeakerOpusEncoder,
     batch_packets: usize,
 ) -> Result<()> {
+    // Read a ready graph block once while still encoding and yielding in
+    // Opus packet order. BufReader serves short reads immediately.
+    let mut stdout = BufReader::with_capacity(SPEAKER_CAPTURE_BLOCK_FRAMES * PCM_FRAME_BYTES, stdout);
     let mut pcm = [0; speaker_opus::PCM_BYTES];
     let mode = encoder.mode();
     // Keep samples from consecutive PipeWire graph blocks contiguous even
@@ -505,10 +509,11 @@ async fn capture_speaker_opus(
 }
 
 async fn capture_speaker_pcm(
-    mut stdout: impl AsyncRead + Unpin,
+    stdout: impl AsyncRead + Unpin,
     audio: &SpeakerQueue,
     speaker_chunks: bool,
 ) -> Result<()> {
+    let mut stdout = BufReader::with_capacity(SPEAKER_CAPTURE_BLOCK_FRAMES * PCM_FRAME_BYTES, stdout);
     // 20 ms of 48 kHz stereo signed 16-bit PCM.
     let mut pcm = [0; PCM_PACKET_BYTES];
     let mut buffered = 0;
@@ -1131,15 +1136,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn opus_preserves_pipewire_sample_count_across_normal_capture_quanta() {
+    async fn opus_preserves_pipewire_samples_with_one_source_read_per_capture_block() {
         use SpeakerOpusMode::{Legacy, Pan72};
+        use std::{pin::Pin, sync::atomic::{AtomicUsize, Ordering}, task::{Context, Poll}};
+        use tokio::io::ReadBuf;
+
+        struct CountReads<R> {
+            reader: R,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl<R: AsyncRead + Unpin> AsyncRead for CountReads<R> {
+            fn poll_read(
+                mut self: Pin<&mut Self>, cx: &mut Context<'_>, output: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let before = output.filled().len();
+                let read = Pin::new(&mut self.reader).poll_read(cx, output);
+                if matches!(read, Poll::Ready(Ok(()))) && output.filled().len() > before {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                }
+                read
+            }
+        }
+
         let quanta = [
             (Legacy, 512usize), (Legacy, 1024), (Legacy, 2048), (Legacy, 4096),
             (Pan72, 512), (Pan72, 1024), (Pan72, 2048), (Pan72, 4096),
         ];
+        let mut read_counts = Vec::new();
         for (mode, quantum_frames) in quanta {
             let block = vec![27; quantum_frames * PCM_FRAME_BYTES];
             let (mut writer, reader) = tokio::io::duplex(block.len() * 2);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reader = CountReads { reader, reads: reads.clone() };
             let packets = Arc::new(SpeakerQueue::new(0));
             let audio = packets.clone();
             let Ok(encoder) = SpeakerOpusEncoder::open(mode) else { continue };
@@ -1179,7 +1208,10 @@ mod tests {
             }
             source.await.unwrap();
             assert_eq!(count, source_packets + 1, "quantum size: {quantum_frames}");
+            read_counts.push((mode.packet_bytes(), quantum_frames, reads.load(Ordering::Relaxed), blocks));
         }
+        assert!(read_counts.iter().all(|(_, _, reads, blocks)| reads == blocks),
+            "expected one source read per block (packet bytes, frames, reads, blocks): {read_counts:?}");
     }
 
     #[tokio::test]
