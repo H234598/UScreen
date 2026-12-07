@@ -562,15 +562,12 @@ static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char
     return marked < output_rows;
 }
 
-static int single_preview_dirty_pair(const unsigned char *mask, int rows) {
-    int pair = -1;
-    for (int i = 0; i < (rows + 7) / 8; i++) {
-        unsigned int bits = mask[i];
-        if (!bits) continue;
-        if (pair >= 0 || (bits & (bits - 1))) return -1;
-        pair = 8 * i + __builtin_ctz(bits);
-    }
-    return pair;
+static int small_preview_dirty_span(const unsigned char *mask, int rows, int *first) {
+    *first = next_mask_row(mask, 0, rows, true);
+    if (*first == rows) return 0;
+    int end = next_mask_row(mask, *first, rows, false);
+    if (end - *first > 2 || next_mask_row(mask, end, rows, true) < rows) return 0;
+    return end - *first;
 }
 
 /* Return a preview or set a finite deadline if pacing or memory pressure
@@ -645,20 +642,21 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     }
 
     long long sampled_ms = now_ms();
-    int pair = -1;
-    unsigned char before[3 * PREVIEW_MAX_W];
-    size_t y = 0, uv = 0;
-    /* A real source change can round away in the half scaler. Compare at most
-       one output row pair and only when this FIFO can repeat the last frame. */
+    unsigned char before[6 * PREVIEW_MAX_W];
+    size_t y = 0, uv = 0, uv_bytes = 0;
+    /* A small source change can round away at any scale. A source row pair
+       can intersect two output pairs when the box boundaries do not align. */
     if (!frame) {
         frame = previous && previous_size == *frame_size ? previous : malloc(*frame_size);
-        if (sample->check_equal_output && reuse_scaled && w == 2 * dw && h == 2 * dh) {
-            pair = single_preview_dirty_pair(scaled_dirty, dh / 2);
-            if (pair >= 0) {
-                y = (size_t)pair * 2 * dw;
-                uv = (size_t)dw * dh + (size_t)pair * dw;
-                memcpy(before, frame + y, 2 * dw);
-                memcpy(before + 2 * dw, frame + uv, dw);
+        if (sample->check_equal_output && reuse_scaled) {
+            int first;
+            int pairs = small_preview_dirty_span(scaled_dirty, dh / 2, &first);
+            if (pairs) {
+                y = (size_t)first * 2 * dw;
+                uv = (size_t)dw * dh + (size_t)first * dw;
+                uv_bytes = (size_t)pairs * dw;
+                memcpy(before, frame + y, 2 * uv_bytes);
+                memcpy(before + 2 * uv_bytes, frame + uv, uv_bytes);
             }
         }
         /* Fractional scaling allocates its workspace before writing any pixels. */
@@ -680,8 +678,8 @@ static unsigned char *preview_sample_latest(unsigned int generation,
         if (frame != previous) free(frame);
         return NULL;
     }
-    sample->equal_output = pair >= 0 && memcmp(before, frame + y, 2 * dw) == 0
-        && memcmp(before + 2 * dw, frame + uv, dw) == 0;
+    sample->equal_output = uv_bytes && memcmp(before, frame + y, 2 * uv_bytes) == 0
+        && memcmp(before + 2 * uv_bytes, frame + uv, uv_bytes) == 0;
     return frame;
 }
 

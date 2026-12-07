@@ -2426,7 +2426,7 @@ static unsigned char read_preview_tag(int fd) {
     return tag;
 }
 
-static void check_quantized_preview_pixels(int fd, unsigned char first) {
+static void check_quantized_preview_pixels(int fd, size_t changed_at, unsigned char changed) {
     const size_t luma = 960 * 600, length = luma + luma / 2;
     for (size_t offset = 0; offset < length;) {
         struct pollfd ready = { .fd = fd, .events = POLLIN };
@@ -2436,11 +2436,12 @@ static void check_quantized_preview_pixels(int fd, unsigned char first) {
         ssize_t got = read(fd, bytes, left < sizeof(bytes) ? left : sizeof(bytes));
         assert(got > 0);
         for (ssize_t i = 0; i < got; i++, offset++)
-            assert(bytes[i] == (offset == 0 ? first : offset < luma ? 16 : 128));
+            assert(bytes[i] == (offset == changed_at ? changed : offset < luma ? 16 : 128));
     }
 }
 
-static void preview_repeats_quantization_equivalent_half_scale(void) {
+static void preview_repeats_quantization_equivalent_scale(int width, int height, int quiet_row,
+                                                         unsigned char visible_gray) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
     snprintf(dir, sizeof(dir), "%s/uscreen-preview-quantized.XXXXXX", tmp ? tmp : "/tmp");
@@ -2452,14 +2453,15 @@ static void preview_repeats_quantization_equivalent_half_scale(void) {
     assert(reader >= 0);
 
     g_preview_fifo_path = base;
-    mode(1920, 1200, FOURCC('X','R','2','4'));
+    mode(width, height, FOURCC('X','R','2','4'));
     memset(g_framebuffer, 0, (size_t)g_fb_size);
+    unsigned char *quiet_pixel = g_framebuffer + (size_t)quiet_row * g_mode_stride;
     grab_now();
     /* Warm both rotating conversion buffers before the preview attaches.
        The first post-mode fill can still owe every row of the old seed. */
-    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 1;
+    quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 1;
     grab_now();
-    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 0;
+    quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 0;
     grab_now();
     g_running = 1;
     pthread_t writer;
@@ -2467,17 +2469,22 @@ static void preview_repeats_quantization_equivalent_half_scale(void) {
     atomic_store(&preview_fixture_now_ms, preview_ms);
     assert(pthread_create(&writer, NULL, preview_writer_with_fixture_clock, NULL) == 0);
     assert(read_preview_tag(reader) == 0);
-    check_quantized_preview_pixels(reader, 16);
+    check_quantized_preview_pixels(reader, 0, 16);
     assert(atomic_load(&g_preview_last_ms) == preview_ms);
 
-    /* A real packed-source delta of one rounds back to black at 2:1.
-       Advance just to the sample deadline, below the idle-repeat deadline. */
-    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 1;
+    /* A real packed-source delta of one rounds back to black. For fractional
+       scaling, place it where one source pair covers two output pairs. */
+    quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 1;
     grab_now();
-    assert(g_latest_valid && g_latest[0] == 17);
+    assert(g_latest_valid && g_latest[(size_t)quiet_row * g_out_w] == 17);
     pthread_mutex_lock(&g_swap_mutex);
-    assert(g_preview_dirty_rows && g_preview_dirty_rows[0] == 1);
-    for (int i = 1; i < g_dirty_bytes; i++) assert(g_preview_dirty_rows[i] == 0);
+    assert(g_preview_dirty_rows);
+    for (int i = 0; i < g_dirty_bytes; i++)
+        assert(g_preview_dirty_rows[i] == (i == quiet_row / 16 ? 1u << (quiet_row / 2 % 8) : 0));
+    unsigned char scaled[(600 / 2 + 7) / 8] = {0};
+    assert(preview_scaled_dirty_rows(scaled, g_preview_dirty_rows, height, 600));
+    assert(scaled[0] == (quiet_row ? 3 : 1));
+    for (size_t i = 1; i < sizeof(scaled); i++) assert(scaled[i] == 0);
     pthread_mutex_unlock(&g_swap_mutex);
     assert(PREVIEW_PERIOD_MS < IDLE_KEEPALIVE_MS);
     preview_ms += PREVIEW_PERIOD_MS;
@@ -2486,15 +2493,19 @@ static void preview_repeats_quantization_equivalent_half_scale(void) {
     assert(read_preview_tag(reader) == 1 && "quantization-equivalent preview must use one byte");
     assert(atomic_load(&g_preview_last_ms) == preview_ms);
 
-    /* A +3 luma delta survives the same filter. */
-    g_framebuffer[g_off_b] = g_framebuffer[g_off_g] = g_framebuffer[g_off_r] = 3;
+    /* A brighter change survives the same filter. In the fractional cases
+       the first output pair stays black and only the second becomes visible. */
+    quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 0;
+    int visible_row = quiet_row ? quiet_row + 1 : 0;
+    unsigned char *visible_pixel = g_framebuffer + (size_t)visible_row * g_mode_stride;
+    visible_pixel[g_off_b] = visible_pixel[g_off_g] = visible_pixel[g_off_r] = visible_gray;
     grab_now();
-    assert(g_latest_valid && g_latest[0] == 19);
+    assert(g_latest_valid && g_latest[(size_t)visible_row * g_out_w] > 17);
     preview_ms += PREVIEW_PERIOD_MS;
     atomic_store(&preview_fixture_now_ms, preview_ms);
     notify_event(g_preview_event);
     assert(read_preview_tag(reader) == 0 && "visible change must emit a full record");
-    check_quantized_preview_pixels(reader, 17);
+    check_quantized_preview_pixels(reader, quiet_row ? 2 * 960 : 0, 17);
 
     g_running = 0;
     notify_event(g_preview_event);
@@ -2502,7 +2513,13 @@ static void preview_repeats_quantization_equivalent_half_scale(void) {
     assert(close(reader) == 0);
     g_preview_fifo_path = NULL;
     assert(unlink(path) == 0 && rmdir(dir) == 0);
-    puts("PASS: half-scale quantized change repeats, visible change retains exact NV12");
+    printf("PASS: %dx%d quantized change repeats, visible change retains exact NV12\n", width, height);
+}
+
+static void preview_repeats_quantization_equivalent_scales(void) {
+    preview_repeats_quantization_equivalent_scale(1920, 1200, 0, 3);
+    preview_repeats_quantization_equivalent_scale(2560, 1600, 4, 12);
+    preview_repeats_quantization_equivalent_scale(2960, 1848, 6, 8);
 }
 
 static void preview_repeat_fifo_protocol(void) {
@@ -3070,7 +3087,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(test_mode, "preview-quantized-repeat") == 0) {
-        preview_repeats_quantization_equivalent_half_scale();
+        preview_repeats_quantization_equivalent_scales();
         close(g_writer_event);
         close(g_preview_event);
         return 0;
@@ -3156,7 +3173,7 @@ int main(int argc, char **argv) {
     check_preview_three_phase_filter(16);
     blocked_preview_never_stalls_main_fifo();
     preview_only_reader_gets_static_frame();
-    preview_repeats_quantization_equivalent_half_scale();
+    preview_repeats_quantization_equivalent_scales();
     preview_repeat_fifo_protocol();
     preview_writer_rechecks_for_progress_after_deadline();
     preview_expired_write_quarantines_partial_tagged_fifo();
