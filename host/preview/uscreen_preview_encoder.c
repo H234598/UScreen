@@ -102,14 +102,16 @@ bool open_avi(AVFormatContext **out, const AVCodecContext *codec)
 static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
                             AVRegionOfInterest regions[MAX_REGIONS])
 {
-    uint8_t damage[BLOCK_ROWS][BLOCK_COLUMNS] = {0};
     unsigned changed = 0;
+    unsigned count = 0;
     for (int band = 0; band < BLOCK_ROWS; ++band) {
         int first = band * BLOCK;
         int end = first + BLOCK < HEIGHT ? first + BLOCK : HEIGHT;
         int start = first * WIDTH;
         if (memcmp(previous + start, pixels + start, (size_t)(end - first) * WIDTH) == 0)
             continue;
+
+        uint8_t damage[BLOCK_COLUMNS] = {0};
         for (int y = first; y < end; ++y) {
             int row = y * WIDTH;
             if (memcmp(previous + row, pixels + row, WIDTH) == 0)
@@ -124,27 +126,22 @@ static unsigned new_regions(const uint8_t *previous, const uint8_t *pixels,
                 changed += block_damage;
                 if (changed > MAX_LUMA_DAMAGE)
                     return 0;
-                uint8_t *count = &damage[band][block_x];
-                unsigned total = *count + block_damage;
-                *count = total < MIN_BLOCK_DAMAGE ? total : MIN_BLOCK_DAMAGE;
+                unsigned total = damage[block_x] + block_damage;
+                damage[block_x] = total < MIN_BLOCK_DAMAGE ? total : MIN_BLOCK_DAMAGE;
             }
         }
-    }
-    if (changed < MIN_BLOCK_DAMAGE)
-        return 0;
 
-    unsigned count = 0;
-    for (int y = 0; y < BLOCK_ROWS; ++y) {
+        // All rows of this band are now accounted for. A later band can
+        // only add regions, so stop scanning once the limit is exceeded.
         for (int x = 0; x < BLOCK_COLUMNS; ++x) {
-            if (damage[y][x] < MIN_BLOCK_DAMAGE)
+            if (damage[x] < MIN_BLOCK_DAMAGE)
                 continue;
             if (count == MAX_REGIONS)
                 return 0;
-            int bottom = (y + 1) * BLOCK;
             regions[count++] = (AVRegionOfInterest) {
                 .self_size = sizeof(AVRegionOfInterest),
-                .top = y * BLOCK,
-                .bottom = bottom < HEIGHT ? bottom : HEIGHT,
+                .top = first,
+                .bottom = end,
                 .left = x * BLOCK,
                 .right = (x + 1) * BLOCK,
                 .qoffset = {-6, 51},
