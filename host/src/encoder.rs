@@ -374,8 +374,7 @@ fn load_packed_nv12(frame: &mut ffmpeg_next::frame::Video, nv12: &[u8]) -> Resul
     unsafe { av_result(ffi::av_frame_make_writable(frame.as_mut_ptr())) }
         .context("make NV12 frame writable")?;
 
-    // libavcodec frames are stride-padded; the helper packs tightly, so copy
-    // row by row rather than assuming the two agree.
+    // The helper packs rows tightly. Libavcodec may add padding to either plane.
     let (y_stride, uv_stride) = (frame.stride(0), frame.stride(1));
     copy_plane(frame.data_mut(0), y_stride, &nv12[..w * h], w, h);
     copy_plane(
@@ -389,6 +388,12 @@ fn load_packed_nv12(frame: &mut ffmpeg_next::frame::Video, nv12: &[u8]) -> Resul
 }
 
 fn copy_plane(dst: &mut [u8], stride: usize, src: &[u8], row_bytes: usize, rows: usize) {
+    let bytes = row_bytes * rows;
+    if stride == row_bytes && bytes <= dst.len() && bytes <= src.len() {
+        dst[..bytes].copy_from_slice(&src[..bytes]);
+        return;
+    }
+
     for y in 0..rows {
         let d = y * stride;
         let s = y * row_bytes;
@@ -750,13 +755,17 @@ mod tests {
         |_| Ok(())
     }
 
-    fn decode_h264_luma_sequence(
+    fn decode_luma_sequence(
         packets: &[VideoPacket],
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>> {
-        let codec = ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::H264)
-            .context("find independent software H.264 decoder")?;
+        let codec_id = match packets.first().context("no packets to decode")?.codec {
+            Codec::H264 => ffmpeg_next::codec::Id::H264,
+            Codec::Hevc => ffmpeg_next::codec::Id::HEVC,
+        };
+        let codec = ffmpeg_next::decoder::find(codec_id)
+            .context("find independent software decoder")?;
         let mut context = ffmpeg_next::codec::context::Context::new_with_codec(codec);
         context.set_threading(ffmpeg_next::codec::threading::Config::count(1));
         let mut decoder = context.decoder().video()?;
@@ -873,6 +882,18 @@ mod tests {
         assert_eq!(attempts, [true, false]);
         assert_eq!(failed.err().expect("regular startup failed").to_string(), "regular failed");
         Ok(())
+    }
+
+    #[test]
+    fn copying_nv12_planes_preserves_nonimage_bytes() {
+        let visible = [1, 2, 3, 4, 5, 6];
+        let mut packed = [0; 8];
+        copy_plane(&mut packed, 3, &visible, 3, 2);
+        assert_eq!(packed, [1, 2, 3, 4, 5, 6, 0, 0]);
+
+        let mut padded = [0; 10];
+        copy_plane(&mut padded, 5, &visible, 3, 2);
+        assert_eq!(padded, [1, 2, 3, 0, 0, 4, 5, 6, 0, 0]);
     }
 
     #[test]
@@ -1293,7 +1314,30 @@ mod tests {
 
     #[tokio::test]
     async fn native_tagged_idle_request_emits_a_keyframe_before_the_next_capture_record() -> Result<()> {
-        use std::{fs::OpenOptions, io::Write, os::unix::ffi::OsStrExt, time::Duration};
+        check_native_tagged_idle_request("libx264", (32, 32), 30, 4_000, 23).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a VAAPI AVC render device"]
+    async fn vaapi_avc_idle_request_encodes_retained_pixels_before_the_next_capture_record() -> Result<()> {
+        check_native_tagged_idle_request("h264_vaapi", (1_024, 600), 60, 4_000, 16).await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a VAAPI HEVC Main render device"]
+    async fn vaapi_hevc_idle_request_encodes_retained_pixels_before_the_next_capture_record() -> Result<()> {
+        check_native_tagged_idle_request("hevc_vaapi", (1_920, 1_200), 120, 44_000, 16).await
+    }
+
+    async fn check_native_tagged_idle_request(
+        encoder: &'static str,
+        (width, height): (u32, u32),
+        fps: u32,
+        bitrate: u32,
+        quality: u32,
+    ) -> Result<()> {
+        use std::{io::Write, os::unix::ffi::OsStrExt, time::Duration};
+        use tokio::io::AsyncWriteExt;
 
         let private = tempfile::tempdir()?;
         let path = private.path().join("capture.fifo");
@@ -1302,8 +1346,8 @@ mod tests {
         if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let mut input = OpenOptions::new().read(true).write(true).open(&path)?;
-        let (width, height) = (32, 32);
+        let mut input = tokio::net::unix::pipe::OpenOptions::new()
+            .read_write(true).open_sender(&path)?;
         let luma = (width * height) as usize;
         let full = |level| {
             let mut record = vec![128; 1 + luma * 3 / 2];
@@ -1311,16 +1355,16 @@ mod tests {
             record[1..=luma].fill(level);
             record
         };
-        input.write_all(&full(48))?;
         let (tx, mut rx) = tokio::sync::broadcast::channel(8);
         let pending = Arc::new(AtomicBool::new(false));
         let worker_pending = pending.clone();
         let (stop, wake) = EncoderStop::channel();
         let signal = stop.keyframe_signal();
         let worker = tokio::task::spawn_blocking(move || {
-            run(path.to_str().context("test FIFO path")?, "libx264", width, height, 30, 4000, 23,
+            run(path.to_str().context("test FIFO path")?, encoder, width, height, fps, bitrate, quality,
                 false, tx, 0, worker_pending, wake, crate::latency::LatencyTracker::new(0), true)
         });
+        tokio::time::timeout(Duration::from_secs(2), input.write_all(&full(48))).await??;
         let first = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
         let request = || -> Result<()> {
             pending.store(true, Ordering::Relaxed);
@@ -1337,10 +1381,10 @@ mod tests {
         request()?;
         assert!(tokio::time::timeout(Duration::from_millis(60), rx.recv()).await.is_err(),
             "only one extra IDR may be generated between capture records");
-        input.write_all(&full(208))?;
+        tokio::time::timeout(Duration::from_secs(2), input.write_all(&full(208))).await??;
         let changed = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
         assert!(changed.is_idr && changed.codec_config.is_some());
-        let pixels = decode_h264_luma_sequence(&[first, repeat, changed], width, height)?;
+        let pixels = decode_luma_sequence(&[first, repeat, changed], width, height)?;
         assert!(pixels[0].abs_diff(pixels[1]) <= 2);
         assert!(pixels[1].abs_diff(pixels[2]) >= 80);
 
@@ -1424,7 +1468,7 @@ mod tests {
         assert_ne!(retained_repeat[0].data, retained_changed[0].data);
         assert_eq!(retained.pts, 3, "full, repeat, and changed full advance PTS");
 
-        let decoded_luma = decode_h264_luma_sequence(
+        let decoded_luma = decode_luma_sequence(
             &[
                 retained_first[0].clone(),
                 retained_repeat[0].clone(),
@@ -1461,7 +1505,7 @@ mod tests {
         assert_eq!(encoder.pts, 3, "full, repeat, and changed full advance PTS");
         assert_eq!(encoder.vaapi_uploads.get(), 2, "repeat does not upload VAAPI pixels");
 
-        let decoded = decode_h264_luma_sequence(
+        let decoded = decode_luma_sequence(
             &[initial[0].clone(), repeated[0].clone(), successor[0].clone()],
             width,
             height,
