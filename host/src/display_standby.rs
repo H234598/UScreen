@@ -34,7 +34,7 @@ impl HostPower {
         if !supported() {
             return None;
         }
-        let (raw, mut observed) = watch::channel(Power::Unknown);
+        let (raw, observed) = watch::channel(Power::Unknown);
         let (tx, rx) = watch::channel(Power::Unknown);
         std::thread::Builder::new()
             .name("uscreen-dpms".into())
@@ -62,32 +62,16 @@ impl HostPower {
                 }
             })
             .ok()?;
-        tokio::spawn(async move {
-            loop {
-                let power = *observed.borrow_and_update();
-                let power = if power == Power::Asleep {
-                    // A tablet-only desktop must remain usable. Confirm that
-                    // the physical desktop exists before following DPMS.
-                    if crate::x11::desktop_regions()
-                        .await
-                        .is_some_and(|outputs| !outputs.is_empty())
-                    {
-                        Power::Asleep
-                    } else {
-                        Power::Unknown
-                    }
-                } else {
-                    power
-                };
-                if !observed.has_changed().unwrap_or(true) {
-                    tx.send_replace(power);
-                }
-                tokio::select! {
-                    _ = tx.closed() => break,
-                    change = observed.changed() => if change.is_err() { break; },
-                }
-            }
-        });
+        tokio::spawn(follow_dpms(
+            observed,
+            crate::x11::output_changes(),
+            tx,
+            || async {
+                crate::x11::desktop_regions()
+                    .await
+                    .map(|outputs| !outputs.is_empty())
+            },
+        ));
         Some(Self(rx))
     }
 
@@ -102,6 +86,56 @@ impl HostPower {
 
     fn current(&self) -> Power {
         *self.0.borrow()
+    }
+}
+
+async fn follow_dpms<F: std::future::Future<Output = Option<bool>>>(
+    mut observed: watch::Receiver<Power>,
+    mut layout: Option<watch::Receiver<()>>,
+    tx: watch::Sender<Power>,
+    mut has_physical_output: impl FnMut() -> F,
+) {
+    loop {
+        let dpms = *observed.borrow_and_update();
+        let checking_layout = dpms == Power::Asleep;
+        let physical = if checking_layout {
+            if let Some(changes) = &mut layout {
+                changes.borrow_and_update();
+            }
+            has_physical_output().await
+        } else {
+            None
+        };
+        let layout_changed = checking_layout
+            && layout
+                .as_ref()
+                .is_some_and(|changes| changes.has_changed().unwrap_or(false));
+        if !observed.has_changed().unwrap_or(true) && !layout_changed {
+            let power = match (dpms, physical) {
+                // Release tablets put to sleep by UScreen when they become
+                // the only active displays, even if X11 still reports Off.
+                (Power::Asleep, Some(false)) => Power::Awake,
+                (Power::Asleep, None) => Power::Unknown,
+                _ => dpms,
+            };
+            tx.send_if_modified(|previous| std::mem::replace(previous, power) != power);
+        }
+        let retry = checking_layout && (layout.is_none() || physical.is_none());
+        tokio::select! {
+            _ = tx.closed() => break,
+            change = observed.changed() => if change.is_err() { break; },
+            change = async {
+                match &mut layout {
+                    Some(changes) => changes.changed().await,
+                    None => std::future::pending().await,
+                }
+            }, if checking_layout => {
+                if change.is_err() {
+                    layout = None;
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_secs(2)), if retry => {}
+        }
     }
 }
 
@@ -364,6 +398,77 @@ async fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn monitor_hotplug_releases_standby_with_dpms_still_off() {
+        let (dpms, observed) = watch::channel(Power::Asleep);
+        let (layout, changes) = watch::channel(());
+        let (physical, present) = watch::channel(Some(true));
+        let (tx, mut state) = watch::channel(Power::Unknown);
+        let worker = tokio::spawn(follow_dpms(observed, Some(changes), tx, move || {
+            std::future::ready(*present.borrow())
+        }));
+        state.changed().await.unwrap();
+        assert_eq!(*state.borrow(), Power::Asleep);
+        let tablet = Tablet {
+            tried_sleep: true,
+            slept_at: Some(123),
+            ..Tablet::default()
+        };
+
+        physical.send_replace(Some(false));
+        layout.send_replace(());
+        tokio::time::timeout(Duration::from_secs(1), state.changed())
+            .await
+            .expect("physical hotplug must update standby without a DPMS event")
+            .unwrap();
+        assert_eq!(*dpms.borrow(), Power::Asleep);
+        let power = *state.borrow();
+        assert_eq!(power, Power::Awake);
+        assert_eq!(
+            tablet.action(power, true, Instant::now()),
+            Some(Action::Wake(123))
+        );
+        assert_eq!(Tablet::default().action(power, true, Instant::now()), None);
+
+        physical.send_replace(Some(true));
+        layout.send_replace(());
+        state.changed().await.unwrap();
+        assert_eq!(*state.borrow(), Power::Asleep);
+        drop(state);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_an_unreadable_or_unsubscribed_layout_while_dpms_is_off() {
+        let (_dpms, observed) = watch::channel(Power::Asleep);
+        let (layout, changes) = watch::channel(());
+        let (physical, present) = watch::channel(None);
+        let (first_probe, mut probed) = watch::channel(false);
+        let (tx, mut state) = watch::channel(Power::Unknown);
+        let worker = tokio::spawn(follow_dpms(observed, Some(changes), tx, move || {
+            let result = *present.borrow();
+            first_probe.send_replace(true);
+            std::future::ready(result)
+        }));
+        probed.changed().await.unwrap();
+        assert_eq!(*state.borrow(), Power::Unknown);
+
+        // A temporary query failure may clear without producing another event.
+        physical.send_replace(Some(true));
+        tokio::time::timeout(Duration::from_secs(3), state.wait_for(|p| *p == Power::Asleep))
+            .await
+            .expect("an unreadable RandR layout must be retried")
+            .unwrap();
+        drop(layout);
+        physical.send_replace(Some(false));
+        tokio::time::timeout(Duration::from_secs(3), state.wait_for(|p| *p == Power::Awake))
+            .await
+            .expect("a closed RandR subscription must fall back to polling")
+            .unwrap();
+        drop(state);
+        worker.await.unwrap();
+    }
 
     #[test]
     fn only_a_tablet_that_followed_standby_should_be_awakened() {
