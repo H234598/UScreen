@@ -2380,6 +2380,7 @@ printf 'static-resume-v1\n'
 
     #[tokio::test(start_paused = true)]
     async fn warm_preview_sends_an_old_idr_for_current_pixels_without_measuring_its_cache_age() {
+        let _samples = crate::latency::enable_latency_sample_tracing();
         let size = (64, 48);
         let (_mode, mode) = watch::channel(Some(size));
         let (_pixels, pixels) = watch::channel(test_raw_frame(7));
@@ -2465,6 +2466,7 @@ printf 'static-resume-v1\n'
 
     #[tokio::test]
     async fn only_a_viewer_with_a_complete_unchanged_group_retains_the_picture() {
+        let _samples = crate::latency::enable_latency_sample_tracing();
         use std::{io, pin::Pin, sync::atomic::{AtomicU8, Ordering}, task::{Context, Poll}};
 
         static STORAGE: &[u8] = b"sps-ppsimageimage";
@@ -2780,6 +2782,7 @@ printf 'static-resume-v1\n'
 
     #[tokio::test(start_paused = true)]
     async fn preview_expires_before_the_first_socket_byte_and_finishes_a_started_frame() {
+        let _samples = crate::latency::enable_latency_sample_tracing();
         let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
         let (mut client, mut server) = tokio::io::duplex(1);
         server.write_u8(b'x').await.unwrap();
@@ -2987,6 +2990,7 @@ printf 'static-resume-v1\n'
 
     #[tokio::test(start_paused = true)]
     async fn high_quality_preview_drains_the_last_visible_still_frames_before_static_pulses() {
+        let _samples = crate::latency::enable_latency_sample_tracing();
         let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
         let (mut client, server) = tokio::io::duplex(128 * 1024);
         let latency = crate::latency::LatencyTracker::for_mirror(9);

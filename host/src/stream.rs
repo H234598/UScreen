@@ -2176,6 +2176,7 @@ mod tests {
 
     #[tokio::test]
     async fn sole_mirror_measures_live_video_after_starting_from_a_cached_keyframe() {
+        let _samples = crate::latency::enable_latency_sample_tracing();
         let sessions = Arc::new(VideoSessions::default());
         let (tx, rx) = broadcast::channel(8);
         let mut cached = first_packet(0);

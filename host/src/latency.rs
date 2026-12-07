@@ -171,6 +171,7 @@ impl PreviewControl {
 
 #[derive(Default)]
 struct ReportWindow {
+    presented: bool,
     /// Round-trip latencies in microseconds, for the current report window.
     samples: Vec<u32>,
     /// Paired tablet and remainder samples, calculated from the same ACK.
@@ -359,7 +360,8 @@ impl LatencyTracker {
         if matches!(result, Poll::Ready(Ok(bytes)) if bytes > 0) {
             if stream.is_some() {
                 g.track(PendingFrame {
-                    seq, encoded_at, stream, queue_us: Some(elapsed_us(encoded_at)),
+                    seq, encoded_at, stream,
+                    queue_us: tracing::enabled!(tracing::Level::DEBUG).then(|| elapsed_us(encoded_at)),
                 });
             } else {
                 g.track_direct_write(seq, encoded_at);
@@ -447,8 +449,8 @@ impl LatencyTracker {
             return;
         };
         let frame = &g.sent[pos];
-        let micros = elapsed_us(frame.encoded_at);
-        let queue_us = frame.queue_us;
+        let sample = tracing::enabled!(tracing::Level::DEBUG)
+            .then(|| (elapsed_us(frame.encoded_at), frame.queue_us));
         let stream = frame.stream;
         let mut traced_refinement = None;
         if let Some(stream) = stream {
@@ -480,9 +482,13 @@ impl LatencyTracker {
                 frame.stream.is_some() || seq.wrapping_sub(frame.seq) >= (1 << 31)
             });
         }
-        g.report_mut(stream).record_sample(micros, callback_us, codec_us, release_us, queue_us);
+        let report = g.report_mut(stream);
+        report.presented = true;
+        if let Some((micros, queue_us)) = sample {
+            report.record_sample(micros, callback_us, codec_us, release_us, queue_us);
+        }
         drop(g);
-        if let (Some(video_generation), Some(content_revision)) = (stream, traced_refinement) {
+        if let (Some(video_generation), Some(content_revision), Some((micros, _))) = (stream, traced_refinement, sample) {
             debug!(mirror = self.mirror, video_generation, wire_seq = seq,
                 content_revision, ack_elapsed_us = micros, "Mirror preview refinement presented");
         }
@@ -510,7 +516,7 @@ impl LatencyTracker {
             mut samples, tablet_samples: mut tablet, remainder_samples: mut remainder,
             release_samples: mut release, after_release_samples: mut after_release,
             codec_estimates: mut codec, after_codec_timestamp_samples: mut after_codec,
-            queue_samples: mut queue, transport_samples: mut transport, lost, retained, ..
+            queue_samples: mut queue, transport_samples: mut transport, lost, retained, presented, ..
         } = std::mem::take(report);
         report.last_report = Some(Instant::now());
         let inflight = g.sent.iter().filter(|frame| frame.stream == stream).count();
@@ -538,7 +544,7 @@ impl LatencyTracker {
             debug!(slot = self.slot, video_generation = stream, mirror = self.mirror, retained, aged_out = lost,
                 "{message}");
         }
-        if samples.is_empty() {
+        if !presented {
             if retained > 0 {
                 return;
             }
@@ -557,7 +563,7 @@ impl LatencyTracker {
             }
             return;
         }
-        if !tracing::enabled!(tracing::Level::DEBUG) {
+        if samples.is_empty() || !tracing::enabled!(tracing::Level::DEBUG) {
             return;
         }
 
@@ -883,7 +889,8 @@ impl MirrorVideoTiming {
 
     fn track_frame(&self, g: &mut Inner, seq: u32, encoded_at: Instant) {
         g.track(PendingFrame {
-            seq, encoded_at, queue_us: Some(elapsed_us(encoded_at)), stream: Some(self.generation),
+            seq, encoded_at, stream: Some(self.generation),
+            queue_us: tracing::enabled!(tracing::Level::DEBUG).then(|| elapsed_us(encoded_at)),
         });
     }
 
@@ -912,6 +919,12 @@ fn elapsed_us(at: Instant) -> u32 {
 
 fn percentile_ms(sorted: &[u32], percent: usize) -> f64 {
     sorted[((sorted.len() - 1) * percent + 50) / 100] as f64 / 1000.0
+}
+
+#[cfg(test)]
+pub(crate) fn enable_latency_sample_tracing() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG).with_writer(std::io::sink).finish())
 }
 
 #[cfg(test)]
@@ -1062,6 +1075,7 @@ mod tests {
 
     #[test]
     fn overlapping_direct_writes_preserve_wire_order_and_do_not_repeat_samples() {
+        let _samples = enable_latency_sample_tracing();
         let tracker = LatencyTracker::new(0);
         tracker.inner.lock().unwrap().next_seq = u32::MAX - 1;
         let straggler = tracker.video_sequence();
@@ -1087,6 +1101,7 @@ mod tests {
 
     #[test]
     fn mirror_timings_isolate_viewers_and_retire_closed_video_connections() {
+        let _samples = enable_latency_sample_tracing();
         let first = LatencyTracker::for_mirror(3);
         let second = LatencyTracker::for_mirror(4);
         let old = first.begin_mirror_video();
@@ -1333,6 +1348,12 @@ mod tests {
                 let started = Instant::now() - std::time::Duration::from_millis(20);
                 let seq = tracker.on_encoded(started);
                 tracker.on_rendered(seq, 8_000, None, Some(4_000));
+                {
+                    let mut state = tracker.inner.lock().unwrap();
+                    assert!(state.output.presented);
+                    assert_eq!(state.output.samples.len(), usize::from(level == tracing::Level::DEBUG));
+                    state.output.lost = 1;
+                }
                 tracker.report(None, true, None);
 
                 tracker.inner.lock().unwrap().output.lost = 2;
@@ -1344,12 +1365,14 @@ mod tests {
             let debug = level == tracing::Level::DEBUG;
             assert_eq!(records.contains("Latency encode→render ACK"), debug, "{records}");
             assert_eq!(records.contains("tablet arrival→output release"), debug, "{records}");
-            assert!(records.contains("no frames acknowledged by the tablet"), "{records}");
+            assert_eq!(records.matches("no frames acknowledged by the tablet").count(), 1, "{records}");
+            assert!(records.contains("(2 aged out)"), "{records}");
         }
     }
 
     #[test]
     fn mirror_reports_pair_transport_with_the_same_write_and_tablet_callback() {
+        let _samples = enable_latency_sample_tracing();
         let tracker = LatencyTracker::for_mirror(0);
         let video = tracker.begin_mirror_video();
         let track = |queue_us| {
