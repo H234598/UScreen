@@ -3853,6 +3853,7 @@ pub(crate) struct H264AnnexBPacketizer {
     pending_access_unit: Vec<u8>,
     pending_has_vcl: bool,
     pending_has_idr: bool,
+    pending_codec_config: Option<Bytes>,
     vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
@@ -3875,6 +3876,7 @@ impl H264AnnexBPacketizer {
             pending_access_unit: Vec::new(),
             pending_has_vcl: false,
             pending_has_idr: false,
+            pending_codec_config: None,
             vps: Vec::new(),
             sps: Vec::new(),
             pps: Vec::new(),
@@ -3985,18 +3987,33 @@ impl H264AnnexBPacketizer {
                         out.push(access_unit);
                     }
                 }
+                let config = if is_key && !self.pending_has_idr {
+                    self.codec_config()
+                } else {
+                    None
+                };
+                let prefix = self.pending_access_unit.len();
                 if let Some(capacity) = capacity.take() {
-                    let prefix = self.pending_access_unit.len();
                     let first_slice_end = prefix + nal.len();
                     // A chunk can also contain multiple pictures. Keep a small first
                     // picture from retaining the allocation for the following one.
                     if capacity <= 2 * first_slice_end {
-                        self.pending_access_unit.reserve_exact(capacity.saturating_sub(prefix));
+                        let config_bytes = config.as_ref().map_or(0, Bytes::len);
+                        self.pending_access_unit.reserve_exact(capacity.saturating_sub(prefix) + config_bytes);
                     }
                 }
-                if is_key {
-                    self.pending_has_idr = true;
+                if let Some(config) = config {
+                    // Prepend the config while only the NALs before this
+                    // slice are buffered, then copy the slice into the
+                    // allocation that will be sent to the client.
+                    let unit = &mut self.pending_access_unit;
+                    unit.reserve_exact(config.len() + nal.len());
+                    unit.resize(prefix + config.len(), 0);
+                    unit.copy_within(..prefix, config.len());
+                    unit[..config.len()].copy_from_slice(&config);
+                    self.pending_codec_config = Some(config);
                 }
+                self.pending_has_idr |= is_key;
                 self.pending_access_unit.extend_from_slice(nal);
                 self.pending_has_vcl = true;
             }
@@ -4021,34 +4038,18 @@ impl H264AnnexBPacketizer {
     }
 
     fn take_pending_access_unit(&mut self) -> Option<VideoPacket> {
-        if !self.pending_has_vcl || self.pending_access_unit.is_empty() {
+        let has_vcl = std::mem::take(&mut self.pending_has_vcl);
+        let is_idr = std::mem::take(&mut self.pending_has_idr);
+        let codec_config = self.pending_codec_config.take();
+        if !has_vcl || self.pending_access_unit.is_empty() {
             self.pending_access_unit.clear();
-            self.pending_has_vcl = false;
-            self.pending_has_idr = false;
             return None;
         }
 
-        let was_idr = self.pending_has_idr;
-        self.pending_has_vcl = false;
-        self.pending_has_idr = false;
-
-        let au_data = std::mem::take(&mut self.pending_access_unit);
-
-        // Prepend SPS/PPS to IDR frames so the decoder can always decode them,
-        // even if it missed the initial config packet or reconnected mid-stream.
-        let codec_config = if was_idr { self.codec_config() } else { None };
-        let data = if let Some(config) = codec_config.as_ref() {
-            let mut full = Vec::with_capacity(config.len() + au_data.len());
-            full.extend_from_slice(config);
-            full.extend_from_slice(&au_data);
-            Bytes::from(full)
-        } else {
-            Bytes::from(au_data)
-        };
         Some(VideoPacket {
-            data,
+            data: Bytes::from(std::mem::take(&mut self.pending_access_unit)),
             codec: self.codec,
-            is_idr: was_idr,
+            is_idr,
             generation: 0,
             encoded_at: Instant::now(),
             codec_config,
@@ -4677,6 +4678,41 @@ mod tests {
         assert_eq!(packets[0].data.as_ref(), [config, idr].concat());
         assert!(!packets[1].is_idr);
         assert_eq!(packets[1].data.as_ref(), next);
+    }
+
+    #[test]
+    fn configured_keyframe_reuses_the_assembled_picture_allocation() {
+        for (codec, parameters, prefix, slices) in [
+            (
+                Codec::H264,
+                vec![nal(NAL_TYPE_SPS, &[1]), nal(NAL_TYPE_PPS, &[2])],
+                vec![nal(NAL_TYPE_AUD, &[0x10]), nal(6, &[3])],
+                vec![nal(NAL_TYPE_IDR, &[0x80; 8192]), nal(NAL_TYPE_IDR, &[0x40; 8192])],
+            ),
+            (
+                Codec::Hevc,
+                vec![hevc_nal(HEVC_NAL_VPS, &[1]), hevc_nal(HEVC_NAL_SPS, &[2]), hevc_nal(HEVC_NAL_PPS, &[3])],
+                vec![hevc_nal(HEVC_NAL_AUD, &[0x10]), hevc_nal(39, &[4])],
+                vec![hevc_nal(19, &[0x80; 8192]), hevc_nal(19, &[0x40; 8192])],
+            ),
+        ] {
+            let mut packetizer = H264AnnexBPacketizer::new(codec);
+            assert!(packetizer.push_frame(&parameters.concat()).is_empty());
+            let mut out = Vec::new();
+            let mut capacity = Some(prefix.iter().chain(&slices).map(Vec::len).sum());
+            for nal in prefix.iter().chain(&slices) {
+                packetizer.process_nal(nal, &mut out, &mut capacity);
+            }
+            assert!(out.is_empty());
+            let allocation = packetizer.pending_access_unit.as_ptr();
+            let packet = packetizer.take_pending_access_unit().unwrap();
+            assert!(packet.is_idr);
+            let config = parameters.concat();
+            assert_eq!(packet.codec_config.as_deref(), Some(config.as_slice()));
+            let expected = [config, prefix.concat(), slices.concat()].concat();
+            assert_eq!(packet.data.as_ref(), expected);
+            assert_eq!(packet.data.as_ptr(), allocation, "copying the completed keyframe changes its allocation");
+        }
     }
 
     #[test]
