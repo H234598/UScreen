@@ -2045,8 +2045,7 @@ impl CaptureManager {
         helper
     }
 
-    async fn start_encoder(&mut self) -> Result<Option<EncoderFormat>> {
-        let format = self.active_encoder_format();
+    async fn start_encoder(&mut self, format: EncoderFormat) -> Result<Option<EncoderFormat>> {
         let (w, h) = format.size;
         let native = self.native_backend_active();
         let config = &self.config;
@@ -2354,6 +2353,28 @@ impl CaptureManager {
             _ = Self::wait_or_shutdown(delay, shutdown, pause) => {}
             Ok(()) = async { display.wait_for(|active| !*active).await.map(|_| ()) } => {}
             Ok(()) = async { settings.wait_for(settings_changed).await.map(|_| ()) } => {}
+        }
+    }
+
+    async fn wait_before_encoder_retry(
+        &mut self,
+        failed: Option<EncoderFormat>,
+        delay: Duration,
+        shutdown: &mut watch::Receiver<bool>,
+        pause: &mut watch::Receiver<bool>,
+        display: &mut watch::Receiver<bool>,
+        settings: &mut watch::Receiver<EncoderSettings>,
+    ) {
+        tokio::select! {
+            _ = Self::wait_before_retry(delay, shutdown, pause, display, settings,
+                |s| s.changes_encoder(&self.config)) => {}
+            _ = async {
+                if let Some(format) = failed {
+                    format.changed(&self.config, self.mode_rx.clone(), self.stream_rx.clone()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
     }
 
@@ -2695,6 +2716,7 @@ impl CaptureManager {
                     continue 'pipeline;
                 }
                 let mut pending_settings = settings_rx.clone();
+                let input = self.active_encoder_format();
                 let started = tokio::select! {
                     biased;
                     _ = async { let _ = shutdown_rx.wait_for(|stop| *stop).await; } => continue 'pipeline,
@@ -2714,7 +2736,7 @@ impl CaptureManager {
                                 .context("replace capture FIFO after handover pause")?;
                             rotate_after_handover = false;
                         }
-                        self.start_encoder().await
+                        self.start_encoder(input).await
                     } => result,
                 };
                 encoder_mode = match started {
@@ -2738,9 +2760,9 @@ impl CaptureManager {
                                 let _ = h.process.start_kill();
                             }
                         }
-                        Self::wait_before_retry(
-                            Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
-                            &mut display_rx, &mut settings_rx, |s| s.changes_encoder(&self.config),
+                        self.wait_before_encoder_retry(
+                            recovering_encoder.then_some(input), Duration::from_millis(backoff_ms),
+                            &mut shutdown_rx, &mut pause, &mut display_rx, &mut settings_rx,
                         ).await;
                         backoff_ms = (backoff_ms * 2).min(30_000);
                         continue;
@@ -3117,9 +3139,10 @@ impl CaptureManager {
                         backoff_ms = RECONNECT_DELAY_MS;
                         continue 'pipeline;
                     }
-                    Self::wait_before_retry(
-                        Duration::from_millis(backoff_ms), &mut shutdown_rx, &mut pause,
-                        &mut display_rx, &mut settings_rx, |s| s.changes_encoder(&self.config),
+                    let failed = encoder_mode.map(|size| EncoderFormat { size, fps: encoder_fps });
+                    self.wait_before_encoder_retry(
+                        failed, Duration::from_millis(backoff_ms),
+                        &mut shutdown_rx, &mut pause, &mut display_rx, &mut settings_rx,
                     ).await;
                     backoff_ms = (backoff_ms * 2).min(30_000);
                 }
@@ -3499,6 +3522,39 @@ mod helper_snapshot_tests {
         assert!(futures_util::poll!(&mut wait).is_pending());
         tablet.send_replace(false);
         assert!(futures_util::poll!(&mut wait).is_ready(), "a detached tablet must end the retry wait");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encoder_backoff_releases_a_new_negotiated_format() {
+        for size_changed in [false, true] {
+            let config = CaptureConfig { fps: 60, ..CaptureConfig::default() };
+            let (_options, mut settings) = watch::channel(retry_fixture_settings(&config));
+            let (_stop, mut shutdown) = watch::channel(false);
+            let (_admission, mut pause) = watch::channel(false);
+            let (_tablet, mut display) = watch::channel(true);
+            let (_assign, assigned) = watch::channel(Vec::new());
+            let mut capture = CaptureManager::new(config, assigned);
+            let mode = capture.mode_tx.clone();
+            let stream = capture.stream_tx.clone();
+            let reported = DetectedMode { width: 1920, height: 1080, refresh: 90 };
+            mode.send_replace(Some(reported));
+            stream.send_replace(Some((1920, 1080)));
+            let failed = capture.active_encoder_format();
+            let mut retry = std::pin::pin!(capture.wait_before_encoder_retry(
+                Some(failed), Duration::from_secs(30), &mut shutdown, &mut pause, &mut display, &mut settings,
+            ));
+
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            mode.send_replace(Some(DetectedMode { refresh: 120, ..reported }));
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            if size_changed {
+                stream.send_replace(Some((1280, 720)));
+            } else {
+                mode.send_replace(Some(DetectedMode { refresh: 30, ..reported }));
+            }
+            assert!(futures_util::poll!(&mut retry).is_ready(), "new negotiated encoder format must end the backoff");
+        }
     }
 
     #[tokio::test]
