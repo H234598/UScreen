@@ -947,24 +947,38 @@ async fn native_desktop_encoder() -> Option<&'static PathBuf> {
     tokio::time::timeout(NATIVE_DESKTOP_START_TIMEOUT, probe).await.ok().and_then(Option::as_ref)
 }
 
-async fn native_desktop_start(stdout: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+struct DesktopStartup {
+    avi: crate::avi::AviDemuxer,
+    packetizer: H264AnnexBPacketizer,
+    packets: Vec<VideoPacket>,
+}
+
+async fn native_desktop_start(stdout: &mut (impl AsyncRead + Unpin)) -> Result<DesktopStartup> {
     const MAX_START_BYTES: usize = 2 * 1024 * 1024;
     let mut avi = crate::avi::AviDemuxer::default();
-    let mut packets = H264AnnexBPacketizer::new(Codec::H264);
-    let mut prefix = Vec::new();
+    let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
+    let mut received = 0;
     let mut chunk = [0; 8192];
     loop {
         let count = stdout.read(&mut chunk).await?;
         anyhow::ensure!(count > 0, "native desktop encoder closed before its first AVC picture");
-        anyhow::ensure!(prefix.len() + count <= MAX_START_BYTES, "native desktop encoder exceeded startup buffer");
-        prefix.extend_from_slice(&chunk[..count]);
-        // Forward the same compressed bytes to the ordinary reader after validation.
-        anyhow::ensure!(b"RIFF".starts_with(&prefix[..prefix.len().min(4)]), "invalid native desktop AVI header");
+        let total = received + count;
+        anyhow::ensure!(total <= MAX_START_BYTES, "native desktop encoder exceeded startup buffer");
+        if received < 4 {
+            anyhow::ensure!(chunk[..count].starts_with(&b"RIFF"[received..total.min(4)]),
+                "invalid native desktop AVI header");
+        }
+        received = total;
+        let mut packets: Vec<VideoPacket> = Vec::new();
         for frame in avi.push(&chunk[..count])? {
-            if let Some(packet) = packets.push_frame(frame).into_iter().next() {
-                anyhow::ensure!(packet.is_idr && packet.codec_config.is_some(), "native desktop AVI did not start with a configured IDR");
-                return Ok(prefix);
-            }
+            packets.extend(packetizer.push_frame(frame));
+        }
+        if let Some(first) = packets.first() {
+            anyhow::ensure!(first.is_idr && first.codec_config.is_some(),
+                "native desktop AVI did not start with a configured IDR");
+            // These packets and any incomplete AVI chunk already belong to
+            // this reader. Continue from here without replaying the input.
+            return Ok(DesktopStartup { avi, packetizer, packets });
         }
     }
 }
@@ -986,12 +1000,12 @@ async fn run_native_desktop(mut command: Command, idle: &mut watch::Receiver<()>
         _ = idle.changed() => None,
         read = tokio::time::timeout(NATIVE_DESKTOP_START_TIMEOUT, native_desktop_start(&mut stdout)) => Some(read),
     };
-    let prefix = match started {
+    let startup = match started {
         None => {
             child.kill().await.context("reap native desktop encoder during startup")?;
             return Ok(true);
         }
-        Some(Ok(Ok(prefix))) => prefix,
+        Some(Ok(Ok(startup))) => startup,
         _ => {
             child.kill().await.context("reap failed native desktop encoder")?;
             warn!("Native desktop encoder could not start capture; using FFmpeg");
@@ -1001,12 +1015,11 @@ async fn run_native_desktop(mut command: Command, idle: &mut watch::Receiver<()>
 
     info!(pid = child.id(), "Started native X11 desktop encoder");
     ready.send_replace(true);
-    let stdout = std::io::Cursor::new(prefix).chain(stdout);
     let result = tokio::select! {
         biased;
         _ = crate::admission::wait_paused(pause) => None,
         _ = idle.changed() => None,
-        output = read_encoded_frames(stdout, frames, None, false, Some(NATIVE_DESKTOP_FRAME_TIMEOUT)) => Some(output),
+        output = read_encoded_frames(stdout, frames, None, false, Some(startup)) => Some(output),
     };
     if !matches!(&result, Some(Ok(()))) {
         ready.send_replace(false);
@@ -1350,14 +1363,44 @@ async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWri
 
 async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, output: &PreviewOutput,
     mut raw_revisions: Option<(mpsc::Receiver<u64>, Weak<RawPreviewLease>)>, resumes_with_idr: bool,
-    progress_timeout: Option<Duration>) -> Result<()> {
-    let mut packetizer = H264AnnexBPacketizer::new(Codec::H264);
-    let mut avi = if raw_revisions.is_some() {
-        crate::avi::AviDemuxer::with_empty_frames()
-    } else {
-        crate::avi::AviDemuxer::default()
+    startup: Option<DesktopStartup>) -> Result<()> {
+    let progress_timeout = startup.as_ref().map(|_| NATIVE_DESKTOP_FRAME_TIMEOUT);
+    let (mut avi, mut packetizer, packets) = match startup {
+        Some(DesktopStartup { avi, packetizer, packets }) => (avi, packetizer, packets),
+        None => {
+            let avi = if raw_revisions.is_some() {
+                crate::avi::AviDemuxer::with_empty_frames()
+            } else {
+                crate::avi::AviDemuxer::default()
+            };
+            (avi, H264AnnexBPacketizer::new(Codec::H264), Vec::new())
+        }
     };
     let mut seq = 0u32;
+    let join_source = raw_revisions.as_ref()
+        .filter(|_| resumes_with_idr)
+        .map(|(_, source)| source.clone());
+    let mut publish = |mut packet: VideoPacket, content| {
+        packet.seq = seq;
+        seq = seq.wrapping_add(1);
+        let frame = PreviewFrame { packet, content, resumes_with_idr };
+        let join = join_source.as_ref()
+            .filter(|_| frame.packet.is_idr && frame.packet.codec_config.is_some())
+            .map(|source| PreviewJoin { frame: frame.clone(), source: source.clone() });
+        if output.frames.send(frame).is_err() {
+            return false;
+        }
+        if let Some(join) = join {
+            output.join.send_replace(Some(join));
+        }
+        true
+    };
+    for packet in packets {
+        if !publish(packet, None) {
+            return Ok(());
+        }
+    }
+
     let mut deadline = progress_timeout.map(|gap| Instant::now() + gap);
     loop {
         let read = avi.read_frames(&mut stdout, 64 * 1024);
@@ -1381,19 +1424,10 @@ async fn read_encoded_frames(mut stdout: impl AsyncRead + Unpin, output: &Previe
             }
             let packets = packetizer.push_frame(frame);
             anyhow::ensure!(content.is_none() || packets.len() == 1, "unexpected access-unit count in raw preview");
-            for mut packet in packets {
+            for packet in packets {
                 deadline = progress_timeout.map(|gap| Instant::now() + gap);
-                packet.seq = seq;
-                seq = seq.wrapping_add(1);
-                let frame = PreviewFrame { packet, content, resumes_with_idr };
-                let join = raw_revisions.as_ref()
-                    .filter(|_| resumes_with_idr && frame.packet.is_idr && frame.packet.codec_config.is_some())
-                    .map(|(_, source)| PreviewJoin { frame: frame.clone(), source: source.clone() });
-                if output.frames.send(frame).is_err() {
+                if !publish(packet, content) {
                     return Ok(());
-                }
-                if let Some(join) = join {
-                    output.join.send_replace(Some(join));
                 }
             }
         }
@@ -1694,11 +1728,16 @@ mod tests {
     use super::*;
 
     fn desktop_avi(frame: &[u8]) -> Vec<u8> {
-        let mut avi = b"RIFF\0\0\0\0AVI LIST\0\0\0\0movi00dc".to_vec();
+        let mut avi = b"RIFF\0\0\0\0AVI LIST\0\0\0\0movi".to_vec();
+        append_desktop_frame(&mut avi, frame);
+        avi
+    }
+
+    fn append_desktop_frame(avi: &mut Vec<u8>, frame: &[u8]) {
+        avi.extend(b"00dc");
         avi.extend((frame.len() as u32).to_le_bytes());
         avi.extend(frame);
         if frame.len() % 2 != 0 { avi.push(0); }
-        avi
     }
 
     const DESKTOP_IDR: &[u8] = &[0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 1, 0, 0, 1, 0x65, 0x80];
@@ -1706,12 +1745,36 @@ mod tests {
     #[tokio::test]
     async fn native_desktop_requires_a_complete_configured_idr_before_starting() {
         let valid = desktop_avi(DESKTOP_IDR);
-        assert_eq!(native_desktop_start(&mut valid.as_slice()).await.unwrap(), valid);
+        let startup = native_desktop_start(&mut valid.as_slice()).await.unwrap();
+        assert_eq!(startup.packets.len(), 1);
+        assert!(startup.packets[0].is_idr && startup.packets[0].codec_config.is_some());
         let predicted = desktop_avi(&[0, 0, 1, 0x41, 0x80]);
         let no_config = desktop_avi(&[0, 0, 1, 0x65, 0x80]);
         for malformed in [b"RIFF".as_slice(), b"invalid AVI", &valid[..valid.len()-2], &predicted, &no_config] {
             assert!(native_desktop_start(&mut &malformed[..]).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn native_desktop_keeps_all_pictures_and_partial_chunks_from_its_startup_read() {
+        let delta = &[0, 0, 1, 0x41, 0x80];
+        let mut avi = desktop_avi(DESKTOP_IDR);
+        append_desktop_frame(&mut avi, delta);
+        let split = avi.len() + 10;
+        append_desktop_frame(&mut avi, DESKTOP_IDR);
+        let mut input = (&avi[..2]).chain(&avi[2..split]).chain(&avi[split..]);
+        let startup = native_desktop_start(&mut input).await.unwrap();
+        assert_eq!(startup.packets.len(), 2);
+
+        let (frames, mut viewer) = broadcast::channel(4);
+        let output = PreviewOutput::new(frames);
+        read_encoded_frames(input, &output, None, false, Some(startup)).await.unwrap();
+        for (seq, idr) in [(0, true), (1, false), (2, true)] {
+            let frame = viewer.try_recv().unwrap();
+            assert_eq!(frame.packet.seq, seq);
+            assert_eq!(frame.packet.is_idr, idr);
+        }
+        assert!(matches!(viewer.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
     }
 
     #[tokio::test]
