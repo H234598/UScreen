@@ -1650,6 +1650,23 @@ static void fifo_advances_two_still_repeats_after_idle(void) {
     assert(poll(&ready, 1, 150) == 0);
     assert(read_test_frame(pipes[0]) == 37);
 
+    /* A second change within the first successor interval moves the
+       outstanding burst to the newer picture. */
+    memset(g_framebuffer, 255, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 235);
+    memset(g_framebuffer, 0, (size_t)g_fb_size);
+    grab_now();
+    assert(read_test_frame(pipes[0]) == 16);
+    const long long trailing_change = now_ms();
+    assert(read_test_frame(pipes[0]) == 16);
+    assert(read_test_frame(pipes[0]) == 16);
+    const long long tail_successors_ms = now_ms() - trailing_change;
+    fprintf(stderr, "FIFO: trailing change got both early successors in %lld ms\n", tail_successors_ms);
+    assert(tail_successors_ms < 165);
+    assert(poll(&ready, 1, 150) == 0);
+    assert(read_test_frame(pipes[0]) == 16);
+
     /* Real damage replaces an armed repeat and cannot start another train. */
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
@@ -2982,6 +2999,12 @@ int main(int argc, char **argv) {
     g_preview_event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(g_preview_event >= 0);
     const char *test_mode = argc > 1 ? argv[1] : "single";
+    if (strcmp(test_mode, "early-successor-damage") == 0) {
+        fifo_advances_two_still_repeats_after_idle();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "preview-wake-coalescing") == 0) {
         paced_preview_coalesces_notifications();
         close(g_writer_event);
