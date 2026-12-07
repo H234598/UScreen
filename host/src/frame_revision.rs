@@ -107,9 +107,27 @@ impl RawFrameRevisions {
         if self.fifo != Some(fifo) {
             return None;
         }
-        self.frames.iter().rev().find_map(|&(frame, revision)| {
-            (frame == ordinal && revision != 0).then_some(revision)
-        })
+        let &(latest, latest_revision) = self.frames.back()?;
+        let distance = latest.checked_sub(ordinal)?;
+        if distance == 0 {
+            return (latest_revision != 0).then_some(latest_revision);
+        }
+
+        // Consecutive ordinals map directly to the ring index. A missing
+        // metadata record moves the match later, often by just one position.
+        let end = (self.frames.len() - 1) as u64;
+        let expected = end.saturating_sub(distance) as usize;
+        for index in expected..=expected + 1 {
+            let &(frame, revision) = self.frames.get(index)?;
+            match frame.cmp(&ordinal) {
+                std::cmp::Ordering::Equal => return (revision != 0).then_some(revision),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        let index = self.frames.binary_search_by_key(&ordinal, |&(frame, _)| frame).ok()?;
+        let (_, revision) = self.frames[index];
+        (revision != 0).then_some(revision)
     }
 }
 
@@ -272,6 +290,35 @@ mod tests {
         assert_eq!(output.resolve_chunk(true), None);
         assert_eq!(output.resolve_chunk(false), Some(6));
         assert_eq!(output.resolve_chunk(false), None);
+    }
+
+    #[test]
+    fn raw_lookup_crosses_ring_wrap_and_gaps_without_matching_another_revision() {
+        let mut raw = RawFrameRevisions::default();
+        for ordinal in 0..400 {
+            if ordinal != 300 {
+                let revision = if ordinal == 360 { 0 } else { ordinal + 1 };
+                raw.record(&format!("1 12 {ordinal} {revision}"));
+            }
+        }
+        let fifo = (1, 12);
+        for (frame, revision) in [
+            (142, None),
+            (143, Some(144)),
+            (299, Some(300)),
+            (300, None),
+            (301, Some(302)),
+            (360, None),
+            (399, Some(400)),
+            (400, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(raw.revision(fifo, frame), revision, "frame {frame}");
+        }
+
+        raw.record("1 12 0 42");
+        assert_eq!(raw.revision(fifo, 0), Some(42));
+        assert_eq!(raw.revision(fifo, 399), None);
     }
 
     #[test]
