@@ -39,6 +39,29 @@ impl Layout {
             ))
         })
     }
+
+    fn tablet_placement(&self, spec: &MonitorSpec, output: &Output, dx: i64, dy: i64)
+        -> Option<TabletPlacement>
+    {
+        let screen = self.screens.iter().find(|screen| &screen.monitors[0].monitorspec == spec)?;
+        let mode = &screen.monitors[0].mode;
+        let size = (i64::from(mode.width), i64::from(mode.height));
+        let rate = if let Some((w, h, _, _)) = output.geometry {
+            if (w, h) != size { return None }
+            None
+        } else {
+            if !crate::edid::advertises_mode(&output.edid, mode.width, mode.height, None)
+                && preferred_size(output) != Some(size)
+            {
+                return None;
+            }
+            mode.rate.filter(|rate| crate::edid::advertises_mode(&output.edid, mode.width, mode.height, Some(*rate)))
+        };
+        Some(TabletPlacement {
+            geometry: (size.0, size.1, i64::from(screen.x) + dx, i64::from(screen.y) + dy),
+            rate,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -76,6 +99,7 @@ struct MonitorSpec {
 struct Mode {
     width: u16,
     height: u16,
+    rate: Option<f64>,
 }
 
 impl MonitorSpec {
@@ -119,6 +143,12 @@ impl MonitorSpec {
 
 pub(super) type Geometry = (i64, i64, i64, i64);
 type ActiveMonitor = (Option<MonitorSpec>, Geometry);
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct TabletPlacement {
+    pub geometry: Geometry,
+    pub rate: Option<f64>,
+}
 
 fn physical_shift(layout: &Layout, active: &[ActiveMonitor]) -> Option<(i64, i64)> {
     let saved_physical = layout.screens.iter()
@@ -209,6 +239,28 @@ pub(super) fn has_saved_tablet(store: &MonitorStore, target: &Output) -> bool {
     })
 }
 
+/// Scaling and transforms belong to Cinnamon. A matching native layout must
+/// get a chance to restore before the plain RandR placement fallback runs.
+pub(super) fn uses_native_layout(
+    store: &MonitorStore, outputs: &[Output], target: &Output, slots: &[u32],
+) -> bool {
+    let Some(target) = MonitorSpec::from_output(target).filter(MonitorSpec::is_tablet) else {
+        return false;
+    };
+    let physical: Vec<_> = outputs.iter().filter(|output| output.geometry.is_some())
+        .filter_map(MonitorSpec::from_output).filter(|spec| !spec.is_tablet()).collect();
+    store.layouts.iter().filter(|layout| !layout.can_project()).any(|layout| {
+        let monitors = layout.screens.iter().flat_map(|screen| &screen.monitors)
+            .map(|monitor| &monitor.monitorspec);
+        let mut saved_slots: Vec<_> = monitors.clone().filter_map(MonitorSpec::tablet_slot).collect();
+        saved_slots.sort_unstable();
+        let saved_physical = monitors.clone().filter(|spec| !spec.is_tablet());
+        saved_slots == slots && monitors.clone().any(|spec| *spec == target)
+            && saved_physical.clone().count() == physical.len()
+            && saved_physical.into_iter().all(|spec| physical.contains(spec))
+    })
+}
+
 pub(super) fn active_tablet_slots(outputs: &[Output]) -> Vec<u32> {
     let mut slots: Vec<_> = outputs.iter().filter(|output| output.geometry.is_some())
         .filter_map(|output| MonitorSpec::from_output(output)?.tablet_slot()).collect();
@@ -224,7 +276,7 @@ pub(super) fn exact_positions<'a>(
     outputs: &'a [Output],
     requested: impl Fn(&Output) -> bool,
     slots: &[u32],
-) -> Option<Vec<(&'a Output, Geometry)>> {
+) -> Option<Vec<(&'a Output, TabletPlacement)>> {
     if slots.is_empty() {
         return None;
     }
@@ -240,8 +292,7 @@ pub(super) fn exact_positions<'a>(
         }
         let spec = MonitorSpec::from_output(output);
         if let Some(spec) = spec.filter(|spec| spec.tablet_slot().is_some_and(|slot| slots.contains(&slot))) {
-            let size = output.geometry.map(|(w, h, _, _)| (w, h)).or_else(|| preferred_size(output))?;
-            tablets.push((output, spec, size));
+            tablets.push((output, spec));
         } else if enabling {
             return None;
         } else if let Some(geometry) = output.geometry {
@@ -252,7 +303,7 @@ pub(super) fn exact_positions<'a>(
         return None;
     }
 
-    let mut best: Option<(usize, Vec<(&Output, Geometry)>)> = None;
+    let mut best: Option<(usize, Vec<(&Output, TabletPlacement)>)> = None;
     let mut ambiguous = false;
     for layout in store.layouts.iter().filter(|layout| layout.can_project()) {
         let saved_tablets = layout.screens.iter().map(|screen| &screen.monitors[0].monitorspec)
@@ -263,18 +314,17 @@ pub(super) fn exact_positions<'a>(
             continue;
         }
         let Some((dx, dy)) = physical_shift(layout, &active) else { continue };
-        let positions: Option<Vec<_>> = tablets.iter().map(|(output, spec, size)| {
-            let (w, h, x, y) = layout.geometry(spec)?;
-            ((w, h) == *size).then_some((*output, (w, h, x + dx, y + dy)))
+        let positions: Option<Vec<_>> = tablets.iter().map(|(output, spec)| {
+            layout.tablet_placement(spec, output, dx, dy).map(|p| (*output, p))
         }).collect();
         let Some(positions) = positions else { continue };
-        if positions.iter().enumerate().any(|(index, (_, geometry))| {
-            occupied.iter().any(|other| overlaps(*geometry, *other))
-                || positions[..index].iter().any(|(_, other)| overlaps(*geometry, *other))
+        if positions.iter().enumerate().any(|(index, (_, placement))| {
+            occupied.iter().any(|other| overlaps(placement.geometry, *other))
+                || positions[..index].iter().any(|(_, other)| overlaps(placement.geometry, other.geometry))
         }) {
             continue;
         }
-        let score = positions.iter().filter(|(output, geometry)| output.geometry == Some(*geometry)).count();
+        let score = positions.iter().filter(|(output, placement)| output.geometry == Some(placement.geometry)).count();
         match &best {
             Some((previous, _)) if score < *previous => {}
             Some((previous, other)) if score == *previous => {
@@ -290,13 +340,11 @@ pub(super) fn exact_positions<'a>(
     best.filter(|_| !ambiguous).map(|(_, positions)| positions)
 }
 
-pub(super) fn saved_position(store: &MonitorStore, outputs: &[Output], target: &Output) -> Option<(i64, i64)> {
+pub(super) fn saved_position(store: &MonitorStore, outputs: &[Output], target: &Output) -> Option<TabletPlacement> {
     let target_spec = MonitorSpec::from_output(target)?;
     if store.version != 2 || !target_spec.is_tablet() {
         return None;
     }
-    let (width, height) = target.geometry.map(|(w, h, _, _)| (w, h))
-        .or_else(|| preferred_size(target))?;
     let active: Vec<_> = outputs.iter()
         .filter(|output| output.name != target.name)
         .filter_map(|output| Some((MonitorSpec::from_output(output), output.geometry?)))
@@ -305,13 +353,9 @@ pub(super) fn saved_position(store: &MonitorStore, outputs: &[Output], target: &
     let mut best = None;
     let mut ambiguous = false;
     for layout in store.layouts.iter().filter(|layout| layout.can_project()) {
-        let Some((saved_width, saved_height, tx, ty)) = layout.geometry(&target_spec) else { continue };
-        if (saved_width, saved_height) != (width, height) {
-            continue;
-        }
         let Some((dx, dy)) = physical_shift(layout, &active) else { continue };
-        let (x, y) = (tx + dx, ty + dy);
-        if active.iter().any(|(_, geometry)| overlaps((width, height, x, y), *geometry)) {
+        let Some(placement) = layout.tablet_placement(&target_spec, target, dx, dy) else { continue };
+        if active.iter().any(|(_, geometry)| overlaps(placement.geometry, *geometry)) {
             continue;
         }
         // Honor existing positions first. Among compatible layouts keep the
@@ -321,12 +365,11 @@ pub(super) fn saved_position(store: &MonitorStore, outputs: &[Output], target: &
                 == Some((*w, *h, ox - dx, oy - dy))
         }).count();
         let score = (agreeing_tablets, layout.screens.len());
-        let position = (x, y);
         match best {
             Some((previous, _)) if score < previous => {}
-            Some((previous, other)) if score == previous => ambiguous |= other != position,
+            Some((previous, other)) if score == previous => ambiguous |= other != placement,
             _ => {
-                best = Some((score, position));
+                best = Some((score, placement));
                 ambiguous = false;
             }
         }

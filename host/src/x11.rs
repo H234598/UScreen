@@ -739,7 +739,19 @@ pub async fn enable_output(
         let Some(mine) = all.iter().find(|o| matches(o)) else {
             continue;
         };
-        if let Some(layout) = saved.as_ref().filter(|_| {
+        let native_layout = saved.as_ref().is_some_and(|layout| {
+            cinnamon::uses_native_layout(layout, &all, mine, &assigned.borrow())
+        });
+        if native_layout {
+            if mine.geometry.is_some() {
+                return;
+            }
+            if attempt + 1 < ENABLE_ATTEMPTS {
+                continue;
+            }
+        }
+        let projectable = saved.as_ref().filter(|_| !native_layout);
+        if let Some(layout) = projectable.filter(|_| {
             batch && mine.geometry.is_none() && attempt + 1 < ENABLE_ATTEMPTS
         }) {
             // Only enable outputs that have their own live activation request.
@@ -760,11 +772,11 @@ pub async fn enable_output(
                 continue;
             }
         }
-        let exact = saved.as_ref().and_then(|layout| {
+        let exact = projectable.and_then(|layout| {
             cinnamon::exact_positions(layout, &all, |output| output.name == mine.name, &assigned.borrow())
         });
         if let Some(positions) = exact {
-            if positions.iter().all(|(output, geometry)| output.geometry == Some(*geometry)) {
+            if positions.iter().all(|(output, placement)| output.geometry == Some(placement.geometry)) {
                 if restoring {
                     info!("Restored saved Cinnamon layout for assigned tablets");
                 }
@@ -773,20 +785,14 @@ pub async fn enable_output(
             restoring |= apply_tablet_positions(&positions).await;
             continue;
         }
-        if let Some((x, y)) = saved.as_ref().and_then(|layout| cinnamon::saved_position(layout, &all, mine)) {
-            if mine.geometry.is_some_and(|(_, _, current_x, current_y)| (x, y) == (current_x, current_y)) {
+        if let Some(placement) = projectable.and_then(|layout| cinnamon::saved_position(layout, &all, mine)) {
+            if mine.geometry == Some(placement.geometry) {
                 if restoring {
                     info!("Restored saved Cinnamon position for {}", mine.name);
                 }
                 return;
             }
-            let coordinates = format!("{x}x{y}");
-            let mut args = vec!["--current", "--output", mine.name.as_str()];
-            if mine.geometry.is_none() {
-                args.push("--auto");
-            }
-            args.extend(["--pos", &coordinates]);
-            if apply_saved_xrandr(args).await {
+            if apply_tablet_positions(&[(mine, placement)]).await {
                 // Verify the position against the fresh layout after any
                 // RandR origin shift.
                 restoring = true;
@@ -878,18 +884,27 @@ async fn apply_saved_xrandr(args: Vec<&str>) -> bool {
     }
 }
 
-async fn apply_tablet_positions(positions: &[(&Output, cinnamon::Geometry)]) -> bool {
+fn tablet_position_args(positions: &[(&Output, cinnamon::TabletPlacement)]) -> Vec<String> {
     let mut args = vec!["--current".to_owned()];
-    for (output, geometry @ (_, _, x, y)) in positions {
-        if output.geometry == Some(*geometry) {
+    for (output, placement) in positions {
+        let (w, h, x, y) = placement.geometry;
+        if output.geometry == Some(placement.geometry) {
             continue;
         }
         args.extend(["--output".into(), output.name.clone()]);
         if output.geometry.is_none() {
-            args.push("--auto".into());
+            args.extend(["--mode".into(), format!("{w}x{h}")]);
+            if let Some(rate) = placement.rate {
+                args.extend(["--rate".into(), rate.to_string()]);
+            }
         }
         args.extend(["--pos".into(), format!("{x}x{y}")]);
     }
+    args
+}
+
+async fn apply_tablet_positions(positions: &[(&Output, cinnamon::TabletPlacement)]) -> bool {
+    let args = tablet_position_args(positions);
     if args.len() == 1 {
         return true;
     }
@@ -928,7 +943,7 @@ pub async fn restore_after_tablet_removals(mut assigned: tokio::sync::watch::Rec
                 continue;
             }
             let Some(positions) = cinnamon::exact_positions(&saved, &all, |_| false, &slots) else { break };
-            if positions.iter().all(|(output, geometry)| output.geometry == Some(*geometry)) {
+            if positions.iter().all(|(output, placement)| output.geometry == Some(placement.geometry)) {
                 break;
             }
             if apply_tablet_positions(&positions).await {
@@ -1523,8 +1538,12 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
             output("DVI-I-2-2", tablet_edid(1), None),
             output("DVI-I-3-3", tablet_edid(2), None),
         ];
-        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[3]), Some((1120, -1200)));
-        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, -1200)));
+        let position = |outputs: &[Output], index: usize| {
+            cinnamon::saved_position(&saved, outputs, &outputs[index])
+                .map(|p| (p.geometry.2, p.geometry.3))
+        };
+        assert_eq!(position(&outputs, 3), Some((1120, -1200)));
+        assert_eq!(position(&outputs, 2), Some((-800, -1200)));
 
         let middle_requested = |output: &Output| output.name == "DVI-I-2-2";
         let one = cinnamon::exact_positions(&saved, &outputs, middle_requested, &[1, 2]).unwrap();
@@ -1532,8 +1551,8 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         assert_eq!(one[0].0.name, "DVI-I-2-2");
         let both_requested = |output: &Output| middle_requested(output) || output.name == "DVI-I-3-3";
         let batch = cinnamon::exact_positions(&saved, &outputs, both_requested, &[1, 2]).unwrap();
-        assert_eq!(batch[0].1, (1920, 1200, -800, -1200));
-        assert_eq!(batch[1].1, (1920, 1200, 1120, -1200));
+        assert_eq!(batch[0].1.geometry, (1920, 1200, -800, -1200));
+        assert_eq!(batch[1].1.geometry, (1920, 1200, 1120, -1200));
 
         // After XRandR shifts the origin, the rest of the saved layout still lines up.
         outputs[0].geometry = Some((1920, 1080, 0, 1200));
@@ -1541,24 +1560,24 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         // The running tablet keeps its smaller arrangement when tablet 2
         // was not assigned, even though the larger one is also saved.
         outputs[3].geometry = Some((1920, 1200, 1120, 0));
-        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[3]), Some((1120, 0)));
+        assert_eq!(position(&outputs, 3), Some((1120, 0)));
         let one_tablet = cinnamon::exact_positions(&saved, &outputs, |_| false, &[2]).unwrap();
-        assert_eq!(one_tablet[0].1, (1920, 1200, 320, 0));
+        assert_eq!(one_tablet[0].1.geometry, (1920, 1200, 320, 0));
 
         // On reattachment the new tablet's position overlaps the other tablet's
         // old position. Apply both saved positions together.
         outputs[3].geometry = Some((1920, 1200, 320, 0));
         let both = cinnamon::exact_positions(&saved, &outputs, middle_requested, &[1, 2]).unwrap();
-        assert_eq!((both[0].0.name.as_str(), both[0].1), ("DVI-I-2-2", (1920, 1200, -800, 0)));
-        assert_eq!((both[1].0.name.as_str(), both[1].1), ("DVI-I-3-3", (1920, 1200, 1120, 0)));
+        assert_eq!((both[0].0.name.as_str(), both[0].1.geometry), ("DVI-I-2-2", (1920, 1200, -800, 0)));
+        assert_eq!((both[1].0.name.as_str(), both[1].1.geometry), ("DVI-I-3-3", (1920, 1200, 1120, 0)));
 
         outputs[2].geometry = Some((1920, 1200, 0, 0));
         assert!(cinnamon::exact_positions(&saved, &outputs, |_| false, &[2]).is_none());
         outputs[2].geometry = None;
         outputs[3].geometry = Some((1920, 1200, 1120, 0));
-        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, 0)));
+        assert_eq!(position(&outputs, 2), Some((-800, 0)));
         outputs[2].geometry = Some((1920, 1200, 3840, 1200));
-        assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), Some((-800, 0)));
+        assert_eq!(position(&outputs, 2), Some((-800, 0)));
 
         // An active tablet at a different position must not be overlaid.
         outputs[3].geometry = Some((1920, 1200, 0, 0));
@@ -1568,5 +1587,45 @@ DVI-I-1-1 connected (normal left inverted right x axis y axis) 314mm x 195mm\n\
         outputs[3].geometry = Some((1920, 1200, 1120, 0));
         outputs[1].edid[12] = 42;
         assert_eq!(cinnamon::saved_position(&saved, &outputs, &outputs[2]), None);
+    }
+
+    #[test]
+    fn cinnamon_restores_selected_mode_for_inactive_tablets_and_leaves_scaling_to_muffin() {
+        let mut physical = crate::edid::make_edid(1920, 1080, 60);
+        physical[8..10].copy_from_slice(&[0x31, 0x76]); // LKV
+        physical[95..108].copy_from_slice(b"Desk monitor\n");
+        let mut outputs = [
+            Output { name: "DP-1".into(), connected: true, geometry: Some((1920, 1080, 0, 0)),
+                primary: true, edid: physical },
+            Output { name: "DVI-I-2-2".into(), connected: true, geometry: None, primary: false,
+                edid: crate::edid::make_edid_sized(1920, 1200, 120, 290, 179, 1) },
+        ];
+        let xml = r#"<monitors version="2"><configuration>
+            <logicalmonitor><x>0</x><y>0</y><scale>1</scale><monitor>
+                <monitorspec><connector>DP-1</connector><vendor>LKV</vendor><product>Desk monitor</product><serial>0x00000001</serial></monitorspec>
+                <mode><width>1920</width><height>1080</height><rate>60</rate></mode>
+            </monitor></logicalmonitor>
+            <logicalmonitor><x>1920</x><y>0</y><scale>1</scale><monitor>
+                <monitorspec><connector>DVI-I-2-2</connector><vendor>USC</vendor><product>UScreen</product><serial>0x00000002</serial></monitorspec>
+                <mode><width>1440</width><height>900</height><rate>90</rate></mode>
+            </monitor></logicalmonitor>
+        </configuration></monitors>"#;
+        let saved = cinnamon::parse_saved_layout(xml).unwrap();
+        let exact = cinnamon::exact_positions(&saved, &outputs, |o| !o.primary, &[1]).unwrap();
+        assert_eq!(tablet_position_args(&exact), [
+            "--current", "--output", "DVI-I-2-2", "--mode", "1440x900", "--rate", "90", "--pos", "1920x0",
+        ]);
+        let single = cinnamon::saved_position(&saved, &outputs, &outputs[1]).unwrap();
+        assert_eq!(single, exact[0].1);
+
+        outputs[1].geometry = Some((1440, 900, 1920, 0));
+        let exact = cinnamon::exact_positions(&saved, &outputs, |o| !o.primary, &[1]).unwrap();
+        assert_eq!(tablet_position_args(&exact), ["--current"]);
+
+        let native = cinnamon::parse_saved_layout(&xml.replace(
+            "<x>1920</x><y>0</y><scale>1</scale>", "<x>1920</x><y>0</y><scale>1.5</scale>",
+        )).unwrap();
+        assert!(cinnamon::uses_native_layout(&native, &outputs, &outputs[1], &[1]));
+        assert!(cinnamon::exact_positions(&native, &outputs, |o| !o.primary, &[1]).is_none());
     }
 }

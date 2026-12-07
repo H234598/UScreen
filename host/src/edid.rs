@@ -86,6 +86,31 @@ fn alternate_timings(width: u32, height: u32, panel_refresh: u32) -> Vec<(u32, u
     timings
 }
 
+pub(crate) fn advertises_mode(edid: &[u8], width: u16, height: u16, rate: Option<f64>) -> bool {
+    let matching = |timing: &[u8]| {
+        let clock = u16::from_le_bytes([timing[0], timing[1]]);
+        if clock == 0 {
+            return false;
+        }
+        let active = |i: usize| u16::from(timing[i]) | (u16::from(timing[i + 2] & 0xf0) << 4);
+        let blank = |i: usize| u16::from(timing[i + 1]) | (u16::from(timing[i + 2] & 0x0f) << 8);
+        let (w, h) = (active(2), active(5));
+        (w, h) == (width, height) && rate.is_none_or(|rate| {
+            let actual = f64::from(clock) * 10_000.0 / (f64::from(w + blank(2)) * f64::from(h + blank(5)));
+            (rate - actual).abs() < 0.05
+        })
+    };
+    edid.get(54..126).is_some_and(|base| {
+        base.chunks_exact(TIMING_BYTES).any(matching)
+            || edid.get(BLOCK_BYTES..).is_some_and(|extensions| {
+                extensions.chunks_exact(BLOCK_BYTES)
+                    .filter(|extension| extension[0] == 0x02 && (4..=109).contains(&extension[2]))
+                    .any(|extension| extension[usize::from(extension[2])..127]
+                        .chunks_exact(TIMING_BYTES).any(matching))
+            })
+    })
+}
+
 /// Build an EDID with a preferred tablet mode and selectable alternatives.
 ///
 /// `width_mm`/`height_mm` are the panel's real physical size. They matter more

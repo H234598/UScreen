@@ -53,6 +53,19 @@ position = "right"
 Size and millimetres let the right display (and the right desktop scale) be
 built the moment the tablet is plugged in, instead of after it has answered.
 
+## Desktop display settings
+
+Select an extended UScreen display in your desktop's display settings to
+change its resolution and refresh rate. The available modes depend on the
+tablet's reported capabilities. The UScreen `fps` setting remains an upper limit
+for video streaming. A lower desktop refresh rate also lowers the stream's
+frame-rate target.
+
+Set scaling in your desktop's display settings. On Cinnamon under X11, enable
+**Display → Settings → Enable fractional scaling controls (experimental)** to
+access individual display scaling. The available scale factors depend on the
+desktop and the selected resolution.
+
 ## Security notes
 
 The ports listen on `127.0.0.1` only; the tablet reaches them through
