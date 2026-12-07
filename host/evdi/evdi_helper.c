@@ -272,6 +272,28 @@ static void preview_half_plane(const unsigned char *src, int sw,
     }
 }
 
+/* Exact 4:1 box filter, for example 3840x2160 to 960x540. */
+static void preview_quarter_plane(const unsigned char *src, int sw,
+                                  unsigned char *dst, int dw, int dh, int step,
+                                  const unsigned char *dirty) {
+    for (int y = 0; y < dh; y++) {
+        if (!row_is_dirty(dirty, step == 1 ? y / 2 : y)) continue;
+        const unsigned char *top = src + (size_t)4 * y * sw;
+        unsigned char *out = dst + (size_t)y * dw;
+        for (int x = 0; x < dw; x += step) {
+            for (int c = 0; c < step; c++) {
+                int at = 4 * x + c;
+                unsigned int sum = 0;
+                for (int sy = 0; sy < 4; sy++) {
+                    const unsigned char *row = top + (size_t)sy * sw;
+                    sum += row[at] + row[at + step] + row[at + 2 * step] + row[at + 3 * step];
+                }
+                out[x + c] = (sum + 8) / 16;
+            }
+        }
+    }
+}
+
 /* Exact box filter for 1280x720 previews at 960x540 and other 4:3 scales.
    Every four samples produce three with weights (3,1), (2,2), (1,3). */
 static void preview_three_quarters_plane(const unsigned char *src, int sw,
@@ -408,6 +430,12 @@ static int preview_scale_nv12(const unsigned char *src, int sw, int sh,
         preview_half_plane(src, sw, dst, dw, dh, 1, dirty);
         preview_half_plane(src + (size_t)sw * sh, sw,
                            dst + (size_t)dw * dh, dw, dh / 2, 2, dirty);
+        return 1;
+    }
+    if (sw == 4 * dw && sh == 4 * dh) {
+        preview_quarter_plane(src, sw, dst, dw, dh, 1, dirty);
+        preview_quarter_plane(src + (size_t)sw * sh, sw,
+                              dst + (size_t)dw * dh, dw, dh / 2, 2, dirty);
         return 1;
     }
     if (3LL * sw == 4LL * dw && 3LL * sh == 4LL * dh) {

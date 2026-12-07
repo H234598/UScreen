@@ -2242,6 +2242,26 @@ static void preview_fractional_scale_keeps_thin_strokes_and_chroma() {
     assert(memcmp(expected, actual, sizeof(expected)) == 0);
 }
 
+static void preview_quarter_scale_matches_area_filter(void) {
+    enum { sw = 32, sh = 24, dw = sw / 4, dh = sh / 4 };
+    unsigned char source[sw * sh * 3 / 2];
+    unsigned char expected[dw * dh * 3 / 2], actual[sizeof(expected)];
+    unsigned int row_sums[sw];
+    const unsigned char dirty = 0x05;
+    const unsigned char *masks[] = {NULL, &dirty};
+    for (size_t i = 0; i < sizeof(source); i++)
+        source[i] = (i * 13 + i / 7) % 256;
+    for (size_t i = 0; i < sizeof(masks) / sizeof(*masks); i++) {
+        memset(expected, 0x61, sizeof(expected));
+        memset(actual, 0x61, sizeof(actual));
+        preview_area_plane(source, sw, sh, expected, dw, dh, 1, row_sums, masks[i]);
+        preview_area_plane(source + sw * sh, sw / 2, sh / 2,
+                           expected + dw * dh, dw / 2, dh / 2, 2, row_sums, masks[i]);
+        assert(preview_scale_nv12(source, sw, sh, actual, dw, dh, masks[i]));
+        assert(memcmp(expected, actual, sizeof(expected)) == 0);
+    }
+}
+
 static void check_preview_three_phase_filter(int size) {
     unsigned char source[16 * 16 * 3 / 2];
     unsigned char expected[6 * 6 * 3 / 2], actual[sizeof(expected)];
@@ -3124,6 +3144,7 @@ int main(int argc, char **argv) {
     no_reference_memory();
     preview_half_scale_averages_luma_and_separate_chroma();
     preview_fractional_scale_keeps_thin_strokes_and_chroma();
+    preview_quarter_scale_matches_area_filter();
     check_preview_three_phase_filter(8);
     check_preview_three_phase_filter(16);
     blocked_preview_never_stalls_main_fifo();
