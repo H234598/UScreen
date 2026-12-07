@@ -1568,7 +1568,9 @@ static void settled_fifo_waits_longer_only_for_the_current_picture(void) {
     assert(poll(&ready, 1, 550) == 0);
     assert(read_test_frame(pipes[0]) == 235);
     while (now_ms() <= expires) usleep(1000);
-    while (poll(&ready, 1, 0) == 1) assert(read_test_frame(pipes[0]) == 235);
+    /* Finish the replay that becomes eligible when the lease expires.
+       An empty poll before that write can race with the next grab. */
+    assert(read_test_frame(pipes[0]) == 235);
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     grab_now();
     assert(read_test_frame(pipes[0]) == 16);
@@ -3267,6 +3269,12 @@ int main(int argc, char **argv) {
         main_fifo_repeat_open_selection();
         main_fifo_repeat_protocol();
         main_fifo_repeat_partial_writev_preserves_records();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
+    if (strcmp(test_mode, "settled-fifo") == 0) {
+        settled_fifo_waits_longer_only_for_the_current_picture();
         close(g_writer_event);
         close(g_preview_event);
         return 0;
