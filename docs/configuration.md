@@ -66,6 +66,14 @@ Set scaling in your desktop's display settings. On Cinnamon under X11, enable
 access individual display scaling. The available scale factors depend on the
 desktop and the selected resolution.
 
+The Android setting **Display → Follow computer display standby** is on by
+default. With X11 DPMS, UScreen puts an ADB-connected tablet to sleep when the
+physical desktop goes into standby and wakes it when the desktop comes back.
+This applies to extended and mirrored displays while UScreen has focus on
+the tablet. Android applies its normal lock-screen settings. The computer
+must be able to observe standby. A monitor's own power switch may leave
+the state reported to the computer unchanged.
+
 ## Security notes
 
 The ports listen on `127.0.0.1` only; the tablet reaches them through

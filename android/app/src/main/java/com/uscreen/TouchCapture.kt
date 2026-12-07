@@ -43,6 +43,7 @@ internal data class HostControls(
     val text: Boolean = false,
     val mirrorPicker: Boolean = false,
     val textMonitorPicker: Boolean = false,
+    val displayStandby: Boolean = false,
     val displayRole: HostDisplayRole = HostDisplayRole.UNKNOWN,
 )
 
@@ -245,6 +246,7 @@ class TouchCapture internal constructor(
                                 text = o.optBoolean("text_input"),
                                 mirrorPicker = o.optBoolean("mirror_monitor_picker"),
                                 textMonitorPicker = o.optBoolean("text_monitor_picker"),
+                                displayStandby = o.optBoolean("display_standby"),
                                 displayRole = HostDisplayRole.fromHost(mirror, o.opt("pen_only") as? Boolean),
                             )
                             if (hostControls.switchMirror) sendMirrorInput(webSocket)
@@ -527,6 +529,15 @@ class TouchCapture internal constructor(
     private fun sendMirrorInput(socket: WebSocket) = sendControlMessage(
         socket, JSONObject().put("type", "mirror_input").put("enabled", mirrorInput)
     )
+
+    @Synchronized
+    internal fun setFollowHostStandby(enabled: Boolean) {
+        if (isConnected && hostControls.displayStandby) {
+            webSocket?.let { socket ->
+                sendControlMessage(socket, JSONObject().put("type", "display_standby").put("enabled", enabled))
+            }
+        }
+    }
 
     @Synchronized
     internal fun advanceMirror(): Boolean {

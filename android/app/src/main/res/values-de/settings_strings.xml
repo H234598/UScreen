@@ -59,6 +59,8 @@
     <string name="settings_camera_up">Kamera oben</string>
     <string name="settings_camera_down">Kamera unten</string>
     <string name="settings_screen_protection">Bildschirmschutz</string>
+    <string name="settings_follow_host_standby">Standby mit dem Computer</string>
+    <string name="settings_follow_host_standby_detail">Schaltet diesen Tablet-Bildschirm zusammen mit den Monitoren des Computers aus und wieder ein, sofern der Host das unterstützt.</string>
     <string name="settings_oled">OLED-Schutz</string>
     <string name="settings_oled_detail">Macht fast schwarze Bildpixel ganz schwarz, senkt die Helligkeit und verschiebt das gesamte Bild und die Bildschirmtasten einmal pro Minute.</string>
     <string name="settings_oled_filter_unavailable">Das Gerät konnte fast schwarze Bildpixel nicht ganz schwarz darstellen. Die Helligkeitsbegrenzung und die Bildverschiebung bleiben aktiv.</string>

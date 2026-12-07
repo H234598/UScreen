@@ -60,6 +60,8 @@
     <string name="settings_camera_up">Camera at top</string>
     <string name="settings_camera_down">Camera at bottom</string>
     <string name="settings_screen_protection">Screen protection</string>
+    <string name="settings_follow_host_standby">Follow computer display standby</string>
+    <string name="settings_follow_host_standby_detail">Turn this tablet screen off and back on with the computer’s displays when the host supports display standby.</string>
     <string name="settings_oled">OLED protection</string>
     <string name="settings_oled_detail">Turns near-black video pixels fully black, dims the screen, and shifts the entire picture and on-screen buttons once a minute.</string>
     <string name="settings_oled_filter_unavailable">This device could not turn near-black video pixels fully black. The screen dimming and picture shifting remain active.</string>

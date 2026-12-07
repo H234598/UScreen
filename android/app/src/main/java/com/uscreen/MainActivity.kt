@@ -174,6 +174,7 @@ class MainActivity : ComponentActivity() {
                 videoReceiver?.updateHostDisplayRole(controls.displayRole)
                 runOnUiThread {
                     hostControls = it.hostControls
+                    applyHostStandby()
                     updateMirrorInput()
                 }
             }
@@ -343,6 +344,10 @@ class MainActivity : ComponentActivity() {
                         prefs.oledCare = enabled
                         applyOledCare()
                         videoReceiver?.setOledBlack(enabled)
+                    },
+                    onFollowHostStandby = { enabled ->
+                        prefs.followHostStandby = enabled
+                        applyHostStandby()
                     },
                     onInputButton = ::openTextInput,
                     onTextDraft = { textDraft = it },
@@ -637,6 +642,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun applyHostStandby() {
+        val enabled = prefs.followHostStandby
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            // The manifest wakes the initial launch. Once the host owns
+            // standby, resuming this Activity must not wake the tablet again.
+            setTurnScreenOn(!(hostControls.displayStandby && enabled))
+        }
+        touchCapture?.setFollowHostStandby(enabled)
+    }
+
     private fun updateMirrorInput() {
         touchCapture?.setMirrorInput(mirrorInput)
         externalInput.allow(prefs.shareExternalInput && (!hostControls.mirror || (hostControls.switchMirror && mirrorInput)))
@@ -915,6 +930,7 @@ internal fun UScreenMain(
     onLoadMirrorMonitors: () -> Boolean = { false },
     onLoadTextMonitors: () -> Boolean = { false },
     onOledCare: (Boolean) -> Unit = {},
+    onFollowHostStandby: (Boolean) -> Unit = {},
     onInputButton: (Int) -> Unit = {},
     onTextDraft: (String?) -> Unit = {},
     onSubmitText: (String) -> Unit = {},
@@ -934,6 +950,7 @@ internal fun UScreenMain(
     var touchpadOn by remember { mutableStateOf(prefs?.touchpadMode ?: false) }
     var touchpadSpeedPct by remember { mutableStateOf(prefs?.touchpadSpeed ?: 100) }
     var blankInPenMode by remember { mutableStateOf(prefs?.blankPenOnly ?: true) }
+    var followHostStandby by remember { mutableStateOf(prefs?.followHostStandby ?: true) }
     var orientationChoice by remember { mutableStateOf(prefs?.orientation ?: Prefs.ORIENTATION_AUTO) }
     var osdInput by remember { mutableIntStateOf(prefs?.osdInput ?: Prefs.OSD_INPUT_KEYBOARD) }
     var oledPhase by remember { mutableIntStateOf(-1) }
@@ -1260,6 +1277,11 @@ internal fun UScreenMain(
                         },
                         oledCare = oledCare,
                         onOledCare = onOledCare,
+                        followHostStandby = followHostStandby,
+                        onFollowHostStandbyChange = {
+                            followHostStandby = it
+                            onFollowHostStandby(it)
+                        },
                         blankPenOnly = blankInPenMode,
                         onBlankPenOnlyChange = {
                             blankInPenMode = it

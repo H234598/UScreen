@@ -12,6 +12,7 @@ mod config_store;
 mod cosmic;
 mod daemon_handover;
 mod desktop_mirror;
+mod display_standby;
 // Production may provision a device. The route actor is not yet admitted.
 #[allow(dead_code)]
 mod display_role;
@@ -1896,6 +1897,8 @@ async fn adb_monitor(
         }
     }
     let mut mirror_routes: HashMap<String, (String, MirrorRoute)> = HashMap::new();
+    let mut host_power = display_standby::HostPower::start();
+    let mut standby = display_standby::Controller::default();
     let mut mirror_selections = std::collections::HashMap::new();
     let mut pending_mirror_selections = std::collections::HashMap::new();
     let mut display_slots = std::collections::HashMap::new();
@@ -2113,6 +2116,9 @@ async fn adb_monitor(
         let probe_targets: Vec<_> = devices
             .iter()
             .filter(|s| !is_fake_serial(s) && (scan_due || !app_states.contains_key(*s)))
+            // Android hides the Activity while a screen we put to sleep is
+            // off. Keep its assigned virtual output through that interval.
+            .filter(|serial| !standby.keeps_session(hardware_id(serial, &hardware_ids)))
             .filter(|serial| {
                 // A mirror already awaiting its own restart is eligible even
                 // without an app-status result. Keep the extra shell round
@@ -2537,7 +2543,11 @@ async fn adb_monitor(
         let physical_attachments = pending_attachments.iter().filter(|(serial, ..)| !is_fake_serial(serial));
         let default_launch = if auto_launch { AppLaunch::Resume } else { AppLaunch::None };
         let results = futures_util::future::join_all(physical_attachments.clone().map(|(serial, video, input, capture)| {
-            let launch = handoff_launches.get(serial).copied().unwrap_or(default_launch);
+            let launch = if standby.keeps_session(hardware_id(serial, &hardware_ids)) {
+                AppLaunch::None
+            } else {
+                handoff_launches.get(serial).copied().unwrap_or(default_launch)
+            };
             let slot = usize::from((video - video_port) / 2);
             let owner = if slot == 0 { current.as_ref() } else {
                 extras.get(serial).filter(|session| session.instance as usize == slot).map(|_| serial)
@@ -2919,6 +2929,38 @@ async fn adb_monitor(
             }
         }
 
+        if let Some(host_power) = host_power.as_ref().filter(|power| standby.wants_routes(power)) {
+            let display_mode = !*extra.mode_tx.borrow();
+            standby.reconcile(host_power, app_package, candidates.iter()
+                .filter(|serial| !is_fake_serial(serial) && can_modify_forwarding(serial))
+                .map(|serial| {
+                    let hardware = hardware_id(serial, &hardware_ids);
+                    let mirror = |hardware| extra.mirror_controls.get(hardware)
+                        .map(|control| &control.device_slot);
+                    let slot = if let Some(owner) = role_owners.get(hardware).filter(|owner| owner.active()) {
+                        match owner.extended() {
+                            Some(session) if display_mode => extra.input_slots.get(session.instance as usize),
+                            Some(_) => None,
+                            None => mirror(hardware),
+                        }
+                    } else if mirror_routes.contains_key(serial) {
+                        mirror(hardware)
+                    } else if !display_mode {
+                        None
+                    } else if current.as_ref() == Some(serial) {
+                        extra.input_slots.first()
+                    } else {
+                        extras.get(serial).and_then(|session| extra.input_slots.get(session.instance as usize))
+                    };
+                    display_standby::Route {
+                        serial,
+                        hardware,
+                        transport_id: transport_ids.get(serial.as_str()).copied(),
+                        consent: slot.and_then(input::InputDeviceSlot::display_standby_consent),
+                    }
+                }));
+        }
+
         // A restart can assign a different tablet to a slot while ADB still
         // forwards the previous tablet to it. Inspect only canonical devices:
         // both transports of one tablet can share the same reverse listeners.
@@ -2976,6 +3018,8 @@ async fn adb_monitor(
             _ = mirror_reconnect.wait_for_job() => {},
             _ = adb_events.changed() => {},
             _ = extra.mirror_wake.notified() => {},
+            _ = display_standby::HostPower::changed(&mut host_power) => {},
+            _ = standby.finished() => {},
             _ = desktop_changed => {},
             _ = async {
                 // A slow optional read never holds up a handoff, launch or repair.
@@ -3028,7 +3072,7 @@ async fn adb_monitor(
                 if !devices.iter().any(|device| device == serial) {
                     continue;
                 }
-                if !auto_launch || is_fake_serial(serial) {
+                if !auto_launch || is_fake_serial(serial) || standby.keeps_session(hardware_id(serial, &hardware_ids)) {
                     continue;
                 }
                 match app_running(serial, app_package).await {
@@ -3052,6 +3096,7 @@ async fn adb_monitor(
                 if let Some(serial) = current.as_deref() {
                     if devices.iter().any(|device| device == serial)
                         && !is_fake_serial(serial)
+                        && !standby.keeps_session(hardware_id(serial, &hardware_ids))
                         && (auto_launch || app_visible(serial, app_package).await == Some(true))
                     {
                         let delay = relaunch_backoff.record_attempt(Instant::now());
@@ -3070,6 +3115,7 @@ async fn adb_monitor(
             }
             serial = extra_relaunch => {
                 if devices.contains(&serial) && !is_fake_serial(&serial)
+                    && !standby.keeps_session(hardware_id(&serial, &hardware_ids))
                     && (auto_launch || app_visible(&serial, app_package).await == Some(true))
                 {
                     if let Some(session) = extras.get_mut(&serial) {

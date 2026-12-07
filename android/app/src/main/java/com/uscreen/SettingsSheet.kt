@@ -223,6 +223,8 @@ internal fun DisplaySettings(
     onOrientationChange: (Int) -> Unit,
     oledCare: Boolean,
     onOledCare: (Boolean) -> Unit,
+    followHostStandby: Boolean,
+    onFollowHostStandbyChange: (Boolean) -> Unit,
     blankPenOnly: Boolean,
     onBlankPenOnlyChange: (Boolean) -> Unit,
 ) {
@@ -259,6 +261,12 @@ internal fun DisplaySettings(
         )
     }
     SettingsGroup(stringResource(R.string.settings_screen_protection)) {
+        SettingSwitch(
+            stringResource(R.string.settings_follow_host_standby),
+            stringResource(R.string.settings_follow_host_standby_detail),
+            followHostStandby,
+            onChange = onFollowHostStandbyChange,
+        )
         SettingSwitch(
             stringResource(R.string.settings_oled),
             stringResource(R.string.settings_oled_detail),

@@ -33,7 +33,7 @@ tokio-tungstenite = "0.21"
 libc = "0.2"
 libloading = "0.8"
 zbus = { version = "4", features = ["tokio"] }
-x11rb = { version = "0.13.2", features = ["randr", "xinput"] }
+x11rb = { version = "0.13.2", features = ["dpms", "randr", "xinput"] }
 toml = "0.8"
 ksni = "0.3"
 

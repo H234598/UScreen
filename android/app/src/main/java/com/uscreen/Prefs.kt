@@ -26,6 +26,10 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("show_update_notices", false)
         set(value) = sp.edit().putBoolean("show_update_notices", value).apply()
 
+    var followHostStandby: Boolean
+        get() = sp.getBoolean("follow_host_standby", true)
+        set(value) = sp.edit().putBoolean("follow_host_standby", value).apply()
+
     var shareExternalInput: Boolean
         get() = sp.getBoolean("share_external_input", false)
         set(value) = sp.edit().putBoolean("share_external_input", value).apply()

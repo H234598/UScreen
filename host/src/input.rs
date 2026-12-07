@@ -253,6 +253,8 @@ pub enum InputEvent {
     ExternalEvent { event: external::Event },
     #[serde(rename = "mirror_input")]
     MirrorInput { enabled: bool },
+    #[serde(rename = "display_standby")]
+    DisplayStandby { enabled: bool },
     #[serde(rename = "mirror_next")]
     MirrorNext,
     #[serde(rename = "mirror_monitors")]
@@ -317,6 +319,7 @@ pub struct InputResponse {
     pub external_input: bool,
     pub text_input: bool,
     pub text_monitor_picker: bool,
+    pub display_standby: bool,
     /// The computer's current stream settings. The tablet shows these and
     /// sends settings back only when the user presses Apply; until it knew
     /// them it re-sent its own remembered copy on every connect, which
@@ -828,6 +831,7 @@ impl Drop for UInputDevice {
 #[cfg_attr(test, derive(Default))]
 struct InjectDevices {
     session_generation: u64,
+    display_standby: bool,
     role_epoch: Option<String>,
     role_peer: Option<RoleControlPeer>,
     role_poll_serial: u64,
@@ -895,6 +899,12 @@ impl InputSession {
             state.set_role_epoch(epoch, peer);
         }
     }
+
+    fn set_display_standby(&self, enabled: bool) {
+        if let Some(mut state) = self.lock_current() {
+            state.display_standby = enabled;
+        }
+    }
 }
 
 impl Drop for InputSession {
@@ -920,6 +930,7 @@ impl InjectDevices {
     fn new(ident: &DeviceIdentity) -> Self {
         Self {
             session_generation: 0,
+            display_standby: false,
             role_epoch: None,
             role_peer: None,
             role_poll_serial: 0,
@@ -988,6 +999,7 @@ impl InjectDevices {
     fn replace_session(&mut self) -> u64 {
         self.external.disable();
         self.release_all();
+        self.display_standby = false;
         self.session_generation = self.session_generation.wrapping_add(1);
         self.set_role_epoch(None, None);
         self.session_generation
@@ -1607,9 +1619,30 @@ async fn target_output(
 #[derive(Clone)]
 pub(crate) struct InputDeviceSlot(Arc<Mutex<InjectDevices>>);
 
+pub(crate) struct DisplayStandbyConsent {
+    slot: InputDeviceSlot,
+    generation: u64,
+}
+
+impl DisplayStandbyConsent {
+    pub(crate) fn is_current(&self) -> bool {
+        self.slot.0.lock().is_ok_and(|state| {
+            state.session_generation == self.generation && state.display_standby
+        })
+    }
+}
+
 impl InputDeviceSlot {
     pub(crate) fn new(instance: u32) -> Self {
         Self(Arc::new(Mutex::new(InjectDevices::new(&DeviceIdentity::for_instance(instance)))))
+    }
+
+    pub(crate) fn display_standby_consent(&self) -> Option<DisplayStandbyConsent> {
+        let state = self.0.lock().ok()?;
+        state.display_standby.then(|| DisplayStandbyConsent {
+            slot: self.clone(),
+            generation: state.session_generation,
+        })
     }
 
     pub(crate) fn role_epoch(&self) -> Option<RoleControlLease> {
@@ -2137,6 +2170,7 @@ pub async fn serve_mirror(
                 greeting["external_input"] = true.into();
                 greeting["text_input"] = true.into();
                 greeting["text_monitor_picker"] = text_monitor_picker.into();
+                greeting["display_standby"] = crate::display_standby::supported().into();
             }
             ws.send(Message::Text(greeting.to_string())).await?;
             if privileged {
@@ -2347,6 +2381,9 @@ where
                 } else {
                     ws.send(text_monitor_unavailable()).await?;
                 }
+            }
+            InputEvent::DisplayStandby { enabled } if crate::display_standby::supported() => {
+                session.set_display_standby(enabled);
             }
             InputEvent::TextInput { text } => {
                 let selected = config.monitors.borrow().text_override(text_override.as_ref());
@@ -2684,6 +2721,7 @@ async fn handle_connection(
     let mut last_sent = current_settings(&settings_tx);
     let supports_external = config.token.is_some();
     let supports_text_monitor = supports_external && crate::x11::text_input::supported();
+    let supports_display_standby = supports_external && crate::display_standby::supported();
     let mut text_override = None;
     let resp = InputResponse {
         status: "connected".to_string(),
@@ -2696,6 +2734,7 @@ async fn handle_connection(
         external_input: supports_external,
         text_input: supports_external,
         text_monitor_picker: supports_text_monitor,
+        display_standby: supports_display_standby,
         fps: last_sent.map(|s| s.0),
         bitrate_kbps: last_sent.map(|s| s.1),
         fps_choice: last_sent.map(|s| s.2),
@@ -2783,6 +2822,7 @@ async fn handle_connection(
                     external_input: supports_external,
                     text_input: supports_external,
                     text_monitor_picker: supports_text_monitor,
+                    display_standby: supports_display_standby,
                     fps: now.map(|s| s.0),
                     bitrate_kbps: now.map(|s| s.1),
                     fps_choice: now.map(|s| s.2),
@@ -2828,6 +2868,7 @@ async fn handle_connection(
                     external_input: supports_external,
                     text_input: supports_external,
                     text_monitor_picker: supports_text_monitor,
+                    display_standby: supports_display_standby,
                     fps: now.map(|s| s.0),
                     bitrate_kbps: now.map(|s| s.1),
                     fps_choice: now.map(|s| s.2),
@@ -2849,6 +2890,9 @@ async fn handle_connection(
                 Ok(InputEvent::TextMonitors) if supports_text_monitor => {
                     let response = text_monitors_message(text_override.clone()).await;
                     tokio::time::timeout(std::time::Duration::from_secs(1), ws_sender.send(response)).await??;
+                }
+                Ok(InputEvent::DisplayStandby { enabled }) if supports_display_standby => {
+                    input_session.set_display_standby(enabled);
                 }
                 Ok(InputEvent::TextMonitorSelect { monitor }) if supports_text_monitor => {
                     if text_monitor_is_available(monitor.as_deref()).await {
@@ -3156,7 +3200,7 @@ fn handle_event(
 
         // The connection handles authentication and asynchronous resolution reads.
         InputEvent::Auth { .. } | InputEvent::Resolution { .. } | InputEvent::ExternalControl { .. }
-        | InputEvent::MirrorInput { .. } | InputEvent::MirrorNext | InputEvent::MirrorMonitors
+        | InputEvent::MirrorInput { .. } | InputEvent::DisplayStandby { .. } | InputEvent::MirrorNext | InputEvent::MirrorMonitors
         | InputEvent::MirrorSelect { .. } | InputEvent::MirrorVideoPaused { .. } | InputEvent::MirrorVideoReady { .. }
         | InputEvent::TextInput { .. } | InputEvent::TextMonitors | InputEvent::TextMonitorSelect { .. } => {}
 
@@ -4044,6 +4088,7 @@ mod tests {
             external_input: true,
             text_input: true,
             text_monitor_picker: true,
+            display_standby: false,
             fps: Some(90),
             fps_choice: Some(0),
             fps_global_auto: Some(false),
@@ -4058,6 +4103,26 @@ mod tests {
         let without = InputResponse { fps: None, bitrate_kbps: None, fps_choice: None, fps_global_auto: None, ..with };
         let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&without).unwrap()).unwrap();
         assert!(v.get("fps").is_none() && v.get("bitrate_kbps").is_none());
+    }
+
+    #[test]
+    fn display_standby_consent_expires_on_opt_out_and_control_replacement() {
+        let slot = InputDeviceSlot::new(0);
+        assert!(slot.display_standby_consent().is_none());
+        let first = InputSession::claim(slot.0.clone()).unwrap();
+        first.set_display_standby(true);
+        let consent = slot.display_standby_consent().unwrap();
+        assert!(consent.is_current());
+        first.set_display_standby(false);
+        assert!(!consent.is_current());
+        first.set_display_standby(true);
+        let replacement = InputSession::claim(slot.0.clone()).unwrap();
+        assert!(!consent.is_current());
+        replacement.set_display_standby(true);
+        drop(first);
+        assert!(slot.display_standby_consent().is_some());
+        drop(replacement);
+        assert!(slot.display_standby_consent().is_none());
     }
 
     #[test]
