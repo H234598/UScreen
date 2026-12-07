@@ -29,8 +29,13 @@ internal class FrameTimings {
 
     @Synchronized
     fun arrived(seq: Int, nowNanos: Long, holdPresentation: Boolean = false) {
+        val bucket = seq and HISTORY_MASK
+        val previous = sequenceSlots[bucket]
+        // A previous slot other than the one being evicted can still hold
+        // another ID in this bucket. Keep that hint above the slot bits.
+        val mayCollide = previous >= 0 && (previous and HISTORY_MASK) != next
+        sequenceSlots[bucket] = next or (if (mayCollide) HISTORY_SIZE else 0)
         sequences[next] = seq
-        sequenceSlots[seq and HISTORY_MASK] = next
         arrivals[next] = nowNanos
         released[next] = false
         holdRequests[next] = holdPresentation
@@ -39,9 +44,12 @@ internal class FrameTimings {
     }
 
     private fun find(seq: Int): Int {
-        val slot = sequenceSlots[seq and HISTORY_MASK]
-        if (slot >= 0 && sequences[slot] == seq) return slot
-        // Sparse sequences can share a slot while both are still in history.
+        val entry = sequenceSlots[seq and HISTORY_MASK]
+        if (entry >= 0) {
+            val slot = entry and HISTORY_MASK
+            if (sequences[slot] == seq) return slot
+        }
+        if (entry < HISTORY_SIZE) return -1
         for (offset in 1..count) {
             val i = (next - offset) and HISTORY_MASK
             if (sequences[i] == seq) return i

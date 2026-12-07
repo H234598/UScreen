@@ -94,4 +94,22 @@ class FrameTimingsTest {
         assertFalse(timings.releasing(-1, 420_000))
         assertEquals(FrameTimings.Sample(30), timings.observed(-1, 10_000, 425_000, 430_000))
     }
+
+    @Test fun aFullCollisionBucketKeepsNewestDuplicateAcrossRingWrapAndEviction() {
+        val timings = FrameTimings()
+        for (i in 0..63) timings.arrived(i * 4096, i * 1_000L)
+        assertTrue(timings.releasing(0, 100_000))
+        assertEquals(100L, timings.observed(0, 1, 110_000, 120_000)?.decodeUs)
+
+        timings.arrived(4096, 200_000, holdPresentation = true)
+        assertNull(timings.observed(0, 1, 210_000, 220_000))
+        assertFalse(timings.releasing(4096, 220_000))
+
+        // Reuse the older duplicate's slot for a different bucket.
+        timings.arrived(1, 240_000)
+        assertFalse(timings.releasing(4096, 250_000))
+        assertEquals(50, timings.observed(4096, 1, 245_000, 250_000)?.acknowledgementUs)
+        assertTrue(timings.releasing(1, 260_000))
+        assertEquals(20L, timings.observed(1, 1, 270_000, 280_000)?.decodeUs)
+    }
 }
