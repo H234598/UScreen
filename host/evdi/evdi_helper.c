@@ -1191,29 +1191,44 @@ static inline int swar_channel(uint32_t e, uint32_t o, int byte) {
     return (int)((w >> ((byte >> 1) * 16)) & 0xFFFF);
 }
 
+static inline void scaled_row_means2(const unsigned char *restrict src, int stride, int ow,
+                                     int src_y0, int ob, int og, int or_,
+                                     unsigned char *restrict acc) {
+    const u32a *row0 = (const u32a *)(src + (size_t)src_y0 * stride);
+    const u32a *row1 = (const u32a *)(src + (size_t)(src_y0 + 1) * stride);
+    /* Each lane holds at most 4 * 255. Finish both source rows before
+       moving to the next output pixel, so the sums stay in registers. */
+    for (int x = 0; x < ow; x++) {
+        uint32_t a = row0[2 * x], b = row0[2 * x + 1];
+        uint32_t c = row1[2 * x], d = row1[2 * x + 1];
+        uint32_t e = (a & SWAR_LANES) + (b & SWAR_LANES) + (c & SWAR_LANES) + (d & SWAR_LANES);
+        uint32_t o = ((a >> 8) & SWAR_LANES) + ((b >> 8) & SWAR_LANES)
+            + ((c >> 8) & SWAR_LANES) + ((d >> 8) & SWAR_LANES);
+        acc[4 * x] = swar_channel(e, o, ob) / 4;
+        acc[4 * x + 1] = swar_channel(e, o, og) / 4;
+        acc[4 * x + 2] = swar_channel(e, o, or_) / 4;
+        acc[4 * x + 3] = 0;
+    }
+}
+
 #define MEAN_MAX_OW 4096
 static inline void scaled_row_means(const unsigned char *src, int stride, int ow,
                                     int n, int src_y0, int ob, int og, int or_,
                                     unsigned char *acc) {
+    if (n == 2) {
+        scaled_row_means2(src, stride, ow, src_y0, ob, og, or_, acc);
+        return;
+    }
     uint32_t e[MEAN_MAX_OW], o[MEAN_MAX_OW];
     memset(e, 0, (size_t)ow * sizeof(uint32_t));
     memset(o, 0, (size_t)ow * sizeof(uint32_t));
     switch (n) {
-    case 2: SWAR_ROWS(2) break;
     case 3: SWAR_ROWS(3) break;
     case 4: SWAR_ROWS(4) break;
     default: SWAR_ROWS(n) break;
     }
     const int inv = n * n;
     switch (n) {
-    case 2:
-        for (int ox = 0; ox < ow; ox++) {
-            acc[ox*4]   = swar_channel(e[ox], o[ox], ob) / 4;
-            acc[ox*4+1] = swar_channel(e[ox], o[ox], og) / 4;
-            acc[ox*4+2] = swar_channel(e[ox], o[ox], or_) / 4;
-            acc[ox*4+3] = 0;
-        }
-        break;
     case 3:
         for (int ox = 0; ox < ow; ox++) {
             acc[ox*4]   = swar_channel(e[ox], o[ox], ob) / 9;

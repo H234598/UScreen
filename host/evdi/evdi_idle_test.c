@@ -430,6 +430,35 @@ static void small_scaled_conversions_do_not_wake_the_pool(void) {
     g_scale = 1;
 }
 
+static void scale_two_means_keep_channel_order_and_rounding(void) {
+    enum { stride = 64, output_width = 7 };
+    uint32_t source[3 * stride / sizeof(uint32_t)];
+    unsigned char *pixels = (unsigned char *)source;
+    for (size_t i = 0; i < sizeof(source); i++)
+        pixels[i] = (unsigned char)(i * i + 37 * i + 11);
+
+    /* Cover all byte orders accepted by the capture helper. Start at the
+       second source row and stop before the padded end of each row. */
+    const int layouts[][3] = {{0, 1, 2}, {2, 1, 0}, {1, 2, 3}, {3, 2, 1}};
+    for (size_t i = 0; i < sizeof(layouts) / sizeof(*layouts); i++) {
+        const int *channel = layouts[i];
+        unsigned char output[output_width * 4 + 1];
+        memset(output, 0xff, sizeof(output));
+        scaled_row_means(pixels, stride, output_width, 2, 1, channel[0], channel[1], channel[2], output);
+        for (int x = 0; x < output_width; x++) {
+            for (int c = 0; c < 3; c++) {
+                int offset = stride + 8 * x + channel[c];
+                int sum = pixels[offset] + pixels[offset + 4]
+                    + pixels[offset + stride] + pixels[offset + stride + 4];
+                assert(output[4 * x + c] == sum / 4);
+            }
+            assert(output[4 * x + 3] == 0);
+        }
+        assert(output[output_width * 4] == 0xff);
+    }
+    puts("PASS: scale-two means preserve every supported byte order and padded row bounds");
+}
+
 static void display_updates_do_not_wait_for_stream_rate(void) {
     mode(6, 6, FOURCC('X','R','2','4'));
     black_frame();
@@ -3167,6 +3196,12 @@ int main(int argc, char **argv) {
         close(g_preview_event);
         return 0;
     }
+    if (strcmp(test_mode, "scale-two-means") == 0) {
+        scale_two_means_keep_channel_order_and_rounding();
+        close(g_writer_event);
+        close(g_preview_event);
+        return 0;
+    }
     if (strcmp(test_mode, "preview-repeat") == 0) {
         preview_repeat_fifo_protocol();
         preview_quarantines_partial_tagged_fifo_across_legacy_fallback();
@@ -3206,6 +3241,7 @@ int main(int argc, char **argv) {
         odd_mode_crops_to_even_nv12();
         small_conversions_do_not_wake_the_pool();
         small_scaled_conversions_do_not_wake_the_pool();
+        scale_two_means_keep_channel_order_and_rounding();
         display_updates_do_not_wait_for_stream_rate();
         synchronous_rearm_requires_damage_and_yields();
         padding_and_unused_channel();
