@@ -102,7 +102,17 @@ async fn follow_dpms<F: std::future::Future<Output = Option<bool>>>(
             if let Some(changes) = &mut layout {
                 changes.borrow_and_update();
             }
-            has_physical_output().await
+            // An awake DPMS state does not depend on RandR. Drop the
+            // standby-only query if DPMS changes while it is in flight.
+            tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                change = observed.changed() => {
+                    if change.is_err() { break; }
+                    continue;
+                }
+                physical = has_physical_output() => physical,
+            }
         } else {
             None
         };
@@ -435,6 +445,41 @@ mod tests {
         layout.send_replace(());
         state.changed().await.unwrap();
         assert_eq!(*state.borrow(), Power::Asleep);
+        drop(state);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dpms_wake_interrupts_a_pending_layout_probe() {
+        let (dpms, observed) = watch::channel(Power::Asleep);
+        let (layout, changes) = watch::channel(());
+        let (physical, present) = watch::channel(Some(true));
+        let (started, mut probing) = watch::channel(false);
+        let (tx, mut state) = watch::channel(Power::Unknown);
+        let worker = tokio::spawn(follow_dpms(observed, Some(changes), tx, move || {
+            let result = *present.borrow();
+            let started = started.clone();
+            async move {
+                if result.is_none() {
+                    started.send_replace(true);
+                    std::future::pending::<()>().await;
+                }
+                result
+            }
+        }));
+        state.changed().await.unwrap();
+        assert_eq!(*state.borrow(), Power::Asleep);
+
+        physical.send_replace(None);
+        layout.send_replace(());
+        probing.wait_for(|pending| *pending).await.unwrap();
+        let wake = tokio::time::Instant::now();
+        dpms.send_replace(Power::Awake);
+        tokio::time::timeout(Duration::from_millis(100), state.wait_for(|p| *p == Power::Awake))
+            .await
+            .expect("an observed DPMS wake must not wait for the pending RandR probe")
+            .unwrap();
+        assert_eq!(wake.elapsed(), Duration::ZERO);
         drop(state);
         worker.await.unwrap();
     }
