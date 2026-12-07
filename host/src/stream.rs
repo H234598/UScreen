@@ -1103,7 +1103,12 @@ impl StreamServer {
             let resuming = wait_for_idr;
             if wait_for_idr {
                 healthy_delivery = None;
-                if !packet.is_idr {
+                // A fresh HEVC decoder needs VPS, SPS and PPS before it can
+                // use an IRAP. The packetizer may see the IRAP first.
+                let missing_hevc_config = packet.codec == Codec::Hevc
+                    && last_sent_config.is_none()
+                    && packet.codec_config.as_ref().is_none_or(Bytes::is_empty);
+                if !packet.is_idr || missing_hevc_config {
                     dropped += 1;
                     // Prefer a live IDR. A shared VAAPI encoder cannot restart
                     // for just this reader, but its complete GOP may help.
@@ -2848,6 +2853,65 @@ mod tests {
         }).await.unwrap();
         result.unwrap();
         assert_eq!(session.bytes_written.load(Ordering::Relaxed), 35);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hevc_start_waits_for_a_keyframe_with_codec_configuration() {
+        let sessions = VideoSessions::default();
+        let (tx, subscription) = broadcast::channel(VIDEO_QUEUE_CAPACITY);
+        let (mut viewer, reader) = sessions.join(&subscription, Viewer::Tablet);
+        viewer.codec = Some(Codec::Hevc);
+        let (mut wire, mut writer) = tokio::io::duplex(128);
+        let send = StreamServer::send_video(&mut writer, reader, &viewer);
+        tokio::pin!(send);
+        for generation in 0..=1 {
+            if generation > 0 {
+                sessions.close_generation();
+            }
+            let first_seq = 10 + generation as u32 * 3;
+            let mut first = first_packet(generation);
+            first.codec = Codec::Hevc;
+            first.seq = first_seq;
+            let before = viewer.bytes_written.load(Ordering::Relaxed);
+            for missing in [None, Some(Bytes::new())] {
+                sessions.publish_replay_packet(&tx, VideoPacket {
+                    codec_config: missing, ..first.clone()
+                });
+                assert!(futures_util::poll!(&mut send).is_pending());
+                assert_eq!(viewer.bytes_written.load(Ordering::Relaxed), before,
+                    "an unconfigured HEVC keyframe must not reach a fresh decoder");
+            }
+            sessions.publish_replay_packet(&tx, VideoPacket {
+                seq: first_seq + 1, is_idr: false, codec_config: None, ..first.clone()
+            });
+            assert!(futures_util::poll!(&mut send).is_pending());
+            assert_eq!(viewer.bytes_written.load(Ordering::Relaxed), before);
+
+            sessions.publish_replay_packet(&tx, VideoPacket { seq: first_seq + 2, ..first });
+            assert!(futures_util::poll!(&mut send).is_pending());
+            let mut packet = [0; 23];
+            wire.read_exact(&mut packet).await.unwrap();
+            assert_eq!(&packet[..16], b"\0\0\0\x07\0config\0\0\0\x08\x01");
+            assert_eq!(&packet[16..20], &(first_seq + 2).to_be_bytes());
+            assert_eq!(&packet[20..], b"idr");
+        }
+        let mut recovery = first_packet(1);
+        recovery.codec = Codec::Hevc;
+        recovery.codec_config = None;
+        sessions.publish_replay_packet(&tx, VideoPacket {
+            seq: 20,
+            is_idr: false,
+            encoded_at: tokio::time::Instant::now().into_std() - MAX_UNSENT_FRAME_AGE,
+            ..recovery.clone()
+        });
+        assert!(futures_util::poll!(&mut send).is_pending());
+        sessions.publish_replay_packet(&tx, VideoPacket { seq: 21, ..recovery });
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let mut packet = [0; 12];
+        wire.read_exact(&mut packet).await.unwrap();
+        assert_eq!(&packet, b"\0\0\0\x08\x01\0\0\0\x15idr");
+        drop(tx);
+        send.await.unwrap();
     }
 
     #[derive(Debug, PartialEq, Eq)]

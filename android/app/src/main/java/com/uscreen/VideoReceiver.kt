@@ -45,8 +45,6 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         private const val OUTPUT_ACTIVE_WAIT_US = 10_000L
         const val PACKET_TYPE_CONFIG = 0
         const val PACKET_TYPE_FRAME = 1
-        private const val AVC_PARAMETERS = (1 shl 7) or (1 shl 8)
-        private const val AVC_IDR = 1 shl 5
         // Only one video endpoint in the process, including Activity replacement.
         private val receiverOwner = Mutex()
         private val mirrorPause = MirrorVideoPauseGate()
@@ -92,19 +90,6 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
         internal suspend fun <T> waitForSurfaceRetry(surfaces: Flow<T>, attempted: T) {
             withTimeoutOrNull(RETRY_DELAY_MS) { surfaces.first { it !== attempted } }
-        }
-
-        /** Leading SPS/PPS and first VCL in an Annex B access unit. */
-        private fun avcStartNals(data: ByteArray, start: Int, end: Int): Int {
-            var found = 0
-            for (i in start until end - 3) {
-                if (data[i] != 0.toByte() || data[i + 1] != 0.toByte() || data[i + 2] != 1.toByte()) continue
-                when (val type = data[i + 3].toInt() and 31) {
-                    7, 8 -> found = found or (1 shl type)
-                    in 1..5 -> return found or (1 shl type)
-                }
-            }
-            return found
         }
 
         /** type byte + 4-byte big-endian sequence number */
@@ -689,7 +674,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
                 var packetBuf = receivePacketBuffer
                 var firstFrame = true
-                var parameters = 0
+                val startupSync = VideoStartupSync(hevc = mimeType == MIME_TYPE_HEVC)
 
                 receiveLoop@ while (owner.isActive && isRunning && codecAlive) {
                     val deadline = if (firstFrame) startupDeadline else null
@@ -721,8 +706,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                                 " open_to_config_us=${(arrivalNanos - connectedNanos) / 1000}"
                             } else ""
                             Log.i(TAG, "Received codec config: ${payloadSize}B$startupTiming")
-                            if (firstFrame && mimeType == MIME_TYPE) {
-                                parameters = parameters or (avcStartNals(packetBuf, 1, frameSize) and AVC_PARAMETERS)
+                            if (firstFrame) {
+                                startupSync.observeConfiguration(packetBuf, 1, frameSize)
                             }
                             if (!feedDecoder(codec, packetBuf, 1, payloadSize, true, 0L)) break@receiveLoop
                         }
@@ -742,11 +727,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                                 AvcStillFrame.strip(packetBuf, FRAME_HEADER_SIZE, frameSize)
                             } else FRAME_HEADER_SIZE
                             if (firstFrame) {
-                                if (mimeType == MIME_TYPE) {
-                                    val nals = avcStartNals(packetBuf, payloadStart, frameSize)
-                                    if ((parameters or nals) and AVC_PARAMETERS != AVC_PARAMETERS || nals and AVC_IDR == 0) {
-                                        continue@receiveLoop
-                                    }
+                                if (!startupSync.acceptsFirstPicture(packetBuf, payloadStart, frameSize)) {
+                                    continue@receiveLoop
                                 }
                                 val waitMs = (System.nanoTime() - connectedNanos) / 1_000_000
                                 Log.i(TAG, "First stream frame seq=$seq wait_ms=$waitMs bytes=${frameSize - payloadStart}")
