@@ -437,7 +437,7 @@ static void notify_event(int fd) {
 }
 
 /* Look for the next set or clear row, ignoring padding in the final byte. */
-static inline int preview_next_mask_row(const unsigned char *mask, int row, int rows, bool set) {
+static inline int next_mask_row(const unsigned char *mask, int row, int rows, bool set) {
     unsigned int flip = set ? 0u : 0xffu;
     while (row < rows) {
         int base = row & ~7;
@@ -464,15 +464,15 @@ static bool preview_copy_rows(unsigned char *dst, const unsigned char *src, size
         return false;
     }
 
-    int first = preview_next_mask_row(dirty, 0, rows, true);
+    int first = next_mask_row(dirty, 0, rows, true);
     while (first < rows) {
-        int end = preview_next_mask_row(dirty, first, rows, false);
+        int end = next_mask_row(dirty, first, rows, false);
         size_t y = 2 * width * first;
         size_t uv = uv_offset + width * first;
         size_t bytes = width * (end - first);
         memcpy(dst + y, src + y, 2 * bytes);
         memcpy(dst + uv, src + uv, bytes);
-        first = preview_next_mask_row(dirty, end, rows, true);
+        first = next_mask_row(dirty, end, rows, true);
     }
     return true;
 }
@@ -501,9 +501,9 @@ static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char
     int output_end = 0;
     int source_end = 0;
     int isolated = 0;
-    int start = preview_next_mask_row(source, 0, input_rows, true);
+    int start = next_mask_row(source, 0, input_rows, true);
     while (start < input_rows) {
-        int end = preview_next_mask_row(source, start, input_rows, false);
+        int end = next_mask_row(source, start, input_rows, false);
         /* Successive isolated rows gain nothing from finding runs twice.
            Keep the grouped scan for gaps and for ordinary spans of damage. */
         isolated = end - start == 1 && start - source_end <= 2 ? isolated + 1 : 0;
@@ -521,7 +521,7 @@ static bool preview_scaled_dirty_rows(unsigned char *scaled, const unsigned char
         }
         output_end = next_end;
         source_end = end;
-        start = preview_next_mask_row(source, end, input_rows, true);
+        start = next_mask_row(source, end, input_rows, true);
     }
     return marked < output_rows;
 }
@@ -1440,9 +1440,9 @@ static void notify_writer(void) {
 static bool capture_pixels_changed(void) {
     const size_t width = (size_t)g_out_w;
     const size_t luma_bytes = width * g_out_h;
-    for (int cy = 0; cy < g_chroma_rows; cy++) {
-        if (!row_is_dirty(g_dirty_write, cy))
-            continue;
+    const int rows = g_chroma_rows;
+    for (int cy = next_mask_row(g_dirty_write, 0, rows, true); cy < rows;
+            cy = next_mask_row(g_dirty_write, cy + 1, rows, true)) {
         const size_t row = width * cy;
         if (memcmp(g_latest + 2 * row, g_write + 2 * row, 2 * width) != 0 ||
                 memcmp(g_latest + luma_bytes + row, g_write + luma_bytes + row, width) != 0)
