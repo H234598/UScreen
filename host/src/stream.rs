@@ -1329,6 +1329,11 @@ impl StreamServer {
                 FirstWrite::Preview(preview) => Some(preview.expires_at),
             });
             let write = std::future::poll_fn(|cx| {
+                // Timeout polls the write first. Check again on each poll so
+                // a socket that becomes writable after expiry commits nothing.
+                if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                    return Poll::Ready(Ok(None));
+                }
                 let mut write = || {
                     let socket = std::pin::Pin::new(&mut *socket);
                     if socket.is_write_vectored() {
@@ -1357,16 +1362,8 @@ impl StreamServer {
                 }
             });
             let written = if let Some(deadline) = deadline {
-                if tokio::time::Instant::now() >= deadline {
-                    return Ok(false);
-                }
-                // A pending write has committed no bytes and can be cancelled.
-                // A config prefix also commits its associated frame.
-                tokio::select! {
-                    biased;
-                    _ = tokio::time::sleep_until(deadline) => return Ok(false),
-                    result = write => result?,
-                }
+                // Only register a timer if the first write has to wait.
+                tokio::time::timeout_at(deadline, write).await.unwrap_or(Ok(None))?
             } else {
                 tokio::time::timeout(VIDEO_WRITE_STALL_TIMEOUT, write)
                     .await
@@ -2753,6 +2750,24 @@ mod tests {
             assert_eq!(committed.unwrap(), !socket_full);
             assert_eq!(bytes_written.load(Ordering::Relaxed), if socket_full { 0 } else { 23 });
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_first_write_cannot_use_new_socket_capacity() {
+        let (mut reader, mut writer) = tokio::io::duplex(1);
+        writer.write_all(b"X").await.unwrap();
+        let bytes_written = AtomicU64::new(0);
+        let deadline = tokio::time::Instant::now() + MAX_UNSENT_FRAME_AGE;
+        let send = StreamServer::write_frame_parts(
+            &mut writer, 2, b"idr", Some(b"config"), None, Some(&bytes_written),
+            Some(FirstWrite::Video { expires_at: Some(deadline), timing: None, encoded_at: Instant::now() }),
+        );
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        tokio::time::advance(MAX_UNSENT_FRAME_AGE + Duration::from_millis(1)).await;
+        assert_eq!(reader.read_u8().await.unwrap(), b'X');
+        assert!(!send.await.unwrap());
+        assert_eq!(bytes_written.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
