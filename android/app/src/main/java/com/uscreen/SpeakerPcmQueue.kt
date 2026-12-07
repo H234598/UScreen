@@ -476,9 +476,14 @@ internal suspend fun primeSpeakerBuffer(
     play: () -> Unit,
     startShortClip: (writtenFrames: Int) -> Boolean = { false },
     writePadding: suspend (bytes: Int) -> Unit = { bytes -> write(ByteArray(bytes), 0, bytes) },
+    profile: SpeakerBufferProfile = SpeakerBufferProfile.STANDARD,
 ): Int {
     require(startBytes > 0)
-    var pending = decode(frames.receive())
+    val first = frames.receive()
+    val burstDeadline = if (profile.sharesTrackSpace) {
+        System.nanoTime() + profile.trackMs * 1_000_000L
+    } else null
+    var pending = decode(first)
     var written = 0
     while (true) {
         val beforePlay = minOf(pending.size, startBytes - written)
@@ -490,7 +495,15 @@ internal suspend fun primeSpeakerBuffer(
             if (remaining > 0) write(pending, beforePlay, remaining)
             return written + remaining
         }
-        var next = frames.receiveWithin(SPEAKER_SHORT_CLIP_WAIT_MS)
+        var waitMillis = SPEAKER_SHORT_CLIP_WAIT_MS
+        // A network burst can contain more than a standard track's worth
+        // of real audio and still pause between packets. Give that stream
+        // time to fill its negotiated track without extending short clips.
+        if (burstDeadline != null && written >= SpeakerBufferProfile.STANDARD.trackFrames * SPEAKER_FRAME_BYTES) {
+            val remainingNs = (burstDeadline - System.nanoTime()).coerceAtLeast(0L)
+            waitMillis = maxOf(waitMillis, (remainingNs + 999_999L) / 1_000_000L)
+        }
+        var next = frames.receiveWithin(waitMillis)
         if (next == null) {
             // A short sound may be the only input. Older tracks need the tail
             // padded; tracks with a lower threshold can play the real PCM now.

@@ -510,6 +510,7 @@ internal class TabletMediaUpload(
                 },
                 startShortClip = { queued -> shortClip?.lower(queued, playback.playbackHeadPosition) == true },
                 writePadding = { bytes -> writePadding(bytes, startFrames - bytes / SPEAKER_FRAME_BYTES, "startup-direct") },
+                profile = profile,
             ) / SPEAKER_FRAME_BYTES
             // Return false when a real packet takes priority over padding.
             suspend fun tryPadToThreshold(expectedHead: Int, phase: String): Boolean {

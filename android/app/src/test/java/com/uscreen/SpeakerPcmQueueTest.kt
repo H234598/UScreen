@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -849,6 +850,53 @@ class SpeakerPcmQueueTest {
         assertEquals(short.size, written)
         assertEquals(short.size, playedAt)
         assertEquals(listOf(80), thresholds)
+    }
+
+    @Test fun networkStartupKeepsFillingThroughAGapAfterSustainedAudio() = runBlocking {
+        for (profile in listOf(SpeakerBufferProfile.HIGH_JITTER, SpeakerBufferProfile.BLUETOOTH_PAN)) {
+            val queue = SpeakerPcmQueue().apply { configure(profile) }
+            val packetBytes = 512 * SPEAKER_FRAME_BYTES
+            val packets = (1..64).map { marker -> ByteArray(packetBytes) { marker.toByte() } }
+            val startBytes = profile.trackFrames * SPEAKER_FRAME_BYTES
+            packets.take(16).forEach { queue.offer(it.toByteString()) }
+            val output = ByteArrayOutputStream()
+            var playedAt = -1
+            val prime = async(start = CoroutineStart.UNDISPATCHED) {
+                primeSpeakerBuffer(
+                    queue, startBytes, { it.toByteArray() },
+                    { bytes, offset, size -> output.write(bytes, offset, size) },
+                    { playedAt = output.size() },
+                    startShortClip = { error("A network burst paused before filling the negotiated track") },
+                    profile = profile,
+                )
+            }
+
+            delay(85)
+            assertEquals(-1, playedAt)
+            packets.drop(16).forEach { queue.offer(it.toByteString()) }
+            assertEquals(packets.size * packetBytes, withTimeout(2_000) { prime.await() })
+            assertEquals(startBytes, playedAt)
+            val expected = ByteArray(packets.size * packetBytes) { offset -> (offset / packetBytes + 1).toByte() }
+            assertArrayEquals(expected, output.toByteArray())
+        }
+    }
+
+    @Test fun networkShortClipKeepsItsFastStart() = runBlocking {
+        val profile = SpeakerBufferProfile.HIGH_JITTER
+        val queue = SpeakerPcmQueue().apply { configure(profile) }
+        val clip = ByteArray(3_840) { 17 }
+        queue.offer(clip.toByteString())
+        val output = ByteArrayOutputStream()
+
+        assertEquals(clip.size, withTimeout(300) {
+            primeSpeakerBuffer(
+                queue, profile.trackFrames * SPEAKER_FRAME_BYTES, { it.toByteArray() },
+                { bytes, offset, size -> output.write(bytes, offset, size) }, {},
+                startShortClip = { true },
+                profile = profile,
+            )
+        })
+        assertArrayEquals(clip, output.toByteArray())
     }
 
     @Test fun temporaryThresholdStaysUntilTheHeadAdvances() = runBlocking {
