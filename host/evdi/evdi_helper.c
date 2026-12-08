@@ -2509,6 +2509,7 @@ static void *writer_thread(void *arg) {
     uint64_t ordinal = 0;
     uint64_t revision = 0;
     uint64_t frame_revision = 0;
+    uint64_t tagged_revision = 0;
     int have_frame = 0;
     unsigned int frame_generation = 0;
     struct stat stalled_fifo;
@@ -2621,6 +2622,7 @@ static void *writer_thread(void *arg) {
                     have_seed = false;
                     retry_fifo_resize_ms = grow_capture_fifo(fd, CAPTURE_FIFO_CAPACITY_LIMIT) ? 0 : now_ms() + SMALL_FIFO_RESIZE_RETRY_MS;
                     ordinal = 0;
+                    tagged_revision = 0;
                     fifo_w = width;
                     fifo_h = height;
                     awaiting_replacement = 0;
@@ -2652,7 +2654,10 @@ static void *writer_thread(void *arg) {
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
             long long now_ns = now.tv_sec * ns_per_second + now.tv_nsec;
-            bool settled = have_frame && frame_revision && g_settled_picture.revision == frame_revision
+            // The native encoder counts full and row records from its own FIFO seed.
+            // External FFmpeg instead follows the revisions in the metadata pipe.
+            const uint64_t output_revision = format == CAPTURE_RAW ? frame_revision : tagged_revision;
+            bool settled = have_frame && output_revision && g_settled_picture.revision == output_revision
                 && have_fifo_identity && g_settled_picture.expires_ns > now_ns
                 && g_settled_picture.device == (uint64_t)fifo_identity.st_dev
                 && g_settled_picture.inode == (uint64_t)fifo_identity.st_ino;
@@ -2825,8 +2830,11 @@ static void *writer_thread(void *arg) {
             }
             write_deadline = now_ms() + FIFO_WRITE_STALL_MS;
         }
-        if (format != CAPTURE_RAW && !pending && g_capture_fifo_fd >= 0)
+        if (format != CAPTURE_RAW && !pending && g_capture_fifo_fd >= 0) {
+            if (!have_seed || fresh)
+                tagged_revision++;
             have_seed = true;
+        }
         /* Keepalive replays don't contribute to capture latency. */
         long long latency_us = g_capture_stats && fresh && !pending && grab_us > 0 ? now_us() - grab_us : -1;
         pthread_mutex_lock(&g_swap_mutex);

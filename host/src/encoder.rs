@@ -1719,24 +1719,39 @@ mod tests {
 
     #[tokio::test]
     async fn native_tagged_idle_request_emits_a_keyframe_before_the_next_capture_record() -> Result<()> {
-        check_native_idle_request("libx264", (32, 32), 30, 4_000, 23, true).await
+        check_native_idle_request("libx264", (32, 32), 30, 4_000, 23, Some(".repeat-v1")).await.map(drop)
     }
 
     #[tokio::test]
     async fn native_raw_idle_request_emits_a_keyframe_before_the_next_capture_record() -> Result<()> {
-        check_native_idle_request("libx264", (32, 32), 30, 4_000, 23, false).await
+        check_native_idle_request("libx264", (32, 32), 30, 4_000, 23, None).await.map(drop)
+    }
+
+    #[tokio::test]
+    async fn native_capture_encodes_row_updates_like_full_frames() -> Result<()> {
+        for size in [(32, 32), (34, 32)] {
+            let full = check_native_idle_request("libx264", size, 30, 4_000, 23, Some(".repeat-v1")).await?;
+            let rows = check_native_idle_request("libx264", size, 30, 4_000, 23, Some(CAPTURE_FIFO_ROWS_SUFFIX)).await?;
+            for (full, rows) in full.iter().zip(&rows) {
+                assert_eq!(rows.data, full.data);
+                assert_eq!(rows.codec_config, full.codec_config);
+                assert_eq!(rows.is_idr, full.is_idr);
+                assert_eq!(rows.raw_revision, full.raw_revision);
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
     #[ignore = "requires a VAAPI AVC render device"]
     async fn vaapi_avc_idle_request_encodes_retained_pixels_before_the_next_capture_record() -> Result<()> {
-        check_native_idle_request("h264_vaapi", (1_024, 600), 60, 4_000, 16, true).await
+        check_native_idle_request("h264_vaapi", (1_024, 600), 60, 4_000, 16, Some(CAPTURE_FIFO_ROWS_SUFFIX)).await.map(drop)
     }
 
     #[tokio::test]
     #[ignore = "requires a VAAPI HEVC Main render device"]
     async fn vaapi_hevc_idle_request_encodes_retained_pixels_before_the_next_capture_record() -> Result<()> {
-        check_native_idle_request("hevc_vaapi", (1_920, 1_200), 120, 44_000, 16, true).await
+        check_native_idle_request("hevc_vaapi", (1_920, 1_200), 120, 44_000, 16, Some(CAPTURE_FIFO_ROWS_SUFFIX)).await.map(drop)
     }
 
     async fn check_native_idle_request(
@@ -1745,13 +1760,14 @@ mod tests {
         fps: u32,
         bitrate: u32,
         quality: u32,
-        repeat_records: bool,
-    ) -> Result<()> {
+        tagged_suffix: Option<&str>,
+    ) -> Result<[VideoPacket; 3]> {
         use std::{io::Write, os::unix::ffi::OsStrExt, time::Duration};
         use tokio::io::AsyncWriteExt;
 
         let private = tempfile::tempdir()?;
-        let path = private.path().join("capture.fifo");
+        let repeat_records = tagged_suffix.is_some();
+        let path = private.path().join(format!("capture.fifo{}", tagged_suffix.unwrap_or("")));
         let name = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: name is NUL-terminated and lives through mkfifo.
         if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } < 0 {
@@ -1798,17 +1814,32 @@ mod tests {
         request()?;
         assert!(tokio::time::timeout(Duration::from_millis(60), rx.recv()).await.is_err(),
             "only one extra IDR may be generated between capture records");
-        tokio::time::timeout(Duration::from_secs(2), input.write_all(&full(208))).await??;
+        let middle = (height / 4) as u16;
+        let changed_record = if tagged_suffix == Some(CAPTURE_FIFO_ROWS_SUFFIX) {
+            let mut rows = vec![2, 1];
+            rows.extend(middle.to_be_bytes());
+            rows.extend(1u16.to_be_bytes());
+            rows.extend(vec![208; 2 * width as usize]);
+            rows.extend(vec![128; width as usize]);
+            rows
+        } else {
+            let mut pixels = full(48);
+            let offset = usize::from(repeat_records) + 2 * usize::from(middle) * width as usize;
+            pixels[offset..offset + 2 * width as usize].fill(208);
+            pixels
+        };
+        tokio::time::timeout(Duration::from_secs(2), input.write_all(&changed_record)).await??;
         let changed = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await??;
         assert!(changed.is_idr && changed.codec_config.is_some());
         assert_eq!(changed.raw_revision, repeat_records.then_some(2));
-        let pixels = decode_luma_sequence(&[first, repeat, changed], width, height)?;
+        let packets = [first, repeat, changed];
+        let pixels = decode_luma_sequence(&packets, width, height)?;
         assert!(pixels[0].abs_diff(pixels[1]) <= 2);
         assert!(pixels[1].abs_diff(pixels[2]) >= 80);
 
         drop(stop);
         tokio::time::timeout(Duration::from_secs(2), worker).await???;
-        Ok(())
+        Ok(packets)
     }
 
     #[test]

@@ -2760,7 +2760,8 @@ impl CaptureManager {
             // A stuck libavcodec call cannot be cancelled like an FFmpeg child.
             let output_ready = Arc::new(AtomicBool::new(native_backend));
             let mut raw_progress = None;
-            let encoder_fifo = (!native_backend).then(|| Self::fifo_identity(&fifo_path_for(self.config.instance))).flatten();
+            let capture_fifo = Self::fifo_identity(&fifo_path_for(self.config.instance));
+            let encoder_fifo = if native_backend { None } else { capture_fifo };
             let cached_keyframe = cached_keyframe_encoder(&self.config.encoder, encoder_fps, self.config.bitrate);
             #[cfg(feature = "inproc-encoder")]
             let native_task = if native_backend {
@@ -2818,7 +2819,14 @@ impl CaptureManager {
             let mut display_dropped = false;
             let card = self.helper_card;
             let sessions = self.video_sessions.clone();
-            let quiet_fifo = encoder_fifo.filter(|_| track_raw_revision(&self.config.encoder, encoder_fps, self.config.bitrate));
+            // The row protocol binds content revisions to the current FIFO seed.
+            let native_rows = native_backend && self.fifo_size_link.as_ref()
+                .is_some_and(|path| path.ends_with(CAPTURE_FIFO_ROWS_SUFFIX));
+            let quiet_fifo = if native_rows {
+                capture_fifo
+            } else {
+                encoder_fifo.filter(|_| track_raw_revision(&self.config.encoder, encoder_fps, self.config.bitrate))
+            };
             let mut settled = quiet_fifo.map(|_| sessions.settled_pictures());
             let mut settled_pending = false;
             let encoder_started_at = Instant::now();

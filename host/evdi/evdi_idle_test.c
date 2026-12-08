@@ -1063,6 +1063,9 @@ static void assert_uniform_main_nv12(const unsigned char *frame, int width, int 
         assert(frame[i] == (i < y_size ? luma : 128));
 }
 
+static void offer_settled_picture(const struct stat *identity, unsigned long long revision,
+                                  unsigned long long expires_ms);
+
 static void run_main_fifo_repeat_protocol(int width, int height, bool require_partial,
                                           bool delayed_reader, bool rows) {
     const char *tmp = getenv("TMPDIR");
@@ -1162,6 +1165,39 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
         read_main_fifo_payload(reader, frame, frame_size);
         assert_uniform_main_nv12(frame, width, height, 16);
         break;
+    }
+
+    if (rows) {
+        struct stat original;
+        assert(fstat(reader, &original) == 0);
+        offer_settled_picture(&original, 3, now_ms() + 2500);
+        struct pollfd ready = { .fd = reader, .events = POLLIN };
+        assert(poll(&ready, 1, 550) == 0 && "the row update must advance the settled revision");
+        assert(read_preview_tag(reader) == 1);
+
+        char next[PATH_MAX];
+        len = snprintf(next, sizeof(next), "%s/next.fifo", dir);
+        assert(len > 0 && (size_t)len < sizeof(next) && mkfifo(next, 0600) == 0);
+        assert(rename(next, base) == 0 && unlink(tagged) == 0 && link(base, tagged) == 0);
+        int new_reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        assert(new_reader >= 0);
+        assert(close(reader) == 0);
+        reader = new_reader;
+        assert(read_preview_tag(reader) == 0);
+        read_main_fifo_payload(reader, frame, frame_size);
+        assert_uniform_main_nv12(frame, width, height, 16);
+
+        struct stat replacement;
+        assert(fstat(reader, &replacement) == 0 && !same_fifo_inode(&original, &replacement));
+        ready.fd = reader;
+        offer_settled_picture(&original, 1, now_ms() + 2500);
+        assert(poll(&ready, 1, 350) == 1 && read_preview_tag(reader) == 1);
+        const long long confirmed = now_ms();
+        offer_settled_picture(&replacement, 1, confirmed + 2500);
+        assert(poll(&ready, 1, 550) == 0 && "a reopened tagged FIFO must accept revision one");
+        assert(read_preview_tag(reader) == 1);
+        fprintf(stderr, "Reopened tagged FIFO quiet repeat: %lld ms\n", now_ms() - confirmed);
+        apply_capture_controls((const unsigned char[]){0}, 1, 0);
     }
 
     g_running = 0;
