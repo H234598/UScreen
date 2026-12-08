@@ -6,6 +6,7 @@ use crate::latency::{MirrorVideoTiming, PreviewRefinementTarget};
 use crate::stream::{MirrorViewers, PreviewWrite, StreamServer};
 use anyhow::{Context, Result};
 use bytes::BufMut;
+use futures_util::FutureExt;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
@@ -1549,6 +1550,14 @@ fn preview_wire_bytes(packet: &VideoPacket, config: Option<&bytes::Bytes>, marke
 
 type PendingPreview = Result<PreviewFrame, broadcast::error::RecvError>;
 
+fn discarded_preview_pictures(entry: PendingPreview) -> u64 {
+    match entry {
+        Ok(_) => 1,
+        Err(broadcast::error::RecvError::Lagged(count)) => count,
+        Err(broadcast::error::RecvError::Closed) => 0,
+    }
+}
+
 async fn wait_for_constrained_preview_room(
     timing: &MirrorVideoTiming, wire_bytes: usize, content: Option<u64>,
     pending: &mut broadcast::Receiver<PreviewFrame>,
@@ -1559,31 +1568,43 @@ async fn wait_for_constrained_preview_room(
         let required = prefetched.iter()
             .filter_map(|frame| idr_wire_bytes(frame.as_ref().ok()?))
             .fold(wire_bytes, usize::min);
-        // Wait for enough credit to send at least one candidate. Keep wire
-        // order when possible, unless a newer picture fits at no extra cost.
-        // Check already available frames before using credit. A keyframe and
-        // an ACK can both wake this writer before it runs again. Bound how
-        // many frames are examined. Leave one slot for a lag marker so an
-        // independent keyframe can still be found beyond that gap.
-        tokio::select! {
-            biased;
-            frame = pending.recv(),
-                if prefetched.len() < PREVIEW_QUEUE + usize::from(has_gap)
-                    && !matches!(prefetched.back(), Some(Err(broadcast::error::RecvError::Closed))) =>
-            {
-                has_gap |= matches!(frame, Err(broadcast::error::RecvError::Lagged(_)));
-                prefetched.push_back(frame);
-            }
-            credit = timing.wait_for_preview_room(required, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES) => {
-                return prefetched.iter().enumerate().rev().find_map(|(index, frame)| {
-                    let frame = frame.as_ref().ok()?;
-                    let bytes = idr_wire_bytes(frame)?;
-                    let supersedes = content.is_some() && frame.content.is_some() && frame.content != content;
-                    let replaces_pending = credit < wire_bytes || (supersedes && bytes <= wire_bytes);
-                    (bytes <= credit && replaces_pending).then_some(index)
-                });
-            }
-        }
+        let full = prefetched.len() >= PREVIEW_QUEUE + usize::from(has_gap);
+        let room = timing.wait_for_preview_room(required, MAX_UNACKNOWLEDGED_FRAMES, MAX_UNACKNOWLEDGED_BYTES);
+        tokio::pin!(room);
+        // Prefer an already available keyframe when an ACK and a picture
+        // arrive together. Once the buffer fills, use credit first to keep
+        // the queued references and make progress under continuous input.
+        let available = if full { room.as_mut().now_or_never() } else { None };
+        let credit = match available {
+            Some(credit) => credit,
+            None => tokio::select! {
+                biased;
+                frame = pending.recv(),
+                    if !matches!(prefetched.back(), Some(Err(broadcast::error::RecvError::Closed))) =>
+                {
+                    if full {
+                        // Keep looking for a keyframe while credit is blocked.
+                        // Reserve space for the new entry and a gap in the old
+                        // prefix, so no dependent frame crosses the eviction.
+                        let count = prefetched.len() + 1 - PREVIEW_QUEUE;
+                        let dropped = prefetched.drain(..count).map(discarded_preview_pictures).sum();
+                        prefetched.push_front(Err(broadcast::error::RecvError::Lagged(dropped)));
+                        has_gap = true;
+                    }
+                    has_gap |= matches!(frame, Err(broadcast::error::RecvError::Lagged(_)));
+                    prefetched.push_back(frame);
+                    continue;
+                }
+                credit = &mut room => credit,
+            },
+        };
+        return prefetched.iter().enumerate().rev().find_map(|(index, frame)| {
+            let frame = frame.as_ref().ok()?;
+            let bytes = idr_wire_bytes(frame)?;
+            let supersedes = content.is_some() && frame.content.is_some() && frame.content != content;
+            let replaces_pending = credit < wire_bytes || (supersedes && bytes <= wire_bytes);
+            (bytes <= credit && replaces_pending).then_some(index)
+        });
     }
 }
 
@@ -1720,11 +1741,7 @@ async fn send_preview_frames(mut socket: impl AsyncWrite + Unpin, mut pending: b
             };
             match tokio::time::timeout_at(frame_deadline.min(expires_at), room).await {
                 Ok(Some(index)) => {
-                    dropped += 1 + prefetched.drain(..index).map(|entry| match entry {
-                        Ok(_) => 1,
-                        Err(broadcast::error::RecvError::Lagged(count)) => count,
-                        Err(broadcast::error::RecvError::Closed) => 0,
-                    }).sum::<u64>();
+                    dropped += 1 + prefetched.drain(..index).map(discarded_preview_pictures).sum::<u64>();
                     need_idr = true;
                     continue 'frames;
                 }
@@ -2849,6 +2866,57 @@ printf 'static-resume-v1\n'
         let recovery = lag_at.elapsed();
         println!("lagged preview recovery took {} ms", recovery.as_millis());
         assert!(recovery < Duration::from_millis(100), "waited for the blocked packet to expire");
+        assert_eq!(&received[..5], b"\x01\0\0\0\x03");
+        assert_eq!(received[5..], [keyframe as u8; 512]);
+
+        latency.on_rendered(3, -1, None, None);
+        publish(keyframe + 1, 128, false);
+        assert_eq!(read_packet(&mut client).await.unwrap()[5], (keyframe + 1) as u8);
+        writer.abort();
+        let _ = writer.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn constrained_preview_finds_a_fitting_keyframe_after_prefetch_fills() {
+        let (frames, pending) = broadcast::channel(PREVIEW_QUEUE);
+        let (mut client, server) = tokio::io::duplex(32 * 1024);
+        let latency = crate::latency::LatencyTracker::for_mirror(0);
+        let writer = tokio::spawn(send_preview_frames(server, pending, latency.begin_mirror_preview(),
+            Some(EvdiRendition::Constrained), None));
+        let publish = |seq: u32, size, is_idr: bool| {
+            let packet = VideoPacket {
+                codec: Codec::H264,
+                data: bytes::Bytes::from(vec![seq as u8; size]),
+                is_idr,
+                generation: 0,
+                encoded_at: Instant::now().into_std(),
+                codec_config: is_idr.then(|| bytes::Bytes::from_static(b"sps-pps")),
+                raw_revision: None,
+                seq,
+            };
+            assert!(frames.send(PreviewFrame { packet, content: Some(u64::from(seq)), resumes_with_idr: false }).is_ok());
+        };
+        publish(0, 128, true);
+        assert_eq!(read_packet(&mut client).await.unwrap(), b"\0sps-pps");
+        let initial = read_packet(&mut client).await.unwrap();
+        latency.on_rendered(u32::from_be_bytes(initial[1..5].try_into().unwrap()), -1, None, None);
+        for (seq, size) in [(1, 8192), (2, 7168)] {
+            publish(seq, size, false);
+            assert_eq!(read_packet(&mut client).await.unwrap()[5], seq as u8);
+        }
+
+        publish(3, 2048, true);
+        assert!(tokio::time::timeout(Duration::from_millis(5), read_packet(&mut client)).await.is_err());
+        let keyframe = 4 + PREVIEW_QUEUE as u32 + 2;
+        for seq in 4..keyframe {
+            // Let the writer consume each picture, so the first four fill
+            // local prefetch without ever overrunning the broadcast ring.
+            publish(seq, 128, false);
+            assert!(tokio::time::timeout(Duration::from_millis(5), read_packet(&mut client)).await.is_err());
+        }
+        publish(keyframe, 512, true);
+        let received = tokio::time::timeout(Duration::from_millis(100), read_packet(&mut client)).await
+            .expect("a fitting keyframe must reach the viewer while the original is still blocked").unwrap();
         assert_eq!(&received[..5], b"\x01\0\0\0\x03");
         assert_eq!(received[5..], [keyframe as u8; 512]);
 
