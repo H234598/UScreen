@@ -30,6 +30,10 @@ internal enum class SpeakerBufferProfile(
     val receiveBytes = receiveMs * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES
     val sharesTrackSpace: Boolean get() = this != STANDARD
 
+    fun canRecoverDrainedTrack(gapNs: Long, trackAgeNs: Long): Boolean =
+        sharesTrackSpace && gapNs in 200_000_000L..receiveMs * 1_000_000L &&
+            trackAgeNs >= trackMs * 1_000_000L
+
     companion object {
         fun fromReady(
             requestedTrackMs: Any?,
@@ -394,6 +398,7 @@ internal class SpeakerPcmQueue {
 }
 
 internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
+private const val SPEAKER_NETWORK_STARTUP_GRACE_MS = 240L
 private const val SPEAKER_REFILL_BURST_FRAMES =
     (SPEAKER_SHORT_CLIP_WAIT_MS * SPEAKER_RATE / 1000).toInt()
 private const val SPEAKER_REFILL_BURST_BYTES = SPEAKER_REFILL_BURST_FRAMES * SPEAKER_FRAME_BYTES
@@ -602,9 +607,7 @@ internal suspend fun primeSpeakerBuffer(
 ): Int {
     require(startBytes > 0)
     val first = frames.receive()
-    val burstDeadline = if (profile.sharesTrackSpace) {
-        System.nanoTime() + profile.trackMs * 1_000_000L
-    } else null
+    val firstNetworkPacketNs = if (profile.sharesTrackSpace) System.nanoTime() else null
     var pending = decode(first)
     var written = 0
     while (true) {
@@ -618,12 +621,20 @@ internal suspend fun primeSpeakerBuffer(
             return written + remaining
         }
         var waitMillis = SPEAKER_SHORT_CLIP_WAIT_MS
-        // A network burst can contain more than a standard track's worth
-        // of real audio and still pause between packets. Give that stream
-        // time to fill its negotiated track without extending short clips.
-        if (burstDeadline != null && written >= SpeakerBufferProfile.STANDARD.trackFrames * SPEAKER_FRAME_BYTES) {
-            val remainingNs = (burstDeadline - System.nanoTime()).coerceAtLeast(0L)
-            waitMillis = maxOf(waitMillis, (remainingNs + 999_999L) / 1_000_000L)
+        if (firstNetworkPacketNs != null) {
+            val graceMs = when {
+                written >= SpeakerBufferProfile.STANDARD.trackFrames * SPEAKER_FRAME_BYTES ->
+                    profile.trackMs.toLong()
+                // A network stream can stall after its first two short graph
+                // blocks. Keep a single PCM packet on the short-clip path.
+                written > SPEAKER_PACKET_BYTES -> SPEAKER_NETWORK_STARTUP_GRACE_MS
+                else -> 0L
+            }
+            if (graceMs > 0) {
+                val deadline = firstNetworkPacketNs + graceMs * 1_000_000L
+                val remainingNs = (deadline - System.nanoTime()).coerceAtLeast(0L)
+                waitMillis = maxOf(waitMillis, (remainingNs + 999_999L) / 1_000_000L)
+            }
         }
         var next = frames.receiveWithin(waitMillis)
         if (next == null) {

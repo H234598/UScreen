@@ -587,8 +587,7 @@ internal class TabletMediaUpload(
                 if (profile.sharesTrackSpace && pendingPadding == null && shortClip?.isPending != true) {
                     val now = System.nanoTime()
                     val gap = now - previousTrackWriteCompletedNs
-                    if (gap in 200_000_000L..profile.trackMs * 1_000_000L &&
-                        now - trackStartedNs >= profile.trackMs * 1_000_000L) {
+                    if (profile.canRecoverDrainedTrack(gap, now - trackStartedNs)) {
                         recoveryFrames = snapshotTrack()?.networkRecoveryFrames(gap, profile.trackFrames) ?: 0
                         if (recoveryFrames > 0 && opus == null) frames.awaitNetworkPcmRefill(packet, recoveryFrames)
                     }

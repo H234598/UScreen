@@ -1069,13 +1069,19 @@ class SpeakerPcmQueueTest {
         assertEquals(listOf(80), thresholds)
     }
 
-    @Test fun networkStartupKeepsFillingThroughAGapAfterSustainedAudio() = runBlocking {
-        for (profile in listOf(SpeakerBufferProfile.HIGH_JITTER, SpeakerBufferProfile.BLUETOOTH_PAN)) {
+    @Test fun networkStartupKeepsFillingThroughAnEarlyOrSustainedGap() = runBlocking {
+        val scenarios = listOf(
+            Triple(SpeakerBufferProfile.HIGH_JITTER, 2, 212L),
+            Triple(SpeakerBufferProfile.HIGH_JITTER, 16, 85L),
+            Triple(SpeakerBufferProfile.BLUETOOTH_PAN, 2, 212L),
+            Triple(SpeakerBufferProfile.BLUETOOTH_PAN, 16, 85L),
+        )
+        for ((profile, initialPackets, deliveryGapMs) in scenarios) {
             val queue = SpeakerPcmQueue().apply { configure(profile) }
             val packetBytes = 512 * SPEAKER_FRAME_BYTES
             val packets = (1..64).map { marker -> ByteArray(packetBytes) { marker.toByte() } }
             val startBytes = profile.trackFrames * SPEAKER_FRAME_BYTES
-            packets.take(16).forEach { queue.offer(it.toByteString()) }
+            packets.take(initialPackets).forEach { queue.offer(it.toByteString()) }
             val output = ByteArrayOutputStream()
             var playedAt = -1
             val prime = async(start = CoroutineStart.UNDISPATCHED) {
@@ -1088,9 +1094,9 @@ class SpeakerPcmQueueTest {
                 )
             }
 
-            delay(85)
+            delay(deliveryGapMs)
             assertEquals(-1, playedAt)
-            packets.drop(16).forEach { queue.offer(it.toByteString()) }
+            packets.drop(initialPackets).forEach { queue.offer(it.toByteString()) }
             assertEquals(packets.size * packetBytes, withTimeout(2_000) { prime.await() })
             assertEquals(startBytes, playedAt)
             val expected = ByteArray(packets.size * packetBytes) { offset -> (offset / packetBytes + 1).toByte() }
@@ -1105,7 +1111,7 @@ class SpeakerPcmQueueTest {
         queue.offer(clip.toByteString())
         val output = ByteArrayOutputStream()
 
-        assertEquals(clip.size, withTimeout(300) {
+        assertEquals(clip.size, withTimeout(175) {
             primeSpeakerBuffer(
                 queue, profile.trackFrames * SPEAKER_FRAME_BYTES, { it.toByteArray() },
                 { bytes, offset, size -> output.write(bytes, offset, size) }, {},
@@ -1114,6 +1120,21 @@ class SpeakerPcmQueueTest {
             )
         })
         assertArrayEquals(clip, output.toByteArray())
+    }
+
+    @Test fun establishedNetworkRecoveryCoversGapsLongerThanTheTrack() {
+        val observedGap = 711_556_000L
+        val establishedAge = 4_680_000_000L
+        val wlan = SpeakerBufferProfile.HIGH_JITTER
+        val pan = SpeakerBufferProfile.BLUETOOTH_PAN
+
+        assertTrue(wlan.canRecoverDrainedTrack(observedGap, establishedAge))
+        assertTrue(pan.canRecoverDrainedTrack(observedGap, establishedAge))
+        assertFalse(SpeakerBufferProfile.STANDARD.canRecoverDrainedTrack(observedGap, establishedAge))
+        assertFalse(wlan.canRecoverDrainedTrack(observedGap, 100_000_000L))
+        assertFalse(wlan.canRecoverDrainedTrack(179_000_000L, establishedAge))
+        assertFalse(wlan.canRecoverDrainedTrack(901_000_000L, establishedAge))
+        assertTrue(pan.canRecoverDrainedTrack(901_000_000L, establishedAge))
     }
 
     @Test fun temporaryThresholdStaysUntilTheHeadAdvances() = runBlocking {
