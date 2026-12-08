@@ -2540,6 +2540,12 @@ static bool two_repeats_at_fps(unsigned int fps) {
 
 enum { CAPTURE_MAX_ROW_SPANS = 16 };
 
+enum capture_row_result {
+    CAPTURE_ROW_RECORD,
+    CAPTURE_ROW_RECORD_TOO_WIDE,
+    CAPTURE_ROW_RECORD_UNAVAILABLE,
+};
+
 struct capture_record {
     unsigned char header[2 + CAPTURE_MAX_ROW_SPANS * 4];
     struct iovec pieces[1 + CAPTURE_MAX_ROW_SPANS * 2];
@@ -2574,25 +2580,26 @@ static int trim_equal_capture_tail(const unsigned char *pixels, size_t width,
 /* The old write mask covers every change since selection, including grabs
    skipped during a slow write. The initial comparison already ruled out
    changes before first_changed_row. Prepare spans before rotating the mask. */
-static bool capture_changed_rows(struct capture_record *record, unsigned char *pixels,
-                                 int first_changed_row) {
+static enum capture_row_result capture_changed_rows(struct capture_record *record,
+        unsigned char *pixels, const unsigned char *dirty, int first_changed_row) {
     const size_t width = (size_t)g_out_w;
     const size_t luma = width * g_out_h;
     int spans = 0, covered = 0;
-    int first = next_mask_row(g_dirty_write, first_changed_row, g_chroma_rows, true);
+    int first = next_mask_row(dirty, first_changed_row, g_chroma_rows, true);
     while (first < g_chroma_rows) {
-        const int end = next_mask_row(g_dirty_write, first, g_chroma_rows, false);
+        const int end = next_mask_row(dirty, first, g_chroma_rows, false);
         /* Even a contiguous dirty run can end with rows that reverted
            or quantized to the same NV12 pixels. Keep the known first change. */
         const int changed_end = trim_equal_capture_tail(pixels, width, luma,
                 first + (first == first_changed_row), end);
         const int rows = changed_end - first;
         if (!rows) {
-            first = next_mask_row(g_dirty_write, end, g_chroma_rows, true);
+            first = next_mask_row(dirty, end, g_chroma_rows, true);
             continue;
         }
         covered += rows;
-        if (spans == CAPTURE_MAX_ROW_SPANS || covered * 2 >= g_chroma_rows) return false;
+        if (spans == CAPTURE_MAX_ROW_SPANS) return CAPTURE_ROW_RECORD_UNAVAILABLE;
+        if (covered * 2 >= g_chroma_rows) return CAPTURE_ROW_RECORD_TOO_WIDE;
         unsigned char *header = record->header + 2 + 4 * spans;
         header[0] = (unsigned char)(first >> 8);
         header[1] = (unsigned char)first;
@@ -2603,20 +2610,58 @@ static bool capture_changed_rows(struct capture_record *record, unsigned char *p
         record->pieces[1 + 2 * spans] = (struct iovec){ pixels + 2 * offset, 2 * bytes };
         record->pieces[2 + 2 * spans] = (struct iovec){ pixels + luma + offset, bytes };
         spans++;
-        first = next_mask_row(g_dirty_write, end, g_chroma_rows, true);
+        first = next_mask_row(dirty, end, g_chroma_rows, true);
     }
-    if (!spans) return false;
+    if (!spans) return CAPTURE_ROW_RECORD_UNAVAILABLE;
     record->header[0] = 2;
     record->header[1] = (unsigned char)spans;
     record->pieces[0] = (struct iovec){ record->header, (size_t)(2 + 4 * spans) };
     record->count = 1 + 2 * spans;
+    return CAPTURE_ROW_RECORD;
+}
+
+/* A wide dirty run can include an unchanged middle. Check small groups only
+   before falling back to a full picture, and stop as soon as the delta is too
+   large. Most motion finds a difference at the start of each group. */
+static bool omit_equal_capture_groups(unsigned char *refined, const unsigned char *pixels,
+                                      int first_changed_row) {
+    const size_t width = (size_t)g_out_w;
+    const size_t luma = width * g_out_h;
+    const int group_rows = 4;
+    int covered = 0;
+    memset(refined, 0, (size_t)g_dirty_bytes);
+    for (int first = first_changed_row; first < g_chroma_rows;) {
+        const int end = next_mask_row(g_dirty_write, first, g_chroma_rows, false);
+        for (int row = first; row < end; row += group_rows) {
+            const int count = end - row < group_rows ? end - row : group_rows;
+            /* A chroma-only change in the first pair can stop the group
+               before a comparison reads the rest of the luma rows. */
+            if (row != first_changed_row
+                    && equal_capture_rows(pixels, g_write, width, luma, row, 1)
+                    && (count == 1 || equal_capture_rows(pixels, g_write, width, luma, row + 1, count - 1)))
+                continue;
+            covered += count;
+            if (covered * 2 >= g_chroma_rows) return false;
+            for (int cy = row; cy < row + count; cy++)
+                refined[cy >> 3] |= (unsigned char)(1u << (cy & 7));
+        }
+        first = next_mask_row(g_dirty_write, end, g_chroma_rows, true);
+    }
     return true;
 }
 
 static void prepare_capture_record(struct capture_record *record, enum capture_fifo_format format,
         bool fresh, bool seeded, unsigned char *pixels, int first_changed_row) {
-    if (format == CAPTURE_ROWS && fresh && seeded && g_chroma_rows <= UINT16_MAX
-            && capture_changed_rows(record, pixels, first_changed_row)) return;
+    if (format == CAPTURE_ROWS && fresh && seeded && g_chroma_rows <= UINT16_MAX) {
+        enum capture_row_result result = capture_changed_rows(record, pixels, g_dirty_write, first_changed_row);
+        if (result == CAPTURE_ROW_RECORD) return;
+        if (result == CAPTURE_ROW_RECORD_TOO_WIDE) {
+            unsigned char refined[g_dirty_bytes];
+            if (omit_equal_capture_groups(refined, pixels, first_changed_row)
+                    && capture_changed_rows(record, pixels, refined, first_changed_row) == CAPTURE_ROW_RECORD)
+                return;
+        }
+    }
     const bool repeat = format != CAPTURE_RAW && seeded && !fresh;
     record->count = 0;
     if (format != CAPTURE_RAW) {
