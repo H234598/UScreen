@@ -205,8 +205,12 @@ internal class TabletMediaUpload(
         }
         val speakerFinish = speakerFrames?.let { AtomicReference<String?>() }
         val speakerProofQueued = speakerFrames?.let { AtomicBoolean() }
+        val speakerSocketFactory = if (speakerFrames != null && Build.VERSION.SDK_INT <= Build.VERSION_CODES.R) {
+            SpeakerSocketFactory()
+        } else null
+        val mediaClient = speakerSocketFactory?.let { attemptClient.newBuilder().socketFactory(it).build() } ?: attemptClient
         val nonce = ByteArray(32).also { secureRandom.nextBytes(it) }.hex()
-        val socket = attemptClient.newWebSocket(
+        val socket = mediaClient.newWebSocket(
             Request.Builder().url("${TouchCapture.WS_URL}/media/${kind.path}").build(),
             object : WebSocketListener() {
                 private var hostVerified = false
@@ -289,6 +293,7 @@ internal class TabletMediaUpload(
                                     profile,
                                     speakerOpus?.let { SpeakerOpusDecoder.PCM_BYTES },
                                 )
+                                if (profile == SpeakerBufferProfile.STANDARD) speakerSocketFactory?.enableQuickAck()
                                 if (ready.complete(Ready(reply.optString("device", kind.title), speakerOpus, profile))) {
                                     speakerReady = speakerFrames != null
                                     cameraSyncReady = cameraSync
