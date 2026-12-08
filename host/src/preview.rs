@@ -1357,10 +1357,11 @@ async fn forward_raw_preview(raw: Arc<RawPreviewLease>, mut stdin: impl AsyncWri
                     early_repeats_left -= 1;
                     replaced_repeats += 1;
                 } else if revision != Some(frame.revision) {
-                    // This is the first changed picture after an idle run.
-                    // Advance two future keepalives for decoders that need
-                    // two successors, then resume the producer's cadence.
-                    early_repeats_left = if regular_repeats == 2 { 2 } else { 0 };
+                    // Start a burst after idle. Later changes inherit only
+                    // the still-unused successors and never refill the burst.
+                    if regular_repeats == 2 {
+                        early_repeats_left = 2;
+                    }
                     regular_repeats = 0;
                     replaced_repeats = 0;
                     revision = Some(frame.revision);
@@ -4008,6 +4009,32 @@ printf 'static-resume-v1\n'
         expect_frame(&mut revisions, &mut encoder, 4).await;
         advance(Duration::from_millis(190)).await;
         assert!(revisions.try_recv().is_err());
+
+        for _ in 0..2 {
+            advance(Duration::from_millis(200)).await;
+            frames.send_replace(test_raw_frame(4));
+            expect_frame(&mut revisions, &mut encoder, 4).await;
+        }
+        frames.send_replace(test_raw_frame(5));
+        expect_frame(&mut revisions, &mut encoder, 5).await;
+        advance(HQ_STILL_SUCCESSOR_INTERVAL).await;
+        expect_frame(&mut revisions, &mut encoder, 5).await;
+
+        frames.send_replace(test_raw_frame(6));
+        expect_frame(&mut revisions, &mut encoder, 6).await;
+        advance(HQ_STILL_SUCCESSOR_INTERVAL - Duration::from_millis(1)).await;
+        assert!(revisions.try_recv().is_err());
+        advance(Duration::from_millis(1)).await;
+        expect_frame(&mut revisions, &mut encoder, 6).await;
+
+        advance(Duration::from_millis(89)).await;
+        frames.send_replace(test_raw_frame(6)); // This regular slot was advanced.
+        advance(Duration::from_millis(199)).await;
+        assert!(revisions.try_recv().is_err(), "no extra burst after more damage");
+        advance(Duration::from_millis(1)).await;
+        frames.send_replace(test_raw_frame(6));
+        expect_frame(&mut revisions, &mut encoder, 6).await;
+
         drop(frames);
         forward.await.unwrap().unwrap();
     }
