@@ -621,7 +621,7 @@ internal class TabletMediaUpload(
                 } else 0
                 val refillBytes = when {
                     opus != null && recoveryFrames > 0 -> frames.decodeOpusRecovery(
-                        packet, refillPcm, recoveryFrames, decode, readyOnly = idleHead != null,
+                        packet, refillPcm, recoveryFrames, opus::decodeInto, readyOnly = idleHead != null,
                     )
                     available > 0 -> frames.copyPcmRefill(packet, refillPcm, available)
                     else -> 0

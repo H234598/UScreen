@@ -18,7 +18,13 @@ internal class SpeakerOpusDecoder private constructor(
     private val inputWriter = SpeakerOpusPacketWriter()
     private var timestampUs = 0L
 
-    fun decode(packet: ByteString): ByteArray = decodeOrFail(mode) {
+    fun decode(packet: ByteString): ByteArray {
+        decodeInto(packet, pcm, 0)
+        return pcm
+    }
+
+    fun decodeInto(packet: ByteString, target: ByteArray, offset: Int): Int = decodeOrFail(mode) {
+        require(offset in 0..target.size - PCM_BYTES)
         val input = codec.dequeueInputBuffer(30_000)
         check(input >= 0) { "No Opus input buffer" }
         inputWriter.copy(packet, checkNotNull(codec.getInputBuffer(input)))
@@ -41,13 +47,13 @@ internal class SpeakerOpusDecoder private constructor(
             checkNotNull(codec.getOutputBuffer(output)).apply {
                 position(info.offset)
                 limit(info.offset + info.size)
-                get(pcm)
+                get(target, offset, info.size)
             }
         } finally {
             codec.releaseOutputBuffer(output, false)
         }
         timestampUs += 10_000
-        pcm
+        PCM_BYTES
     }
 
     override fun close() = codec.release()

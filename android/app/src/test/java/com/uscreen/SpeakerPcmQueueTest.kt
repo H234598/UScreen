@@ -322,8 +322,9 @@ class SpeakerPcmQueueTest {
         withTimeout(200) { queue.awaitNetworkIdleRefill(packets.first(), 19_200) }
         val output = ByteArray(19_200 * SPEAKER_FRAME_BYTES)
         val recovery = async(start = CoroutineStart.UNDISPATCHED) {
-            queue.decodeOpusRecovery(packets.first(), output, 19_200, decode = { packet ->
-                ByteArray(frameBytes) { packet[0] }
+            queue.decodeOpusRecovery(packets.first(), output, 19_200, decodeInto = { packet, target, offset ->
+                target.fill(packet[0], offset, offset + frameBytes)
+                frameBytes
             }, nowNanos = { 0L }, readyOnly = true)
         }
         assertTrue(recovery.isCompleted)
@@ -331,6 +332,8 @@ class SpeakerPcmQueueTest {
         assertEquals(frameBytes * packets.size, written)
         assertArrayEquals(ByteArray(written) { offset -> (offset / frameBytes).toByte() }, output.copyOf(written))
         assertNull(queue.receiveWithin(0))
+        queue.offer(packets.last())
+        assertEquals(packets.last(), queue.receiveWithin(0))
     }
 
     @Test fun closingTheSpeakerEndsTheReservoirWaitWithoutDroppingQueuedPcm() = runBlocking {
@@ -399,23 +402,25 @@ class SpeakerPcmQueueTest {
         packets.take(3).forEach(queue::offer)
         val first = queue.receive()
         val decoded = mutableListOf<Int>()
-        val reuse = ByteArray(SpeakerOpusDecoder.PCM_BYTES)
-        val output = ByteArray(6 * reuse.size + 2 * SPEAKER_FRAME_BYTES)
+        val frameBytes = SpeakerOpusDecoder.PCM_BYTES
+        val output = ByteArray(6 * frameBytes + 2 * SPEAKER_FRAME_BYTES) { 99 }
         val recovery = async(start = CoroutineStart.UNDISPATCHED) {
-            queue.decodeOpusRecovery(first, output, 6 * 480 + 2, decode = { packet ->
+            queue.decodeOpusRecovery(first, output, 6 * 480 + 2, decodeInto = { packet, target, offset ->
                 assertFalse(Thread.holdsLock(queue))
                 decoded += packet[0].toInt()
-                reuse.fill(packet[0])
-                reuse
+                assertSame(output, target)
+                target.fill(packet[0], offset, offset + frameBytes)
+                frameBytes
             }, nowNanos = { 0L })
         }
         assertEquals(listOf(1, 2, 3), decoded)
         assertFalse(recovery.isCompleted)
         packets.drop(3).forEach(queue::offer)
         val written = withTimeout(1_000) { recovery.await() }
-        assertEquals(6 * reuse.size, written)
-        val expected = ByteArray(written) { offset -> (offset / reuse.size + 1).toByte() }
+        assertEquals(6 * frameBytes, written)
+        val expected = ByteArray(written) { offset -> (offset / frameBytes + 1).toByte() }
         assertArrayEquals(expected, output.copyOf(written))
+        assertArrayEquals(ByteArray(2 * SPEAKER_FRAME_BYTES) { 99 }, output.copyOfRange(written, output.size))
         assertEquals(packets.last(), queue.receiveWithin(0))
         assertNull(queue.receiveWithin(0))
     }
@@ -428,9 +433,10 @@ class SpeakerPcmQueueTest {
         val frame = ByteArray(SpeakerOpusDecoder.PCM_BYTES)
         val output = ByteArray(6 * frame.size)
         var now = 0L
-        val written = queue.decodeOpusRecovery(first, output, 6 * 480, decode = {
+        val written = queue.decodeOpusRecovery(first, output, 6 * 480, decodeInto = { _, target, offset ->
             now += 45_000_000L
-            frame
+            frame.copyInto(target, offset)
+            frame.size
         }, nowNanos = { now })
         assertEquals(4 * frame.size, written)
         assertEquals(packets[4], queue.receiveWithin(0))
@@ -443,14 +449,38 @@ class SpeakerPcmQueueTest {
         assertEquals(first, queue.receive())
         val frame = ByteArray(SpeakerOpusDecoder.PCM_BYTES) { 5 }
         val output = ByteArray(2 * frame.size)
-        assertEquals(0, queue.decodeOpusRecovery(first, output, 479, decode = { error("No whole packet fits") }))
+        assertEquals(0, queue.decodeOpusRecovery(first, output, 479, decodeInto = { _, _, _ ->
+            error("No whole packet fits")
+        }))
         val recovery = async(start = CoroutineStart.UNDISPATCHED) {
-            queue.decodeOpusRecovery(first, output, 960, decode = { frame }, nowNanos = { 0L })
+            queue.decodeOpusRecovery(first, output, 960, decodeInto = { _, target, offset ->
+                frame.copyInto(target, offset)
+                frame.size
+            }, nowNanos = { 0L })
         }
         assertFalse(recovery.isCompleted)
         queue.close(IllegalStateException("End of audio"))
         assertEquals(frame.size, withTimeout(1_000) { recovery.await() })
         assertArrayEquals(frame, output.copyOf(frame.size))
+    }
+
+    @Test fun opusGapRefillDeliversQueuedPacketsBeforeReportingClose() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val packets = recoveryBurst(opus = true).take(4)
+        packets.forEach(queue::offer)
+        val first = queue.receive()
+        val failure = IllegalStateException("End of audio")
+        queue.close(failure)
+
+        val frameBytes = SpeakerOpusDecoder.PCM_BYTES
+        val output = ByteArray(packets.size * frameBytes)
+        val written = queue.decodeOpusRecovery(first, output, 4 * 480, decodeInto = { packet, target, offset ->
+            target.fill(packet[0], offset, offset + frameBytes)
+            frameBytes
+        }, nowNanos = { 0L }, readyOnly = true)
+        assertEquals(output.size, written)
+        assertArrayEquals(ByteArray(written) { packets[it / frameBytes][0] }, output)
+        assertSame(failure, runCatching { queue.receiveWithin(0) }.exceptionOrNull())
     }
 
     @Test fun pcmRefillCanUseAlmostEmptyTrackSpaceWithoutAnUnderrunCounter() {

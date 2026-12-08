@@ -303,15 +303,15 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
 
     /**
      * Refill the native track while decoding arriving Opus packets in playback order.
-     * The receive side stays unlocked during decode. Copy each frame before the decoder
-     * reuses its PCM array, and charge decode time to the same budget as packet waits.
+     * The receive side stays unlocked while the decoder writes each frame directly
+     * into the refill buffer. Decoder work and packet waits share a single budget.
      * After idle refill the packets have already had time to arrive.
      */
     suspend fun decodeOpusRecovery(
         first: ByteString,
         output: ByteArray,
         availableFrames: Int,
-        decode: (ByteString) -> ByteArray,
+        decodeInto: (ByteString, ByteArray, Int) -> Int,
         nowNanos: () -> Long = System::nanoTime,
         readyOnly: Boolean = false,
     ): Int {
@@ -320,7 +320,7 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
             SPEAKER_FRAME_BYTES / packetPcmBytes
         if (packetLimit == 0) return 0
         val started = nowNanos()
-        decode(first).also { check(it.size == packetPcmBytes) }.copyInto(output)
+        check(decodeInto(first, output, 0) == packetPcmBytes)
         var written = packetPcmBytes
         var sustained = false
         while (written < packetLimit * packetPcmBytes) {
@@ -337,7 +337,7 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
                 if (nowNanos() >= deadline) break
                 next = receiveReadyOpus() ?: break
             }
-            decode(next).also { check(it.size == packetPcmBytes) }.copyInto(output, destinationOffset = written)
+            check(decodeInto(next, output, written) == packetPcmBytes)
             written += packetPcmBytes
         }
         return written
@@ -346,8 +346,11 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
     @Synchronized
     private fun receiveReadyOpus(): ByteString? {
         if (packets.isEmpty()) return null
-        check(ready.tryReceive().isSuccess)
-        return dequeue()
+        // The playback coroutine can leave the signal ready for queued packets.
+        // Consume it only when taking the last one.
+        val consumeReady = packets.size == 1
+        if (consumeReady) check(ready.tryReceive().isSuccess)
+        return dequeue(readyConsumed = consumeReady)
     }
 
     private fun discardOldest(config: Configuration, excessBytes: Int = Int.MAX_VALUE) {
@@ -403,20 +406,21 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
     }
 
     @Synchronized
-    private fun dequeue(): ByteString {
+    private fun dequeue(readyConsumed: Boolean = true): ByteString {
         val packet = packets.removeFirstOrNull() ?: throw checkNotNull(failure)
         val offset = firstPacketOffset
         firstPacketOffset = 0
         val decodedBytes = checkNotNull(configuration).decodedSize(packet) - offset
-        finishDequeue(decodedBytes)
+        finishDequeue(decodedBytes, readyConsumed)
         return if (offset == 0) packet else packet.substring(offset)
     }
 
-    // Both dequeue paths hold the queue lock and have consumed the ready signal.
-    private fun finishDequeue(decodedBytes: Int) {
+    // Both dequeue paths hold the queue lock.
+    private fun finishDequeue(decodedBytes: Int, readyConsumed: Boolean = true) {
         bufferedBytes -= decodedBytes
         // Reserve the entire packet before releasing the lock for decode or a partial track write.
         borrowedBytes = borrowedBytes?.minus(decodedBytes)
+        if (!readyConsumed) return
         if (packets.isNotEmpty()) ready.trySend(Unit)
         else failure?.let { ready.close(it) }
     }
