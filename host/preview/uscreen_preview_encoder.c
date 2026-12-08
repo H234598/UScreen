@@ -23,11 +23,14 @@ enum {
     BLOCK = 16,
     BLOCK_COLUMNS = WIDTH / BLOCK,
     BLOCK_ROWS = (HEIGHT + BLOCK - 1) / BLOCK,
+    MAX_PARTIAL_BANDS = BLOCK_ROWS / 3,
     MAX_REGIONS = 32,
     MIN_BLOCK_DAMAGE = 4,
     MIN_LUMA_CHANGE = 16,
     MAX_LUMA_DAMAGE = LUMA_BYTES / 200,
 };
+
+#define ALL_PREVIEW_BANDS ((UINT64_C(1) << BLOCK_ROWS) - 1)
 
 bool av_ok(int result, const char *operation)
 {
@@ -98,7 +101,7 @@ bool open_avi(AVFormatContext **out, const AVCodecContext *codec)
 }
 
 struct picture_changes {
-    bool changed;
+    uint64_t bands;
     unsigned regions;
 };
 
@@ -116,7 +119,7 @@ static struct picture_changes analyze_picture(const uint8_t *previous, const uin
         if (memcmp(previous + start, pixels + start, (size_t)(end - first) * WIDTH) == 0)
             continue;
 
-        result.changed = true;
+        result.bands |= UINT64_C(1) << band;
         uint8_t damage[BLOCK_COLUMNS] = {0};
         for (int y = first; y < end; ++y) {
             int row = y * WIDTH;
@@ -131,7 +134,7 @@ static struct picture_changes analyze_picture(const uint8_t *previous, const uin
                     block_damage += abs((int)pixels[left + x] - previous[left + x]) >= MIN_LUMA_CHANGE;
                 changed += block_damage;
                 if (changed > MAX_LUMA_DAMAGE)
-                    return (struct picture_changes){ .changed = true };
+                    return (struct picture_changes){ .bands = ALL_PREVIEW_BANDS };
                 unsigned total = damage[block_x] + block_damage;
                 damage[block_x] = total < MIN_BLOCK_DAMAGE ? total : MIN_BLOCK_DAMAGE;
             }
@@ -143,7 +146,7 @@ static struct picture_changes analyze_picture(const uint8_t *previous, const uin
             if (damage[x] < MIN_BLOCK_DAMAGE)
                 continue;
             if (result.regions == MAX_REGIONS)
-                return (struct picture_changes){ .changed = true };
+                return (struct picture_changes){ .bands = ALL_PREVIEW_BANDS };
             regions[result.regions++] = (AVRegionOfInterest) {
                 .self_size = sizeof(AVRegionOfInterest),
                 .top = first,
@@ -154,9 +157,21 @@ static struct picture_changes analyze_picture(const uint8_t *previous, const uin
             };
         }
     }
-    /* ROI uses luma only, but chroma can change without any luma damage. */
-    result.changed = result.changed || memcmp(previous + LUMA_BYTES, pixels + LUMA_BYTES,
-                                              FRAME_BYTES - LUMA_BYTES) != 0;
+    if (__builtin_popcountll(result.bands) > MAX_PARTIAL_BANDS)
+        return result;  /* The caller will refresh both planes in full. */
+
+    /* A sparse refresh also needs chroma changes outside the luma bands. */
+    if (memcmp(previous + LUMA_BYTES, pixels + LUMA_BYTES, FRAME_BYTES - LUMA_BYTES) != 0) {
+        for (int band = 0; band < BLOCK_ROWS; ++band) {
+            uint64_t bit = UINT64_C(1) << band;
+            if (result.bands & bit) continue;
+            int first = band * (BLOCK / 2);
+            int end = first + BLOCK / 2 < HEIGHT / 2 ? first + BLOCK / 2 : HEIGHT / 2;
+            size_t offset = LUMA_BYTES + (size_t)first * WIDTH;
+            if (memcmp(previous + offset, pixels + offset, (size_t)(end - first) * WIDTH) != 0)
+                result.bands |= bit;
+        }
+    }
     return result;
 }
 
@@ -190,18 +205,48 @@ static void copy_preview_plane(uint8_t *destination, int stride, int rows,
     }
 }
 
-static bool prepare_frame(AVFrame *frame, const uint8_t *pixels, bool unchanged,
+static void copy_preview_bands(uint8_t *destination, int stride, int rows,
+                               const uint8_t *pixels, int source_rows, int band_rows, uint64_t bands)
+{
+    while (bands) {
+        int first = __builtin_ctzll(bands) * band_rows;
+        int end = first + band_rows < source_rows ? first + band_rows : source_rows;
+        bands &= bands - 1;
+        if (stride == WIDTH && rows == source_rows) {
+            memcpy(destination + (size_t)first * stride, pixels + (size_t)first * WIDTH,
+                   (size_t)(end - first) * WIDTH);
+            continue;
+        }
+        /* Invert the full plane's floor(y * source_rows / rows) mapping
+           so a repeated alignment row is refreshed along with its source. */
+        int first_output = (first * rows + source_rows - 1) / source_rows;
+        int end_output = (end * rows + source_rows - 1) / source_rows;
+        for (int y = first_output; y < end_output; ++y) {
+            int source_y = y * source_rows / rows;
+            memcpy(destination + (size_t)y * stride, pixels + (size_t)source_y * WIDTH, WIDTH);
+        }
+    }
+}
+
+static bool prepare_frame(AVFrame *frame, const uint8_t *pixels, uint64_t bands,
                           const AVRegionOfInterest regions[MAX_REGIONS], unsigned count)
 {
     av_frame_remove_side_data(frame, AV_FRAME_DATA_REGIONS_OF_INTEREST);
-    if (!unchanged) {
+    if (bands) {
         if (!av_ok(av_frame_make_writable(frame), "prepare NV12 frame"))
             return false;
         /* Scale across the whole visible surface so normalized mirror input
            still reaches the same place after the height alignment. */
-        copy_preview_plane(frame->data[0], frame->linesize[0], frame->height, pixels, HEIGHT);
-        copy_preview_plane(frame->data[1], frame->linesize[1], frame->height / 2,
-                           pixels + LUMA_BYTES, HEIGHT / 2);
+        if (__builtin_popcountll(bands) <= MAX_PARTIAL_BANDS) {
+            copy_preview_bands(frame->data[0], frame->linesize[0], frame->height,
+                               pixels, HEIGHT, BLOCK, bands);
+            copy_preview_bands(frame->data[1], frame->linesize[1], frame->height / 2,
+                               pixels + LUMA_BYTES, HEIGHT / 2, BLOCK / 2, bands);
+        } else {
+            copy_preview_plane(frame->data[0], frame->linesize[0], frame->height, pixels, HEIGHT);
+            copy_preview_plane(frame->data[1], frame->linesize[1], frame->height / 2,
+                               pixels + LUMA_BYTES, HEIGHT / 2);
+        }
     }
 
     if (count == 0)
@@ -293,10 +338,10 @@ static bool encode(AVCodecContext *codec, bool repeat_input)
             goto done;
         }
         frame->pts = index;
-        struct picture_changes changes = { .changed = !repeat };
+        struct picture_changes changes = { .bands = repeat ? 0 : ALL_PREVIEW_BANDS };
         if (index && !repeat)
             changes = analyze_picture(previous, pixels, regions);
-        bool unchanged = !changes.changed;
+        bool unchanged = changes.bands == 0;
         if (unchanged) {
             changes.regions = successor_regions;
             successor_regions = 0;
@@ -311,7 +356,7 @@ static bool encode(AVCodecContext *codec, bool repeat_input)
             same_picture_frames = 1;
         else if (same_picture_frames < GOP)
             ++same_picture_frames;
-        if (!prepare_frame(frame, pixels, unchanged, regions, changes.regions)
+        if (!prepare_frame(frame, pixels, changes.bands, regions, changes.regions)
                 || !write_picture(codec, muxer, frame, packet))
             goto done;
         if (!repeat) {
