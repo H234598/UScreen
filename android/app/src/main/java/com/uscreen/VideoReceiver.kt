@@ -591,7 +591,12 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             awaitLegacyDisplayRole(Build.MODEL, Build.VERSION.SDK_INT, mimeType, decoderTier, hostDisplayRole)
             val attemptedSurface = pendingSurface.filterNotNull().first()
             val window = attemptedSurface.surface
-            val connection = Socket()
+            // Prompt ACKs help the direct ADB reads used before Android 9.
+            val connection = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
+                LoopbackQuickAckSocket()
+            } else {
+                Socket()
+            }
             val tierBeforeSetup = decoderTier
             val retryWithoutDelay: Boolean
             var retrySetup = false
@@ -667,6 +672,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 val idleIdrMs = 2 * streamFps.coerceIn(1, Prefs.MAX_FPS) * 200
                 val startupTimeoutMs = STREAM_TIMEOUT_MS + if (mimeType == MIME_TYPE) idleIdrMs else 0
                 val connectedNanos = openedAhead ?: openVideoConnection(connection, token)
+                (connection as? LoopbackQuickAckSocket)?.enableQuickAck()
                 val socketInput = connection.getInputStream()
                 // Older measured runtimes lost more time copying than they
                 // gained by combining the header and payload reads.
