@@ -41,6 +41,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         private const val OUTPUT_STALL_MIN_FRAMES = 4
         private const val DECODER_STALL_NANOS = 1_500_000_000L
         private const val OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US = 40_000L
+        private const val OUTPUT_CODEC2_LONG_IDLE_WAIT_US = 80_000L
+        private const val OUTPUT_CODEC2_LONG_IDLE_NANOS = 1_000_000_000L
         private const val OUTPUT_IDLE_WAIT_US = 20_000L
         private const val OUTPUT_ACTIVE_WAIT_US = 10_000L
         const val PACKET_TYPE_CONFIG = 0
@@ -62,8 +64,15 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
         internal fun decoderOutputWaitUs(
             queued: Int, firstQueuedNanos: Long, now: Long, codec2Avc: Boolean = false,
+            emptySinceNanos: Long = 0L,
         ): Long {
-            if (queued == 0) return if (codec2Avc) OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US else OUTPUT_IDLE_WAIT_US
+            if (queued == 0) {
+                if (!codec2Avc) return OUTPUT_IDLE_WAIT_US
+                if (emptySinceNanos != 0L && now - emptySinceNanos >= OUTPUT_CODEC2_LONG_IDLE_NANOS) {
+                    return OUTPUT_CODEC2_LONG_IDLE_WAIT_US
+                }
+                return OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US
+            }
             if (firstQueuedNanos == 0L) return OUTPUT_ACTIVE_WAIT_US
             // The first queued frame is the earliest possible watchdog start.
             // Some software decoders get extra time from the fourth frame.
@@ -443,6 +452,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         val codec2Avc = mimeType == MIME_TYPE && codec.name.startsWith("c2.")
         outputThread = Thread({
             val info = MediaCodec.BufferInfo()
+            var emptySinceNanos = 0L
             while (codecAlive && mediaCodec === codec) {
                 try {
                     // A ready buffer ends the wait immediately. Keep the
@@ -450,12 +460,20 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     // Sample time before the count so a later input that
                     // arms the watchdog checks at least as recent a time.
                     val now = System.nanoTime()
-                    val timeoutUs = decoderOutputWaitUs(queuedSinceOutput.get(), firstQueuedNanos, now, codec2Avc)
+                    val queued = queuedSinceOutput.get()
+                    if (codec2Avc && queued == 0) {
+                        if (emptySinceNanos == 0L) emptySinceNanos = now
+                    } else {
+                        emptySinceNanos = 0L
+                    }
+                    val timeoutUs = decoderOutputWaitUs(queued, firstQueuedNanos, now, codec2Avc, emptySinceNanos)
                     val index = codec.dequeueOutputBuffer(info, timeoutUs)
                     if (index >= 0) {
+                        emptySinceNanos = 0L
                         val seq = seqFromPts(info.presentationTimeUs)
                         if (!renderOutput(codec, index, seq, info.flags, timings, oled)) break
                     } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        emptySinceNanos = 0L
                         Log.i(TAG, "Decoder output format: ${codec.outputFormat}")
                     } else if (index == MediaCodec.INFO_TRY_AGAIN_LATER &&
                         queuedSinceOutput.get() >= OUTPUT_STALL_MIN_FRAMES

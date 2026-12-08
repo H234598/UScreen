@@ -13,6 +13,17 @@ class DecoderOutputWaitTest {
         assertEquals(10_000L, VideoReceiver.decoderOutputWaitUs(4, first, first + 1_500_000_000, codec2Avc = true))
     }
 
+    @Test fun waitsLongerOnlyAfterASecondOfEmptyCodec2AvcPolls() {
+        val emptySince = 5_000_000_000L
+        val quiet = emptySince + 1_000_000_000L
+        assertEquals(40_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet - 1, true, emptySince))
+        assertEquals(80_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet, true, emptySince))
+        assertEquals(40_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet, true, 0L))
+        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet, false, emptySince))
+        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(1, quiet, quiet, true, emptySince))
+        assertEquals(10_000L, VideoReceiver.decoderOutputWaitUs(4, emptySince, quiet + 500_000_000L, true, emptySince))
+    }
+
     @Test fun doublesTheWaitWhenTheWatchdogCannotFireYet() {
         val first = 5_000_000_000L
         assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(0, 0, first))
