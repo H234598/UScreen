@@ -283,15 +283,22 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
         var written = first.size
         while (true) {
             val packet = packets.firstOrNull() ?: break
-            if (packet.size - firstPacketOffset > capacity - written) break
-            if (written == first.size) first.copyInto(target = output, byteCount = first.size)
-            // The same playback coroutine owns receives and frame reservations.
-            check(ready.tryReceive().isSuccess)
-            val next = dequeue()
-            next.copyInto(target = output, targetOffset = written, byteCount = next.size)
-            written += next.size
+            val offset = firstPacketOffset
+            val size = packet.size - offset
+            if (size > capacity - written) break
+            if (written == first.size) {
+                // One playback coroutine owns the whole batch under the queue lock.
+                check(ready.tryReceive().isSuccess)
+                first.copyInto(target = output, byteCount = first.size)
+            }
+            packet.copyInto(target = output, offset = offset, targetOffset = written, byteCount = size)
+            packets.removeFirst()
+            firstPacketOffset = 0
+            written += size
         }
-        return if (written == first.size) 0 else written
+        if (written == first.size) return 0
+        finishDequeue(written - first.size)
+        return written
     }
 
     /**
@@ -401,12 +408,17 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
         val offset = firstPacketOffset
         firstPacketOffset = 0
         val decodedBytes = checkNotNull(configuration).decodedSize(packet) - offset
+        finishDequeue(decodedBytes)
+        return if (offset == 0) packet else packet.substring(offset)
+    }
+
+    // Both dequeue paths hold the queue lock and have consumed the ready signal.
+    private fun finishDequeue(decodedBytes: Int) {
         bufferedBytes -= decodedBytes
         // Reserve the entire packet before releasing the lock for decode or a partial track write.
         borrowedBytes = borrowedBytes?.minus(decodedBytes)
         if (packets.isNotEmpty()) ready.trySend(Unit)
         else failure?.let { ready.close(it) }
-        return if (offset == 0) packet else packet.substring(offset)
     }
 
     @Synchronized

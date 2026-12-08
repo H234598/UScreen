@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
+import okio.Buffer
 import okio.ByteString.Companion.toByteString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -180,6 +181,36 @@ class SpeakerPcmQueueTest {
         assertArrayEquals(expected, output.copyOf(written))
         assertEquals(fragments.last(), queue.receiveWithin(0))
         assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun networkPcmRefillsKeepTheTrimmedSuffixAndReportCloseAfterTheLastBurst() = runBlocking {
+        val profile = SpeakerBufferProfile.HIGH_JITTER
+        val queue = highJitterQueue(opus = false)
+        val first = ByteArray(SPEAKER_PACKET_BYTES) { 77 }.toByteString()
+        queue.offer(first)
+        assertEquals(first, queue.receiveWithin(0))
+
+        val audio = ByteArray(profile.receiveBytes + SPEAKER_FRAME_BYTES) { (it * 17 + 3).toByte() }
+        for (start in audio.indices step SPEAKER_PACKET_BYTES) {
+            val end = minOf(start + SPEAKER_PACKET_BYTES, audio.size)
+            queue.offer(Buffer().write(audio, start, end - start).snapshot())
+        }
+        val failure = IllegalStateException("connection lost")
+        queue.close(failure)
+        assertEquals(SPEAKER_FRAME_BYTES.toLong(), queue.takeArrivalStats().discardedPcmBytes)
+
+        val refill = ByteArray(profile.trackFrames * SPEAKER_FRAME_BYTES)
+        val before = queue.copyPcmRefill(first, refill, profile.trackFrames)
+        val recovered = ByteArrayOutputStream().apply { write(refill, 0, before) }
+        val next = checkNotNull(queue.receiveWithin(0))
+        val after = queue.copyPcmRefill(next, refill, profile.trackFrames)
+        assertEquals(refill.size - SPEAKER_FRAME_BYTES, before)
+        assertEquals(first.size + profile.receiveBytes - before, after)
+        recovered.write(refill, 0, after)
+        assertArrayEquals(
+            first.toByteArray() + audio.copyOfRange(SPEAKER_FRAME_BYTES, audio.size), recovered.toByteArray(),
+        )
+        assertSame(failure, runCatching { queue.receiveWithin(0) }.exceptionOrNull())
     }
 
     @Test fun networkPcmRefillLeavesSparseSamplesOnTheNormalPlaybackPath() = runBlocking {
