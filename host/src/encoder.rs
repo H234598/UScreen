@@ -13,7 +13,7 @@
 //!
 //! Built only with the `inproc-encoder` feature; see host/Cargo.toml for why.
 
-use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket, VideoPacketList};
+use crate::capture::{Codec, H264AnnexBPacketizer, VideoPacket, VideoPacketList, CAPTURE_FIFO_ROWS_SUFFIX};
 use anyhow::{Context, Result};
 use ffmpeg_next::ffi;
 use std::{
@@ -563,6 +563,8 @@ pub fn run(
     );
 
     let mut staging = Vec::new();
+    let mut delta = (repeat_records && fifo_path.ends_with(CAPTURE_FIFO_ROWS_SUFFIX))
+        .then(|| Nv12Delta::new(width as usize, height as usize));
     let mut have_complete_frame = false;
     let mut allow_idle_idr = true;
     let settled = repeat_records.then(|| sessions.settled_pictures());
@@ -579,7 +581,7 @@ pub fn run(
             let direct = matches!(input, Nv12Input::Planes { .. });
             let read = if repeat_records {
                 read_tagged_nv12_frame(
-                    &mut fifo, &mut input, &mut have_complete_frame, stop, &mut wait_readable, idle_idr,
+                    &mut fifo, &mut input, &mut have_complete_frame, stop, &mut wait_readable, idle_idr, delta.as_mut(),
                 )
             } else {
                 read_raw_nv12_frame(
@@ -589,7 +591,7 @@ pub fn run(
             (read, direct)
         };
         let frame_kind = match input {
-            Ok(frame @ (FrameRead::Full | FrameRead::Repeat | FrameRead::RequestedIdr)) => frame,
+            Ok(frame @ (FrameRead::Full | FrameRead::Delta | FrameRead::Repeat | FrameRead::RequestedIdr)) => frame,
             Ok(FrameRead::Ended | FrameRead::Stopped) => break,
             Err(e) => return Err(e).context("read frame from capture FIFO"),
         };
@@ -606,7 +608,10 @@ pub fn run(
         }
         last_submission = Instant::now();
         let packets = if let Some(encoder) = &mut enc {
-            if frame_kind != FrameRead::Full {
+            if frame_kind == FrameRead::Delta {
+                delta.as_ref().context("missing capture rows")?.update_frame(&mut encoder.frame)?;
+                encoder.encode_loaded_pixels(force, InputFrameMode::Full)?
+            } else if frame_kind != FrameRead::Full {
                 // Repeat retains the prior full pixels in the AVFrame; refresh only timing/kind.
                 encoder.repeat_frame(force)?
             } else if direct {
@@ -711,14 +716,15 @@ fn read_raw_nv12_frame(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FrameRead {
     Full,
+    Delta,
     Repeat,
     RequestedIdr,
     Ended,
     Stopped,
 }
 
-/// Read one repeat-v1 NV12 record. Repeats retain the existing payload in `buf`;
-/// the cache is valid only after one complete full record in this reader epoch.
+/// Read a tagged NV12 record. Retained pixels are valid only after a full
+/// record in this reader epoch.
 fn read_tagged_nv12_frame(
     fifo: &mut impl std::io::Read,
     input: &mut Nv12Input<'_>,
@@ -726,6 +732,7 @@ fn read_tagged_nv12_frame(
     stop: &std::sync::atomic::AtomicBool,
     wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
     idle_idr: Option<&AtomicBool>,
+    delta: Option<&mut Nv12Delta>,
 ) -> std::io::Result<FrameRead> {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -746,18 +753,11 @@ fn read_tagged_nv12_frame(
                     let mut filled = 0;
                     let frame_len = input.len();
                     while filled < frame_len {
-                        if stop.load(Ordering::Acquire) {
-                            return Ok(FrameRead::Stopped);
+                        let plane = input.remaining_mut(filled);
+                        if let Some(ended) = fill_tagged_payload(fifo, plane, stop, wait_readable)? {
+                            return Ok(ended);
                         }
-                        match fifo.read(input.remaining_mut(filled)) {
-                            Ok(0) => return Ok(FrameRead::Ended),
-                            Ok(n) => filled += n,
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                wait_readable(false)?;
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                            Err(e) => return Err(e),
-                        }
+                        filled += plane.len();
                     }
                     *have_complete_frame = true;
                     return Ok(FrameRead::Full);
@@ -768,6 +768,13 @@ fn read_tagged_nv12_frame(
                         std::io::ErrorKind::InvalidData,
                         "repeat-v1 frame arrived before a complete full frame",
                     ));
+                }
+                2 if *have_complete_frame && delta.is_some() => {
+                    *have_complete_frame = false;
+                    let patch = delta.expect("row format negotiated");
+                    let next = patch.read(fifo, stop, wait_readable)?;
+                    *have_complete_frame = next == FrameRead::Delta;
+                    return Ok(next);
                 }
                 _ => {
                     *have_complete_frame = false;
@@ -791,6 +798,101 @@ fn read_tagged_nv12_frame(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
+    }
+}
+
+fn fill_tagged_payload(
+    fifo: &mut impl std::io::Read, mut bytes: &mut [u8], stop: &AtomicBool,
+    wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
+) -> std::io::Result<Option<FrameRead>> {
+    while !bytes.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Ok(Some(FrameRead::Stopped));
+        }
+        match fifo.read(bytes) {
+            Ok(0) => return Ok(Some(FrameRead::Ended)),
+            Ok(n) => bytes = &mut bytes[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => wait_readable(false)?,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+const CAPTURE_MAX_ROW_SPANS: usize = 16;
+
+struct Nv12Delta {
+    width: usize,
+    chroma_rows: usize,
+    spans: Vec<(usize, usize)>,
+    pixels: Vec<u8>,
+}
+
+impl Nv12Delta {
+    fn new(width: usize, height: usize) -> Self {
+        Self { width, chroma_rows: height / 2, spans: Vec::new(), pixels: Vec::new() }
+    }
+
+    fn read(
+        &mut self, fifo: &mut impl std::io::Read, stop: &AtomicBool,
+        wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
+    ) -> std::io::Result<FrameRead> {
+        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid NV12 row ranges");
+        let mut count = [0];
+        if let Some(ended) = fill_tagged_payload(fifo, &mut count, stop, wait_readable)? {
+            return Ok(ended);
+        }
+        let count = usize::from(count[0]);
+        if !(1..=CAPTURE_MAX_ROW_SPANS).contains(&count) {
+            return Err(invalid());
+        }
+        let mut header = [0; CAPTURE_MAX_ROW_SPANS * 4];
+        if let Some(ended) = fill_tagged_payload(fifo, &mut header[..count * 4], stop, wait_readable)? {
+            return Ok(ended);
+        }
+        self.spans.clear();
+        let mut previous_end = 0;
+        let mut rows = 0;
+        for span in header[..count * 4].chunks_exact(4) {
+            let first = usize::from(u16::from_be_bytes([span[0], span[1]]));
+            let count = usize::from(u16::from_be_bytes([span[2], span[3]]));
+            let end = first + count;
+            if first < previous_end || count == 0 || end > self.chroma_rows {
+                return Err(invalid());
+            }
+            previous_end = end;
+            rows += count;
+            self.spans.push((first, count));
+        }
+        if rows * 2 >= self.chroma_rows {
+            return Err(invalid());
+        }
+        self.pixels.resize(rows * self.width * 3, 0);
+        if let Some(ended) = fill_tagged_payload(fifo, &mut self.pixels, stop, wait_readable)? {
+            return Ok(ended);
+        }
+        Ok(FrameRead::Delta)
+    }
+
+    fn update_frame(&self, frame: &mut ffmpeg_next::frame::Video) -> Result<()> {
+        if unsafe { ffi::av_frame_is_writable(frame.as_mut_ptr()) } == 0 {
+            // Partial updates need the unchanged pixels even when the
+            // encoder still holds the previous frame.
+            unsafe { av_result(ffi::av_frame_make_writable(frame.as_mut_ptr())) }
+                .context("preserve retained NV12 pixels for row update")?;
+        }
+        let (ys, uvs) = (frame.stride(0), frame.stride(1));
+        let mut remaining = self.pixels.as_slice();
+        for &(first, rows) in &self.spans {
+            let bytes = rows * self.width;
+            let (y, more) = remaining.split_at(2 * bytes);
+            let (uv, rest) = more.split_at(bytes);
+            copy_plane(&mut frame.data_mut(0)[2 * first * ys..], ys, y, self.width, 2 * rows);
+            copy_plane(&mut frame.data_mut(1)[first * uvs..], uvs, uv, self.width, rows);
+            remaining = rest;
+        }
+        Ok(())
     }
 }
 
@@ -1017,6 +1119,82 @@ mod tests {
     }
 
     #[test]
+    fn capture_row_records_patch_both_planes_without_changing_a_retained_frame() -> Result<()> {
+        let (width, height) = (34usize, 12usize);
+        let luma = width * height;
+        let seed = vec![0x28; luma + luma / 2];
+        let mut frame = allocate_nv12_frame(width as u32, height as u32, 0)?;
+        load_packed_nv12(&mut frame, &seed)?;
+        let mut retained = ffmpeg_next::frame::Video::empty();
+        unsafe { av_result(ffi::av_frame_ref(retained.as_mut_ptr(), frame.as_ptr()))?; }
+
+        let mut wire = vec![2, 2, 0, 0, 0, 1, 0, 3, 0, 1];
+        for value in [0x58, 0x70] {
+            wire.extend(vec![value; 2 * width]);
+            wire.extend(vec![value + 1; width]);
+        }
+        let mut fifo = ScriptedFifo {
+            steps: [FifoStep::Bytes(wire[..8].to_vec()), FifoStep::WouldBlock,
+                    FifoStep::Bytes(wire[8..].to_vec())].into(),
+            current: None,
+        };
+        let mut delta = Nv12Delta::new(width, height);
+        let mut staging = Vec::new();
+        let mut complete = true;
+        let stop = AtomicBool::new(false);
+        assert_eq!(read_tagged_nv12_frame(
+            &mut fifo, &mut Nv12Input::Packed(&mut staging), &mut complete,
+            &stop, &mut no_wait(), None, Some(&mut delta),
+        )?, FrameRead::Delta);
+        assert!(complete);
+        delta.update_frame(&mut frame)?;
+
+        for (plane, rows) in [(0, height), (1, height / 2)] {
+            for row in 0..rows {
+                let pair = if plane == 0 { row / 2 } else { row };
+                let expected = match pair {
+                    0 => 0x58 + plane as u8,
+                    3 => 0x70 + plane as u8,
+                    _ => 0x28,
+                };
+                let start = row * frame.stride(plane);
+                assert!(frame.data(plane)[start..start + width].iter().all(|&byte| byte == expected));
+                let start = row * retained.stride(plane);
+                assert!(retained.data(plane)[start..start + width].iter().all(|&byte| byte == 0x28));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn capture_row_records_require_a_seed_and_reject_truncation_or_overlapping_ranges() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut delta = Nv12Delta::new(16, 16);
+        let mut frame = [0; 384];
+        let mut complete = true;
+        let mut truncated = std::io::Cursor::new([2, 1, 0, 2, 0, 1, 0x40]);
+        assert_eq!(read_tagged_nv12_frame(
+            &mut truncated, &mut Nv12Input::Packed(&mut frame), &mut complete,
+            &stop, &mut no_wait(), None, Some(&mut delta),
+        )?, FrameRead::Ended);
+        assert!(!complete);
+        for (seeded, wire) in [
+            (false, [2, 1, 0, 2, 0, 1, 0, 0, 0, 0]),
+            (true, [2, 2, 0, 2, 0, 2, 0, 3, 0, 1]),
+            (true, [2, 2, 0, 2, 0, 1, 0, 8, 0, 1]),
+        ] {
+            complete = seeded;
+            let error = read_tagged_nv12_frame(
+                &mut std::io::Cursor::new(wire), &mut Nv12Input::Packed(&mut frame), &mut complete,
+                &stop, &mut no_wait(), None, Some(&mut delta),
+            ).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(!complete);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn writing_next_nv12_frame_does_not_mutate_retained_avframe() -> Result<()> {
         let (width, height) = (4usize, 4usize);
         let mut frame = ffmpeg_next::frame::Video::new(
@@ -1144,6 +1322,7 @@ mod tests {
                 &stop,
                 &mut no_wait(),
                 None,
+                None,
             )?,
             FrameRead::Full
         );
@@ -1156,6 +1335,7 @@ mod tests {
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
+                None,
                 None,
             )?,
             FrameRead::Repeat
@@ -1180,6 +1360,7 @@ mod tests {
             &stop,
             &mut no_wait(),
             None,
+            None,
         )?;
         let repeat = read_tagged_nv12_frame(
             &mut fifo,
@@ -1187,6 +1368,7 @@ mod tests {
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
+            None,
             None,
         )?;
 
@@ -1214,6 +1396,7 @@ mod tests {
             &stop,
             &mut no_wait(),
             None,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -1228,6 +1411,7 @@ mod tests {
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
+            None,
             None,
         )
             .unwrap_err();
@@ -1259,6 +1443,7 @@ mod tests {
                 &stop,
                 &mut no_wait(),
                 None,
+                None,
             )?,
             FrameRead::Ended
         );
@@ -1270,6 +1455,7 @@ mod tests {
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
+                None,
                 None,
             )?,
             FrameRead::Full
@@ -1302,6 +1488,7 @@ mod tests {
                 &stop,
                 &mut no_wait(),
                 None,
+                None,
             )?,
             FrameRead::Full
         );
@@ -1331,7 +1518,7 @@ mod tests {
             Ok(())
         };
         assert_eq!(
-            read_tagged_nv12_frame(&mut fifo, &mut Nv12Input::Packed(&mut frame), &mut valid, &stopped, &mut wait, Some(&pending))?,
+            read_tagged_nv12_frame(&mut fifo, &mut Nv12Input::Packed(&mut frame), &mut valid, &stopped, &mut wait, Some(&pending), None)?,
             FrameRead::Full,
         );
         assert!(waited && valid);
@@ -1368,14 +1555,14 @@ mod tests {
                 let mut input = direct.packed_input_frame().context("tight frame must accept direct reads")?;
                 let mut complete = false;
                 let read = if tagged {
-                    read_tagged_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None)?
+                    read_tagged_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None, None)?
                 } else {
                     read_raw_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None)?
                 };
                 assert_eq!(read, FrameRead::Full);
                 if tagged {
                     assert_eq!(
-                        read_tagged_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None)?,
+                        read_tagged_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None, None)?,
                         FrameRead::Repeat,
                     );
                 }
@@ -1491,6 +1678,7 @@ mod tests {
                 &wake.stopped,
                 &mut wait,
                 None,
+                None,
             )?
         };
         assert_eq!(result, FrameRead::Full);
@@ -1517,6 +1705,7 @@ mod tests {
                 &mut have_complete_frame,
                 &wake.stopped,
                 &mut wait,
+                None,
                 None,
             )
         });

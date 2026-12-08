@@ -1064,7 +1064,7 @@ static void assert_uniform_main_nv12(const unsigned char *frame, int width, int 
 }
 
 static void run_main_fifo_repeat_protocol(int width, int height, bool require_partial,
-                                          bool delayed_reader) {
+                                          bool delayed_reader, bool rows) {
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], tagged[PATH_MAX];
     int len = snprintf(dir, sizeof(dir), "%s/uscreen-main-repeat.XXXXXX", tmp ? tmp : "/tmp");
@@ -1072,7 +1072,7 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
     len = snprintf(base, sizeof(base), "%s/capture.fifo", dir);
     assert(len > 0 && (size_t)len < sizeof(base) && mkfifo(base, 0600) == 0);
     len = snprintf(tagged, sizeof(tagged), "%s.%dx%d%s", base, width, height,
-                   FIFO_REPEAT_SUFFIX);
+                   rows ? FIFO_ROWS_SUFFIX : FIFO_REPEAT_SUFFIX);
     assert(len > 0 && (size_t)len < sizeof(tagged) && link(base, tagged) == 0);
     assert(setenv("USCREEN_SIZE_BOUND_FIFO", "1", 1) == 0);
     assert(setenv("USCREEN_CAPTURE_FIFO_REPEAT_V1", "1", 1) == 0);
@@ -1136,6 +1136,21 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
     }
     assert(read_preview_tag(reader) == 1 && "idle main-FIFO record must be one-byte repeat");
 
+    if (rows) {
+        memset(g_framebuffer + 6 * (size_t)g_mode_stride, 0, 2 * (size_t)g_mode_stride);
+        grab_now();
+        unsigned char tag;
+        do { tag = read_preview_tag(reader); } while (tag == 1);
+        assert(tag == 2 && "sparse row changes must keep the original seed");
+        unsigned char header[5];
+        read_main_fifo_payload(reader, header, sizeof(header));
+        const unsigned char expected[] = { 1, 0, 3, 0, 1 };
+        assert(memcmp(header, expected, sizeof(expected)) == 0);
+        unsigned char payload[3 * width];
+        read_main_fifo_payload(reader, payload, sizeof(payload));
+        for (int i = 0; i < 3 * width; i++) assert(payload[i] == (i < 2 * width ? 16 : 128));
+    }
+
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     grab_now();
     long long deadline = now_ms() + 1000;
@@ -1165,11 +1180,12 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
 }
 
 static void main_fifo_repeat_protocol(void) {
-    run_main_fifo_repeat_protocol(4, 4, false, false);
+    run_main_fifo_repeat_protocol(4, 4, false, false, false);
+    run_main_fifo_repeat_protocol(64, 32, false, false, true);
 }
 
 static void main_fifo_repeat_partial_writev_preserves_records(void) {
-    run_main_fifo_repeat_protocol(1024, 700, true, false);
+    run_main_fifo_repeat_protocol(1024, 700, true, false, false);
 }
 
 struct blocking_fifo_reader {
@@ -1322,25 +1338,25 @@ static void main_fifo_repeat_open_selection(void) {
     int stale_tagged_reader = open(tagged, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(raw_reader >= 0 && stale_tagged_reader >= 0);
     struct stat identity;
-    bool selected_tagged = true;
+    enum capture_fifo_format format = CAPTURE_REPEAT;
     bool waiting_for_link;
-    int fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged, &waiting_for_link);
+    int fd = try_open_fifo(4, 4, true, NULL, &identity, &format, &waiting_for_link);
     struct stat base_identity, opened_identity;
-    assert(fd >= 0 && !selected_tagged && "stale tagged alias must fall back to current raw alias");
+    assert(fd >= 0 && format == CAPTURE_RAW && "stale tagged alias must fall back to current raw alias");
     assert(!waiting_for_link);
     assert(lstat(base, &base_identity) == 0 && fstat(fd, &opened_identity) == 0);
     assert(same_fifo_inode(&base_identity, &opened_identity));
     close(fd);
 
     assert(unlink(tagged) == 0 && link(base, tagged) == 0);
-    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged, &waiting_for_link);
+    fd = try_open_fifo(4, 4, true, NULL, &identity, &format, &waiting_for_link);
     assert(fd < 0 && !waiting_for_link && "two current aliases make protocol ambiguous");
 
     assert(close(raw_reader) == 0 && close(stale_tagged_reader) == 0);
     assert(unlink(raw) == 0 && mkfifo(raw, 0600) == 0);
     int stale_raw_reader = open(raw, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     assert(stale_raw_reader >= 0);
-    fd = try_open_fifo(4, 4, true, NULL, &identity, &selected_tagged, &waiting_for_link);
+    fd = try_open_fifo(4, 4, true, NULL, &identity, &format, &waiting_for_link);
     assert(fd < 0 && "valid tagged FIFO without reader must not fall through to stale raw FIFO");
     unsigned char byte;
     ssize_t n = read(stale_raw_reader, &byte, 1);
@@ -3767,7 +3783,7 @@ int main(int argc, char **argv) {
         main_fifo_repeat_requires_exact_opt_in();
         main_fifo_repeat_open_selection();
         main_fifo_repeat_protocol();
-        run_main_fifo_repeat_protocol(4, 4, false, true);
+        run_main_fifo_repeat_protocol(4, 4, false, true, false);
         main_fifo_repeat_partial_writev_preserves_records();
         close(g_writer_event);
         close(g_preview_event);

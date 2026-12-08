@@ -694,6 +694,7 @@ impl EncoderFormat {
 
 const CAPTURE_STATE_QUERY: u8 = 243;
 const CAPTURE_FIFO_REPEAT_ENV: &str = "USCREEN_CAPTURE_FIFO_REPEAT_V1";
+pub(crate) const CAPTURE_FIFO_ROWS_SUFFIX: &str = ".rows-v1";
 const CAPTURE_FIFO_STATUS_ENV: &str = "USCREEN_CAPTURE_FIFO_STATUS_V2";
 const ENCODER_BACKEND_ENV: &str = "USCREEN_ENCODER_BACKEND";
 const CAPTURE_EARLY_REPEAT_ENABLE: u8 = 244;
@@ -737,6 +738,7 @@ struct RunningHelper {
     control: HelperControl,
     handoff: Option<Arc<CaptureEndpoint>>,
     capture_repeat_v1: bool,
+    capture_rows_v1: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -977,7 +979,15 @@ fn preview_repeat_card(line: &str) -> Option<u32> {
 }
 
 fn capture_repeat_card(line: &str) -> Option<u32> {
-    let suffix = line.strip_prefix("CAPTURE_FIFO_REPEAT_V1 card")?;
+    capture_feature_card(line, "CAPTURE_FIFO_REPEAT_V1 card")
+}
+
+fn capture_rows_card(line: &str) -> Option<u32> {
+    capture_feature_card(line, "CAPTURE_FIFO_ROWS_V1 card")
+}
+
+fn capture_feature_card(line: &str, prefix: &str) -> Option<u32> {
+    let suffix = line.strip_prefix(prefix)?;
     let card: u32 = suffix.parse().ok()?;
     (suffix == card.to_string()).then_some(card)
 }
@@ -1043,10 +1053,11 @@ impl PreparedCapture {
         let mut control = HelperControl::from_owned_fd(entry.control).context("use inherited helper stdin")?;
         let events = HelperEvents::from_owned_fd(entry.events).context("use inherited helper stdout")?;
         let mut events = BufReader::new(events).lines();
-        let ((mode, stream), preview_repeat_v1, capture_repeat_v1) = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, async {
+        let ((mode, stream), preview_repeat_v1, capture_repeat_v1, capture_rows_v1) = tokio::time::timeout(HELPER_CONNECT_TIMEOUT, async {
             control.write_u8(CAPTURE_STATE_QUERY).await?;
             let mut preview_repeat_v1 = false;
             let mut capture_repeat_v1 = false;
+            let mut capture_rows_v1 = false;
             while let Some(line) = events.next_line().await? {
                 if preview_repeat_card(&line) == Some(entry.card) {
                     preview_repeat_v1 = true;
@@ -1054,9 +1065,12 @@ impl PreparedCapture {
                 if capture_repeat_card(&line) == Some(entry.card) {
                     capture_repeat_v1 = true;
                 }
+                if capture_rows_card(&line) == Some(entry.card) {
+                    capture_rows_v1 = true;
+                }
                 if let Some(record) = line.strip_prefix("CAPTURE_STATE ") {
                     if let Some(snapshot) = parse_capture_snapshot(record, entry.card) {
-                        return Ok((snapshot, preview_repeat_v1, capture_repeat_v1));
+                        return Ok((snapshot, preview_repeat_v1, capture_repeat_v1, capture_rows_v1));
                     }
                     anyhow::bail!("Incorrect or unready mode from inherited card{}", entry.card);
                 }
@@ -1071,7 +1085,7 @@ impl PreparedCapture {
         Ok(Self {
             instance: entry.instance,
             card: entry.card,
-            helper: RunningHelper { process, control, handoff: None, capture_repeat_v1 },
+            helper: RunningHelper { process, control, handoff: None, capture_repeat_v1, capture_rows_v1 },
             events, mode, stream, preview_repeat_v1,
         })
     }
@@ -1416,16 +1430,21 @@ impl CaptureManager {
         let fifo = fifo_path_for(self.config.instance);
         let raw = format!("{fifo}.{width}x{height}");
         let tagged = format!("{raw}.repeat-v1");
-        // Remove both stale names before binding one protocol for this inode.
+        let rows = format!("{raw}{CAPTURE_FIFO_ROWS_SUFFIX}");
+        // Remove stale names before binding one protocol for this inode.
         // On recovery, the old reader has joined before we bind a replacement.
-        for alias in [&raw, &tagged] {
+        for alias in [&raw, &tagged, &rows] {
             if let Err(error) = std::fs::remove_file(alias) {
                 if error.kind() != std::io::ErrorKind::NotFound {
                     return Err(error).context("remove stale capture FIFO size link");
                 }
             }
         }
-        let link = if self.capture_repeat_enabled() { tagged } else { raw };
+        let link = if self.capture_repeat_enabled() {
+            if self.helper_child.as_ref().is_some_and(|helper| helper.capture_rows_v1) { rows } else { tagged }
+        } else {
+            raw
+        };
         std::fs::hard_link(&fifo, &link).context("bind capture FIFO to frame dimensions")?;
         self.fifo_size_link = Some(link);
         Ok(())
@@ -1879,6 +1898,7 @@ impl CaptureManager {
         let wait_for_card = async {
             let mut preview_card = None;
             let mut capture_card = None;
+            let mut capture_rows = None;
             while let Some(line) = lines.next_line().await.context("evdi-helper stdout error")? {
                 if let Some(card) = preview_repeat_card(&line) {
                     preview_card = Some(card);
@@ -1886,12 +1906,15 @@ impl CaptureManager {
                 if let Some(card) = capture_repeat_card(&line) {
                     capture_card = Some(card);
                 }
+                if let Some(card) = capture_rows_card(&line) {
+                    capture_rows = Some(card);
+                }
                 if let Some(rest) = line.strip_prefix("EVDI_CONNECTED card") {
                     let card: u32 = rest.trim().parse().context("Invalid card reported by evdi-helper")?;
                     if let Some(expected) = configured_card {
                         anyhow::ensure!(card == expected, "evdi-helper reported card{card}; slot expects card{expected}");
                     }
-                    return Ok((card, preview_card == Some(card), capture_card == Some(card)));
+                    return Ok((card, preview_card == Some(card), capture_card == Some(card), capture_rows == Some(card)));
                 }
             }
             anyhow::bail!("evdi-helper exited before reporting a connected card")
@@ -1908,7 +1931,7 @@ impl CaptureManager {
                 )).and_then(|result| result).map(Some)
             }
         };
-        let (card, preview_repeat_v1, capture_repeat_v1) = match ready {
+        let (card, preview_repeat_v1, capture_repeat_v1, capture_rows_v1) = match ready {
             Ok(Some(endpoint)) => endpoint,
             stopped_or_failed => {
                 Self::terminate_helper(&mut process).await;
@@ -1921,7 +1944,7 @@ impl CaptureManager {
         // control pipes. Older helpers ignore this advisory command.
         let _ = tokio::time::timeout(Duration::from_millis(250), control.write_u8(CAPTURE_STATE_QUERY)).await;
         self.install_helper(
-            RunningHelper { process, control, handoff: None, capture_repeat_v1 },
+            RunningHelper { process, control, handoff: None, capture_repeat_v1, capture_rows_v1 },
             lines, card, None, preview_repeat_v1,
         );
         Ok(())
@@ -3742,7 +3765,7 @@ mod helper_snapshot_tests {
             Command::new("sleep").arg("15").kill_on_drop(true).spawn()?,
         )?;
         capture.helper_child = Some(RunningHelper {
-            process, control, handoff: None, capture_repeat_v1: false,
+            process, control, handoff: None, capture_repeat_v1: false, capture_rows_v1: false,
         });
         for (refresh, metadata, repeats) in [
             (30, true, CAPTURE_EARLY_REPEAT_ENABLE),
@@ -4084,9 +4107,9 @@ done
             while IFS= read -n 1 -r command; do
                 if [[ $command == $'\xf3' ]]; then
                     case "$1" in
-                        421) if [[ $2 == preview ]]; then printf 'PREVIEW_FIFO_REPEAT_V1 card421\n'; fi ;;
-                        422) printf 'PREVIEW_FIFO_REPEAT_V1 card422\nCAPTURE_FIFO_REPEAT_V1 card422\n' ;;
-                        423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\n'; if [[ $2 == preview ]]; then printf 'PREVIEW_FIFO_REPEAT_V1 card423\n'; fi; printf 'CAPTURE_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card423 trailing\n' ;;
+                        421) if [[ $2 == preview ]]; then printf 'PREVIEW_FIFO_REPEAT_V1 card421\n'; fi; printf 'CAPTURE_FIFO_REPEAT_V1 card421\n' ;;
+                        422) printf 'PREVIEW_FIFO_REPEAT_V1 card422\nCAPTURE_FIFO_REPEAT_V1 card422\nCAPTURE_FIFO_ROWS_V1 card422\n' ;;
+                        423) printf 'PREVIEW_FIFO_REPEAT_V1 card421\n'; if [[ $2 == preview ]]; then printf 'PREVIEW_FIFO_REPEAT_V1 card423\n'; fi; printf 'CAPTURE_FIFO_REPEAT_V1 card421\nCAPTURE_FIFO_REPEAT_V1 card423 trailing\nCAPTURE_FIFO_ROWS_V1 card422\n' ;;
                     esac
                     printf 'CAPTURE_STATE %s 1920 1200 120 960 600 120\r\nCAPTURE_RAW_FRAME 13 29 0 42\r\nCAPTURE_FIFO_PROGRESS_V2 13 29 12345\r\n' "$1"
                 fi
@@ -4144,8 +4167,9 @@ done
             let base = fifo_path_for(instance);
             CaptureManager::ensure_fifo(&base)?;
             let raw = format!("{base}.960x600");
-            let tagged = format!("{raw}.repeat-v1");
-            let repeats = cfg!(feature = "inproc-encoder") && requested && card == 422;
+            let suffix = if card == 422 { CAPTURE_FIFO_ROWS_SUFFIX } else { ".repeat-v1" };
+            let tagged = format!("{raw}{suffix}");
+            let repeats = cfg!(feature = "inproc-encoder") && requested && matches!(card, 421 | 422);
             let (selected, rejected) = if repeats { (&tagged, &raw) } else { (&raw, &tagged) };
             manager.bind_fifo_size((960, 600))?;
             let old = CaptureManager::fifo_identity(&base).context("No old base FIFO")?;
@@ -4172,7 +4196,7 @@ done
             CaptureManager::rotate_fifo(&base)?;
             manager.bind_fifo_size((800, 480))?;
             let next_raw = format!("{base}.800x480");
-            let next_tagged = format!("{next_raw}.repeat-v1");
+            let next_tagged = format!("{next_raw}{suffix}");
             let (next_selected, next_rejected) =
                 if repeats { (&next_tagged, &next_raw) } else { (&next_raw, &next_tagged) };
             assert_eq!(CaptureManager::fifo_identity(next_selected), CaptureManager::fifo_identity(&base));
@@ -4192,7 +4216,7 @@ done
                 manager.disable_native_backend();
                 manager.bind_fifo_size((800, 480))?;
                 let fallback_raw = format!("{base}.800x480");
-                let fallback_tagged = format!("{fallback_raw}.repeat-v1");
+                let fallback_tagged = format!("{fallback_raw}{suffix}");
                 let fallback_inode = CaptureManager::fifo_identity(&base).context("No fallback FIFO")?;
                 assert_ne!(fallback_inode, old_tagged_inode);
                 assert_eq!(CaptureManager::fifo_identity(&fallback_raw), Some(fallback_inode));
