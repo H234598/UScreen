@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <time.h>
 #include <dirent.h>
+#include <endian.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -525,15 +526,33 @@ static void notify_event(int fd) {
 
 /* Look for the next set or clear row, ignoring padding in the final byte. */
 static inline int next_mask_row(const unsigned char *mask, int row, int rows, bool set) {
-    unsigned int flip = set ? 0u : 0xffu;
-    while (row < rows) {
-        int base = row & ~7;
-        unsigned int bits = (mask[row >> 3] ^ flip) & (0xffu << (row & 7));
+    if (row >= rows) return rows;
+    const unsigned int flip = set ? 0u : 0xffu;
+    int byte = row >> 3;
+    unsigned int bits = (mask[byte] ^ flip) & (0xffu << (row & 7));
+    if (bits) {
+        int next = byte * 8 + __builtin_ctz(bits);
+        return next < rows ? next : rows;
+    }
+
+    /* Skip whole words after the first byte. Only load complete mask bytes
+       so unaligned masks and short allocations keep the same bounds. */
+    const int full_bytes = rows / 8;
+    const uint64_t word_flip = set ? 0 : UINT64_MAX;
+    for (++byte; full_bytes - byte >= 8; byte += 8) {
+        uint64_t word;
+        memcpy(&word, mask + byte, sizeof(word));
+        word = le64toh(word) ^ word_flip;
+        if (word) return byte * 8 + __builtin_ctzll(word);
+    }
+
+    const int bytes = (rows + 7) / 8;
+    for (; byte < bytes; ++byte) {
+        bits = mask[byte] ^ flip;
         if (bits) {
-            int next = base + __builtin_ctz(bits);
+            int next = byte * 8 + __builtin_ctz(bits);
             return next < rows ? next : rows;
         }
-        row = base + 8;
     }
     return rows;
 }
@@ -543,10 +562,7 @@ static bool copy_nv12_rows(unsigned char *dst, const unsigned char *src, size_t 
                           int height, const unsigned char *dirty) {
     int rows = height / 2;
     size_t uv_offset = width * height;
-    int byte = 0;
-    while (byte < rows / 8 && dirty[byte] == 0xff) byte++;
-    unsigned int tail = (1u << (rows & 7)) - 1;
-    if (byte == rows / 8 && (!tail || (dirty[byte] & tail) == tail)) {
+    if (next_mask_row(dirty, 0, rows, false) == rows) {
         memcpy(dst, src, uv_offset + uv_offset / 2);
         return false;
     }

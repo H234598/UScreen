@@ -3748,7 +3748,26 @@ static void capture_event_loop_waits_without_timer(void) {
     puts("CAPTURE_EVENT_LOOP_WAKES_ON_EVENTS");
 }
 
+static void mask_row_search_respects_start_and_end(void) {
+    unsigned char mask[20];
+    for (int bit = 0; bit <= 1; ++bit) {
+        memset(mask, bit ? 0 : 0xff, sizeof(mask));
+        mask[0] ^= 1u << 3;
+        mask[9] ^= 1u << 6;
+        mask[19] ^= 1u << 7;
+        for (int rows = 0; rows <= (int)sizeof(mask) * 8; ++rows) {
+            for (int start = 0; start <= rows; ++start) {
+                int wanted = start;
+                while (wanted < rows && ((mask[wanted >> 3] >> (wanted & 7)) & 1) != bit)
+                    wanted++;
+                assert(next_mask_row(mask, start, rows, bit != 0) == wanted);
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
+    mask_row_search_respects_start_and_end();
     int preview_w, preview_h;
     preview_dimensions(2960, 1848, &preview_w, &preview_h);
     assert(preview_w == 960 && preview_h == 600);
