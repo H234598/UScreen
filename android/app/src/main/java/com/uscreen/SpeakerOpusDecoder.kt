@@ -15,7 +15,7 @@ internal class SpeakerOpusDecoder private constructor(
 ) : AutoCloseable {
     private val info = MediaCodec.BufferInfo()
     private val pcm = ByteArray(PCM_BYTES)
-    private val inputWriter = SpeakerOpusPacketWriter()
+    private val inputWriter = SpeakerPacketWriter()
     private var timestampUs = 0L
 
     fun decode(packet: ByteString): ByteArray {

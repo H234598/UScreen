@@ -480,13 +480,21 @@ internal class TabletMediaUpload(
                 else -> IntRange.EMPTY
             }
             val directPcm by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect(SPEAKER_PACKET_BYTES) }
+            val packetWriter by lazy(LazyThreadSafetyMode.NONE) { SpeakerPacketWriter() }
             val refillPcm by lazy(LazyThreadSafetyMode.NONE) { ByteArray(capacityFrames * SPEAKER_FRAME_BYTES) }
             var paddingFrames = 0L
             var pendingPadding: SpeakerPaddingEvent? = null
             var lastTrackWriteCompletedNs = 0L
             suspend fun writeTrack(pcm: ByteArray, offset: Int = 0, count: Int = pcm.size) {
                 val scratch = if (count in directPcmSizes) directPcm else null
-                writeSpeakerPcm(playback, scratch, pcm, offset, count)
+                val direct = prepareSpeakerTrackPcm(scratch, pcm, offset, count)
+                writeSpeakerTrack(offset, count) { start, remaining ->
+                    if (direct == null) {
+                        playback.write(pcm, start, remaining, AudioTrack.WRITE_NON_BLOCKING)
+                    } else {
+                        playback.write(direct, remaining, AudioTrack.WRITE_NON_BLOCKING)
+                    }
+                }
                 lastTrackWriteCompletedNs = System.nanoTime()
             }
             suspend fun writePadding(bytes: Int, writtenBefore: Int, phase: String) {
@@ -626,16 +634,27 @@ internal class TabletMediaUpload(
                     available > 0 -> frames.copyPcmRefill(packet, refillPcm, available)
                     else -> 0
                 }
-                val pcm = if (refillBytes > 0) refillPcm else decode(packet)
-                val pcmBytes = if (refillBytes > 0) refillBytes else pcm.size
+                val direct = if (refillBytes == 0 && opus == null && packet.size in directPcmSizes)
+                    packetWriter.prepareForPlayback(packet, directPcm) else null
+                val pcm = when {
+                    refillBytes > 0 -> refillPcm
+                    direct == null -> decode(packet)
+                    else -> null
+                }
+                val pcmBytes = if (refillBytes > 0) refillBytes else pcm?.size ?: packet.size
                 val padding = pendingPadding
-                if (padding == null) {
-                    writeTrack(pcm, count = pcmBytes)
+                val nextWriteNs = if (padding != null) System.nanoTime() else 0L
+                val headBefore = if (padding != null) playback.playbackHeadPosition else 0
+                pendingPadding = null
+                if (direct == null) {
+                    writeTrack(checkNotNull(pcm), count = pcmBytes)
                 } else {
-                    pendingPadding = null
-                    val nextWriteNs = System.nanoTime()
-                    val headBefore = playback.playbackHeadPosition
-                    writeTrack(pcm, count = pcmBytes)
+                    writeSpeakerTrack(0, pcmBytes) { _, remaining ->
+                        playback.write(direct, remaining, AudioTrack.WRITE_NON_BLOCKING)
+                    }
+                    lastTrackWriteCompletedNs = System.nanoTime()
+                }
+                if (padding != null) {
                     val routedType = runCatching { playback.routedDevice?.type }.getOrNull()
                     Log.i("UScreenMedia", "Tablet speaker following PCM: eventNs=${padding.startedNs}, " +
                         "sincePaddingUs=${(nextWriteNs - padding.startedNs) / 1000}, headBefore=$headBefore, " +
@@ -719,22 +738,12 @@ internal class TabletMediaUpload(
             playback.bufferSizeInFrames
         }
 
-    private suspend fun writeSpeakerPcm(
-        playback: AudioTrack,
-        scratch: ByteBuffer?,
-        pcm: ByteArray,
+    private suspend inline fun writeSpeakerTrack(
         offset: Int,
         count: Int,
+        write: (offset: Int, count: Int) -> Int,
     ) {
-        val direct = prepareSpeakerTrackPcm(scratch, pcm, offset, count)
-        val result = writeSpeakerPcmFully(offset, count, waitForSpace = { delay(it) }) { start, remaining ->
-            if (direct == null) {
-                playback.write(pcm, start, remaining, AudioTrack.WRITE_NON_BLOCKING)
-            } else {
-                // AudioTrack advances the buffer position by the bytes it accepted.
-                playback.write(direct, remaining, AudioTrack.WRITE_NON_BLOCKING)
-            }
-        }
+        val result = writeSpeakerPcmFully(offset, count, waitForSpace = { delay(it) }, write = write)
         when (result) {
             null -> throw MediaConnectionLost("Tablet speaker stopped accepting PCM")
             AudioTrack.ERROR_DEAD_OBJECT -> throw MediaConnectionLost("Android lost the tablet speaker track")

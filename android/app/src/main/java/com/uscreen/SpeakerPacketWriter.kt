@@ -5,8 +5,8 @@ import java.io.OutputStream
 import java.nio.BufferOverflowException
 import java.nio.ByteBuffer
 
-/** Copies Okio segments into the codec input without wrapping or joining them. */
-internal class SpeakerOpusPacketWriter : OutputStream() {
+/** Copies Okio segments into a speaker buffer without wrapping or joining them. */
+internal class SpeakerPacketWriter : OutputStream() {
     private var target: ByteBuffer? = null
 
     fun copy(packet: ByteString, buffer: ByteBuffer) {
@@ -16,9 +16,15 @@ internal class SpeakerOpusPacketWriter : OutputStream() {
         try {
             packet.write(this)
         } finally {
-            // MediaCodec owns the buffer again once it is queued.
+            // The caller can hand the buffer off to the codec or track.
             target = null
         }
+    }
+
+    fun prepareForPlayback(packet: ByteString, buffer: ByteBuffer): ByteBuffer {
+        copy(packet, buffer)
+        buffer.flip()
+        return buffer
     }
 
     override fun write(value: Int) {

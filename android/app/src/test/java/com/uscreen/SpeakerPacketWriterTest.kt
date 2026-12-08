@@ -10,10 +10,10 @@ import org.junit.Test
 import java.nio.BufferOverflowException
 import java.nio.ByteBuffer
 
-class SpeakerOpusPacketWriterTest {
+class SpeakerPacketWriterTest {
     @Test
     fun copiesBothPacketSizesAcrossBufferBoundaries() {
-        val writer = SpeakerOpusPacketWriter()
+        val writer = SpeakerPacketWriter()
         val longPacket = ByteArray(SpeakerOpusMode.LEGACY.packetBytes) { (it * 17).toByte() }
         val shortPacket = ByteArray(SpeakerOpusMode.PAN_72.packetBytes) { (it * 31).toByte() }
         val target = ByteBuffer.allocateDirect(256)
@@ -35,7 +35,7 @@ class SpeakerOpusPacketWriterTest {
 
     @Test
     fun overflowingSegmentedPacketDoesNotLeavePartialInput() {
-        val writer = SpeakerOpusPacketWriter()
+        val writer = SpeakerPacketWriter()
         val target = ByteBuffer.allocateDirect(64)
         target.put(0, 7)
         val packet = segmentedPacket(ByteArray(SpeakerOpusMode.LEGACY.packetBytes))
@@ -45,6 +45,22 @@ class SpeakerOpusPacketWriterTest {
         assertEquals(7.toByte(), target.get(0))
 
         writer.copy(packet, ByteBuffer.allocateDirect(packet.size))
+    }
+
+    @Test
+    fun playbackReadsOnlyTheCurrentPacketAfterReusingDirectStorage() {
+        val writer = SpeakerPacketWriter()
+        val target = ByteBuffer.allocateDirect(SPEAKER_PACKET_BYTES)
+        val first = ByteArray(SPEAKER_PACKET_BYTES) { (it * 19).toByte() }
+        val second = ByteArray(512) { (it * 23).toByte() }
+
+        assertArrayEquals(first, ByteArray(first.size).also {
+            writer.prepareForPlayback(segmentedPacket(first), target).get(it)
+        })
+        val ready = writer.prepareForPlayback(second.toByteString(), target)
+        assertEquals(0, ready.position())
+        assertEquals(second.size, ready.remaining())
+        assertArrayEquals(second, ByteArray(second.size).also { ready.get(it) })
     }
 
     private fun segmentedPacket(bytes: ByteArray): ByteString {
