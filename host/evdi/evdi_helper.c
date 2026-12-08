@@ -1259,6 +1259,38 @@ static inline int swar_channel(uint32_t e, uint32_t o, int byte) {
     return (int)((w >> ((byte >> 1) * 16)) & 0xFFFF);
 }
 
+#ifdef __SSE2__
+__attribute__((target("avx2")))
+static inline __m256i bgra_box2(const unsigned char *top, const unsigned char *bottom,
+                               __m256i pairs, __m256i ones) {
+    const __m256i a = _mm256_loadu_si256((const __m256i *)top);
+    const __m256i b = _mm256_loadu_si256((const __m256i *)bottom);
+    const __m256i horizontal_a = _mm256_maddubs_epi16(_mm256_shuffle_epi8(a, pairs), ones);
+    const __m256i horizontal_b = _mm256_maddubs_epi16(_mm256_shuffle_epi8(b, pairs), ones);
+    return _mm256_srli_epi16(_mm256_add_epi16(horizontal_a, horizontal_b), 2);
+}
+
+__attribute__((target("avx2")))
+static int scaled_bgra_row_means2_avx2(const unsigned char *top, const unsigned char *bottom,
+                                       int width, unsigned char *means) {
+    // Put adjacent pixels' matching channels together, with zero as the fourth byte.
+    const __m256i pairs = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 4, 1, 5, 2, 6, -1, -1, 8, 12, 9, 13, 10, 14, -1, -1));
+    const __m256i ones = _mm256_set1_epi8(1);
+    int x = 0;
+    for (; x + 8 <= width; x += 8) {
+        const size_t offset = (size_t)x * 8;
+        const __m256i first = bgra_box2(top + offset, bottom + offset, pairs, ones);
+        const __m256i second = bgra_box2(top + offset + 32, bottom + offset + 32, pairs, ones);
+        const __m256i packed = _mm256_packus_epi16(first, second);
+        // Packing interleaves the halves of the two vectors.
+        const __m256i ordered = _mm256_permute4x64_epi64(packed, _MM_SHUFFLE(3, 1, 2, 0));
+        _mm256_storeu_si256((__m256i *)(means + (size_t)x * 4), ordered);
+    }
+    return x;
+}
+#endif
+
 static inline void scaled_row_means2(const unsigned char *restrict src, int stride, int ow,
                                      int src_y0, int ob, int og, int or_,
                                      unsigned char *restrict acc) {
@@ -1284,6 +1316,16 @@ static inline void scaled_row_means(const unsigned char *src, int stride, int ow
                                     int n, int src_y0, int ob, int og, int or_,
                                     unsigned char *acc) {
     if (n == 2) {
+#ifdef __SSE2__
+        if (ob == 0 && og == 1 && or_ == 2 && ow >= 8 && __builtin_cpu_supports("avx2")) {
+            const unsigned char *top = src + (size_t)src_y0 * stride;
+            const int covered = scaled_bgra_row_means2_avx2(top, top + stride, ow, acc);
+            if (covered < ow)
+                scaled_row_means2(src + (size_t)covered * 8, stride, ow - covered,
+                                  src_y0, 0, 1, 2, acc + (size_t)covered * 4);
+            return;
+        }
+#endif
         scaled_row_means2(src, stride, ow, src_y0, ob, og, or_, acc);
         return;
     }
