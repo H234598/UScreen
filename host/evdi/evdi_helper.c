@@ -539,8 +539,8 @@ static inline int next_mask_row(const unsigned char *mask, int row, int rows, bo
 }
 
 /* Copy matching Y/UV runs and report whether any source rows were reused. */
-static bool preview_copy_rows(unsigned char *dst, const unsigned char *src, size_t width,
-                              int height, const unsigned char *dirty) {
+static bool copy_nv12_rows(unsigned char *dst, const unsigned char *src, size_t width,
+                          int height, const unsigned char *dirty) {
     int rows = height / 2;
     size_t uv_offset = width * height;
     int byte = 0;
@@ -562,6 +562,12 @@ static bool preview_copy_rows(unsigned char *dst, const unsigned char *src, size
         first = next_mask_row(dirty, end, rows, true);
     }
     return true;
+}
+
+/* Caller holds g_swap_mutex. The writer may already have taken this frame. */
+static const unsigned char *latest_frame_locked(void) {
+    if (g_latest_valid) return g_latest;
+    return g_write ? g_write : g_preview_in_flight;
 }
 
 /* A destination chroma row covers the same vertical interval as its two luma
@@ -695,8 +701,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     int early_first = 0, early_pairs = 0;
     for (;;) {
         pthread_mutex_lock(&g_swap_mutex);
-        const unsigned char *current = g_latest_valid ? g_latest : g_write;
-        if (!current) current = g_preview_in_flight;
+        const unsigned char *current = latest_frame_locked();
         if (!g_buffers_ready || !g_preview_source_ready || !current
                 || generation != atomic_load(&g_preview_generation)) {
             pthread_mutex_unlock(&g_swap_mutex);
@@ -738,7 +743,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
             if (reuse) {
                 equal_unscaled = match == PREVIEW_ROWS_EQUAL;
                 if (!equal_unscaled) {
-                    bool reused_rows = preview_copy_rows(snapshot, current, w, h, g_preview_dirty_rows);
+                    bool reused_rows = copy_nv12_rows(snapshot, current, w, h, g_preview_dirty_rows);
                     if (!early && scaled && reused_rows && previous && previous_size == *frame_size)
                         reuse_scaled = preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh);
                 }
@@ -1825,18 +1830,29 @@ static int framebuffer_changed(unsigned char *changed_rows) {
         changed = 1;
         changed_rows[cy >> 3] |= (unsigned char)(1u << (cy & 7));
     }
-    if (!changed) return 0;
+    return changed;
+}
 
-    /* Preserve each triple buffer's older outstanding rows; add only real new
-       changes, not the compositor's possibly full-output damage hint. */
+static void update_fill(const unsigned char *changed_rows) {
+    unsigned char stale[g_dirty_bytes];
+    unsigned int any_stale = 0;
     pthread_mutex_lock(&g_swap_mutex);
+    const unsigned char *previous = latest_frame_locked();
     for (int i = 0; i < g_dirty_bytes; i++) {
+        stale[i] = g_dirty_fill[i] & ~changed_rows[i];
+        any_stale |= stale[i];
         g_dirty_fill[i]   |= changed_rows[i];
         g_dirty_latest[i] |= changed_rows[i];
         g_dirty_write[i]  |= changed_rows[i];
     }
     pthread_mutex_unlock(&g_swap_mutex);
-    return 1;
+
+    /* The capture thread owns mode changes and writes only the fill buffer.
+       The writer can move the previous frame but its pixels stay immutable
+       until capture next rotates that buffer into the fill position. */
+    if (previous && any_stale)
+        copy_nv12_rows(g_fill, previous, (size_t)g_out_w, g_out_h, stale);
+    bgra_to_nv12(g_framebuffer, g_fill, previous ? changed_rows : g_dirty_fill, changed_rows);
 }
 
 static void notify_writer(void) {
@@ -1910,8 +1926,10 @@ static void publish_frame(long long grab_us) {
         return;  /* writer retains the last frame and its normal idle keepalive */
     }
 
-    /* An older NV12 buffer can lack rows already present in the RGB reference. */
-    bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill, reference_ready ? changed_rows : NULL);
+    if (reference_ready)
+        update_fill(changed_rows);
+    else
+        bgra_to_nv12(g_framebuffer, g_fill, g_dirty_fill, NULL);
     g_reference_valid = g_reference_frame && g_mode_bpp == 4;
 
     pthread_mutex_lock(&g_swap_mutex);
@@ -1923,8 +1941,8 @@ static void publish_frame(long long grab_us) {
     g_dirty_latest = g_dirty_fill;
     g_dirty_fill = dtmp;
     g_latest_grab_us = grab_us;
-    // The preview already tracks changes across publications. Rows added
-    // only to catch up a rotated NV12 buffer need no new preview work.
+    // The preview already tracks changes across publications. Copying rows
+    // into a rotated NV12 buffer needs no new preview work.
     if (grab_us) preview_commit_frame(reference_ready ? changed_rows : g_dirty_latest);
     memset(g_dirty_latest, 0, (size_t)g_dirty_bytes);
     if (!g_latest_valid || first_capture) {

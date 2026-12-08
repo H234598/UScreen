@@ -886,6 +886,38 @@ static void lagging_writer(void) {
             assert(g_write[y * 8 + x] == (x == 0 ? 63 : 16));
 }
 
+static void rotated_fill_copies_the_inflight_frame_without_waking_workers(void) {
+    for (int scale = 1; scale <= 2; scale++) {
+        g_scale = scale;
+        mode(1920, 1200 + 2 * scale, FOURCC('X','R','2','4'));
+        black_frame();
+        memset(g_framebuffer, 0x40, (size_t)g_fb_size);
+        grab_now();
+        consume();
+        assert(count_dirty_rows(g_dirty_fill, g_chroma_rows) == g_chroma_rows);
+
+        unsigned char *writing = g_write;
+        g_write = NULL;
+        g_preview_in_flight = writing;
+        g_framebuffer[3 * g_mode_stride + g_off_r] = 0xff;
+        unsigned int generation = g_pool_gen;
+        grab_now();
+        assert(g_latest_valid && g_pool_gen == generation);
+        g_write = writing;
+        g_preview_in_flight = NULL;
+
+        unsigned char *full = malloc((size_t)g_packed_size);
+        assert(full);
+        unsigned char unchanged[g_dirty_bytes];
+        memset(unchanged, 0, sizeof(unchanged));
+        bgra_to_nv12(g_framebuffer, full, NULL, unchanged);
+        assert(memcmp(g_latest, full, (size_t)g_packed_size) == 0);
+        free(full);
+        consume();
+    }
+    g_scale = 1;
+}
+
 static void vectorized_colour_blocks(void) {
     const unsigned formats[] = {FOURCC('X','R','2','4'), FOURCC('X','B','2','4'),
                                 FOURCC('R','X','2','4'), FOURCC('B','X','2','4')};
@@ -3649,7 +3681,7 @@ static void preview_ignores_rows_reconverted_only_to_catch_up(void) {
     assert(previous && size == 960 * 600 * 3 / 2);
 
     /* A band is already visible in the preview, but a different rotation
-       of the three NV12 buffers still needs to convert it. */
+       of the three NV12 buffers still needs its pixels. */
     for (int y = 300; y < 340; y++)
         memset(g_framebuffer + (size_t)y * g_mode_stride, 0x99, (size_t)g_mode_w * 4);
     grab_now();
@@ -3905,6 +3937,7 @@ int main(int argc, char **argv) {
         buffer_rotation_and_mode();
         scaled_pixels();
         lagging_writer();
+        rotated_fill_copies_the_inflight_frame_without_waking_workers();
         vectorized_colour_blocks();
         packed_dirty_rows_match_a_full_comparison();
     }
