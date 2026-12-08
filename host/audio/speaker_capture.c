@@ -23,10 +23,17 @@ struct recorder {
     struct spa_ringbuffer pending;
     uint8_t pcm[PCM_CAPACITY];
     atomic_uint overruns;
+    atomic_bool flush_requested;
     int error;
     bool stopping;
     bool waiting_for_output;  /* Only accessed on the main loop, not the capture thread. */
 };
+
+static void request_flush(struct recorder *r)
+{
+    if (!atomic_exchange_explicit(&r->flush_requested, true, memory_order_release))
+        pw_loop_signal_event(r->loop, r->ready);
+}
 
 static void capture(void *userdata)
 {
@@ -53,8 +60,7 @@ static void capture(void *userdata)
         }
         pw_stream_queue_buffer(r->stream, buffer);
     }
-    if (notify)
-        pw_loop_signal_event(r->loop, r->ready);
+    if (notify) request_flush(r);
 }
 
 static void watch_output(struct recorder *r, bool blocked)
@@ -92,6 +98,10 @@ static void flush_output(struct recorder *r)
         return;
     }
     watch_output(r, false);
+    // Keep the request set across EAGAIN. After draining, check again for
+    // samples published while the capture thread still saw a pending request.
+    atomic_exchange_explicit(&r->flush_requested, false, memory_order_acq_rel);
+    if (spa_ringbuffer_get_read_index(&r->pending, &index) > 0) request_flush(r);
 }
 
 static void on_pcm_ready(void *userdata, uint64_t count)
