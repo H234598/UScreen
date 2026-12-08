@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <pipewire/pipewire.h>
@@ -83,7 +84,20 @@ static void flush_output(struct recorder *r)
     while ((pending = spa_ringbuffer_get_read_index(&r->pending, &index)) > 0) {
         const uint32_t offset = index % PCM_CAPACITY;
         const uint32_t count = SPA_MIN((uint32_t)pending, PCM_CAPACITY - offset);
-        const ssize_t written = write(STDOUT_FILENO, r->pcm + offset, count);
+        ssize_t written;
+        if (count < (uint32_t)pending) {
+            const struct iovec pieces[] = {
+                { r->pcm + offset, count },
+                { r->pcm, (uint32_t)pending - count },
+            };
+            written = writev(STDOUT_FILENO, pieces, 2);
+            /* A full small write must be atomic. If the pipe only has
+               room for the first span, still let that audio through. */
+            if (written < 0 && errno == EAGAIN)
+                written = write(STDOUT_FILENO, pieces[0].iov_base, count);
+        } else {
+            written = write(STDOUT_FILENO, r->pcm + offset, count);
+        }
         if (written > 0) {
             spa_ringbuffer_read_update(&r->pending, index + written);
             continue;
