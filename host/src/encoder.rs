@@ -868,8 +868,15 @@ impl Nv12Delta {
         if rows * 2 >= self.chroma_rows {
             return Err(invalid());
         }
-        self.pixels.resize(rows * self.width * 3, 0);
-        if let Some(ended) = fill_tagged_payload(fifo, &mut self.pixels, stop, wait_readable)? {
+        let payload_bytes = rows * self.width * 3;
+        // Keep initialized storage across large and small updates. The current
+        // record overwrites its own prefix and only its spans reach the frame.
+        if self.pixels.len() < payload_bytes {
+            self.pixels.resize(payload_bytes, 0);
+        }
+        if let Some(ended) =
+            fill_tagged_payload(fifo, &mut self.pixels[..payload_bytes], stop, wait_readable)?
+        {
             return Ok(ended);
         }
         Ok(FrameRead::Delta)
@@ -1149,11 +1156,27 @@ mod tests {
         assert!(complete);
         delta.update_frame(&mut frame)?;
 
+        let mut smaller = vec![2, 1, 0, 2, 0, 1];
+        smaller.extend(vec![0x40; 2 * width]);
+        smaller.extend(vec![0x41; width]);
+        smaller.push(1);
+        let mut fifo = std::io::Cursor::new(smaller);
+        assert_eq!(read_tagged_nv12_frame(
+            &mut fifo, &mut Nv12Input::Packed(&mut staging), &mut complete,
+            &stop, &mut no_wait(), None, Some(&mut delta),
+        )?, FrameRead::Delta);
+        delta.update_frame(&mut frame)?;
+        assert_eq!(read_tagged_nv12_frame(
+            &mut fifo, &mut Nv12Input::Packed(&mut staging), &mut complete,
+            &stop, &mut no_wait(), None, Some(&mut delta),
+        )?, FrameRead::Repeat);
+
         for (plane, rows) in [(0, height), (1, height / 2)] {
             for row in 0..rows {
                 let pair = if plane == 0 { row / 2 } else { row };
                 let expected = match pair {
                     0 => 0x58 + plane as u8,
+                    2 => 0x40 + plane as u8,
                     3 => 0x70 + plane as u8,
                     _ => 0x28,
                 };
