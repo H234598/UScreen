@@ -68,9 +68,9 @@ internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHea
         if (queuedFrames != 0) return 0
         val framesPerMs = SPEAKER_RATE / 1000
         val capacity = minOf(capacityFrames, bufferFrames)
-        if (capacity < 400 * framesPerMs) return 0
+        if (capacity < SPEAKER_NETWORK_RECOVERY_MIN_MS * framesPerMs) return 0
         // Cover the observed gap plus one short-clip interval for jitter on the next burst.
-        val targetMs = maxOf(400L, gapNs / 1_000_000L + SPEAKER_SHORT_CLIP_WAIT_MS)
+        val targetMs = maxOf(SPEAKER_NETWORK_RECOVERY_MIN_MS, gapNs / 1_000_000L + SPEAKER_SHORT_CLIP_WAIT_MS)
         return minOf(capacity.toLong(), targetMs * framesPerMs).toInt()
     }
 }
@@ -234,6 +234,31 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
         }
     }
 
+    suspend fun awaitNetworkIdleRefill(first: ByteString, targetFrames: Int) {
+        val firstBytes = synchronized(this) { checkNotNull(configuration).decodedSize(first) }
+        val target = targetFrames * SPEAKER_FRAME_BYTES - firstBytes
+        // Establish that another packet is arriving before holding audio.
+        // A single short cue waits at most one packet interval plus scheduling slack.
+        val minimum = maxOf(SPEAKER_FRAME_BYTES, SPEAKER_PACKET_BYTES - firstBytes)
+        withTimeoutOrNull(SPEAKER_NETWORK_RECOVERY_MIN_MS + SPEAKER_IDLE_PROBE_MS) {
+            withTimeoutOrNull(SPEAKER_IDLE_PROBE_MS) { awaitBufferedPcm(minimum) }
+            if (!hasBufferedAudio(minimum)) return@withTimeoutOrNull
+            while (true) {
+                val queued = synchronized(this@SpeakerPcmQueue) {
+                    bufferedBytes.takeIf { failure == null }
+                } ?: break
+                if (queued >= target) break
+                // A short sequence of packets can still be the entire clip.
+                // Only continue filling while real audio keeps arriving.
+                val progressed = withTimeoutOrNull(SPEAKER_SHORT_CLIP_WAIT_MS) {
+                    awaitBufferedPcm(minOf(target, queued + SPEAKER_FRAME_BYTES))
+                    true
+                }
+                if (progressed != true) break
+            }
+        }
+    }
+
     private suspend fun awaitBufferedPcm(bytes: Int) {
         val wait = synchronized(this) {
             if (bufferedBytes >= bytes || failure != null) return
@@ -273,6 +298,7 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
      * Refill the native track while decoding arriving Opus packets in playback order.
      * The receive side stays unlocked during decode. Copy each frame before the decoder
      * reuses its PCM array, and charge decode time to the same budget as packet waits.
+     * After idle refill the packets have already had time to arrive.
      */
     suspend fun decodeOpusRecovery(
         first: ByteString,
@@ -280,6 +306,7 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
         availableFrames: Int,
         decode: (ByteString) -> ByteArray,
         nowNanos: () -> Long = System::nanoTime,
+        readyOnly: Boolean = false,
     ): Int {
         val packetPcmBytes = synchronized(this) { checkNotNull(configuration?.decodedPacketBytes) }
         val packetLimit = minOf(availableFrames, output.size / SPEAKER_FRAME_BYTES) *
@@ -297,6 +324,7 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
             if (remaining <= 0L) break
             var next = receiveReadyOpus()
             if (next == null) {
+                if (readyOnly) break
                 withTimeoutOrNull((remaining + 999_999L) / 1_000_000L) { awaitBufferedPcm(packetPcmBytes) }
                 // Dequeue outside the timeout so cancellation cannot discard a selected packet.
                 if (nowNanos() >= deadline) break
@@ -402,6 +430,8 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
 }
 
 internal const val SPEAKER_SHORT_CLIP_WAIT_MS = 40L
+private const val SPEAKER_IDLE_PROBE_MS = 25L
+private const val SPEAKER_NETWORK_RECOVERY_MIN_MS = 400L
 private const val SPEAKER_NETWORK_STARTUP_GRACE_MS = 240L
 private const val SPEAKER_REFILL_BURST_FRAMES =
     (SPEAKER_SHORT_CLIP_WAIT_MS * SPEAKER_RATE / 1000).toInt()

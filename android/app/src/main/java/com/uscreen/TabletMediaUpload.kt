@@ -587,12 +587,28 @@ internal class TabletMediaUpload(
                     ?: receiveSpeakerPacket()
                 val previousTrackWriteCompletedNs = lastTrackWriteCompletedNs
                 var recoveryFrames = 0
+                var idleHead: Int? = null
                 if (profile.sharesTrackSpace && pendingPadding == null && shortClip?.isPending != true) {
                     val now = System.nanoTime()
                     val gap = now - previousTrackWriteCompletedNs
-                    if (profile.canRecoverDrainedTrack(gap, now - trackStartedNs)) {
-                        recoveryFrames = snapshotTrack()?.networkRecoveryFrames(gap, capacityFrames) ?: 0
-                        if (recoveryFrames > 0 && opus == null) frames.awaitNetworkPcmRefill(packet, recoveryFrames)
+                    val resumedAfterIdle = previousTrackWriteCompletedNs != 0L && gap > profile.receiveMs * 1_000_000L
+                    if (resumedAfterIdle || profile.canRecoverDrainedTrack(gap, now - trackStartedNs)) {
+                        // The duration of a quiet period does not estimate
+                        // network jitter. Use the minimum recovery reserve.
+                        val jitterGap = if (resumedAfterIdle) 0L else gap
+                        val track = snapshotTrack()
+                        if (track != null) recoveryFrames = track.networkRecoveryFrames(jitterGap, capacityFrames)
+                        if (track != null && recoveryFrames > 0) {
+                            if (resumedAfterIdle) {
+                                idleHead = track.playbackHead
+                                // Older Android still needs the full native threshold.
+                                // Send real audio directly and let rebuffering handle short clips.
+                                if (shortClip == null) recoveryFrames = 0
+                                else frames.awaitNetworkIdleRefill(packet, recoveryFrames)
+                            } else if (opus == null) {
+                                frames.awaitNetworkPcmRefill(packet, recoveryFrames)
+                            }
+                        }
                     }
                 }
                 // Combine ready PCM at low water. During recovery from a
@@ -605,7 +621,7 @@ internal class TabletMediaUpload(
                 } else 0
                 val refillBytes = when {
                     opus != null && recoveryFrames > 0 -> frames.decodeOpusRecovery(
-                        packet, refillPcm, recoveryFrames, decode,
+                        packet, refillPcm, recoveryFrames, decode, readyOnly = idleHead != null,
                     )
                     available > 0 -> frames.copyPcmRefill(packet, refillPcm, available)
                     else -> 0
@@ -661,6 +677,16 @@ internal class TabletMediaUpload(
                             "rebufferWaitMs=$waitMs, " +
                             "lastWriteCompletedNs=$lastTrackWriteCompletedNs underrunsBefore=$previousUnderruns " +
                             "underruns=$currentUnderruns")
+                    }
+                }
+                val idle = idleHead
+                if (idle != null && playback.playbackHeadPosition == idle) {
+                    if (shortClip?.lower(writtenFrames - idle, idle) == true) {
+                        timeoutPhase = "idle-threshold-timeout"
+                    } else if (rebuffer?.head != idle) {
+                        // Some devices stall at their start threshold without reporting a new underrun.
+                        rebuffer = SpeakerRebuffer(idle, profile, previousTrackWriteCompletedNs,
+                            lastTrackWriteCompletedNs, receiveQueuedBytes = 0)
                     }
                 }
                 if (lastTrackWriteCompletedNs - lastBufferReportNs >= SPEAKER_BUFFER_REPORT_NS) {

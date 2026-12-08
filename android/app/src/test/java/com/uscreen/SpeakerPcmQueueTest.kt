@@ -249,6 +249,59 @@ class SpeakerPcmQueueTest {
         assertEquals(next, queue.receiveWithin(0))
     }
 
+    @Test fun idleResumeBuildsAReservoirAcrossPacedPcmArrivals() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val packetFrames = 512
+        val packets = List(38) { marker ->
+            ByteArray(packetFrames * SPEAKER_FRAME_BYTES) { marker.toByte() }.toByteString()
+        }
+        val target = SpeakerTrackSnapshot(0, 0, 32_640).networkRecoveryFrames(0L, 32_640)
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.awaitNetworkIdleRefill(packets.first(), target)
+        }
+        packets.drop(1).take(18).forEach(queue::offer)
+        delay(20)
+        assertFalse(waiting.isCompleted)
+        packets.drop(19).forEach(queue::offer)
+        withTimeout(1_000) { waiting.await() }
+
+        assertEquals(19_200, target)
+        val expected = ByteArray(packets.size * packets.first().size) { offset ->
+            (offset / packets.first().size).toByte()
+        }
+        val output = ByteArray(expected.size)
+        assertEquals(output.size, queue.copyPcmRefill(packets.first(), output, 32_640))
+        assertArrayEquals(expected, output)
+        assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun idleResumeReleasesASingleCueBeforeTheReservoirDeadline() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val first = ByteArray(512 * SPEAKER_FRAME_BYTES).toByteString()
+        withTimeout(200) { queue.awaitNetworkIdleRefill(first, 19_200) }
+        assertFalse(queue.hasPcmRefill(first))
+        assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun idleResumeDecodesReadyOpusInOrderWithoutAnotherWait() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val packets = recoveryBurst(opus = true).take(5)
+        val frameBytes = SpeakerOpusDecoder.PCM_BYTES
+        packets.drop(1).forEach(queue::offer)
+        withTimeout(200) { queue.awaitNetworkIdleRefill(packets.first(), 19_200) }
+        val output = ByteArray(19_200 * SPEAKER_FRAME_BYTES)
+        val recovery = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.decodeOpusRecovery(packets.first(), output, 19_200, decode = { packet ->
+                ByteArray(frameBytes) { packet[0] }
+            }, nowNanos = { 0L }, readyOnly = true)
+        }
+        assertTrue(recovery.isCompleted)
+        val written = recovery.await()
+        assertEquals(frameBytes * packets.size, written)
+        assertArrayEquals(ByteArray(written) { offset -> (offset / frameBytes).toByte() }, output.copyOf(written))
+        assertNull(queue.receiveWithin(0))
+    }
+
     @Test fun closingTheSpeakerEndsTheReservoirWaitWithoutDroppingQueuedPcm() = runBlocking {
         val queue = highJitterQueue(opus = false)
         val first = ByteArray(512 * SPEAKER_FRAME_BYTES) { 1 }.toByteString()
