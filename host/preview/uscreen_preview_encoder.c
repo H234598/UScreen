@@ -10,6 +10,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
+
 enum {
     WIDTH = 960,
     HEIGHT = 600,
@@ -105,6 +109,30 @@ struct picture_changes {
     unsigned regions;
 };
 
+static inline unsigned count_luma_changes(const uint8_t *previous, const uint8_t *pixels)
+{
+#ifdef __SSE2__
+    _Static_assert(BLOCK == 16, "one luma block must fit in a vector");
+    const __m128i before = _mm_loadu_si128((const __m128i_u *)previous);
+    const __m128i after = _mm_loadu_si128((const __m128i_u *)pixels);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(before, after)) == 0xffff)
+        return 0;
+    // At most one of the two saturated differences is positive in each lane.
+    const __m128i delta = _mm_or_si128(_mm_subs_epu8(before, after), _mm_subs_epu8(after, before));
+    const __m128i excess = _mm_subs_epu8(delta, _mm_set1_epi8(MIN_LUMA_CHANGE - 1));
+    const __m128i flags = _mm_min_epu8(excess, _mm_set1_epi8(1));
+    const __m128i sums = _mm_sad_epu8(flags, _mm_setzero_si128());
+    return (unsigned)_mm_cvtsi128_si32(_mm_add_epi32(sums, _mm_srli_si128(sums, 8)));
+#else
+    if (memcmp(previous, pixels, BLOCK) == 0)
+        return 0;
+    unsigned changed = 0;
+    for (int x = 0; x < BLOCK; ++x)
+        changed += abs((int)pixels[x] - previous[x]) >= MIN_LUMA_CHANGE;
+    return changed;
+#endif
+}
+
 /* A local edit can spend more bits on its altered glyph blocks. Skip broad
  * changes and send identical copies at the original rate-control settings. */
 static struct picture_changes analyze_picture(const uint8_t *previous, const uint8_t *pixels,
@@ -127,11 +155,9 @@ static struct picture_changes analyze_picture(const uint8_t *previous, const uin
                 continue;
             for (int block_x = 0; block_x < BLOCK_COLUMNS; ++block_x) {
                 int left = row + block_x * BLOCK;
-                if (memcmp(previous + left, pixels + left, BLOCK) == 0)
+                unsigned block_damage = count_luma_changes(previous + left, pixels + left);
+                if (block_damage == 0)
                     continue;
-                unsigned block_damage = 0;
-                for (int x = 0; x < BLOCK; ++x)
-                    block_damage += abs((int)pixels[left + x] - previous[left + x]) >= MIN_LUMA_CHANGE;
                 changed += block_damage;
                 if (changed > MAX_LUMA_DAMAGE)
                     return (struct picture_changes){ .bands = ALL_PREVIEW_BANDS };
