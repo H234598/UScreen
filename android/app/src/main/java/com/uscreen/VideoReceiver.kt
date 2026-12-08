@@ -41,8 +41,8 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         private const val OUTPUT_STALL_MIN_FRAMES = 4
         private const val DECODER_STALL_NANOS = 1_500_000_000L
         private const val OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US = 40_000L
-        private const val OUTPUT_CODEC2_LONG_IDLE_WAIT_US = 80_000L
-        private const val OUTPUT_CODEC2_LONG_IDLE_NANOS = 1_000_000_000L
+        private const val OUTPUT_LONG_IDLE_WAIT_US = 80_000L
+        private const val OUTPUT_LONG_IDLE_NANOS = 1_000_000_000L
         private const val OUTPUT_IDLE_WAIT_US = 20_000L
         private const val OUTPUT_ACTIVE_WAIT_US = 10_000L
         const val PACKET_TYPE_CONFIG = 0
@@ -64,14 +64,13 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
 
         internal fun decoderOutputWaitUs(
             queued: Int, firstQueuedNanos: Long, now: Long, codec2Avc: Boolean = false,
-            emptySinceNanos: Long = 0L,
+            eligibleEmptySinceNanos: Long = 0L,
         ): Long {
             if (queued == 0) {
-                if (!codec2Avc) return OUTPUT_IDLE_WAIT_US
-                if (emptySinceNanos != 0L && now - emptySinceNanos >= OUTPUT_CODEC2_LONG_IDLE_NANOS) {
-                    return OUTPUT_CODEC2_LONG_IDLE_WAIT_US
+                if (eligibleEmptySinceNanos != 0L && now - eligibleEmptySinceNanos >= OUTPUT_LONG_IDLE_NANOS) {
+                    return OUTPUT_LONG_IDLE_WAIT_US
                 }
-                return OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US
+                return if (codec2Avc) OUTPUT_CODEC2_EMPTY_QUEUE_WAIT_US else OUTPUT_IDLE_WAIT_US
             }
             if (firstQueuedNanos == 0L) return OUTPUT_ACTIVE_WAIT_US
             // The first queued frame is the earliest possible watchdog start.
@@ -84,6 +83,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             if (queued < OUTPUT_STALL_MIN_FRAMES && elapsed > DECODER_STALL_NANOS) return OUTPUT_IDLE_WAIT_US
             return OUTPUT_ACTIVE_WAIT_US
         }
+
+        internal fun supportsLegacyAvcLongIdleWait(mimeType: String, codecName: String): Boolean =
+            mimeType == MIME_TYPE && codecName == "OMX.qcom.video.decoder.avc"
 
         internal suspend fun awaitLegacyDisplayRole(
             model: String, sdk: Int, mimeType: String, tier: Int, role: StateFlow<HostDisplayRole>,
@@ -449,7 +451,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
      * what keeps the display latency at "one frame", not "one network stall".
      */
     private fun startOutputThread(codec: MediaCodec, timings: FrameTimings, oled: Boolean) {
-        val codec2Avc = mimeType == MIME_TYPE && codec.name.startsWith("c2.")
+        val codecName = codec.name
+        val codec2Avc = mimeType == MIME_TYPE && codecName.startsWith("c2.")
+        val canWaitLongIdle = codec2Avc || supportsLegacyAvcLongIdleWait(mimeType, codecName)
         outputThread = Thread({
             val info = MediaCodec.BufferInfo()
             var emptySinceNanos = 0L
@@ -461,7 +465,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     // arms the watchdog checks at least as recent a time.
                     val now = System.nanoTime()
                     val queued = queuedSinceOutput.get()
-                    if (codec2Avc && queued == 0) {
+                    if (canWaitLongIdle && queued == 0) {
                         if (emptySinceNanos == 0L) emptySinceNanos = now
                     } else {
                         emptySinceNanos = 0L

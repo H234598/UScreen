@@ -1,6 +1,7 @@
 package com.uscreen
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,15 +14,26 @@ class DecoderOutputWaitTest {
         assertEquals(10_000L, VideoReceiver.decoderOutputWaitUs(4, first, first + 1_500_000_000, codec2Avc = true))
     }
 
-    @Test fun waitsLongerOnlyAfterASecondOfEmptyCodec2AvcPolls() {
+    @Test fun waitsLongerOnlyAfterASecondOfEligibleEmptyPolls() {
         val emptySince = 5_000_000_000L
         val quiet = emptySince + 1_000_000_000L
         assertEquals(40_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet - 1, true, emptySince))
         assertEquals(80_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet, true, emptySince))
         assertEquals(40_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet, true, 0L))
-        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet, false, emptySince))
+        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet - 1, false, emptySince))
+        assertEquals(80_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet, false, emptySince))
+        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(0, 0, quiet))
+        assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(1, quiet, quiet, false, emptySince))
         assertEquals(20_000L, VideoReceiver.decoderOutputWaitUs(1, quiet, quiet, true, emptySince))
         assertEquals(10_000L, VideoReceiver.decoderOutputWaitUs(4, emptySince, quiet + 500_000_000L, true, emptySince))
+    }
+
+    @Test fun onlyUsesLongIdleForQualifiedDecoderFamilies() {
+        val mime = VideoReceiver.MIME_TYPE
+        assertTrue(VideoReceiver.supportsLegacyAvcLongIdleWait(mime, "OMX.qcom.video.decoder.avc"))
+        assertFalse(VideoReceiver.supportsLegacyAvcLongIdleWait(mime, "OMX.google.h264.decoder"))
+        assertFalse(VideoReceiver.supportsLegacyAvcLongIdleWait(mime, "OMX.Exynos.avc.dec"))
+        assertFalse(VideoReceiver.supportsLegacyAvcLongIdleWait(VideoReceiver.MIME_TYPE_HEVC, "OMX.qcom.video.decoder.avc"))
     }
 
     @Test fun doublesTheWaitWhenTheWatchdogCannotFireYet() {
