@@ -225,7 +225,7 @@ internal class OledVideoRenderer(
     private companion object {
         // Compare displayed SDR RGB rather than luma. A dark, saturated colour
         // with even one channel above the cutoff keeps its original value.
-        const val NEAR_BLACK_MAX = 12
+        const val NEAR_BLACK_THRESHOLD = 12
         const val VERTEX_SHADER = """
             attribute vec2 position;
             attribute vec2 uv;
@@ -244,7 +244,9 @@ internal class OledVideoRenderer(
             void main() {
                 vec3 rgb = texture2D(video, sampleUv).rgb;
                 float brightest = max(rgb.r, max(rgb.g, rgb.b));
-                gl_FragColor = vec4(brightest <= ${NEAR_BLACK_MAX}.0 / 255.0 ? vec3(0.0) : rgb, 1.0);
+                // Compare at the boundary between the 8-bit values 11 and 12.
+                float cutoff = (${NEAR_BLACK_THRESHOLD}.0 - 0.5) / 255.0;
+                gl_FragColor = vec4(brightest < cutoff ? vec3(0.0) : rgb, 1.0);
             }
         """
     }
