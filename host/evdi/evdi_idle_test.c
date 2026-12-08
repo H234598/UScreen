@@ -1216,6 +1216,21 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
         assert(memcmp(header, second, sizeof(second)) == 0);
         read_main_fifo_payload(reader, payload, sizeof(payload));
         for (int i = 0; i < 3 * width; i++) assert(payload[i] == (i < 2 * width ? 16 : 128));
+
+        /* A contiguous dirty run covers nearly the whole screen. Only
+           its first pair changes in NV12. */
+        memset(g_framebuffer, 128, 2 * (size_t)g_mode_stride);
+        for (int y = 2; y < 2 * row; y++) {
+            unsigned char *line = g_framebuffer + (size_t)y * g_mode_stride;
+            for (int x = 0; x < width; x++) line[4 * x + g_off_b] ^= 1;
+        }
+        grab_now();
+        do { tag = read_preview_tag(reader); } while (tag == 1);
+        assert(tag == 2 && "an NV12-equal tail must not force a full capture record");
+        read_main_fifo_payload(reader, header, sizeof(header));
+        assert(memcmp(header, second, sizeof(second)) == 0);
+        read_main_fifo_payload(reader, payload, sizeof(payload));
+        for (int i = 0; i < 3 * width; i++) assert(payload[i] == (i < 2 * width ? 126 : 128));
     }
 
     memset(g_framebuffer, 0, (size_t)g_fb_size);
@@ -1234,7 +1249,7 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
     if (rows) {
         struct stat original;
         assert(fstat(reader, &original) == 0);
-        offer_settled_picture(&original, 4, now_ms() + 2500);
+        offer_settled_picture(&original, 5, now_ms() + 2500);
         struct pollfd ready = { .fd = reader, .events = POLLIN };
         assert(poll(&ready, 1, 550) == 0 && "the row update must advance the settled revision");
         assert(read_preview_tag(reader) == 1);

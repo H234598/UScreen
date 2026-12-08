@@ -2546,6 +2546,31 @@ struct capture_record {
     int count;
 };
 
+/* Test the end first so a run that changes all the way through takes one
+   comparison. Grow across equal rows, then split only the differing block. */
+static int trim_equal_capture_tail(const unsigned char *pixels, size_t width,
+                                   size_t luma, int first, int end) {
+    for (int step = 1; first < end; step *= 2) {
+        int block = end - step;
+        if (block < first) block = first;
+        if (equal_capture_rows(pixels, g_write, width, luma, block, end - block)) {
+            end = block;
+            continue;
+        }
+        /* This block contains a difference, so its first row never has
+           to be compared separately. */
+        while (block + 1 < end) {
+            const int mid = block + (end - block) / 2;
+            if (equal_capture_rows(pixels, g_write, width, luma, mid, end - mid))
+                end = mid;
+            else
+                block = mid;
+        }
+        return end;
+    }
+    return first;
+}
+
 /* The old write mask covers every change since selection, including grabs
    skipped during a slow write. The initial comparison already ruled out
    changes before first_changed_row. Prepare spans before rotating the mask. */
@@ -2557,10 +2582,12 @@ static bool capture_changed_rows(struct capture_record *record, unsigned char *p
     int first = next_mask_row(g_dirty_write, first_changed_row, g_chroma_rows, true);
     while (first < g_chroma_rows) {
         const int end = next_mask_row(g_dirty_write, first, g_chroma_rows, false);
-        const int rows = end - first;
-        /* Marks can accumulate across grabs even when a run ends up
-           identical to the last picture. The first run already differs. */
-        if (first != first_changed_row && equal_capture_rows(pixels, g_write, width, luma, first, rows)) {
+        /* Even a contiguous dirty run can end with rows that reverted
+           or quantized to the same NV12 pixels. Keep the known first change. */
+        const int changed_end = trim_equal_capture_tail(pixels, width, luma,
+                first + (first == first_changed_row), end);
+        const int rows = changed_end - first;
+        if (!rows) {
             first = next_mask_row(g_dirty_write, end, g_chroma_rows, true);
             continue;
         }
