@@ -226,7 +226,6 @@ internal class SpeakerPcmQueue {
     private suspend fun awaitBufferedPcm(bytes: Int) {
         val wait = synchronized(this) {
             if (bufferedBytes >= bytes || failure != null) return
-            check(checkNotNull(configuration).decodedPacketBytes == null)
             check(pcmRefillWait == null)
             PcmRefillWait(bytes, CompletableDeferred()).also { pcmRefillWait = it }
         }
@@ -257,6 +256,52 @@ internal class SpeakerPcmQueue {
             written += next.size
         }
         return if (written == first.size) 0 else written
+    }
+
+    /**
+     * Refill the native track while decoding arriving Opus packets in playback order.
+     * The receive side stays unlocked during decode. Copy each frame before the decoder
+     * reuses its PCM array, and charge decode time to the same budget as packet waits.
+     */
+    suspend fun decodeOpusRecovery(
+        first: ByteString,
+        output: ByteArray,
+        availableFrames: Int,
+        decode: (ByteString) -> ByteArray,
+        nowNanos: () -> Long = System::nanoTime,
+    ): Int {
+        val packetPcmBytes = synchronized(this) { checkNotNull(configuration?.decodedPacketBytes) }
+        val packetLimit = minOf(availableFrames, output.size / SPEAKER_FRAME_BYTES) *
+            SPEAKER_FRAME_BYTES / packetPcmBytes
+        if (packetLimit == 0) return 0
+        val started = nowNanos()
+        decode(first).also { check(it.size == packetPcmBytes) }.copyInto(output)
+        var written = packetPcmBytes
+        var sustained = false
+        while (written < packetLimit * packetPcmBytes) {
+            if (!sustained) sustained = hasBufferedAudio(SPEAKER_REFILL_BURST_BYTES - written)
+            val budgetMs = if (sustained) SpeakerBufferProfile.STANDARD.trackMs.toLong() else SPEAKER_SHORT_CLIP_WAIT_MS
+            val deadline = started + budgetMs * 1_000_000L
+            val remaining = deadline - nowNanos()
+            if (remaining <= 0L) break
+            var next = receiveReadyOpus()
+            if (next == null) {
+                withTimeoutOrNull((remaining + 999_999L) / 1_000_000L) { awaitBufferedPcm(packetPcmBytes) }
+                // Dequeue outside the timeout so cancellation cannot discard a selected packet.
+                if (nowNanos() >= deadline) break
+                next = receiveReadyOpus() ?: break
+            }
+            decode(next).also { check(it.size == packetPcmBytes) }.copyInto(output, destinationOffset = written)
+            written += packetPcmBytes
+        }
+        return written
+    }
+
+    @Synchronized
+    private fun receiveReadyOpus(): ByteString? {
+        if (packets.isEmpty()) return null
+        check(ready.tryReceive().isSuccess)
+        return dequeue()
     }
 
     private fun discardOldest(config: Configuration, excessBytes: Int = Int.MAX_VALUE) {

@@ -578,24 +578,31 @@ internal class TabletMediaUpload(
                 val packet = next ?: shortClip?.receive(frames, receiveSpeakerPacket, padAfterThresholdTimeout)
                     ?: receiveSpeakerPacket()
                 val previousTrackWriteCompletedNs = lastTrackWriteCompletedNs
-                if (networkPcm && pendingPadding == null && shortClip?.isPending != true) {
+                var recoveryFrames = 0
+                if (profile.sharesTrackSpace && pendingPadding == null && shortClip?.isPending != true) {
                     val now = System.nanoTime()
                     val gap = now - previousTrackWriteCompletedNs
                     if (gap in 200_000_000L..profile.trackMs * 1_000_000L &&
                         now - trackStartedNs >= profile.trackMs * 1_000_000L) {
-                        val target = snapshotTrack()?.networkRecoveryFrames() ?: 0
-                        if (target > 0) frames.awaitNetworkPcmRefill(packet, target)
+                        recoveryFrames = snapshotTrack()?.networkRecoveryFrames() ?: 0
+                        if (recoveryFrames > 0 && opus == null) frames.awaitNetworkPcmRefill(packet, recoveryFrames)
                     }
                 }
-                // Give a nearly empty mixer the PCM that is already here.
-                // Android can report the underrun after the first short write.
-                val refillBytes = if (networkPcm && frames.hasPcmRefill(packet)) {
-                    val available = snapshotTrack()?.pcmRefillCapacity(
+                // Combine ready PCM at low water. During recovery from a
+                // drained Opus track, decode while awaiting the remaining packets.
+                val available = if (networkPcm && frames.hasPcmRefill(packet)) {
+                    snapshotTrack()?.pcmRefillCapacity(
                         refilling != null || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                             playback.underrunCount > underruns.count),
                     ) ?: 0
-                    if (available > 0) frames.copyPcmRefill(packet, refillPcm, available) else 0
                 } else 0
+                val refillBytes = when {
+                    opus != null && recoveryFrames > 0 -> frames.decodeOpusRecovery(
+                        packet, refillPcm, recoveryFrames, decode,
+                    )
+                    available > 0 -> frames.copyPcmRefill(packet, refillPcm, available)
+                    else -> 0
+                }
                 val pcm = if (refillBytes > 0) refillPcm else decode(packet)
                 val pcmBytes = if (refillBytes > 0) refillBytes else pcm.size
                 val padding = pendingPadding

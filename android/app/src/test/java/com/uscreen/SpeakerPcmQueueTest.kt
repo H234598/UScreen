@@ -270,6 +270,68 @@ class SpeakerPcmQueueTest {
         assertEquals(0, SpeakerTrackSnapshot(0, 512, 32_640).networkRecoveryFrames())
     }
 
+    @Test fun opusGapRefillDecodesBeforeTheNextArrivalAndKeepsWholePackets() = runBlocking {
+        val queue = SpeakerPcmQueue().apply {
+            configure(SpeakerBufferProfile.BLUETOOTH_PAN, SpeakerOpusDecoder.PCM_BYTES)
+        }
+        val packets = (1..7).map { marker -> ByteArray(90) { marker.toByte() }.toByteString() }
+        packets.take(3).forEach(queue::offer)
+        val first = queue.receive()
+        val decoded = mutableListOf<Int>()
+        val reuse = ByteArray(SpeakerOpusDecoder.PCM_BYTES)
+        val output = ByteArray(6 * reuse.size + 2 * SPEAKER_FRAME_BYTES)
+        val recovery = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.decodeOpusRecovery(first, output, 6 * 480 + 2, decode = { packet ->
+                assertFalse(Thread.holdsLock(queue))
+                decoded += packet[0].toInt()
+                reuse.fill(packet[0])
+                reuse
+            }, nowNanos = { 0L })
+        }
+        assertEquals(listOf(1, 2, 3), decoded)
+        assertFalse(recovery.isCompleted)
+        packets.drop(3).forEach(queue::offer)
+        val written = withTimeout(1_000) { recovery.await() }
+        assertEquals(6 * reuse.size, written)
+        val expected = ByteArray(written) { offset -> (offset / reuse.size + 1).toByte() }
+        assertArrayEquals(expected, output.copyOf(written))
+        assertEquals(packets.last(), queue.receiveWithin(0))
+        assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun slowOpusDecodeCountsAgainstTheRecoveryDeadline() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val packets = (1..6).map { marker -> ByteArray(90) { marker.toByte() }.toByteString() }
+        packets.forEach(queue::offer)
+        val first = queue.receive()
+        val frame = ByteArray(SpeakerOpusDecoder.PCM_BYTES)
+        val output = ByteArray(6 * frame.size)
+        var now = 0L
+        val written = queue.decodeOpusRecovery(first, output, 6 * 480, decode = {
+            now += 45_000_000L
+            frame
+        }, nowNanos = { now })
+        assertEquals(4 * frame.size, written)
+        assertEquals(packets[4], queue.receiveWithin(0))
+    }
+
+    @Test fun opusGapRefillKeepsAlreadyDecodedPcmWhenTheConnectionCloses() = runBlocking {
+        val queue = highJitterQueue(opus = true)
+        val first = ByteArray(90) { 1 }.toByteString()
+        queue.offer(first)
+        assertEquals(first, queue.receive())
+        val frame = ByteArray(SpeakerOpusDecoder.PCM_BYTES) { 5 }
+        val output = ByteArray(2 * frame.size)
+        assertEquals(0, queue.decodeOpusRecovery(first, output, 479, decode = { error("No whole packet fits") }))
+        val recovery = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.decodeOpusRecovery(first, output, 960, decode = { frame }, nowNanos = { 0L })
+        }
+        assertFalse(recovery.isCompleted)
+        queue.close(IllegalStateException("End of audio"))
+        assertEquals(frame.size, withTimeout(1_000) { recovery.await() })
+        assertArrayEquals(frame, output.copyOf(frame.size))
+    }
+
     @Test fun pcmRefillCanUseAlmostEmptyTrackSpaceWithoutAnUnderrunCounter() {
         val capacity = 32_640
         val lastPacket = SPEAKER_PACKET_BYTES / SPEAKER_FRAME_BYTES
