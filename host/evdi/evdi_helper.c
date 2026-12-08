@@ -2436,7 +2436,6 @@ static void *writer_thread(void *arg) {
     long long early_repeat_from_ns = 0;
     unsigned int early_repeats_left = 0;
     unsigned int early_still_generation = 0;
-    bool early_burst_started = false;
     bool previous_regular_repeat = false;
     uint64_t previous_settled_epoch = 0;
     long long next_progress_ms = 0;
@@ -2786,17 +2785,15 @@ static void *writer_thread(void *arg) {
         if (awaiting_replacement && stall_report_pending)
             stall_report_pending = !report_fifo_status(output, "CAPTURE_FIFO_STALLED", &stalled_fifo, opened_ns);
         if (!tag_pending && remaining == 0 && g_capture_fifo_fd >= 0) {
-            /* Arm after damage breaks the idle cadence. If more damage
-               arrives before any successor was written, move that burst to
-               the latest picture. A partially sent burst stays bounded. */
+            /* Arm after damage breaks the idle cadence. Later damage uses
+               the remaining repeats for the newest picture without refilling them. */
             if (fresh) {
-                bool pending_burst = early_repeats_left && !early_burst_started;
-                early_repeats_left = (previous_regular_repeat || pending_burst) && frame_revision
-                    ? configured_repeats : 0;
-                early_burst_started = false;
+                if (!frame_revision)
+                    early_repeats_left = 0;
+                else if (previous_regular_repeat || early_repeats_left > configured_repeats)
+                    early_repeats_left = configured_repeats;
             } else if (early_repeat) {
                 early_repeats_left--;
-                early_burst_started = true;
             } else {
                 early_repeats_left = 0;
             }

@@ -1846,7 +1846,9 @@ static void settled_fifo_waits_longer_only_for_the_current_picture(void) {
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
     assert(read_test_frame(pipes[0]) == 235 && "new damage has priority over the second successor");
-    assert(poll(&ready, 1, 150) == 0 && "new damage retires the old successor without rearming");
+    assert(poll(&ready, 1, 175) == 1 && "settled burst retains its remaining successor for new damage");
+    assert(read_test_frame(pipes[0]) == 235);
+    assert(poll(&ready, 1, 150) == 0 && "new damage cannot refill the burst");
     assert(read_test_frame(pipes[0]) == 235);
 
     long long expires = now_ms() + 1200;
@@ -2046,7 +2048,7 @@ static void fifo_advances_two_still_repeats_after_idle(void) {
     assert(poll(&ready, 1, 150) == 0);
     assert(read_test_frame(pipes[0]) == 16);
 
-    /* Real damage replaces an armed repeat and cannot start another train. */
+    /* Real damage carries over the one repeat still available. */
     memset(g_framebuffer, 255, (size_t)g_fb_size);
     grab_now();
     assert(read_test_frame(pipes[0]) == 235);
@@ -2054,7 +2056,12 @@ static void fifo_advances_two_still_repeats_after_idle(void) {
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     grab_now();
     assert(read_test_frame(pipes[0]) == 16);
-    assert(poll(&ready, 1, 150) == 0);
+    const long long partially_replaced_at = now_ms();
+    assert(poll(&ready, 1, 150) == 1 && "partially sent burst retains its remaining successor");
+    assert(read_test_frame(pipes[0]) == 16);
+    fprintf(stderr, "FIFO: remaining successor reached the latest damage in %lld ms\n",
+            now_ms() - partially_replaced_at);
+    assert(poll(&ready, 1, 150) == 0 && "replacement damage cannot refill the burst");
     assert(read_test_frame(pipes[0]) == 16);
 
     g_running = 0;
