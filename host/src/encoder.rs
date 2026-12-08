@@ -573,22 +573,28 @@ pub fn run(
     let mut wait_readable = |after_eof| wake.wait_readable(fifo_fd, after_eof);
     while !stop.load(Ordering::Acquire) {
         let idle_idr = allow_idle_idr.then_some(idr_wanted.as_ref());
-        let (input, direct) = {
-            let mut input = enc.as_mut().and_then(Encoder::packed_input_frame).unwrap_or_else(|| {
-                staging.resize(frame_size, 0);
-                Nv12Input::Packed(&mut staging)
-            });
-            let direct = matches!(input, Nv12Input::Planes { .. });
-            let read = if repeat_records {
+        let mut direct = false;
+        let input = {
+            let encoder = enc.as_mut();
+            let staging = &mut staging;
+            let direct = &mut direct;
+            let full_frame = move || {
+                let input = encoder.and_then(Encoder::packed_input_frame).unwrap_or_else(|| {
+                    staging.resize(frame_size, 0);
+                    Nv12Input::Packed(staging)
+                });
+                *direct = matches!(input, Nv12Input::Planes { .. });
+                input
+            };
+            if repeat_records {
                 read_tagged_nv12_frame(
-                    &mut fifo, &mut input, &mut have_complete_frame, stop, &mut wait_readable, idle_idr, delta.as_mut(),
+                    &mut fifo, full_frame, &mut have_complete_frame, stop, &mut wait_readable, idle_idr, delta.as_mut(),
                 )
             } else {
                 read_raw_nv12_frame(
-                    &mut fifo, &mut input, &mut have_complete_frame, stop, &mut wait_readable, idle_idr,
+                    &mut fifo, &mut full_frame(), &mut have_complete_frame, stop, &mut wait_readable, idle_idr,
                 )
-            };
-            (read, direct)
+            }
         };
         let frame_kind = match input {
             Ok(frame @ (FrameRead::Full | FrameRead::Delta | FrameRead::Repeat | FrameRead::RequestedIdr)) => frame,
@@ -724,10 +730,10 @@ enum FrameRead {
 }
 
 /// Read a tagged NV12 record. Retained pixels are valid only after a full
-/// record in this reader epoch.
-fn read_tagged_nv12_frame(
+/// record in this reader epoch. Only full records acquire a full input buffer.
+fn read_tagged_nv12_frame<'a>(
     fifo: &mut impl std::io::Read,
-    input: &mut Nv12Input<'_>,
+    full_frame: impl FnOnce() -> Nv12Input<'a>,
     have_complete_frame: &mut bool,
     stop: &std::sync::atomic::AtomicBool,
     wait_readable: &mut impl FnMut(bool) -> std::io::Result<()>,
@@ -750,6 +756,7 @@ fn read_tagged_nv12_frame(
             Ok(1) => match tag[0] {
                 0 => {
                     *have_complete_frame = false;
+                    let mut input = full_frame();
                     let mut filled = 0;
                     let frame_len = input.len();
                     while filled < frame_len {
@@ -1146,11 +1153,11 @@ mod tests {
             current: None,
         };
         let mut delta = Nv12Delta::new(width, height);
-        let mut staging = Vec::new();
+        let no_full_frame = || panic!("a row update or repeat must not prepare a full NV12 frame");
         let mut complete = true;
         let stop = AtomicBool::new(false);
         assert_eq!(read_tagged_nv12_frame(
-            &mut fifo, &mut Nv12Input::Packed(&mut staging), &mut complete,
+            &mut fifo, no_full_frame, &mut complete,
             &stop, &mut no_wait(), None, Some(&mut delta),
         )?, FrameRead::Delta);
         assert!(complete);
@@ -1162,12 +1169,12 @@ mod tests {
         smaller.push(1);
         let mut fifo = std::io::Cursor::new(smaller);
         assert_eq!(read_tagged_nv12_frame(
-            &mut fifo, &mut Nv12Input::Packed(&mut staging), &mut complete,
+            &mut fifo, no_full_frame, &mut complete,
             &stop, &mut no_wait(), None, Some(&mut delta),
         )?, FrameRead::Delta);
         delta.update_frame(&mut frame)?;
         assert_eq!(read_tagged_nv12_frame(
-            &mut fifo, &mut Nv12Input::Packed(&mut staging), &mut complete,
+            &mut fifo, no_full_frame, &mut complete,
             &stop, &mut no_wait(), None, Some(&mut delta),
         )?, FrameRead::Repeat);
 
@@ -1197,7 +1204,7 @@ mod tests {
         let mut complete = true;
         let mut truncated = std::io::Cursor::new([2, 1, 0, 2, 0, 1, 0x40]);
         assert_eq!(read_tagged_nv12_frame(
-            &mut truncated, &mut Nv12Input::Packed(&mut frame), &mut complete,
+            &mut truncated, || Nv12Input::Packed(&mut frame), &mut complete,
             &stop, &mut no_wait(), None, Some(&mut delta),
         )?, FrameRead::Ended);
         assert!(!complete);
@@ -1208,7 +1215,7 @@ mod tests {
         ] {
             complete = seeded;
             let error = read_tagged_nv12_frame(
-                &mut std::io::Cursor::new(wire), &mut Nv12Input::Packed(&mut frame), &mut complete,
+                &mut std::io::Cursor::new(wire), || Nv12Input::Packed(&mut frame), &mut complete,
                 &stop, &mut no_wait(), None, Some(&mut delta),
             ).unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -1340,7 +1347,7 @@ mod tests {
         assert_eq!(
             read_tagged_nv12_frame(
                 &mut fifo,
-                &mut Nv12Input::Packed(&mut frame),
+                || Nv12Input::Packed(&mut frame),
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
@@ -1354,7 +1361,7 @@ mod tests {
         assert_eq!(
             read_tagged_nv12_frame(
                 &mut fifo,
-                &mut Nv12Input::Packed(&mut frame),
+                || Nv12Input::Packed(&mut frame),
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
@@ -1378,7 +1385,7 @@ mod tests {
 
         let full = read_tagged_nv12_frame(
             &mut fifo,
-            &mut Nv12Input::Packed(&mut frame),
+            || Nv12Input::Packed(&mut frame),
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
@@ -1387,7 +1394,7 @@ mod tests {
         )?;
         let repeat = read_tagged_nv12_frame(
             &mut fifo,
-            &mut Nv12Input::Packed(&mut frame),
+            || Nv12Input::Packed(&mut frame),
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
@@ -1414,7 +1421,7 @@ mod tests {
         let mut repeat_first = Cursor::new([0x01]);
         let error = read_tagged_nv12_frame(
             &mut repeat_first,
-            &mut Nv12Input::Packed(&mut frame),
+            || Nv12Input::Packed(&mut frame),
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
@@ -1430,7 +1437,7 @@ mod tests {
         have_complete_frame = true;
         let error = read_tagged_nv12_frame(
             &mut unknown,
-            &mut Nv12Input::Packed(&mut frame),
+            || Nv12Input::Packed(&mut frame),
             &mut have_complete_frame,
             &stop,
             &mut no_wait(),
@@ -1461,7 +1468,7 @@ mod tests {
         assert_eq!(
             read_tagged_nv12_frame(
                 &mut fifo,
-                &mut Nv12Input::Packed(&mut frame),
+                || Nv12Input::Packed(&mut frame),
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
@@ -1474,7 +1481,7 @@ mod tests {
         assert_eq!(
             read_tagged_nv12_frame(
                 &mut fifo,
-                &mut Nv12Input::Packed(&mut frame),
+                || Nv12Input::Packed(&mut frame),
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
@@ -1506,7 +1513,7 @@ mod tests {
         assert_eq!(
             read_tagged_nv12_frame(
                 &mut fifo,
-                &mut Nv12Input::Packed(&mut frame),
+                || Nv12Input::Packed(&mut frame),
                 &mut have_complete_frame,
                 &stop,
                 &mut no_wait(),
@@ -1541,7 +1548,7 @@ mod tests {
             Ok(())
         };
         assert_eq!(
-            read_tagged_nv12_frame(&mut fifo, &mut Nv12Input::Packed(&mut frame), &mut valid, &stopped, &mut wait, Some(&pending), None)?,
+            read_tagged_nv12_frame(&mut fifo, || Nv12Input::Packed(&mut frame), &mut valid, &stopped, &mut wait, Some(&pending), None)?,
             FrameRead::Full,
         );
         assert!(waited && valid);
@@ -1575,17 +1582,19 @@ mod tests {
             }
             let mut fifo = ScriptedFifo { steps, current: None };
             {
-                let mut input = direct.packed_input_frame().context("tight frame must accept direct reads")?;
+                let input = direct.packed_input_frame().context("tight frame must accept direct reads")?;
                 let mut complete = false;
                 let read = if tagged {
-                    read_tagged_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None, None)?
+                    read_tagged_nv12_frame(&mut fifo, || input, &mut complete, &stop, &mut no_wait(), None, None)?
                 } else {
+                    let mut input = input;
                     read_raw_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None)?
                 };
                 assert_eq!(read, FrameRead::Full);
                 if tagged {
                     assert_eq!(
-                        read_tagged_nv12_frame(&mut fifo, &mut input, &mut complete, &stop, &mut no_wait(), None, None)?,
+                        read_tagged_nv12_frame(&mut fifo, || panic!("repeat must keep the existing frame"),
+                            &mut complete, &stop, &mut no_wait(), None, None)?,
                         FrameRead::Repeat,
                     );
                 }
@@ -1696,7 +1705,7 @@ mod tests {
             };
             read_tagged_nv12_frame(
                 &mut reader,
-                &mut Nv12Input::Packed(&mut frame),
+                || Nv12Input::Packed(&mut frame),
                 &mut have_complete_frame,
                 &wake.stopped,
                 &mut wait,
@@ -1724,7 +1733,7 @@ mod tests {
             };
             read_tagged_nv12_frame(
                 &mut reader,
-                &mut Nv12Input::Packed(&mut [0; 1]),
+                || panic!("a stop without a full record must not prepare a frame"),
                 &mut have_complete_frame,
                 &wake.stopped,
                 &mut wait,
