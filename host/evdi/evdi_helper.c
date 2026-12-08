@@ -1647,18 +1647,40 @@ static void conv_pool_init(void) {
 
 static int count_dirty_rows(const unsigned char *dirty, int rows) {
     if (!dirty) return rows;
+    const int full_bytes = rows / 8;
     int total = 0, byte = 0;
-    for (; byte < rows / 8; byte++)
+    for (; byte + 8 <= full_bytes; byte += 8) {
+        uint64_t word;
+        memcpy(&word, dirty + byte, sizeof(word));
+        total += __builtin_popcountll(word);
+    }
+    for (; byte < full_bytes; byte++)
         total += __builtin_popcount((unsigned int)dirty[byte]);
     if (rows % 8)
         total += __builtin_popcount(dirty[byte] & ((1u << (rows % 8)) - 1));
     return total;
 }
 
+/* Exclusive end of a nonempty mask, ignoring padding in its last byte. */
+static int dirty_rows_end(const unsigned char *dirty, int rows) {
+    int byte = (rows - 1) / 8;
+    unsigned int bits = dirty[byte];
+    if (rows % 8) bits &= (1u << (rows % 8)) - 1;
+    while (!bits) bits = dirty[--byte];
+    return byte * 8 + (int)(sizeof(bits) * CHAR_BIT) - __builtin_clz(bits);
+}
+
 static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
                          const unsigned char *dirty, const unsigned char *reference_dirty) {
     int ch = g_out_h / 2;
     int rows = g_nthreads > 1 ? count_dirty_rows(dirty, ch) : ch;
+    int cy0 = 0, end = ch;
+    if (dirty && (g_nthreads == 1 || rows < ch)) {
+        cy0 = next_mask_row(dirty, 0, ch, true);
+        if (cy0 == ch)
+            return;
+        end = rows == 1 ? cy0 + 1 : dirty_rows_end(dirty, ch);
+    }
     /* Each dirty chroma row covers two output rows of scale-by-scale
        source blocks. Use a smaller local budget when averaging those blocks. */
     const size_t work = (size_t)rows * 2 * g_out_w * g_scale * g_scale;
@@ -1671,9 +1693,8 @@ static void bgra_to_nv12(const unsigned char *src, unsigned char *dst,
     }
     unsigned char *ydst = dst;
     unsigned char *uvdst = dst + (size_t)g_out_w * g_out_h;
-    int cy0 = 0;
     for (int i = 0; i < threads; i++) {
-        int cy1 = ch * (i + 1) / threads;
+        int cy1 = end * (i + 1) / threads;
         if (i + 1 < threads && rows < ch) {
             /* Dirty rows can cluster in one equal-height strip. Give each
                job a share of the actual work while keeping its rows contiguous. */

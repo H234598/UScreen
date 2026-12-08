@@ -465,7 +465,7 @@ static void small_conversions_do_not_wake_the_pool(void) {
     memset(dirty, 0, sizeof(dirty));
     int last = g_chroma_rows - 1;
     dirty[0] = 1;
-    dirty[last / 8] |= 1u << (last % 8);
+    dirty[last / 8] = (unsigned char)(0xffu << (last % 8)); /* final pair and padding */
     memset(g_framebuffer, 0, (size_t)g_fb_size);
     g_framebuffer[g_off_g] = 255;
     unsigned int generation = g_pool_gen;
@@ -475,6 +475,14 @@ static void small_conversions_do_not_wake_the_pool(void) {
     assert(output[0] == 172);
     assert(output[2 * g_out_w] == 0xff);
     assert(output[(g_out_h - 1) * g_out_w] == 16);
+
+    /* A mask containing only padding must leave every plane untouched. */
+    dirty[0] = 0;
+    dirty[last / 8] &= (unsigned char)~(1u << (last % 8));
+    memset(output, 0xff, (size_t)g_packed_size);
+    bgra_to_nv12(g_framebuffer, output, dirty, NULL);
+    assert(g_pool_gen == generation);
+    for (int i = 0; i < g_packed_size; i++) assert(output[i] == 0xff);
 
     /* A large change near the top must use the pool even when the dirty
        rows would all belong to one equal-height strip. */
