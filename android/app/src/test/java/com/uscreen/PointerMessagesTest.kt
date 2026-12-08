@@ -37,6 +37,23 @@ class PointerMessagesTest {
         assertEquals("""{"type":"scroll","dx":0,"dy":-3}""", scrollMessage(0f, -3f, null, 200, 100))
     }
 
+    @Test fun externalInputKeepsTheEnvelopeAndAllMouseAndKeyboardFields() {
+        assertEquals(
+            """{"type":"external_event","event":{"kind":"mouse","dx":-1.25,"dy":0.10000000149011612,"horizontal":-0,"vertical":-2,"buttons":17}}""",
+            externalMouseMessage(-1.25f, 0.1f, -0.0f, -2f, 17),
+        )
+        assertEquals(
+            """{"type":"external_event","event":{"kind":"mouse","dx":0,"dy":0,"horizontal":0,"vertical":0,"buttons":0}}""",
+            externalMouseMessage(0f, 0f, 0f, 0f, 0),
+        )
+        for (down in listOf(true, false)) {
+            assertEquals(
+                """{"type":"external_event","event":{"kind":"key","code":29,"down":$down}}""",
+                externalKeyMessage(29, down),
+            )
+        }
+    }
+
     @Test fun rejectsNonFiniteNumbersThatCannotGoOnTheWire() {
         assertThrows(IllegalArgumentException::class.java) {
             relativePointerMessage(Float.NaN, 0f)

@@ -11,7 +11,6 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceView
-import org.json.JSONObject
 
 /** Owns foreground keyboard input and the pointer capture of the video surface. */
 internal class ExternalInputCapture(context: Context, private val control: TouchCapture) :
@@ -122,7 +121,7 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
     }
 
     private fun sendKey(code: Int, down: Boolean) =
-        control.sendExternalEvent(JSONObject().put("kind", "key").put("code", code).put("down", down))
+        control.sendExternalEvent(externalKeyMessage(code, down))
 
     fun mouseClick(event: MotionEvent): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
@@ -204,10 +203,7 @@ internal class ExternalInputCapture(context: Context, private val control: Touch
         vertical: Float = 0f,
         buttons: Int = 0,
     ) {
-        control.sendExternalEvent(JSONObject().put("kind", "mouse")
-            .put("dx", dx.toDouble()).put("dy", dy.toDouble())
-            .put("horizontal", horizontal.toDouble()).put("vertical", vertical.toDouble())
-            .put("buttons", buttons))
+        control.sendExternalEvent(externalMouseMessage(dx, dy, horizontal, vertical, buttons))
     }
 
     override fun onInputDeviceAdded(deviceId: Int) = Unit

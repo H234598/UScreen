@@ -467,8 +467,11 @@ class TouchCapture internal constructor(
         onHostControlsChanged?.invoke(hostControls)
     }
 
-    private fun sendControlMessage(socket: WebSocket, message: JSONObject): Boolean {
-        if (!socket.send(message.toString())) {
+    private fun sendControlMessage(socket: WebSocket, message: JSONObject): Boolean =
+        sendControlMessage(socket, message.toString())
+
+    private fun sendControlMessage(socket: WebSocket, message: String): Boolean {
+        if (!socket.send(message)) {
             connectionLost(socket)
             socket.cancel()
         }
@@ -607,10 +610,10 @@ class TouchCapture internal constructor(
     }
 
     @Synchronized
-    internal fun sendExternalEvent(event: JSONObject): Boolean {
+    internal fun sendExternalEvent(message: String): Boolean {
         val socket = webSocket ?: return false
         if (externalInputState != ExternalInputState.READY) return false
-        return sendControlMessage(socket, JSONObject().put("type", "external_event").put("event", event))
+        return sendControlMessage(socket, message)
     }
 
     private fun setExternalInputState(state: ExternalInputState) {

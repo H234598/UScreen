@@ -40,6 +40,18 @@ internal fun relativePointerMessage(dx: Float, dy: Float): String = buildString(
     append('}')
 }
 
+internal fun externalKeyMessage(code: Int, down: Boolean): String =
+    "{\"type\":\"external_event\",\"event\":{\"kind\":\"key\",\"code\":$code,\"down\":$down}}"
+
+internal fun externalMouseMessage(dx: Float, dy: Float, horizontal: Float, vertical: Float, buttons: Int): String =
+    buildString(160) {
+        append("{\"type\":\"external_event\",\"event\":{\"kind\":\"mouse\",\"dx\":").appendPointerNumber(dx.toDouble())
+        append(",\"dy\":").appendPointerNumber(dy.toDouble())
+        append(",\"horizontal\":").appendPointerNumber(horizontal.toDouble())
+        append(",\"vertical\":").appendPointerNumber(vertical.toDouble())
+        append(",\"buttons\":").append(buttons).append("}}")
+    }
+
 internal fun scrollMessage(
     dx: Float, dy: Float, anchor: TouchpadGestures.ScrollAnchor?, width: Int, height: Int,
 ): String = buildString(if (anchor == null) 80 else 160) {
