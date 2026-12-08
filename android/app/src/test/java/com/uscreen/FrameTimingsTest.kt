@@ -3,10 +3,28 @@ package com.uscreen
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FrameTimingsTest {
+    @Test fun reusableSampleClearsTimestampsMissingFromTheNextCallback() {
+        val timings = FrameTimings()
+        val sample = FrameTimings.Sample(0)
+        timings.arrived(7, 100_000)
+        timings.releasing(7, 120_000)
+        assertSame(sample, timings.observed(7, 70_000, 126_000, 150_000, sample))
+        assertEquals(FrameTimings.Sample(50, 20, 30, 6, 24, 26), sample)
+
+        assertSame(sample, timings.observed(7, 70_000, 120_000, 155_000, sample))
+        assertEquals(FrameTimings.Sample(55, 20, 35), sample)
+
+        timings.arrived(8, 160_000)
+        assertSame(sample, timings.observed(8, 80_000, 170_000, 180_000, sample))
+        assertEquals(FrameTimings.Sample(20), sample)
+        assertNull(timings.observed(9, 90_000, 190_000, 200_000, sample))
+    }
+
     @Test fun separatesSurfaceRenderingFromDelayedCallbackDelivery() {
         val timings = FrameTimings()
         timings.arrived(7, 100_000_000)

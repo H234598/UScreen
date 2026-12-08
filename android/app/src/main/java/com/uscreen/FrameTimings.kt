@@ -19,12 +19,12 @@ internal class FrameTimings {
     private var count = 0
 
     data class Sample(
-        val acknowledgementUs: Int,
-        val decodeUs: Long = NO_FRAME_TIMING_US,
-        val releaseToCallbackUs: Long = NO_FRAME_TIMING_US,
-        val releaseToCodecTimestampUs: Long = NO_FRAME_TIMING_US,
-        val callbackDeliveryUs: Long = NO_FRAME_TIMING_US,
-        val arrivalToCodecTimestampUs: Long = NO_FRAME_TIMING_US,
+        var acknowledgementUs: Int,
+        var decodeUs: Long = NO_FRAME_TIMING_US,
+        var releaseToCallbackUs: Long = NO_FRAME_TIMING_US,
+        var releaseToCodecTimestampUs: Long = NO_FRAME_TIMING_US,
+        var callbackDeliveryUs: Long = NO_FRAME_TIMING_US,
+        var arrivalToCodecTimestampUs: Long = NO_FRAME_TIMING_US,
     )
 
     @Synchronized
@@ -73,31 +73,27 @@ internal class FrameTimings {
     }
 
     @Synchronized
-    fun observed(seq: Int, ptsUs: Long, renderNanos: Long, callbackNanos: Long): Sample? {
+    fun observed(
+        seq: Int, ptsUs: Long, renderNanos: Long, callbackNanos: Long,
+        sample: Sample = Sample(0),
+    ): Sample? {
         val i = find(seq)
         if (i < 0) return null
         val arrival = arrivals[i]
         if (callbackNanos < arrival) return null
-        val ackUs = ((callbackNanos - arrival) / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
         val release = releases[i]
-        if (!released[i] || release !in arrival..callbackNanos) {
-            return Sample(ackUs)
-        }
-        val decodeUs = (release - arrival) / 1000L
-        val afterReleaseUs = (callbackNanos - release) / 1000L
+        val hasRelease = released[i] && release in arrival..callbackNanos
         // Some codecs echo the media PTS or the requested display time.
         // Neither is a measurement of when the surface showed the frame.
-        if (renderNanos <= release || renderNanos > callbackNanos ||
-            renderNanos == ptsUs || renderNanos == ptsUs * 1000L
-        ) {
-            return Sample(ackUs, decodeUs, afterReleaseUs)
-        }
-        return Sample(
-            ackUs, decodeUs, afterReleaseUs,
-            releaseToCodecTimestampUs = (renderNanos - release) / 1000L,
-            callbackDeliveryUs = (callbackNanos - renderNanos) / 1000L,
-            arrivalToCodecTimestampUs = (renderNanos - arrival) / 1000L,
-        )
+        val hasRenderTime = hasRelease && renderNanos > release && renderNanos <= callbackNanos &&
+            renderNanos != ptsUs && renderNanos != ptsUs * 1000L
+        sample.acknowledgementUs = ((callbackNanos - arrival) / 1000L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        sample.decodeUs = if (hasRelease) (release - arrival) / 1000L else NO_FRAME_TIMING_US
+        sample.releaseToCallbackUs = if (hasRelease) (callbackNanos - release) / 1000L else NO_FRAME_TIMING_US
+        sample.releaseToCodecTimestampUs = if (hasRenderTime) (renderNanos - release) / 1000L else NO_FRAME_TIMING_US
+        sample.callbackDeliveryUs = if (hasRenderTime) (callbackNanos - renderNanos) / 1000L else NO_FRAME_TIMING_US
+        sample.arrivalToCodecTimestampUs = if (hasRenderTime) (renderNanos - arrival) / 1000L else NO_FRAME_TIMING_US
+        return sample
     }
 
     // The following aggregate is only used by this decoder's callback thread.

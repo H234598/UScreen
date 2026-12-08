@@ -27,6 +27,15 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun interface FrameSequenceListener {
+    fun onFrame(seq: Int)
+}
+
+internal fun interface FramePresentationListener {
+    /** Timing belongs to the callback thread and must be consumed before returning. */
+    fun onFrame(seq: Int, timing: FrameTimings.Sample?)
+}
+
 class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
     companion object {
         const val HOST = "127.0.0.1"
@@ -127,10 +136,10 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
      * actually on screen. The host times the round trip on its own clock, so
      * no clock synchronisation between the two devices is needed.
      */
-    internal var onFrameRendered: ((seq: Int, timing: FrameTimings.Sample?) -> Unit)? = null
+    internal var onFrameRendered: FramePresentationListener? = null
     /** A decoded picture whose output buffer was released without presentation. */
-    var onFrameHeld: ((seq: Int) -> Unit)? = null
-    internal var onFrameReleased: ((seq: Int) -> Unit)? = null
+    internal var onFrameHeld: FrameSequenceListener? = null
+    internal var onFrameReleased: FrameSequenceListener? = null
     var onOledFilterUnavailable: (() -> Unit)? = null
 
     /** First presented frame of a decoder, tagged with the owning start() run. */
@@ -370,12 +379,13 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             // The host's sequence number rides along as the media timestamp.
             var firstPresentation = true
             val callbackRun = runEpoch
-            val present: (Long, Long) -> Unit = present@{ presentationTimeUs, renderNanos ->
+            val presentationSample = FrameTimings.Sample(0)
+            fun present(presentationTimeUs: Long, renderNanos: Long) {
                 val callbackNanos = System.nanoTime()
                 val seq = seqFromPts(presentationTimeUs)
                 synchronized(this) {
                     if (!codecAlive || mediaCodec !== codec || runEpoch != callbackRun)
-                        return@present
+                        return
                     if (firstPresentation) {
                         firstPresentation = false
                         val stall = lastFailureNanos
@@ -390,9 +400,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 }
                 // Sample every presented frame, including idle streams that
                 // produce too few frames for subsampling to be reliable.
-                val sample = timings.observed(seq, presentationTimeUs, renderNanos, callbackNanos)
+                val sample = timings.observed(seq, presentationTimeUs, renderNanos, callbackNanos, presentationSample)
                 if (sample != null) timings.report(sample, callbackNanos)?.let { Log.i(TAG, it) }
-                onFrameRendered?.invoke(seq, sample)
+                onFrameRendered?.onFrame(seq, sample)
             }
             if (oled == null) {
                 val cbThread = HandlerThread("uscreen-frame-cb").apply { start() }
@@ -402,7 +412,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
             } else {
                 // An EGL swap queues a frame for composition. It supplies no
                 // hardware display timestamp, so only send the acknowledgement.
-                oled.onPresented = { timestamp -> present(timestamp / 1000L, 0L) }
+                oled.onPresented = OledVideoRenderer.PresentationListener { timestamp -> present(timestamp / 1000L, 0L) }
             }
 
             val startCallNanos = System.nanoTime()
@@ -523,9 +533,9 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
         queuedSinceOutput.set(0)
         if (++outputsSinceStall >= STABLE_OUTPUT_FRAMES) outputStalls = 0
         if (held) {
-            onFrameHeld?.invoke(seq)
+            onFrameHeld?.onFrame(seq)
         } else {
-            onFrameReleased?.invoke(seq)
+            onFrameReleased?.onFrame(seq)
             frameCounter.incrementAndGet()
             if (outputsSinceStall <= 2) Log.i(TAG, "Rendered output frame #$outputsSinceStall")
         }

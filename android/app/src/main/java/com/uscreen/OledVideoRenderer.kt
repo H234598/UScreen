@@ -31,10 +31,14 @@ internal class OledVideoRenderer(
     private val windowSize: () -> VideoSurfaceSize?,
     private val onFailure: (Exception) -> Unit,
 ) {
+    fun interface PresentationListener {
+        fun onPresented(timestamp: Long)
+    }
+
     private val thread = HandlerThread("uscreen-oled").apply { start() }
     private val handler = Handler(thread.looper)
     private val dispatcher = handler.asCoroutineDispatcher()
-    @Volatile var onPresented: ((Long) -> Unit)? = null
+    @Volatile var onPresented: PresentationListener? = null
 
     // The following resources are used exclusively on the EGL thread.
     private var display = EGL_NO_DISPLAY
@@ -149,7 +153,7 @@ internal class OledVideoRenderer(
             EGLExt.eglPresentationTimeANDROID(display, target, System.nanoTime())
             check(eglSwapBuffers(display, target)) { "Could not queue the OLED frame on the display" }
             lastTimestamp = timestamp
-            onPresented?.invoke(timestamp)
+            onPresented?.onPresented(timestamp)
         } catch (error: Exception) {
             painting = false
             onFailure(error)

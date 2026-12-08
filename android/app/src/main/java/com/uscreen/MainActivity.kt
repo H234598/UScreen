@@ -204,13 +204,13 @@ class MainActivity : ComponentActivity() {
 
         // Close the host's latency measurement loop: every acknowledged frame
         // lets the host time encoder output→render acknowledgement on its own clock.
-        videoReceiver?.onFrameRendered = { seq, timing ->
+        videoReceiver?.onFrameRendered = FramePresentationListener { seq, timing ->
             touchCapture?.sendRendered(seq, timing)
         }
-        videoReceiver?.onFrameHeld = { seq ->
+        videoReceiver?.onFrameHeld = FrameSequenceListener { seq ->
             touchCapture?.sendRendered(seq, null, presented = false)
         }
-        videoReceiver?.onFrameReleased = { seq ->
+        videoReceiver?.onFrameReleased = FrameSequenceListener { seq ->
             touchCapture?.sendPreviewDecoderOutput(seq)
         }
         videoReceiver?.onFirstFrameRendered = { run ->
