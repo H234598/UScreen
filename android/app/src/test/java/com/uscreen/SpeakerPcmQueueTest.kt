@@ -215,7 +215,7 @@ class SpeakerPcmQueueTest {
         val queue = highJitterQueue(opus = false)
         val packetFrames = 512
         val track = SpeakerTrackSnapshot(32_640, 32_640, 32_640)
-        val target = track.networkRecoveryFrames()
+        val target = track.networkRecoveryFrames(275_000_000L, 32_640)
         val packets = (1..38).map { marker ->
             ByteArray(packetFrames * SPEAKER_FRAME_BYTES) { marker.toByte() }.toByteString()
         }
@@ -241,7 +241,7 @@ class SpeakerPcmQueueTest {
         val first = ByteArray(512 * SPEAKER_FRAME_BYTES) { 1 }.toByteString()
         queue.offer(first)
         assertEquals(first, queue.receive())
-        val target = SpeakerTrackSnapshot(0, 0, 32_640).networkRecoveryFrames()
+        val target = SpeakerTrackSnapshot(0, 0, 32_640).networkRecoveryFrames(275_000_000L, 32_640)
         withTimeout(1_000) { queue.awaitNetworkPcmRefill(first, target) }
         assertFalse(queue.hasPcmRefill(first))
         val next = ByteArray(512 * SPEAKER_FRAME_BYTES) { 2 }.toByteString()
@@ -255,7 +255,7 @@ class SpeakerPcmQueueTest {
         val next = ByteArray(512 * SPEAKER_FRAME_BYTES) { 2 }.toByteString()
         queue.offer(first)
         assertEquals(first, queue.receive())
-        val target = SpeakerTrackSnapshot(0, 0, 32_640).networkRecoveryFrames()
+        val target = SpeakerTrackSnapshot(0, 0, 32_640).networkRecoveryFrames(275_000_000L, 32_640)
         val waiting = async(start = CoroutineStart.UNDISPATCHED) { queue.awaitNetworkPcmRefill(first, target) }
         queue.offer(next)
         queue.close(IllegalStateException("End of audio"))
@@ -264,10 +264,20 @@ class SpeakerPcmQueueTest {
     }
 
     @Test fun networkGapRecoveryRequiresAnEmptyTrackWithRoomForTheReservoir() {
-        assertEquals(19_200, SpeakerTrackSnapshot(Int.MIN_VALUE, Int.MIN_VALUE, 32_640).networkRecoveryFrames())
-        assertEquals(0, SpeakerTrackSnapshot(512, 0, 32_640).networkRecoveryFrames())
-        assertEquals(0, SpeakerTrackSnapshot(0, 0, 19_199).networkRecoveryFrames())
-        assertEquals(0, SpeakerTrackSnapshot(0, 512, 32_640).networkRecoveryFrames())
+        assertEquals(19_200, SpeakerTrackSnapshot(Int.MIN_VALUE, Int.MIN_VALUE, 32_640).networkRecoveryFrames(275_000_000L, 32_640))
+        assertEquals(0, SpeakerTrackSnapshot(512, 0, 32_640).networkRecoveryFrames(275_000_000L, 32_640))
+        assertEquals(0, SpeakerTrackSnapshot(0, 0, 19_199).networkRecoveryFrames(275_000_000L, 32_640))
+        assertEquals(0, SpeakerTrackSnapshot(0, 512, 32_640).networkRecoveryFrames(275_000_000L, 32_640))
+    }
+
+    @Test fun recoveryReservoirGrowsForLongerGapsWithinBothBufferLimits() {
+        val track = SpeakerTrackSnapshot(38_400, 38_400, 38_400)
+        val gapNs = 585_938_000L
+        assertEquals(19_200, track.networkRecoveryFrames(275_000_000L, 32_640))
+        assertEquals(30_000, track.networkRecoveryFrames(gapNs, 32_640))
+        assertEquals(28_800, track.networkRecoveryFrames(gapNs, 28_800))
+        assertEquals(32_640, track.networkRecoveryFrames(680_000_000L, 32_640))
+        assertEquals(28_800, SpeakerTrackSnapshot(28_800, 28_800, 28_800).networkRecoveryFrames(gapNs, 32_640))
     }
 
     @Test fun opusGapRefillDecodesBeforeTheNextArrivalAndKeepsWholePackets() = runBlocking {

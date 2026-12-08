@@ -57,11 +57,14 @@ internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHea
         return capacityFrames - queued
     }
 
-    fun networkRecoveryFrames(): Int {
+    fun networkRecoveryFrames(gapNs: Long, bufferFrames: Int): Int {
         if (queuedFrames != 0) return 0
-        val target = SPEAKER_RATE * 400 / 1000
-        // A smaller native buffer cannot hold enough audio to bridge the measured gaps.
-        return if (capacityFrames >= target) target else 0
+        val framesPerMs = SPEAKER_RATE / 1000
+        val capacity = minOf(capacityFrames, bufferFrames)
+        if (capacity < 400 * framesPerMs) return 0
+        // Cover the observed gap plus one short-clip interval for jitter on the next burst.
+        val targetMs = maxOf(400L, gapNs / 1_000_000L + SPEAKER_SHORT_CLIP_WAIT_MS)
+        return minOf(capacity.toLong(), targetMs * framesPerMs).toInt()
     }
 }
 

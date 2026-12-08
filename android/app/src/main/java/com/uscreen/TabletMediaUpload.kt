@@ -584,7 +584,7 @@ internal class TabletMediaUpload(
                     val gap = now - previousTrackWriteCompletedNs
                     if (gap in 200_000_000L..profile.trackMs * 1_000_000L &&
                         now - trackStartedNs >= profile.trackMs * 1_000_000L) {
-                        recoveryFrames = snapshotTrack()?.networkRecoveryFrames() ?: 0
+                        recoveryFrames = snapshotTrack()?.networkRecoveryFrames(gap, profile.trackFrames) ?: 0
                         if (recoveryFrames > 0 && opus == null) frames.awaitNetworkPcmRefill(packet, recoveryFrames)
                     }
                 }
