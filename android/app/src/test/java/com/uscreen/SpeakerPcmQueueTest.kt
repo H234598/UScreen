@@ -211,6 +211,65 @@ class SpeakerPcmQueueTest {
         assertNull(queue.receiveWithin(0))
     }
 
+    @Test fun networkGapRefillWaitsForTheReservoirAndPreservesPacketOrder() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val packetFrames = 512
+        val track = SpeakerTrackSnapshot(32_640, 32_640, 32_640)
+        val target = track.networkRecoveryFrames()
+        val packets = (1..38).map { marker ->
+            ByteArray(packetFrames * SPEAKER_FRAME_BYTES) { marker.toByte() }.toByteString()
+        }
+        queue.offer(packets.first())
+        val first = queue.receive()
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { queue.awaitNetworkPcmRefill(first, target) }
+        packets.subList(1, 37).forEach(queue::offer)
+        yield()
+        assertFalse(waiting.isCompleted)
+        queue.offer(packets.last())
+        withTimeout(1_000) { waiting.await() }
+
+        val packetBytes = packetFrames * SPEAKER_FRAME_BYTES
+        val expected = ByteArray(packets.size * packetBytes) { offset -> (offset / packetBytes + 1).toByte() }
+        val output = ByteArray(expected.size)
+        assertEquals(expected.size, queue.copyPcmRefill(first, output, track.capacityFrames))
+        assertArrayEquals(expected, output)
+        assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun networkGapRefillLeavesAnIsolatedSoundOnTheExistingShortPath() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val first = ByteArray(512 * SPEAKER_FRAME_BYTES) { 1 }.toByteString()
+        queue.offer(first)
+        assertEquals(first, queue.receive())
+        val target = SpeakerTrackSnapshot(0, 0, 32_640).networkRecoveryFrames()
+        withTimeout(1_000) { queue.awaitNetworkPcmRefill(first, target) }
+        assertFalse(queue.hasPcmRefill(first))
+        val next = ByteArray(512 * SPEAKER_FRAME_BYTES) { 2 }.toByteString()
+        queue.offer(next)
+        assertEquals(next, queue.receiveWithin(0))
+    }
+
+    @Test fun closingTheSpeakerEndsTheReservoirWaitWithoutDroppingQueuedPcm() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val first = ByteArray(512 * SPEAKER_FRAME_BYTES) { 1 }.toByteString()
+        val next = ByteArray(512 * SPEAKER_FRAME_BYTES) { 2 }.toByteString()
+        queue.offer(first)
+        assertEquals(first, queue.receive())
+        val target = SpeakerTrackSnapshot(0, 0, 32_640).networkRecoveryFrames()
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { queue.awaitNetworkPcmRefill(first, target) }
+        queue.offer(next)
+        queue.close(IllegalStateException("End of audio"))
+        withTimeout(1_000) { waiting.await() }
+        assertEquals(next, queue.receiveWithin(0))
+    }
+
+    @Test fun networkGapRecoveryRequiresAnEmptyTrackWithRoomForTheReservoir() {
+        assertEquals(19_200, SpeakerTrackSnapshot(Int.MIN_VALUE, Int.MIN_VALUE, 32_640).networkRecoveryFrames())
+        assertEquals(0, SpeakerTrackSnapshot(512, 0, 32_640).networkRecoveryFrames())
+        assertEquals(0, SpeakerTrackSnapshot(0, 0, 19_199).networkRecoveryFrames())
+        assertEquals(0, SpeakerTrackSnapshot(0, 512, 32_640).networkRecoveryFrames())
+    }
+
     @Test fun pcmRefillCanUseAlmostEmptyTrackSpaceWithoutAnUnderrunCounter() {
         val capacity = 32_640
         val lastPacket = SPEAKER_PACKET_BYTES / SPEAKER_FRAME_BYTES

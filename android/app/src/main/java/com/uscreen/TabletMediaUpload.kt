@@ -546,6 +546,7 @@ internal class TabletMediaUpload(
                     frames.receiveWithIdleTrackSpace(profile.trackMs.toLong(), snapshotTrack)
                 } else frames.receive()
             }
+            val networkPcm = profile.sharesTrackSpace && opus == null
             while (true) {
                 var next: ByteString? = null
                 val refilling = rebuffer
@@ -577,9 +578,18 @@ internal class TabletMediaUpload(
                 val packet = next ?: shortClip?.receive(frames, receiveSpeakerPacket, padAfterThresholdTimeout)
                     ?: receiveSpeakerPacket()
                 val previousTrackWriteCompletedNs = lastTrackWriteCompletedNs
+                if (networkPcm && pendingPadding == null && shortClip?.isPending != true) {
+                    val now = System.nanoTime()
+                    val gap = now - previousTrackWriteCompletedNs
+                    if (gap in 200_000_000L..profile.trackMs * 1_000_000L &&
+                        now - trackStartedNs >= profile.trackMs * 1_000_000L) {
+                        val target = snapshotTrack()?.networkRecoveryFrames() ?: 0
+                        if (target > 0) frames.awaitNetworkPcmRefill(packet, target)
+                    }
+                }
                 // Give a nearly empty mixer the PCM that is already here.
                 // Android can report the underrun after the first short write.
-                val refillBytes = if (profile.sharesTrackSpace && opus == null && frames.hasPcmRefill(packet)) {
+                val refillBytes = if (networkPcm && frames.hasPcmRefill(packet)) {
                     val available = snapshotTrack()?.pcmRefillCapacity(
                         refilling != null || (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                             playback.underrunCount > underruns.count),

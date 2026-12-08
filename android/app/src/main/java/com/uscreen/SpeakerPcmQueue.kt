@@ -1,12 +1,14 @@
 package com.uscreen
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
 import okio.ByteString
 import java.nio.ByteBuffer
 
@@ -54,6 +56,13 @@ internal data class SpeakerTrackSnapshot(val writtenFrames: Int, val playbackHea
         if (!afterUnderrun && queued > SPEAKER_PACKET_BYTES / SPEAKER_FRAME_BYTES) return 0
         return capacityFrames - queued
     }
+
+    fun networkRecoveryFrames(): Int {
+        if (queuedFrames != 0) return 0
+        val target = SPEAKER_RATE * 400 / 1000
+        // A smaller native buffer cannot hold enough audio to bridge the measured gaps.
+        return if (capacityFrames >= target) target else 0
+    }
 }
 
 /** Count newly observed underruns even when Android resets its native counter. */
@@ -97,6 +106,8 @@ internal class SpeakerPcmQueue {
         fun decodedSize(packet: ByteString) = decodedPacketBytes ?: packet.size
     }
 
+    private data class PcmRefillWait(val bytes: Int, val ready: CompletableDeferred<Unit>)
+
     private val packets = ArrayDeque<ByteString>()
     private val ready = Channel<Unit>(Channel.CONFLATED)
     private var firstPacketOffset = 0
@@ -110,6 +121,7 @@ internal class SpeakerPcmQueue {
     private var maxArrivalGapNs = 0L
     private var configuration: Configuration? = null
     private var failure: Throwable? = null
+    private var pcmRefillWait: PcmRefillWait? = null
 
     @Synchronized
     fun configure(profile: SpeakerBufferProfile, decodedPacketBytes: Int? = null) {
@@ -144,6 +156,7 @@ internal class SpeakerPcmQueue {
         packets.addLast(packet)
         bufferedBytes += decodedBytes
         if (wasEmpty) ready.trySend(Unit)
+        pcmRefillWait?.let { if (bufferedBytes >= it.bytes) it.ready.complete(Unit) }
     }
 
     suspend fun receive(): ByteString {
@@ -198,6 +211,31 @@ internal class SpeakerPcmQueue {
 
     fun hasPcmRefill(first: ByteString): Boolean =
         hasBufferedAudio(SPEAKER_REFILL_BURST_BYTES - first.size)
+
+    /** Give a real burst time to rebuild a reservoir after a network gap drained the native track. */
+    suspend fun awaitNetworkPcmRefill(first: ByteString, targetFrames: Int) {
+        withTimeoutOrNull(SpeakerBufferProfile.STANDARD.trackMs.toLong()) {
+            // A short isolated sound still gets the existing short-clip wait.
+            withTimeoutOrNull(SPEAKER_SHORT_CLIP_WAIT_MS) {
+                awaitBufferedPcm(SPEAKER_REFILL_BURST_BYTES - first.size)
+            }
+            if (hasPcmRefill(first)) awaitBufferedPcm(targetFrames * SPEAKER_FRAME_BYTES - first.size)
+        }
+    }
+
+    private suspend fun awaitBufferedPcm(bytes: Int) {
+        val wait = synchronized(this) {
+            if (bufferedBytes >= bytes || failure != null) return
+            check(checkNotNull(configuration).decodedPacketBytes == null)
+            check(pcmRefillWait == null)
+            PcmRefillWait(bytes, CompletableDeferred()).also { pcmRefillWait = it }
+        }
+        try {
+            wait.ready.await()
+        } finally {
+            synchronized(this) { pcmRefillWait = null }
+        }
+    }
 
     /** Combine a ready PCM burst without taking a packet that cannot fit in the track. */
     @Synchronized
@@ -292,6 +330,7 @@ internal class SpeakerPcmQueue {
         if (failure != null) return
         failure = error
         if (packets.isEmpty()) ready.close(error)
+        pcmRefillWait?.ready?.complete(Unit)
     }
 
     @Synchronized
@@ -302,6 +341,7 @@ internal class SpeakerPcmQueue {
         bufferedBytes = 0
         borrowedBytes = null
         ready.cancel()
+        pcmRefillWait?.ready?.complete(Unit)
     }
 }
 
