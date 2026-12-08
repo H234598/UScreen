@@ -23,9 +23,9 @@ internal class SpeakerOpusDecoder private constructor(
         check(input >= 0) { "No Opus input buffer" }
         inputWriter.copy(packet, checkNotNull(codec.getInputBuffer(input)))
         codec.queueInputBuffer(input, 0, packet.size, timestampUs, 0)
-        var output = codec.dequeueOutputBuffer(info, 50_000)
-        while (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED || output == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
-            if (output == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+        val output = dequeueSpeakerOpusOutput(
+            next = { codec.dequeueOutputBuffer(info, 50_000) },
+            onFormatChanged = {
                 val format = codec.outputFormat
                 val encoding = MediaFormat.KEY_PCM_ENCODING
                 check(format.getInteger(MediaFormat.KEY_SAMPLE_RATE) == SAMPLE_RATE &&
@@ -33,9 +33,8 @@ internal class SpeakerOpusDecoder private constructor(
                     (!format.containsKey(encoding) || format.getInteger(encoding) == AudioFormat.ENCODING_PCM_16BIT)) {
                     "Unsupported Opus PCM format"
                 }
-            }
-            output = codec.dequeueOutputBuffer(info, 50_000)
-        }
+            },
+        )
         check(output >= 0) { "No PCM from the Opus decoder" }
         try {
             check(info.size == PCM_BYTES && info.presentationTimeUs == timestampUs) { "Unexpected Opus PCM frame" }
@@ -105,6 +104,22 @@ internal class SpeakerOpusDecoder private constructor(
             block()
         } catch (error: Exception) {
             throw Unavailable(mode, error)
+        }
+    }
+}
+
+internal inline fun dequeueSpeakerOpusOutput(next: () -> Int, onFormatChanged: () -> Unit): Int {
+    var canRetry = true
+    while (true) {
+        when (val output = next()) {
+            MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                // One late output should not restart the speaker connection.
+                if (!canRetry) return output
+                canRetry = false
+            }
+            MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> onFormatChanged()
+            MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> Unit
+            else -> return output
         }
     }
 }
