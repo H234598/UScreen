@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     process::{Child, Command},
     sync::{watch, Mutex},
@@ -463,11 +463,13 @@ impl SpeakerCaptureIdle {
     }
 }
 
-async fn read_speaker_input(
-    source: &mut (impl AsyncRead + Unpin), output: &mut [u8], idle_deadline: Option<Instant>,
-) -> Result<Option<usize>> {
-    let read = source.read(output);
-    let count = if let Some(deadline) = idle_deadline {
+async fn peek_speaker_input<'a>(
+    source: &'a mut BufReader<impl AsyncRead + Unpin>, idle: Option<&SpeakerCaptureIdle>,
+) -> Result<Option<&'a [u8]>> {
+    // A buffered graph block already has samples for the next packet.
+    let deadline = idle.filter(|_| source.buffer().is_empty()).map(SpeakerCaptureIdle::deadline);
+    let read = source.fill_buf();
+    let input = if let Some(deadline) = deadline {
         match tokio::time::timeout_at(deadline, read).await {
             Ok(result) => result,
             Err(_) => return Ok(None),
@@ -476,10 +478,10 @@ async fn read_speaker_input(
         read.await
     }
     .context("Could not read the Linux speaker sink")?;
-    if count == 0 {
+    if input.is_empty() {
         bail!("Linux speaker sink closed");
     }
-    Ok(Some(count))
+    Ok(Some(input))
 }
 
 // Pad whole stereo samples. Preserve an incomplete sample for the next packet.
@@ -510,8 +512,11 @@ async fn capture_speaker_opus(
     let mut flush_lookahead = false;
     let mut packets_since_yield = 0;
     loop {
-        let deadline = (buffered >= PCM_FRAME_BYTES || flush_lookahead).then(|| idle.deadline());
-        if let Some(count) = read_speaker_input(&mut stdout, &mut pcm[buffered..], deadline).await? {
+        let idle_wait = (buffered >= PCM_FRAME_BYTES || flush_lookahead).then_some(&idle);
+        if let Some(input) = peek_speaker_input(&mut stdout, idle_wait).await? {
+            let count = input.len().min(pcm.len() - buffered);
+            pcm[buffered..buffered + count].copy_from_slice(&input[..count]);
+            stdout.consume(count);
             idle.observe(count);
             buffered += count;
             if buffered < pcm.len() {
@@ -551,9 +556,25 @@ async fn capture_speaker_pcm(
     let mut idle = SpeakerCaptureIdle::default();
     let mut packets_since_yield = 0;
     loop {
-        let deadline = (!speaker_chunks && buffered >= PCM_FRAME_BYTES).then(|| idle.deadline());
-        match read_speaker_input(&mut stdout, &mut pcm[buffered..], deadline).await? {
-            Some(count) => {
+        let idle_wait = (!speaker_chunks && buffered >= PCM_FRAME_BYTES).then_some(&idle);
+        match peek_speaker_input(&mut stdout, idle_wait).await? {
+            Some(input) if speaker_chunks && buffered == 0 => {
+                let count = input.len().min(pcm.len());
+                let complete = count - count % PCM_FRAME_BYTES;
+                if complete != 0 {
+                    audio.push_pcm(&input[..complete]);
+                }
+                buffered = count - complete;
+                pcm[..buffered].copy_from_slice(&input[complete..count]);
+                stdout.consume(count);
+                if complete == 0 {
+                    continue;
+                }
+            }
+            Some(input) => {
+                let count = input.len().min(pcm.len() - buffered);
+                pcm[buffered..buffered + count].copy_from_slice(&input[..count]);
+                stdout.consume(count);
                 if !speaker_chunks {
                     idle.observe(count);
                 }
@@ -1424,6 +1445,24 @@ mod tests {
         assert_eq!(received, [1, 2, 3, 4, 5, 6, 7, 8]);
         drop(writer);
         assert!(capture.await.unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn speaker_chunks_hold_a_partial_frame_after_sending_ready_pcm() {
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let packets = SpeakerQueue::new(0, SpeakerRoute::Unspecified, true);
+        let verify = async {
+            writer.write_all(&[1, 2, 3, 4, 5, 6, 7]).await.unwrap();
+            let first = tokio::time::timeout(Duration::from_millis(5), packets.recv()).await.unwrap();
+            assert_eq!(first.bytes, [1, 2, 3, 4]);
+            assert!(packets.try_recv().is_none());
+            writer.write_all(&[8, 9, 10, 11, 12]).await.unwrap();
+            let second = tokio::time::timeout(Duration::from_millis(5), packets.recv()).await.unwrap();
+            assert_eq!(second.bytes, [5, 6, 7, 8, 9, 10, 11, 12]);
+            drop(writer);
+        };
+        let (capture, ()) = tokio::join!(capture_speaker_pcm(reader, &packets, true, 1), verify);
+        assert_eq!(capture.unwrap_err().to_string(), "Linux speaker sink closed");
     }
 
     #[tokio::test(start_paused = true)]
