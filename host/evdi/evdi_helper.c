@@ -1492,15 +1492,12 @@ static int convert_bgra_rows_avx2(const unsigned char *row0, const unsigned char
 static inline void convert_rows(const unsigned char *row0, const unsigned char *row1,
                                 unsigned char *yo0, unsigned char *yo1,
                                 unsigned char *uv, int w, int or_, int og, int ob,
-                                unsigned char *restrict ref0, unsigned char *restrict ref1,
-                                bool allow_avx2) {
+                                unsigned char *restrict ref0, unsigned char *restrict ref1) {
     const int chroma_center = (128 << 8) + 128;
     int x = 0;
 #ifdef __SSE2__
-    if (allow_avx2 && or_ == 2 && og == 1 && ob == 0 && __builtin_cpu_supports("avx2"))
+    if (w >= 16 && or_ == 2 && og == 1 && ob == 0 && __builtin_cpu_supports("avx2"))
         x = convert_bgra_rows_avx2(row0, row1, yo0, yo1, uv, w, ref0, ref1);
-#else
-    (void)allow_avx2;
 #endif
     /* Source and NV12 planes never overlap; iterations own disjoint pixels. */
     #pragma GCC ivdep
@@ -1547,7 +1544,7 @@ static inline void convert_strip_scaled(const conv_job_t *j) {
         /* The two output luma rows this chroma row covers. */
         scaled_row_means(j->src, stride, ow, n, (cy * 2) * n, ob, og, or_, t_mean0);
         scaled_row_means(j->src, stride, ow, n, (cy * 2 + 1) * n, ob, og, or_, t_mean1);
-        convert_rows(t_mean0, t_mean1, yo0, yo1, uv, ow, 2, 1, 0, NULL, NULL, false);
+        convert_rows(t_mean0, t_mean1, yo0, yo1, uv, ow, 2, 1, 0, NULL, NULL);
     }
 }
 
@@ -1565,7 +1562,7 @@ static inline void convert_strip_layout(const conv_job_t *j, int or_, int og, in
         unsigned char *ref0 = g_reference_frame && g_mode_bpp == 4 && row_is_dirty(j->reference_dirty, cy)
             ? g_reference_frame + (size_t)y0 * stride : NULL;
         unsigned char *ref1 = ref0 ? ref0 + stride : NULL;
-        convert_rows(row0, row1, yo0, yo1, uv, ow, or_, og, ob, ref0, ref1, true);
+        convert_rows(row0, row1, yo0, yo1, uv, ow, or_, og, ob, ref0, ref1);
     }
 }
 

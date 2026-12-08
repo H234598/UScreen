@@ -587,7 +587,7 @@ static void nv12_chroma_matches_every_rgb_mean(void) {
                 memcpy(pixel + 4, pixel, 4);
             }
             /* A uniform 2x2 block yields the same mean as its four pixels. */
-            convert_rows(rgb, rgb, y0, y1, uv, width, 2, 1, 0, NULL, NULL, true);
+            convert_rows(rgb, rgb, y0, y1, uv, width, 2, 1, 0, NULL, NULL);
             for (int r = 0; r < colors; r++) {
                 int y = ((47*r + 157*g + 16*b + 128) >> 8) + 16;
                 int cb = (32896 - 25*r - 87*g + 112*b) / 256;
