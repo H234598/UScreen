@@ -1903,6 +1903,22 @@ static void publish_frame(long long grab_us) {
 
 static int g_buffer_registered = 0;
 
+static unsigned char *allocate_reference_frame(size_t bytes) {
+    const size_t huge_page = 2u << 20;
+    const size_t whole_pages = bytes & ~(huge_page - 1);
+    void *reference = NULL;
+    /* Each RGB comparison reads the capture buffer and its reference.
+       Favor huge pages for large references too, leaving the trailing
+       partial page with the ordinary allocation policy. */
+    if (whole_pages >= 4 * huge_page
+            && posix_memalign(&reference, huge_page, bytes) == 0) {
+        if (madvise(reference, whole_pages, MADV_HUGEPAGE) == 0)
+            return reference;
+        free(reference);
+    }
+    return malloc(bytes);
+}
+
 static void on_mode_changed(struct evdi_mode mode, void *user_data) {
     (void)user_data;
     const unsigned int refresh = mode.refresh_rate > 0 ? (unsigned int)mode.refresh_rate : 0;
@@ -1967,7 +1983,7 @@ static void on_mode_changed(struct evdi_mode mode, void *user_data) {
 
     free(g_framebuffer);
     free(g_reference_frame);
-    g_reference_frame = malloc((size_t)g_fb_size);
+    g_reference_frame = allocate_reference_frame((size_t)g_fb_size);
     /* The kernel copies the damaged part of the scanout buffer into this
        on every grab — the whole 22 MB when the compositor reports full
        damage, which KWin does for this output. That copy is a large share
