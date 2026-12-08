@@ -280,6 +280,33 @@ class SpeakerPcmQueueTest {
         assertEquals(28_800, SpeakerTrackSnapshot(28_800, 28_800, 28_800).networkRecoveryFrames(gapNs, 32_640))
     }
 
+    @Test fun separateStartThresholdAllowsReserveForTheObservedLongNetworkGap() {
+        val gapNs = 731_774_000L
+        val standard = SpeakerBufferProfile.STANDARD
+        assertEquals(standard.trackFrames, standard.trackCapacityFrames(separateStartThreshold = true))
+        for (profile in listOf(SpeakerBufferProfile.HIGH_JITTER, SpeakerBufferProfile.BLUETOOTH_PAN)) {
+            assertEquals(32_640, profile.trackFrames)
+            assertEquals(32_640, profile.trackCapacityFrames(separateStartThreshold = false))
+            val capacity = profile.trackCapacityFrames(separateStartThreshold = true)
+            assertEquals(40_320, capacity)
+            assertEquals(37_008, SpeakerTrackSnapshot(0, 0, capacity).networkRecoveryFrames(gapNs, capacity))
+        }
+    }
+
+    @Test fun idleReceiverCanBorrowTheMeasuredExpandedTrackSpace() = runBlocking {
+        val queue = SpeakerPcmQueue(separateStartThreshold = true).apply {
+            configure(SpeakerBufferProfile.HIGH_JITTER, decodedPacketBytes = 1920)
+        }
+        val first = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.receiveWithIdleTrackSpace(0) { SpeakerTrackSnapshot(0, 0, 40_320) }
+        }
+        val packets = recoveryBurst(opus = true).take(174)
+        assertEquals(174, packets.size)
+        packets.forEach(queue::offer)
+        assertEquals(packets.first(), first.await())
+        assertEquals(0L, queue.takeArrivalStats().discardedPcmBytes)
+    }
+
     @Test fun opusGapRefillDecodesBeforeTheNextArrivalAndKeepsWholePackets() = runBlocking {
         val queue = SpeakerPcmQueue().apply {
             configure(SpeakerBufferProfile.BLUETOOTH_PAN, SpeakerOpusDecoder.PCM_BYTES)

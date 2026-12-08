@@ -30,6 +30,9 @@ internal enum class SpeakerBufferProfile(
     val receiveBytes = receiveMs * SPEAKER_RATE / 1000 * SPEAKER_FRAME_BYTES
     val sharesTrackSpace: Boolean get() = this != STANDARD
 
+    fun trackCapacityFrames(separateStartThreshold: Boolean): Int =
+        if (sharesTrackSpace && separateStartThreshold) trackFrames + STANDARD.trackFrames else trackFrames
+
     fun canRecoverDrainedTrack(gapNs: Long, trackAgeNs: Long): Boolean =
         sharesTrackSpace && gapNs in 200_000_000L..receiveMs * 1_000_000L &&
             trackAgeNs >= trackMs * 1_000_000L
@@ -93,7 +96,7 @@ internal class SpeakerUnderruns(initial: Int) {
 }
 
 /** Buffers one WebSocket's speaker packets by their decoded PCM size. */
-internal class SpeakerPcmQueue {
+internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = false) {
     data class ArrivalStats(
         val packets: Int,
         val pcmBytes: Long,
@@ -188,7 +191,7 @@ internal class SpeakerPcmQueue {
         borrowedBytes = null
         if (track == null) return
         val profile = checkNotNull(configuration).profile
-        if (!profile.sharesTrackSpace || track.capacityFrames !in 1..profile.trackFrames) return
+        if (!profile.sharesTrackSpace || track.capacityFrames !in 1..profile.trackCapacityFrames(separateStartThreshold)) return
         val pending = track.queuedFrames ?: return
         if (pending < track.capacityFrames) {
             borrowedBytes = (track.capacityFrames - pending) * SPEAKER_FRAME_BYTES
@@ -204,7 +207,8 @@ internal class SpeakerPcmQueue {
         val balance = borrowedBytes?.minus(bytes) ?: return true
         val profile = checkNotNull(configuration).profile
         // A larger native buffer after rerouting can require larger padding. Its old loan is invalid.
-        borrowedBytes = balance.takeIf { it >= -profile.trackFrames * SPEAKER_FRAME_BYTES }
+        val capacityBytes = profile.trackCapacityFrames(separateStartThreshold) * SPEAKER_FRAME_BYTES
+        borrowedBytes = balance.takeIf { it >= -capacityBytes }
         return true
     }
 

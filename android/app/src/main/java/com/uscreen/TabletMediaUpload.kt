@@ -199,7 +199,7 @@ internal class TabletMediaUpload(
         val ready = CompletableDeferred<Ready>()
         val disconnected = CompletableDeferred<Throwable>()
         val speakerFrames = if (kind == TabletMediaKind.SPEAKER) {
-            SpeakerPcmQueue()
+            SpeakerPcmQueue(separateStartThreshold = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
         } else {
             null
         }
@@ -444,11 +444,14 @@ internal class TabletMediaUpload(
         val minimum = AudioTrack.getMinBufferSize(SPEAKER_RATE, AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT)
         check(minimum > 0) { "Could not initialize tablet speaker" }
+        // A recovery burst can occupy the reserve without delaying the first
+        // play() or changing the negotiated network start threshold.
+        val capacityFrames = profile.trackCapacityFrames(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
         val playback = AudioTrack.Builder()
             .setAudioFormat(format)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(maxOf(minimum, profile.trackFrames * SPEAKER_FRAME_BYTES))
+            .setBufferSizeInBytes(maxOf(minimum, capacityFrames * SPEAKER_FRAME_BYTES))
             .build()
         try {
             check(playback.state == AudioTrack.STATE_INITIALIZED) { "Could not initialize tablet speaker" }
@@ -477,7 +480,7 @@ internal class TabletMediaUpload(
                 else -> IntRange.EMPTY
             }
             val directPcm by lazy(LazyThreadSafetyMode.NONE) { ByteBuffer.allocateDirect(SPEAKER_PACKET_BYTES) }
-            val refillPcm by lazy(LazyThreadSafetyMode.NONE) { ByteArray(profile.trackFrames * SPEAKER_FRAME_BYTES) }
+            val refillPcm by lazy(LazyThreadSafetyMode.NONE) { ByteArray(capacityFrames * SPEAKER_FRAME_BYTES) }
             var paddingFrames = 0L
             var pendingPadding: SpeakerPaddingEvent? = null
             var lastTrackWriteCompletedNs = 0L
@@ -588,7 +591,7 @@ internal class TabletMediaUpload(
                     val now = System.nanoTime()
                     val gap = now - previousTrackWriteCompletedNs
                     if (profile.canRecoverDrainedTrack(gap, now - trackStartedNs)) {
-                        recoveryFrames = snapshotTrack()?.networkRecoveryFrames(gap, profile.trackFrames) ?: 0
+                        recoveryFrames = snapshotTrack()?.networkRecoveryFrames(gap, capacityFrames) ?: 0
                         if (recoveryFrames > 0 && opus == null) frames.awaitNetworkPcmRefill(packet, recoveryFrames)
                     }
                 }
