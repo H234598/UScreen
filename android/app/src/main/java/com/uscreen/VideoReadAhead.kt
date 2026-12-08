@@ -19,6 +19,14 @@ internal class VideoReadAhead(
         readAhead = size <= 2 * buffered.size
     }
 
+    /** Returns the packet's offset in the supplied buffer, or leaves a partial packet untouched. */
+    fun takeBufferedPacket(length: Int): Int {
+        if (length > end - next) return -1
+        val offset = next
+        next += length
+        return offset
+    }
+
     override fun read(): Int {
         return if (next == end) super.read() else buffered[next++].toInt() and 0xff
     }

@@ -682,7 +682,7 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                 val inputStream = readAhead ?: socketInput
                 val startupDeadline = System.nanoTime() + startupTimeoutMs * 1_000_000L
 
-                var packetBuf = receivePacketBuffer
+                var packetScratch: ByteArray? = null
                 var firstFrame = true
                 val startupSync = VideoStartupSync(hevc = mimeType == MIME_TYPE_HEVC)
 
@@ -701,25 +701,39 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                     }
                     readAhead?.packetSizeKnown(frameSize)
 
-                    if (packetBuf.size < frameSize) {
-                        packetBuf = ByteArray(frameSize + frameSize / 2)
+                    val bufferedOffset = readAhead?.takeBufferedPacket(frameSize) ?: -1
+                    val packetStart = bufferedOffset.coerceAtLeast(0)
+                    val packetEnd = packetStart + frameSize
+                    val packetBuf = if (bufferedOffset >= 0) {
+                        // The receive owner copies these bytes into the codec
+                        // before the next socket read can reuse the buffer.
+                        if (deadline != null && deadline - System.nanoTime() <= 0) {
+                            throw SocketTimeoutException("Video stream startup timed out")
+                        }
+                        readAheadBuffer
+                    } else {
+                        val scratch = packetScratch ?: receivePacketBuffer
+                        val buffer = if (scratch.size < frameSize) ByteArray(frameSize + frameSize / 2) else scratch
+                        packetScratch = buffer
+                        readExact(connection, inputStream, buffer, frameSize, deadline)
+                        buffer
                     }
-                    readExact(connection, inputStream, packetBuf, frameSize, deadline)
                     val arrivalNanos = System.nanoTime()
                     byteCounter.addAndGet(frameSize.toLong())
 
-                    val packetType = packetBuf[0].toInt() and 0xFF
+                    val packetType = packetBuf[packetStart].toInt() and 0xFF
                     when (packetType) {
                         PACKET_TYPE_CONFIG -> {
+                            val payloadStart = packetStart + 1
                             val payloadSize = frameSize - 1
                             val startupTiming = if (firstFrame) {
                                 " open_to_config_us=${(arrivalNanos - connectedNanos) / 1000}"
                             } else ""
                             Log.i(TAG, "Received codec config: ${payloadSize}B$startupTiming")
                             if (firstFrame) {
-                                startupSync.observeConfiguration(packetBuf, 1, frameSize)
+                                startupSync.observeConfiguration(packetBuf, payloadStart, packetEnd)
                             }
-                            if (!feedDecoder(codec, packetBuf, 1, payloadSize, true, 0L)) break@receiveLoop
+                            if (!feedDecoder(codec, packetBuf, payloadStart, payloadSize, true, 0L)) break@receiveLoop
                         }
                         PACKET_TYPE_FRAME -> {
                             if (frameSize <= FRAME_HEADER_SIZE) {
@@ -729,24 +743,25 @@ class VideoReceiver(private val confirmedMirror: () -> Boolean = { false }) {
                             // 4-byte big-endian sequence number after the type
                             // byte, carried through the decoder as the
                             // presentation timestamp and echoed to the host.
-                            val seq = ((packetBuf[1].toInt() and 0xFF) shl 24) or
-                                    ((packetBuf[2].toInt() and 0xFF) shl 16) or
-                                    ((packetBuf[3].toInt() and 0xFF) shl 8) or
-                                    (packetBuf[4].toInt() and 0xFF)
+                            val seq = ((packetBuf[packetStart + 1].toInt() and 0xFF) shl 24) or
+                                    ((packetBuf[packetStart + 2].toInt() and 0xFF) shl 16) or
+                                    ((packetBuf[packetStart + 3].toInt() and 0xFF) shl 8) or
+                                    (packetBuf[packetStart + 4].toInt() and 0xFF)
+                            val codedStart = packetStart + FRAME_HEADER_SIZE
                             val payloadStart = if (mimeType == MIME_TYPE) {
-                                AvcStillFrame.strip(packetBuf, FRAME_HEADER_SIZE, frameSize)
-                            } else FRAME_HEADER_SIZE
+                                AvcStillFrame.strip(packetBuf, codedStart, packetEnd)
+                            } else codedStart
                             if (firstFrame) {
-                                if (!startupSync.acceptsFirstPicture(packetBuf, payloadStart, frameSize)) {
+                                if (!startupSync.acceptsFirstPicture(packetBuf, payloadStart, packetEnd)) {
                                     continue@receiveLoop
                                 }
                                 val waitMs = (System.nanoTime() - connectedNanos) / 1_000_000
-                                Log.i(TAG, "First stream frame seq=$seq wait_ms=$waitMs bytes=${frameSize - payloadStart}")
+                                Log.i(TAG, "First stream frame seq=$seq wait_ms=$waitMs bytes=${packetEnd - payloadStart}")
                             }
-                            timings.arrived(seq, arrivalNanos, holdPresentation = payloadStart != FRAME_HEADER_SIZE)
+                            timings.arrived(seq, arrivalNanos, holdPresentation = payloadStart != codedStart)
                             val queued = feedDecoder(
                                 codec, packetBuf, payloadStart,
-                                frameSize - payloadStart, false,
+                                packetEnd - payloadStart, false,
                                 ptsFor(seq)
                             )
                             if (!queued) break@receiveLoop

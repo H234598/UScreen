@@ -52,6 +52,34 @@ class VideoReadAheadTest {
         assertEquals(4, source.reads.size)
     }
 
+    @Test fun aCompletePacketCanBeConsumedInPlaceBetweenTwoHeaders() {
+        val source = CountingInput(byteArrayOf(0, 0, 0, 2, 3, 5, 0, 0, 0, 1, 7))
+        val buffer = ByteArray(16)
+        val input = VideoReadAhead(source, buffer)
+        val header = ByteArray(4)
+
+        assertEquals(4, input.read(header))
+        assertEquals(4, input.takeBufferedPacket(2))
+        assertArrayEquals(byteArrayOf(3, 5), buffer.copyOfRange(4, 6))
+        assertEquals(4, input.read(header))
+        assertArrayEquals(byteArrayOf(0, 0, 0, 1), header)
+        assertEquals(10, input.takeBufferedPacket(1))
+        assertEquals(7, buffer[10].toInt())
+        assertEquals(1, source.reads.size)
+    }
+
+    @Test fun aPartialPacketRemainsAvailableForOrdinaryReads() {
+        val source = CountingInput(byteArrayOf(0, 0, 0, 4, 1, 2, 3, 4))
+        val input = VideoReadAhead(source, ByteArray(6))
+        val payload = ByteArray(4)
+
+        assertEquals(4, input.read(ByteArray(4)))
+        assertEquals(-1, input.takeBufferedPacket(4))
+        assertEquals(2, input.read(payload))
+        assertEquals(2, input.read(payload, 2, 2))
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), payload)
+    }
+
     private class CountingInput(bytes: ByteArray) : ByteArrayInputStream(bytes) {
         val reads = mutableListOf<ByteArray>()
 

@@ -25,12 +25,16 @@ class AvcStillFrameTest {
 
     @Test fun preservesParameterSetsAndOtherLeadingSeiAroundTheMarker() {
         val ordinarySei = marker.copyOf().apply { this[7] = 0x56 }
-        val packet = wireHeader + sps + pps + ordinarySei + marker + ordinarySei + idr
-        val start = AvcStillFrame.strip(packet, wireHeader.size, packet.size)
+        val prefix = byteArrayOf(1, 2, 3, 4) + wireHeader
+        val nextPacket = byteArrayOf(0, 0, 0, 2, 7, 8)
+        val packet = prefix + sps + pps + ordinarySei + marker + ordinarySei + idr + nextPacket
+        val end = packet.size - nextPacket.size
+        val start = AvcStillFrame.strip(packet, prefix.size, end)
 
-        assertEquals(wireHeader.size + 24, start)
-        assertArrayEquals(wireHeader, packet.copyOf(wireHeader.size))
-        assertArrayEquals(sps + pps + ordinarySei + ordinarySei + idr, packet.copyOfRange(start, packet.size))
+        assertEquals(prefix.size + 24, start)
+        assertArrayEquals(prefix, packet.copyOf(prefix.size))
+        assertArrayEquals(sps + pps + ordinarySei + ordinarySei + idr, packet.copyOfRange(start, end))
+        assertArrayEquals(nextPacket, packet.copyOfRange(end, packet.size))
     }
 
     @Test fun preservesUnmarkedPacketsAndMarkersThatAreNotLeadingCompleteNals() {
