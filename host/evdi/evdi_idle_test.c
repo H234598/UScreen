@@ -2958,7 +2958,7 @@ static void check_quantized_preview_pixels(int fd, size_t changed_at, unsigned c
 }
 
 static void preview_repeats_quantization_equivalent_scale(int width, int height, int quiet_row,
-                                                         unsigned char visible_gray) {
+                                                         unsigned char visible_gray, bool disjoint_bands) {
     bool scaled_preview = width != 960 || height != 600;
     const char *tmp = getenv("TMPDIR");
     char dir[PATH_MAX], base[PATH_MAX], path[PATH_MAX];
@@ -2996,17 +2996,32 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
        away in the scaler. A fractional box spans both output row pairs. */
     quiet_pixel[g_off_b] = 1;
     quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = scaled_preview;
+    const int extra_rows[] = {32, 96, 512};
+    if (disjoint_bands) {
+        for (size_t i = 0; i < sizeof(extra_rows) / sizeof(extra_rows[0]); i++) {
+            unsigned char *pixel = g_framebuffer + (size_t)extra_rows[i] * g_mode_stride;
+            pixel[g_off_b] = pixel[g_off_g] = pixel[g_off_r] = 1;
+        }
+    }
     grab_now();
     unsigned char quiet_luma = scaled_preview ? 17 : 16;
     assert(g_latest_valid && g_latest[(size_t)quiet_row * g_out_w] == quiet_luma);
     pthread_mutex_lock(&g_swap_mutex);
     assert(g_preview_dirty_rows);
-    for (int i = 0; i < g_dirty_bytes; i++)
-        assert(g_preview_dirty_rows[i] == (i == quiet_row / 16 ? 1u << (quiet_row / 2 % 8) : 0));
+    if (!disjoint_bands) {
+        for (int i = 0; i < g_dirty_bytes; i++)
+            assert(g_preview_dirty_rows[i] == (i == quiet_row / 16 ? 1u << (quiet_row / 2 % 8) : 0));
+    }
     unsigned char scaled[(600 / 2 + 7) / 8] = {0};
     assert(preview_scaled_dirty_rows(scaled, g_preview_dirty_rows, height, 600));
-    assert(scaled[0] == (quiet_row ? 3 : 1));
-    for (size_t i = 1; i < sizeof(scaled); i++) assert(scaled[i] == 0);
+    unsigned char expected[sizeof(scaled)] = {quiet_row ? 3 : 1};
+    if (disjoint_bands) {
+        for (size_t i = 0; i < sizeof(extra_rows) / sizeof(extra_rows[0]); i++) {
+            int pair = extra_rows[i] / 4;  /* fixture's 2:1 scale */
+            expected[pair / 8] |= 1u << (pair % 8);
+        }
+    }
+    assert(memcmp(scaled, expected, sizeof(scaled)) == 0);
     pthread_mutex_unlock(&g_swap_mutex);
     assert(PREVIEW_PERIOD_MS < IDLE_KEEPALIVE_MS);
     preview_ms += PREVIEW_PERIOD_MS;
@@ -3018,10 +3033,16 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     /* A brighter change survives the same filter. In the fractional cases
        the first output pair stays black and only the second becomes visible. */
     quiet_pixel[g_off_b] = quiet_pixel[g_off_g] = quiet_pixel[g_off_r] = 0;
+    if (disjoint_bands) {
+        for (size_t i = 0; i < sizeof(extra_rows) / sizeof(extra_rows[0]); i++) {
+            unsigned char *pixel = g_framebuffer + (size_t)extra_rows[i] * g_mode_stride;
+            pixel[g_off_b] = pixel[g_off_g] = pixel[g_off_r] = 0;
+        }
+    }
     int visible_row = quiet_row ? quiet_row + 1 : 0;
     unsigned char *visible_pixel = g_framebuffer + (size_t)visible_row * g_mode_stride;
     visible_pixel[g_off_b] = visible_pixel[g_off_g] = visible_pixel[g_off_r] = visible_gray;
-    preview_ms++;
+    preview_ms += disjoint_bands ? PREVIEW_PERIOD_MS : 1;
     atomic_store(&preview_fixture_now_ms, preview_ms);
     grab_now();
     assert(g_latest_valid && g_latest[(size_t)visible_row * g_out_w] > quiet_luma);
@@ -3036,14 +3057,16 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     assert(close(reader) == 0);
     g_preview_fifo_path = NULL;
     assert(unlink(path) == 0 && rmdir(dir) == 0);
-    printf("PASS: %dx%d quantized change repeats, visible change retains exact NV12\n", width, height);
+    printf("PASS: %dx%d %squantized change repeats, visible change retains exact NV12\n",
+           width, height, disjoint_bands ? "disjoint " : "");
 }
 
 static void preview_repeats_quantization_equivalent_scales(void) {
-    preview_repeats_quantization_equivalent_scale(960, 600, 0, 1);
-    preview_repeats_quantization_equivalent_scale(1920, 1200, 0, 3);
-    preview_repeats_quantization_equivalent_scale(2560, 1600, 4, 12);
-    preview_repeats_quantization_equivalent_scale(2960, 1848, 6, 8);
+    preview_repeats_quantization_equivalent_scale(960, 600, 0, 1, false);
+    preview_repeats_quantization_equivalent_scale(1920, 1200, 0, 3, false);
+    preview_repeats_quantization_equivalent_scale(2560, 1600, 4, 12, false);
+    preview_repeats_quantization_equivalent_scale(2960, 1848, 6, 8, false);
+    preview_repeats_quantization_equivalent_scale(1920, 1200, 0, 3, true);
 }
 
 static void preview_equivalent_followup_stays_pending(int width, int height) {

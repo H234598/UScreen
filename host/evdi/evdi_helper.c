@@ -621,6 +621,21 @@ static int small_preview_dirty_span(const unsigned char *mask, int rows, int *fi
     return end - *first;
 }
 
+enum { PREVIEW_COMPARE_PAIRS = 8 };
+
+/* Collect sparse output rows before touching the previous pixels. A wider
+   update takes the usual full-record path without copying an entire frame. */
+static int preview_comparison_rows(const unsigned char *mask, int rows,
+                                   int selected[PREVIEW_COMPARE_PAIRS]) {
+    int count = 0;
+    for (int row = next_mask_row(mask, 0, rows, true); row < rows;
+            row = next_mask_row(mask, row + 1, rows, true)) {
+        if (count == PREVIEW_COMPARE_PAIRS) return 0;
+        selected[count++] = row;
+    }
+    return count;
+}
+
 enum preview_row_match {
     PREVIEW_ROWS_UNCHECKED,
     PREVIEW_ROWS_EQUAL,
@@ -664,7 +679,6 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     bool reuse_scaled = false;
     bool equal_unscaled = false;
     int early_first = 0, early_pairs = 0;
-    int compare_first = 0, compare_pairs = 0;
     for (;;) {
         pthread_mutex_lock(&g_swap_mutex);
         const unsigned char *current = g_latest_valid ? g_latest : g_write;
@@ -695,8 +709,8 @@ static unsigned char *preview_sample_latest(unsigned int generation,
                     && previous && previous_size == *frame_size) {
                 early_pairs = small_preview_dirty_span(g_preview_dirty_rows, h / 2, &early_first);
                 if (early_pairs && preview_scaled_dirty_rows(scaled_dirty, g_preview_dirty_rows, h, dh)) {
-                    compare_pairs = small_preview_dirty_span(scaled_dirty, dh / 2, &compare_first);
-                    reuse_scaled = compare_pairs > 0;
+                    int first;
+                    reuse_scaled = small_preview_dirty_span(scaled_dirty, dh / 2, &first) > 0;
                 }
             }
             if (!reuse_scaled && match != PREVIEW_ROWS_DIFFERENT) {
@@ -743,20 +757,21 @@ static unsigned char *preview_sample_latest(unsigned int generation,
     }
 
     long long sampled_ms = now_ms();
-    unsigned char before[6 * PREVIEW_MAX_W];
-    size_t y = 0, uv = 0, uv_bytes = 0;
+    int selected[PREVIEW_COMPARE_PAIRS];
+    unsigned char before[3 * PREVIEW_COMPARE_PAIRS * PREVIEW_MAX_W];
+    bool equal_output = equal_unscaled;
     /* A small source change can round away at any scale. A source row pair
        can intersect two output pairs when the box boundaries do not align. */
     if (!frame) {
         frame = previous && previous_size == *frame_size ? previous : malloc(*frame_size);
-        if (!early && sample->check_equal_output && reuse_scaled)
-            compare_pairs = small_preview_dirty_span(scaled_dirty, dh / 2, &compare_first);
-        if (compare_pairs) {
-            y = (size_t)compare_first * 2 * dw;
-            uv = (size_t)dw * dh + (size_t)compare_first * dw;
-            uv_bytes = (size_t)compare_pairs * dw;
-            memcpy(before, frame + y, 2 * uv_bytes);
-            memcpy(before + 2 * uv_bytes, frame + uv, uv_bytes);
+        const int compare_pairs = sample->check_equal_output && reuse_scaled
+            ? preview_comparison_rows(scaled_dirty, dh / 2, selected) : 0;
+        const size_t luma_size = (size_t)dw * dh;
+        for (int i = 0; i < compare_pairs; i++) {
+            size_t row = (size_t)selected[i] * dw;
+            unsigned char *saved = before + (size_t)i * dw * 3;
+            memcpy(saved, frame + 2 * row, (size_t)dw * 2);
+            memcpy(saved + 2 * dw, frame + luma_size + row, dw);
         }
         /* Fractional scaling allocates its workspace before writing any pixels. */
         if (!frame || !preview_scale_nv12(sample->data, w, h, frame, dw, dh,
@@ -768,10 +783,14 @@ static unsigned char *preview_sample_latest(unsigned int generation,
             *retry_ms = now_ms() + 50;
             return NULL;
         }
+        equal_output = compare_pairs != 0;
+        for (int i = 0; i < compare_pairs && equal_output; i++) {
+            size_t row = (size_t)selected[i] * dw;
+            const unsigned char *saved = before + (size_t)i * dw * 3;
+            equal_output = memcmp(saved, frame + 2 * row, (size_t)dw * 2) == 0
+                && memcmp(saved + 2 * dw, frame + luma_size + row, dw) == 0;
+        }
     }
-    bool equal_output = equal_unscaled || (uv_bytes
-        && memcmp(before, frame + y, 2 * uv_bytes) == 0
-        && memcmp(before + 2 * uv_bytes, frame + uv, uv_bytes) == 0);
     if (early && equal_output) {
         /* Scaling left the output alone. Keep the scheduled repeat eligible,
            merging the sampled rows with any damage received during scaling. */
