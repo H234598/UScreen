@@ -3000,7 +3000,8 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     if (disjoint_bands) {
         for (size_t i = 0; i < sizeof(extra_rows) / sizeof(extra_rows[0]); i++) {
             unsigned char *pixel = g_framebuffer + (size_t)extra_rows[i] * g_mode_stride;
-            pixel[g_off_b] = pixel[g_off_g] = pixel[g_off_r] = 1;
+            pixel[g_off_b] = 1;
+            pixel[g_off_g] = pixel[g_off_r] = scaled_preview;
         }
     }
     grab_now();
@@ -3017,7 +3018,7 @@ static void preview_repeats_quantization_equivalent_scale(int width, int height,
     unsigned char expected[sizeof(scaled)] = {quiet_row ? 3 : 1};
     if (disjoint_bands) {
         for (size_t i = 0; i < sizeof(extra_rows) / sizeof(extra_rows[0]); i++) {
-            int pair = extra_rows[i] / 4;  /* fixture's 2:1 scale */
+            int pair = extra_rows[i] / (scaled_preview ? 4 : 2);
             expected[pair / 8] |= 1u << (pair % 8);
         }
     }
@@ -3067,6 +3068,7 @@ static void preview_repeats_quantization_equivalent_scales(void) {
     preview_repeats_quantization_equivalent_scale(2560, 1600, 4, 12, false);
     preview_repeats_quantization_equivalent_scale(2960, 1848, 6, 8, false);
     preview_repeats_quantization_equivalent_scale(1920, 1200, 0, 3, true);
+    preview_repeats_quantization_equivalent_scale(960, 600, 0, 1, true);
 }
 
 static void preview_equivalent_followup_stays_pending(int width, int height) {

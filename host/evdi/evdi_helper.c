@@ -642,17 +642,31 @@ enum preview_row_match {
     PREVIEW_ROWS_DIFFERENT,
 };
 
-static enum preview_row_match compare_unscaled_preview_rows(const unsigned char *previous,
-        const unsigned char *current, size_t width, int height, const unsigned char *dirty) {
-    int first;
-    int pairs = small_preview_dirty_span(dirty, height / 2, &first);
-    if (!pairs) return PREVIEW_ROWS_UNCHECKED;
+static bool same_preview_span(const unsigned char *previous, const unsigned char *current,
+                              size_t width, int height, int first, int pairs) {
     size_t y = 2 * width * first;
     size_t uv = width * height + width * first;
     size_t bytes = width * pairs;
-    if (memcmp(previous + y, current + y, 2 * bytes) != 0
-            || memcmp(previous + uv, current + uv, bytes) != 0)
-        return PREVIEW_ROWS_DIFFERENT;
+    return memcmp(previous + y, current + y, 2 * bytes) == 0
+        && memcmp(previous + uv, current + uv, bytes) == 0;
+}
+
+static enum preview_row_match compare_unscaled_preview_rows(const unsigned char *previous,
+        const unsigned char *current, size_t width, int height, const unsigned char *dirty, bool early) {
+    int first;
+    int pairs = small_preview_dirty_span(dirty, height / 2, &first);
+    if (pairs)
+        return same_preview_span(previous, current, width, height, first, pairs)
+            ? PREVIEW_ROWS_EQUAL : PREVIEW_ROWS_DIFFERENT;
+    if (early) return PREVIEW_ROWS_UNCHECKED;
+
+    int selected[PREVIEW_COMPARE_PAIRS];
+    int count = preview_comparison_rows(dirty, height / 2, selected);
+    if (!count) return PREVIEW_ROWS_UNCHECKED;
+    for (int i = 0; i < count; i++) {
+        if (!same_preview_span(previous, current, width, height, selected[i], 1))
+            return PREVIEW_ROWS_DIFFERENT;
+    }
     return PREVIEW_ROWS_EQUAL;
 }
 
@@ -701,7 +715,7 @@ static unsigned char *preview_sample_latest(unsigned int generation,
             && g_preview_dirty_rows;
         enum preview_row_match match = PREVIEW_ROWS_UNCHECKED;
         if (reuse && frame && sample->check_equal_output)
-            match = compare_unscaled_preview_rows(frame, current, w, h, g_preview_dirty_rows);
+            match = compare_unscaled_preview_rows(frame, current, w, h, g_preview_dirty_rows, early);
         if (early) {
             /* Keep speculative scaling bounded in both the source snapshot
                and the output. The writer already owns the complete output. */
