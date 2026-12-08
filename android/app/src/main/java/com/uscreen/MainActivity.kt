@@ -206,11 +206,6 @@ class MainActivity : ComponentActivity() {
         // lets the host time encoder output→render acknowledgement on its own clock.
         videoReceiver?.onFrameRendered = { seq, timing ->
             touchCapture?.sendRendered(seq, timing)
-            // First frame ever on screen: say thanks once, then never again.
-            if (!prefs.thankedOnce) {
-                prefs.thankedOnce = true
-                runOnUiThread { showThanks = true }
-            }
         }
         videoReceiver?.onFrameHeld = { seq ->
             touchCapture?.sendRendered(seq, null, presented = false)
@@ -222,6 +217,10 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 mirrorVideoSwitch.firstPresented(run)?.let { ticket ->
                     touchCapture?.sendMirrorVideoReady(ticket, true)
+                }
+                if (!prefs.thankedOnce) {
+                    prefs.thankedOnce = true
+                    showThanks = true
                 }
             }
         }

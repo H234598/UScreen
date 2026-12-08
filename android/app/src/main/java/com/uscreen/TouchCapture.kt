@@ -52,23 +52,29 @@ internal data class HostControls(
 internal data class MirrorMonitors(val available: List<Int>, val selected: Int?)
 internal data class TextMonitors(val available: List<String>, val selected: String?)
 
-internal fun renderedAcknowledgement(seq: Int, timing: FrameTimings.Sample?, presented: Boolean): String =
-    buildString(128) {
-        append("{\"type\":\"rendered\",\"seq\":")
-        // The host sequence is a wrapping u32 even though the tablet uses Int.
-        append(seq.toLong() and 0xFFFFFFFFL)
-        if (!presented) {
-            append(",\"presented\":false,\"decode_us\":-1")
-        } else if (timing != null) {
-            // Older hosts understand decode_us without the optional timing fields.
-            append(",\"decode_us\":").append(timing.acknowledgementUs)
-            if (timing.decodeUs != NO_FRAME_TIMING_US)
-                append(",\"release_us\":").append(timing.decodeUs)
-            if (timing.arrivalToCodecTimestampUs != NO_FRAME_TIMING_US)
-                append(",\"surface_us\":").append(timing.arrivalToCodecTimestampUs)
-        }
-        append('}')
-    }
+internal class RenderedAcknowledgementEncoder {
+    private val buffer = StringBuilder(128)
+
+    @Synchronized
+    fun encode(seq: Int, timing: FrameTimings.Sample?, presented: Boolean): String =
+        buffer.apply {
+            setLength(0)
+            append("{\"type\":\"rendered\",\"seq\":")
+            // The host sequence is a wrapping u32 even though the tablet uses Int.
+            append(seq.toLong() and 0xFFFFFFFFL)
+            if (!presented) {
+                append(",\"presented\":false,\"decode_us\":-1")
+            } else if (timing != null) {
+                // Older hosts understand decode_us without the optional timing fields.
+                append(",\"decode_us\":").append(timing.acknowledgementUs)
+                if (timing.decodeUs != NO_FRAME_TIMING_US)
+                    append(",\"release_us\":").append(timing.decodeUs)
+                if (timing.arrivalToCodecTimestampUs != NO_FRAME_TIMING_US)
+                    append(",\"surface_us\":").append(timing.arrivalToCodecTimestampUs)
+            }
+            append('}')
+        }.toString()
+}
 
 class TouchCapture internal constructor(
     private val roleEpoch: DisplayRoleEpoch? = null,
@@ -86,6 +92,9 @@ class TouchCapture internal constructor(
         private val nextMirrorVideoTicket = AtomicLong()
     }
 
+    // The render callback and the decoder output thread can acknowledge concurrently.
+    private val presentedAckEncoder = RenderedAcknowledgementEncoder()
+    private val heldAckEncoder = RenderedAcknowledgementEncoder()
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var wantConnection = false
     @Volatile private var isConnected = false
@@ -986,7 +995,8 @@ class TouchCapture internal constructor(
      */
     internal fun sendRendered(seq: Int, timing: FrameTimings.Sample?, presented: Boolean = true) {
         if (!isConnected) return
-        val msg = renderedAcknowledgement(seq, timing, presented)
+        val encoder = if (presented) presentedAckEncoder else heldAckEncoder
+        val msg = encoder.encode(seq, timing, presented)
         webSocket?.send(msg)
     }
 
