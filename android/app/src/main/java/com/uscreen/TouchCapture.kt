@@ -1,5 +1,6 @@
 package com.uscreen
 
+import android.os.Build
 import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
@@ -80,6 +81,7 @@ class TouchCapture internal constructor(
         // it is 5 in AOSP (0 unknown, 1 finger, 2 stylus, 3 mouse, 4 eraser,
         // 5 palm). It was 6 here until 1.2.5, so no palm was ever filtered.
         private const val TOOL_TYPE_PALM = 5
+        private const val TOUCH_SLOT_COUNT = 10
         const val RECONNECT_DELAY_MS = 2000L
         private val nextMirrorVideoTicket = AtomicLong()
     }
@@ -397,7 +399,7 @@ class TouchCapture internal constructor(
                 MotionEvent.ACTION_HOVER_ENTER,
                 MotionEvent.ACTION_HOVER_MOVE -> {
                     if (isPenLike(event, 0)) {
-                        notePenActivity(vw, vh)
+                        notePenActivity()
                         sendPenEvent(event, 0, 3, vw, vh)
                     }
                 }
@@ -685,6 +687,12 @@ class TouchCapture internal constructor(
         when (maskedAction) {
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (maskedAction == MotionEvent.ACTION_DOWN) {
+                    // A parent can replace the stream without delivering its final UP.
+                    liftTouches()
+                    if (touchpadMode) pad.beginGesture()
+                    if (penContactDown) sendPenProximityExit()
+                }
                 // Drop palm contacts — Samsung sends TOOL_TYPE_PALM for
                 // unintentional palm-rest touches; forwarding them causes
                 // phantom scrolling on the Linux side.
@@ -692,17 +700,17 @@ class TouchCapture internal constructor(
                     return true
                 }
                 if (isPenLike(event, actionIndex)) {
-                    notePenActivity(vw, vh)
+                    notePenActivity()
                     sendPenEvent(event, actionIndex, 0, vw, vh)
                 } else {
                     if (penIsActive() || !touchEnabled) return true
+                    val pointerId = event.getPointerId(actionIndex)
                     if (touchpadMode) {
-                        pad.down(event.getPointerId(actionIndex),
-                            event.getX(actionIndex), event.getY(actionIndex), event.eventTime)
+                        pad.down(pointerId, event.getX(actionIndex), event.getY(actionIndex), event.eventTime)
                         return true
                     }
-                    val slot = slotOf(event, actionIndex)
-                    downSlots.add(slot)
+                    val slot = claimTouchSlot(pointerId)
+                    if (slot < 0) return true
                     sendTouch(event.getX(actionIndex) / vw,
                         event.getY(actionIndex) / vh,
                         event.getPressure(actionIndex).toDouble(),
@@ -716,14 +724,13 @@ class TouchCapture internal constructor(
                         // A finger that Android reclassifies as a palm mid-
                         // gesture never gets an UP we would forward, so lift
                         // it now or the Linux side keeps that slot pressed.
-                        val slot = slotOf(event, i)
-                        if (downSlots.remove(slot)) {
-                            sendTouch(event.getX(i) / vw, event.getY(i) / vh, 0.0, 1, slot)
-                        }
+                        val pointerId = event.getPointerId(i)
+                        if (touchpadMode) pad.up(pointerId, event.eventTime, cancelled = true)
+                        else releaseTouch(pointerId, event.getX(i) / vw, event.getY(i) / vh)
                         continue
                     }
                     if (isPenLike(event, i)) {
-                        notePenActivity(vw, vh)
+                        notePenActivity()
                         // Android batches several samples between frames.
                         // Forward the historical points too, otherwise fast
                         // pen strokes look jagged in GIMP.
@@ -741,14 +748,16 @@ class TouchCapture internal constructor(
                         sendPenEvent(event, i, 2, vw, vh)
                     } else {
                         if (penIsActive() || !touchEnabled) continue
+                        val pointerId = event.getPointerId(i)
                         if (touchpadMode) {
-                            pad.move(event.getPointerId(i), event.getX(i), event.getY(i))
+                            pad.move(pointerId, event.getX(i), event.getY(i))
                             continue
                         }
+                        val slot = downSlots[pointerId] ?: continue
                         sendTouch(event.getX(i) / vw,
                             event.getY(i) / vh,
                             event.getPressure(i).toDouble(),
-                            2, slotOf(event, i))
+                            2, slot)
                     }
                 }
                 if (touchpadMode) {
@@ -769,59 +778,48 @@ class TouchCapture internal constructor(
 
             MotionEvent.ACTION_UP,
             MotionEvent.ACTION_POINTER_UP -> {
+                val cancelled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    (event.flags and MotionEvent.FLAG_CANCELED) != 0
                 if (isPenLike(event, actionIndex)) {
-                    notePenActivity(vw, vh)
-                    sendPenEvent(event, actionIndex, 1, vw, vh)
+                    notePenActivity()
+                    if (cancelled) sendPenProximityExit()
+                    else sendPenEvent(event, actionIndex, 1, vw, vh)
                 } else {
+                    val pointerId = event.getPointerId(actionIndex)
                     if (touchpadMode) {
-                        pad.up(event.getPointerId(actionIndex), event.eventTime)
+                        pad.up(pointerId, event.eventTime, cancelled || isPalm(event, actionIndex))
                         return true
                     }
                     // Not filtered on palm: whatever the contact is called
                     // now, if we sent its DOWN we owe the host its UP.
-                    val slot = slotOf(event, actionIndex)
-                    if (downSlots.remove(slot)) {
-                        sendTouch(event.getX(actionIndex) / vw,
-                            event.getY(actionIndex) / vh,
-                            0.0, 1, slot)
-                    }
+                    releaseTouch(pointerId, event.getX(actionIndex) / vw, event.getY(actionIndex) / vh)
                 }
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                if (touchpadMode) {
-                    pad.cancel()
-                    return true
-                }
-                for (i in 0 until pointerCount) {
-                    if (isPalm(event, i)) continue
-                    sendTouch(event.getX(i) / vw,
-                        event.getY(i) / vh,
-                        0.0, 1, slotOf(event, i))
-                }
+                liftTouches()
+                pad.cancel()
+                if (penContactDown) sendPenProximityExit()
             }
         }
         return true
     }
 
-    /**
-     * Multitouch slot for a pointer, derived from its stable pointer *id*.
-     *
-     * The pointer *index* must not be used here: Android repacks indices
-     * whenever a finger lifts, so with two fingers down, lifting the first
-     * renumbers the second from index 1 to index 0. The host would then see
-     * slot 1 released while slot 0 keeps moving under a different finger, and
-     * pinch and two-finger scroll come apart. The pointer id stays with the
-     * finger for the whole gesture.
-     *
-     * Clamped to the 10 slots the uinput touchscreen declares.
-     */
-    private fun slotOf(event: MotionEvent, index: Int): Int {
-        return try {
-            event.getPointerId(index).coerceIn(0, 9)
-        } catch (_: Exception) {
-            index.coerceIn(0, 9)
-        }
+    /** Android pointer IDs can outnumber the slots exposed by the host. */
+    private fun claimTouchSlot(pointerId: Int): Int {
+        if (pointerId in downSlots || downSlots.size == TOUCH_SLOT_COUNT) return -1
+        var used = 0
+        for (slot in downSlots.values) used = used or (1 shl slot)
+        val slot = if (pointerId in 0 until TOUCH_SLOT_COUNT && used and (1 shl pointerId) == 0) {
+            pointerId
+        } else Integer.numberOfTrailingZeros(used.inv())
+        downSlots[pointerId] = slot
+        return slot
+    }
+
+    private fun releaseTouch(pointerId: Int, x: Float, y: Float) {
+        val slot = downSlots.remove(pointerId) ?: return
+        sendTouch(x, y, 0.0, 1, slot)
     }
 
     /** Stylus or its eraser end — both drive the pen/tablet device. */
@@ -895,6 +893,7 @@ class TouchCapture internal constructor(
         event: MotionEvent, index: Int, action: Int, vw: Float, vh: Float,
         x: Float = event.getX(index) / vw, y: Float = event.getY(index) / vh,
     ) {
+        if (action == 0 || action == 1) penContactDown = action == 0
         val pressure = event.getPressure(index).toDouble()
         val (tiltX, tiltY) = decomposeTilt(
             getAxis(event, MotionEvent.AXIS_TILT, index),
@@ -904,6 +903,7 @@ class TouchCapture internal constructor(
         syncPenButton(event)
     }
 
+    private var penContactDown = false
     /** The S Pen side button as the host last heard it. */
     private var penButtonDown = false
 
@@ -938,6 +938,7 @@ class TouchCapture internal constructor(
     }
 
     private fun sendPenProximityExit() {
+        penContactDown = false
         // A button still held when the pen leaves would stay pressed on the
         // host until the next press.
         if (penButtonDown) {
@@ -1020,15 +1021,8 @@ class TouchCapture internal constructor(
         }
     }
 
-    /**
-     * MotionEvent.TOOL_TYPE_PALM exists from API 29. The value is stable
-     * (6) and older devices simply never report it, so comparing against the
-     * number is correct everywhere; the annotation only tells lint that the
-     * comparison is deliberate.
-     */
-    @android.annotation.SuppressLint("WrongConstant")
-    /** Slots whose DOWN went to the host and whose UP therefore must too. */
-    private val downSlots = HashSet<Int>()
+    /** Android pointer ID to the host slot that received its DOWN. */
+    private val downSlots = HashMap<Int, Int>(TOUCH_SLOT_COUNT)
 
     /**
      * When the pen was last seen, hovering or drawing.
@@ -1046,7 +1040,7 @@ class TouchCapture internal constructor(
         lastPenNanos != 0L && System.nanoTime() - lastPenNanos < PEN_OWNS_SCREEN_NS
 
     /** The pen took over: anything a finger left pressed has to be lifted. */
-    private fun notePenActivity(vw: Float, vh: Float) {
+    private fun notePenActivity() {
         lastPenNanos = System.nanoTime()
         liftTouches()
         if (touchpadMode) pad.cancel()
@@ -1092,10 +1086,9 @@ class TouchCapture internal constructor(
 
     /** Release every finger the host still thinks is pressed. */
     private fun liftTouches() {
-        if (downSlots.isNotEmpty()) {
-            for (slot in downSlots.toList()) sendTouch(0f, 0f, 0.0, 1, slot)
-            downSlots.clear()
-        }
+        if (downSlots.isEmpty()) return
+        for (slot in downSlots.values) sendTouch(0f, 0f, 0.0, 1, slot)
+        downSlots.clear()
     }
 
     /**
@@ -1107,7 +1100,10 @@ class TouchCapture internal constructor(
 
     fun setTouchEnabled(on: Boolean) {
         touchEnabled = on
-        if (!on) liftTouches()
+        if (!on) {
+            liftTouches()
+            pad.cancel()
+        }
     }
 
     // Lint only knows the public tool types; PALM is hidden but real.

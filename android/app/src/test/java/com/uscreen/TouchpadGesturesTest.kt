@@ -63,6 +63,36 @@ class TouchpadGesturesTest {
         assertEquals(List(2) { listOf("button 0 down", "button 0 up") }.flatten(), log)
     }
 
+    @Test fun aCancelledFingerCannotTurnIntoATwoFingerTap() {
+        val g = pad()
+        g.beginGesture()
+        g.down(0, 50f, 50f, 0)
+        g.down(1, 150f, 50f, 5)
+        g.up(1, 40, cancelled = true)
+        g.up(0, 60)
+        assertTrue(log.isEmpty())
+
+        g.beginGesture()
+        g.down(0, 50f, 50f, 100)
+        g.up(0, 120)
+        assertEquals(listOf("button 0 down", "button 0 up"), log)
+    }
+
+    @Test fun aNewGestureReleasesAnInterruptedDragAndStartsFresh() {
+        val g = pad()
+        g.beginGesture()
+        g.down(0, 50f, 50f, 0)
+        g.up(0, 50)
+        log.clear()
+        g.beginGesture()
+        g.down(0, 50f, 50f, 100)
+        g.move(0, 80f, 50f)
+        g.beginGesture()
+        g.down(1, 150f, 50f, 140)
+        g.up(1, 160)
+        assertEquals(listOf("button 0 down", "move 30,0", "button 0 up", "button 0 down", "button 0 up"), log)
+    }
+
     @Test fun aLateSecondTouchIsNotADrag() {
         val g = pad()
         g.down(0, 50f, 50f, 0); g.up(0, 80)

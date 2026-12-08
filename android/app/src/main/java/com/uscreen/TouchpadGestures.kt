@@ -49,6 +49,11 @@ internal class TouchpadGestures(
     private var sampleScrollX = 0f
     private var sampleScrollY = 0f
 
+    /** A new Android gesture also closes one whose final event never arrived. */
+    fun beginGesture() {
+        if (contacts.isNotEmpty()) cancel()
+    }
+
     fun down(id: Int, x: Float, y: Float, time: Long) {
         if (contacts.isEmpty()) {
             startTime = time
@@ -133,8 +138,9 @@ internal class TouchpadGestures(
         out.scroll(-dx / contacts.size, -dy / contacts.size, anchor)
     }
 
-    fun up(id: Int, time: Long) {
+    fun up(id: Int, time: Long, cancelled: Boolean = false) {
         if (contacts.remove(id) == null) return
+        if (cancelled) travelled = true
         if (contacts.isNotEmpty()) {
             if (mode == Mode.SCROLLING || mode == Mode.MOVING) mode = Mode.ABSORBING
             return
