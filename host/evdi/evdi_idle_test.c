@@ -1172,14 +1172,20 @@ static void run_main_fifo_repeat_protocol(int width, int height, bool require_pa
     assert(read_preview_tag(reader) == 1 && "idle main-FIFO record must be one-byte repeat");
 
     if (rows) {
-        memset(g_framebuffer + 6 * (size_t)g_mode_stride, 0, 2 * (size_t)g_mode_stride);
+        const int row = height / 2 - 1;
+        /* The white prefix changes in RGB but still rounds to the same NV12. */
+        for (int y = 0; y < 2 * row; y++) {
+            unsigned char *line = g_framebuffer + (size_t)y * g_mode_stride;
+            for (int x = 0; x < width; x++) line[4 * x + g_off_b] = 254;
+        }
+        memset(g_framebuffer + 2 * row * (size_t)g_mode_stride, 0, 2 * (size_t)g_mode_stride);
         grab_now();
         unsigned char tag;
         do { tag = read_preview_tag(reader); } while (tag == 1);
-        assert(tag == 2 && "sparse row changes must keep the original seed");
+        assert(tag == 2 && "the NV12-equal prefix must not force a full capture record");
         unsigned char header[5];
         read_main_fifo_payload(reader, header, sizeof(header));
-        const unsigned char expected[] = { 1, 0, 3, 0, 1 };
+        const unsigned char expected[] = { 1, (unsigned char)(row >> 8), (unsigned char)row, 0, 1 };
         assert(memcmp(header, expected, sizeof(expected)) == 0);
         unsigned char payload[3 * width];
         read_main_fifo_payload(reader, payload, sizeof(payload));
@@ -1502,12 +1508,12 @@ static void no_reference_memory(void) {
     free(g_reference_frame);
     g_reference_frame = NULL; /* optional cache unavailable, as after malloc failure */
     grab_now();
-    assert(!capture_pixels_changed());
+    assert(first_changed_capture_row() == g_chroma_rows);
     consume();
     assert(g_write[0] == 16);
     g_framebuffer[g_off_r] = 255;
     grab_now();
-    assert(capture_pixels_changed());
+    assert(first_changed_capture_row() == 0);
     consume();
     assert(g_write[0] == 63);
 }
@@ -1534,7 +1540,14 @@ static void packed_dirty_rows_match_a_full_comparison(void) {
             grab_now();
             if (!g_latest_valid) continue;
             bool differs = memcmp(g_latest, g_write, (size_t)g_packed_size) != 0;
-            assert(capture_pixels_changed() == differs);
+            int first = first_changed_capture_row();
+            assert((first < g_chroma_rows) == differs);
+            for (int cy = 0; cy < first; cy++) {
+                const size_t offset = (size_t)cy * g_out_w;
+                const size_t uv = (size_t)g_out_w * g_out_h + offset;
+                assert(memcmp(g_latest + 2 * offset, g_write + 2 * offset, (size_t)2 * g_out_w) == 0);
+                assert(memcmp(g_latest + uv, g_write + uv, (size_t)g_out_w) == 0);
+            }
             if (differs) changed++;
             else equal++;
             if (!(random & 3)) consume();  /* Leave other frames queued across subsequent grabs. */

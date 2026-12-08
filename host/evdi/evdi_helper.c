@@ -1868,7 +1868,7 @@ static void stop_writer(void) {
    written and latest complete pictures. The writer's mask travels with its
    buffer and includes every change after selection, even an in-flight grab.
    Compare the marked rows exactly: a change may revert or quantize away. */
-static bool capture_pixels_changed(void) {
+static int first_changed_capture_row(void) {
     const size_t width = (size_t)g_out_w;
     const size_t luma_bytes = width * g_out_h;
     const int rows = g_chroma_rows;
@@ -1877,9 +1877,9 @@ static bool capture_pixels_changed(void) {
         const size_t row = width * cy;
         if (memcmp(g_latest + 2 * row, g_write + 2 * row, 2 * width) != 0 ||
                 memcmp(g_latest + luma_bytes + row, g_write + luma_bytes + row, width) != 0)
-            return true;
+            return cy;
     }
-    return false;
+    return rows;
 }
 
 /* Commit the preview mask and readiness under g_swap_mutex. A preview of
@@ -2504,12 +2504,14 @@ struct capture_record {
 };
 
 /* The old write mask covers every change since selection, including grabs
-   skipped during a slow write. Prepare spans before rotating that mask. */
-static bool capture_changed_rows(struct capture_record *record, unsigned char *pixels) {
+   skipped during a slow write. The initial comparison already ruled out
+   changes before first_changed_row. Prepare spans before rotating the mask. */
+static bool capture_changed_rows(struct capture_record *record, unsigned char *pixels,
+                                 int first_changed_row) {
     const size_t width = (size_t)g_out_w;
     const size_t luma = width * g_out_h;
     int spans = 0, covered = 0;
-    int first = next_mask_row(g_dirty_write, 0, g_chroma_rows, true);
+    int first = next_mask_row(g_dirty_write, first_changed_row, g_chroma_rows, true);
     while (first < g_chroma_rows) {
         int end = next_mask_row(g_dirty_write, first, g_chroma_rows, false);
         const int rows = end - first;
@@ -2536,9 +2538,9 @@ static bool capture_changed_rows(struct capture_record *record, unsigned char *p
 }
 
 static void prepare_capture_record(struct capture_record *record, enum capture_fifo_format format,
-        bool fresh, bool seeded, unsigned char *pixels) {
+        bool fresh, bool seeded, unsigned char *pixels, int first_changed_row) {
     if (format == CAPTURE_ROWS && fresh && seeded && g_chroma_rows <= UINT16_MAX
-            && capture_changed_rows(record, pixels)) return;
+            && capture_changed_rows(record, pixels, first_changed_row)) return;
     const bool repeat = format != CAPTURE_RAW && seeded && !fresh;
     record->count = 0;
     if (format != CAPTURE_RAW) {
@@ -2595,6 +2597,7 @@ static void *writer_thread(void *arg) {
 
     while (g_running) {
         int opened_fifo = 0;
+        int first_changed_row = 0;
         bool early_repeat = false;
         unsigned int configured_repeats = 0;
         uint64_t settled_repeat_epoch = 0;
@@ -2760,11 +2763,15 @@ static void *writer_thread(void *arg) {
             }
             if (now_ns >= deadline) {
                 /* An identical NV12 frame does not need space in the FIFO. */
-                if (have_frame && !opened_fifo && g_latest_valid && !capture_pixels_changed()) {
-                    g_latest_valid = 0;
-                    /* Do not clear dirty rows. A newer grab may have marked
-                       rows for a frame that is still being converted. */
-                    continue;
+                first_changed_row = 0;
+                if (have_frame && !opened_fifo && g_latest_valid) {
+                    first_changed_row = first_changed_capture_row();
+                    if (first_changed_row == g_chroma_rows) {
+                        g_latest_valid = 0;
+                        /* Do not clear dirty rows. A newer grab may have marked
+                           rows for a frame that is still being converted. */
+                        continue;
+                    }
                 }
                 struct pollfd fifo = { .fd = g_capture_fifo_fd, .events = POLLOUT };
                 if (poll(&fifo, 1, 0) != 1 || fifo.revents != POLLOUT) {
@@ -2810,7 +2817,7 @@ static void *writer_thread(void *arg) {
         const long long grab_us = g_latest_grab_us;
         struct capture_record record;
         prepare_capture_record(&record, format, fresh, have_seed && !opened_fifo,
-                               fresh ? g_latest : g_write);
+                               fresh ? g_latest : g_write, first_changed_row);
         if (fresh) {
             unsigned char *tmp = g_write;
             g_write = g_latest;
