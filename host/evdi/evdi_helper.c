@@ -1880,6 +1880,14 @@ static void stop_writer(void) {
     pthread_mutex_unlock(&g_swap_mutex);
 }
 
+static bool equal_capture_rows(const unsigned char *current, const unsigned char *previous,
+                               size_t width, size_t luma_bytes, int first, int rows) {
+    const size_t row = width * first;
+    const size_t bytes = width * rows;
+    return memcmp(current + 2 * row, previous + 2 * row, 2 * bytes) == 0
+        && memcmp(current + luma_bytes + row, previous + luma_bytes + row, bytes) == 0;
+}
+
 /* With g_swap_mutex held, unchanged rows are shared in content by the last
    written and latest complete pictures. The writer's mask travels with its
    buffer and includes every change after selection, even an in-flight grab.
@@ -1890,9 +1898,7 @@ static int first_changed_capture_row(void) {
     const int rows = g_chroma_rows;
     for (int cy = next_mask_row(g_dirty_write, 0, rows, true); cy < rows;
             cy = next_mask_row(g_dirty_write, cy + 1, rows, true)) {
-        const size_t row = width * cy;
-        if (memcmp(g_latest + 2 * row, g_write + 2 * row, 2 * width) != 0 ||
-                memcmp(g_latest + luma_bytes + row, g_write + luma_bytes + row, width) != 0)
+        if (!equal_capture_rows(g_latest, g_write, width, luma_bytes, cy, 1))
             return cy;
     }
     return rows;
@@ -2529,8 +2535,14 @@ static bool capture_changed_rows(struct capture_record *record, unsigned char *p
     int spans = 0, covered = 0;
     int first = next_mask_row(g_dirty_write, first_changed_row, g_chroma_rows, true);
     while (first < g_chroma_rows) {
-        int end = next_mask_row(g_dirty_write, first, g_chroma_rows, false);
+        const int end = next_mask_row(g_dirty_write, first, g_chroma_rows, false);
         const int rows = end - first;
+        /* Marks can accumulate across grabs even when a run ends up
+           identical to the last picture. The first run already differs. */
+        if (first != first_changed_row && equal_capture_rows(pixels, g_write, width, luma, first, rows)) {
+            first = next_mask_row(g_dirty_write, end, g_chroma_rows, true);
+            continue;
+        }
         covered += rows;
         if (spans == CAPTURE_MAX_ROW_SPANS || covered * 2 >= g_chroma_rows) return false;
         unsigned char *header = record->header + 2 + 4 * spans;
