@@ -15,6 +15,7 @@ import java.nio.ByteBuffer
 internal const val SPEAKER_RATE = 48_000
 internal const val SPEAKER_FRAME_BYTES = 2 * 2
 internal const val SPEAKER_PACKET_BYTES = SPEAKER_RATE / 50 * SPEAKER_FRAME_BYTES
+internal const val SPEAKER_DRAINED_GAP_NS = 200_000_000L
 
 internal enum class SpeakerBufferProfile(
     val trackMs: Int,
@@ -34,7 +35,7 @@ internal enum class SpeakerBufferProfile(
         if (sharesTrackSpace && separateStartThreshold) trackFrames + STANDARD.trackFrames else trackFrames
 
     fun canRecoverDrainedTrack(gapNs: Long, trackAgeNs: Long): Boolean =
-        sharesTrackSpace && gapNs in 200_000_000L..receiveMs * 1_000_000L &&
+        sharesTrackSpace && gapNs in SPEAKER_DRAINED_GAP_NS..receiveMs * 1_000_000L &&
             trackAgeNs >= trackMs * 1_000_000L
 
     companion object {
@@ -224,13 +225,21 @@ internal class SpeakerPcmQueue(private val separateStartThreshold: Boolean = fal
         hasBufferedAudio(SPEAKER_REFILL_BURST_BYTES - first.size)
 
     /** Give a real burst time to rebuild a reservoir after a network gap drained the native track. */
-    suspend fun awaitNetworkPcmRefill(first: ByteString, targetFrames: Int) {
+    suspend fun awaitNetworkPcmRefill(first: ByteString, targetFrames: Int, sustainedGapNs: Long = 0L) {
+        val targetBytes = targetFrames * SPEAKER_FRAME_BYTES - first.size
+        if (sustainedGapNs >= SPEAKER_DRAINED_GAP_NS) {
+            // After a stall in confirmed continuous playback, the first packet
+            // can precede the rest of the refill by another transport pause.
+            val waitMs = minOf(sustainedGapNs / 1_000_000L, SPEAKER_NETWORK_RECOVERY_MIN_MS)
+            withTimeoutOrNull(waitMs) { awaitBufferedPcm(targetBytes) }
+            return
+        }
         withTimeoutOrNull(SpeakerBufferProfile.STANDARD.trackMs.toLong()) {
             // A short isolated sound still gets the existing short-clip wait.
             withTimeoutOrNull(SPEAKER_SHORT_CLIP_WAIT_MS) {
                 awaitBufferedPcm(SPEAKER_REFILL_BURST_BYTES - first.size)
             }
-            if (hasPcmRefill(first)) awaitBufferedPcm(targetFrames * SPEAKER_FRAME_BYTES - first.size)
+            if (hasPcmRefill(first)) awaitBufferedPcm(targetBytes)
         }
     }
 

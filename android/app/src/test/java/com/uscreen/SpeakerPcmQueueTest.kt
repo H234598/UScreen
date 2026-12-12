@@ -280,6 +280,43 @@ class SpeakerPcmQueueTest {
         assertEquals(next, queue.receiveWithin(0))
     }
 
+    @Test fun sustainedNetworkRefillKeepsASparsePrefixAcrossASecondDeliveryPause() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val gapNs = 402_781_000L
+        val capacity = 40_320
+        val target = SpeakerTrackSnapshot(0, 0, capacity).networkRecoveryFrames(gapNs, capacity)
+        val packetFrames = 512
+        val packets = List((target + packetFrames - 1) / packetFrames) { marker ->
+            ByteArray(packetFrames * SPEAKER_FRAME_BYTES) { marker.toByte() }.toByteString()
+        }
+        queue.offer(packets.first())
+        val first = queue.receive()
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+            queue.awaitNetworkPcmRefill(first, target, sustainedGapNs = gapNs)
+        }
+        delay(255)
+        assertFalse(waiting.isCompleted)
+        packets.drop(1).forEach(queue::offer)
+        withTimeout(1_000) { waiting.await() }
+
+        val packetBytes = packets.first().size
+        val output = ByteArray(packets.size * packetBytes)
+        assertEquals(output.size, queue.copyPcmRefill(first, output, capacity))
+        assertArrayEquals(ByteArray(output.size) { offset -> (offset / packetBytes).toByte() }, output)
+        assertNull(queue.receiveWithin(0))
+    }
+
+    @Test fun sustainedNetworkRefillHasABoundedWaitWhenNoBurstFollows() = runBlocking {
+        val queue = highJitterQueue(opus = false)
+        val first = ByteArray(512 * SPEAKER_FRAME_BYTES) { 1 }.toByteString()
+        withTimeout(750) { queue.awaitNetworkPcmRefill(first, 19_200, sustainedGapNs = 800_000_000L) }
+        assertFalse(queue.hasPcmRefill(first))
+        val next = ByteArray(512 * SPEAKER_FRAME_BYTES) { 2 }.toByteString()
+        queue.offer(next)
+        assertEquals(next, queue.receiveWithin(0))
+        assertNull(queue.receiveWithin(0))
+    }
+
     @Test fun idleResumeBuildsAReservoirAcrossPacedPcmArrivals() = runBlocking {
         val queue = highJitterQueue(opus = false)
         val packetFrames = 512

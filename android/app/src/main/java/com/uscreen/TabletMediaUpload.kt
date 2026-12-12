@@ -563,6 +563,9 @@ internal class TabletMediaUpload(
                 } else frames.receive()
             }
             val networkPcm = profile.sharesTrackSpace && opus == null
+            val sustainedPcmRecovery = profile == SpeakerBufferProfile.HIGH_JITTER && opus == null && shortClip != null
+            val sustainedPcmFrames = SpeakerBufferProfile.STANDARD.trackFrames
+            var recentPcmFrames = 0
             while (true) {
                 var next: ByteString? = null
                 val refilling = rebuffer
@@ -596,9 +599,11 @@ internal class TabletMediaUpload(
                 val previousTrackWriteCompletedNs = lastTrackWriteCompletedNs
                 var recoveryFrames = 0
                 var idleHead: Int? = null
+                var continuingPcmRun = false
                 if (profile.sharesTrackSpace && pendingPadding == null && shortClip?.isPending != true) {
                     val now = System.nanoTime()
                     val gap = now - previousTrackWriteCompletedNs
+                    continuingPcmRun = sustainedPcmRecovery && gap in 1 until SPEAKER_DRAINED_GAP_NS
                     val resumedAfterIdle = previousTrackWriteCompletedNs != 0L && gap > profile.receiveMs * 1_000_000L
                     if (resumedAfterIdle || profile.canRecoverDrainedTrack(gap, now - trackStartedNs)) {
                         // The duration of a quiet period does not estimate
@@ -614,7 +619,10 @@ internal class TabletMediaUpload(
                                 if (shortClip == null) recoveryFrames = 0
                                 else frames.awaitNetworkIdleRefill(packet, recoveryFrames)
                             } else if (opus == null) {
-                                frames.awaitNetworkPcmRefill(packet, recoveryFrames)
+                                val sustainedGapNs = if (sustainedPcmRecovery && recentPcmFrames >= sustainedPcmFrames) {
+                                    gap
+                                } else 0L
+                                frames.awaitNetworkPcmRefill(packet, recoveryFrames, sustainedGapNs)
                             }
                         }
                     }
@@ -660,7 +668,12 @@ internal class TabletMediaUpload(
                         "sincePaddingUs=${(nextWriteNs - padding.startedNs) / 1000}, headBefore=$headBefore, " +
                         "padAheadFrames=${padding.remainingAt(headBefore)}, routedType=${routedType ?: "unknown"}")
                 }
-                writtenFrames += pcmBytes / SPEAKER_FRAME_BYTES
+                val pcmFrames = pcmBytes / SPEAKER_FRAME_BYTES
+                writtenFrames += pcmFrames
+                if (sustainedPcmRecovery) {
+                    if (!continuingPcmRun) recentPcmFrames = 0
+                    recentPcmFrames = minOf(recentPcmFrames + pcmFrames, sustainedPcmFrames)
+                }
                 refillFrames += refillBytes / SPEAKER_FRAME_BYTES
                 frames.completeTrackWrite()
                 val previousUnderruns = underruns.count
