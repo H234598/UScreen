@@ -27,6 +27,8 @@ please add yours.
 | Omarchy Quarto (Arch) | Hyprland | Intel UHD (Comet Lake-U), `h264_vaapi` | works with a Galaxy Tab S7+ (1.2.14, PKGBUILD) over USB; S Pen works; capture to FIFO p50 16.5 ms | [issue #56](https://github.com/majmichu1/UScreen/issues/56) |
 | Ultramarine 44 (Fedora 44) | KDE Plasma, Wayland | Intel Iris Xe (Alder Lake), `h264_vaapi` | works with a Galaxy Tab S10 FE (1.2.14, `.rpm`, evdi 1.15.1 built from source) over USB; pen pressure, tilt, hover and button confirmed; encode→display p50 32.9 ms | [issue #59](https://github.com/majmichu1/UScreen/issues/59) |
 | Ubuntu 22.04 LTS | not stated | AMD Ryzen 7 PRO, `libx264` | works with a Lenovo Tab M10 Plus (3rd gen) (1.2.15, `.deb`); the reporter set 30 fps for smooth use | [issue #62](https://github.com/majmichu1/UScreen/issues/62) |
+| Garuda Linux (KDE Lite) | KDE Plasma | AMD Ryzen 9 5900X, `libx264` | works with an NVIDIA Shield Tablet on LineageOS 15.1 (1.2.15); encode→display p50 89 ms, p95 127 ms | [issue #63](https://github.com/majmichu1/UScreen/issues/63) |
+| Q4OS Andromeda | KDE Plasma 6.2 | `h264_vaapi` | works with a Lenovo Idea Tab Plus (Android 16, Tab Pen Plus) on the same laptop as #17 (1.2.15); 1920x1200 at 60 fps gave about 250 ms, 2560x1600 at 90 fps was too slow | [issue #66](https://github.com/majmichu1/UScreen/issues/66) |
 
 Requirements that follow from the design:
 
@@ -80,6 +82,8 @@ Requirements that follow from the design:
 | Amazon Fire 7 (9th gen) | Fire OS 7 (Android 9) | — | works over micro USB at 60 fps / 20 Mbps; MediaTek MT8163 decoder | [issue #27](https://github.com/majmichu1/UScreen/issues/27) |
 | Samsung Galaxy Tab A9+ | 16 | — | works on Ubuntu 26.04 GNOME | [issue #28](https://github.com/majmichu1/UScreen/issues/28) |
 | Lenovo Tab4 8 Plus (TB-8704F) | 11 | — | works on Fedora 44 Cinnamon | [issue #46](https://github.com/majmichu1/UScreen/issues/46) |
+| CachyOS | KDE Plasma 6.8.3, Wayland | Intel (Raptor Lake) iGPU, `h264_vaapi` | works with a Galaxy Tab S7 (Android 13, S Pen) (1.2.16); encode→display p50 about 127 ms, p95 about 135 ms; about 10 s to connect after start | [issue #68](https://github.com/majmichu1/UScreen/issues/68) |
+| Linux Mint 22.3 | i3 (X11) | AMD Radeon 680M, `h264_vaapi` | works with a Google Pixel 8a (Android 17, touch only) (1.2.19), after building evdi 1.15.1 for kernel 7.0.0; encode→display p50 about 20 ms at 2400x1080 60 fps | [issue #72](https://github.com/majmichu1/UScreen/issues/72) |
 
 Any Android 8.1+ device with a hardware H.264 decoder should work — the app
 reports its own panel size and the virtual display is generated to match.

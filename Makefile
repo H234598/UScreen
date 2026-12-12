@@ -1,6 +1,6 @@
 .PHONY: all build build-helper build-speaker-helper install clean run android adb edid status stop list dist setup-system publish release-metadata
 
-VERSION = 1.2.15
+VERSION = 1.2.19
 
 CARGO = cargo
 CC = gcc

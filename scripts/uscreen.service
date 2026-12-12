@@ -10,13 +10,18 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 Environment=USCREEN_MANAGE_ADB=1
+# Take over from a daemon started outside the service.
+ExecStartPre=-%h/.local/bin/uscreen stop
 ExecStartPre=-%h/.local/bin/uscreen x11-restart-pre
 # No --edid here on purpose: passing one pins the virtual display to a single
 # baked-in resolution and disables auto-resolution, so the display would stop
 # following the tablet. Without it the daemon generates an EDID at runtime for
 # whatever resolution is configured or reported.
 ExecStart=%h/.local/bin/uscreen --helper %h/.local/bin/evdi_helper start
-ExecStop=%h/.local/bin/uscreen stop
+# No ExecStop: systemd's SIGTERM stops the daemon. An ExecStop would also run
+# after `uscreen stop` and take down a daemon started right after it.
+# mixed: only the daemon is signalled, so it can wind its helper and ffmpeg down.
+KillMode=mixed
 Restart=on-failure
 RestartSec=3
 StandardOutput=journal

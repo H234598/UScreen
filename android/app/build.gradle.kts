@@ -27,8 +27,8 @@ android {
             if (applicationId == "com.uscreen") "UScreen Display" else "UScreen Media"
         minSdk = if (providers.gradleProperty("uscreenLegacyAndroid").orNull == "true") 23 else 27
         targetSdk = 34
-        versionCode = 24
-        versionName = "1.2.15"
+        versionCode = 28
+        versionName = "1.2.19"
     }
 
     if (keystoreProps.isNotEmpty()) {

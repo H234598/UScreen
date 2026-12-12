@@ -31,38 +31,61 @@ static CAPTURE_HELPERS: Mutex<Vec<(u32, u32, u64)>> = Mutex::new(Vec::new());
 // A request only stays eligible while its enable task holds these targets.
 static PENDING_ENABLE: Mutex<Vec<Weak<[Target]>>> = Mutex::new(Vec::new());
 
-/// One native RandR subscription for the daemon. Notify input listeners when
-/// RandR reports a new layout or the current layout cannot be read.
-pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+struct Changes {
+    output: tokio::sync::watch::Receiver<()>,
+    device: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+fn changes() -> Option<&'static Changes> {
     use std::os::fd::{AsFd, OwnedFd};
     use tokio::io::{Interest, unix::{AsyncFd, AsyncFdReadyGuard}};
     use x11rb::connection::Connection;
-    use x11rb::protocol::{randr::{ConnectionExt, NotifyMask}, Event};
-    static CHANGES: std::sync::OnceLock<Option<tokio::sync::watch::Receiver<()>>> = std::sync::OnceLock::new();
+    use x11rb::protocol::{
+        randr::{ConnectionExt as _, NotifyMask},
+        xinput::{ConnectionExt as _, DeviceType, EventMask, HierarchyMask, XIEventMask},
+        Event,
+    };
+    static CHANGES: std::sync::OnceLock<Option<Changes>> = std::sync::OnceLock::new();
     if !active() { return None; }
     CHANGES.get_or_init(|| {
         let (conn, screen) = x11rb::connect(None).ok()?;
         let root = conn.setup().roots[screen].root;
         conn.randr_select_input(root, NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE)
             .ok()?.check().ok()?;
+        let watch_devices = conn.xinput_xi_query_version(2, 0).ok().and_then(|c| c.reply().ok()).is_some()
+            && conn.xinput_xi_select_events(
+                root, &[EventMask { deviceid: 0, mask: vec![XIEventMask::HIERARCHY] }],
+            ).ok().and_then(|c| c.check().ok()).is_some();
+        if !watch_devices {
+            warn!("XInput2 hierarchy events are unavailable for late stylus mapping");
+        }
         let fd = conn.stream().as_fd().try_clone_to_owned().ok()?;
         let socket = AsyncFd::with_interest(fd, Interest::READABLE).ok()?;
-        let (tx, rx) = tokio::sync::watch::channel(());
+        let (out_tx, output) = tokio::sync::watch::channel(());
+        let (device_tx, device) = tokio::sync::watch::channel(());
         tokio::spawn(async move {
             let mut last_layout = None;
             let mut readable: Option<AsyncFdReadyGuard<'_, OwnedFd>> = None;
             loop {
                 let mut changed = false;
+                let mut device_added = false;
                 // Start by draining events buffered during subscription setup.
                 loop {
                     match conn.poll_for_event() {
                         Ok(Some(Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_))) => changed = true,
+                        Ok(Some(Event::XinputHierarchy(event))) => {
+                            let added = HierarchyMask::SLAVE_ADDED | HierarchyMask::SLAVE_ATTACHED | HierarchyMask::DEVICE_ENABLED;
+                            device_added |= event.infos.iter().any(|info| {
+                                info.type_ == DeviceType::SLAVE_POINTER && u32::from(info.flags & added) != 0
+                            });
+                        }
                         Ok(Some(_)) => {}
                         Ok(None) => break,
                         Err(error) => { warn!("X11 monitor subscription ended: {}", error); return; }
                     }
                 }
                 if let Some(mut ready) = readable.take() { ready.clear_ready(); }
+                if device_added { device_tx.send_replace(()); }
                 if changed {
                     // Keep the full current output, including the screen size
                     // and rotation, which also affect input mapping.
@@ -71,7 +94,7 @@ pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
                         _ => None,
                     };
                     if layout.is_none() || layout != last_layout {
-                        let _ = tx.send(());
+                        out_tx.send_replace(());
                     }
                     last_layout = layout;
                 }
@@ -81,13 +104,24 @@ pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
                 }
             }
         });
-        Some(rx)
-    }).as_ref().map(|rx| {
-        let mut rx = rx.clone();
-        // Each input listener reads the layout once before waiting for changes.
+        Some(Changes { output, device: watch_devices.then_some(device) })
+    }).as_ref()
+}
+
+/// Notify input listeners when RandR reports a changed layout.
+pub fn output_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+    changes().map(|watches| {
+        let mut rx = watches.output.clone();
         rx.borrow_and_update();
         rx
     })
+}
+
+/// Notify input listeners when Xorg creates or enables a slave pointer.
+pub fn device_changes() -> Option<tokio::sync::watch::Receiver<()>> {
+    let mut rx = changes()?.device.clone()?;
+    rx.borrow_and_update();
+    Some(rx)
 }
 
 fn command_exists(name: &str) -> bool {
@@ -1191,9 +1225,9 @@ pub(crate) fn point_at_scroll_anchor(output: &str, x: f64, y: f64) -> anyhow::Re
     Ok(())
 }
 
-fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize> {
+fn map_current_devices(wanted: &[String], output: &str, watch_tools: bool) -> anyhow::Result<usize> {
     use x11rb::connection::Connection;
-    use x11rb::protocol::{xinput, xproto::{self, PropMode}};
+    use x11rb::protocol::{xinput::{self, DeviceType}, xproto::{self, PropMode}};
     use xinput::ConnectionExt as _;
     use xproto::ConnectionExt as _;
 
@@ -1213,9 +1247,14 @@ fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize>
     let mut mapped = 0;
     for name in wanted {
         let mut found = false;
+        let mut tablet_parent = false;
         for device in &devices {
             let Ok(listed) = std::str::from_utf8(&device.name) else { continue };
             if !belongs_to(listed, name) {
+                continue;
+            }
+            if device.type_ != DeviceType::SLAVE_POINTER || !device.enabled {
+                tablet_parent |= listed == name && device.enabled && device.type_ == DeviceType::SLAVE_KEYBOARD;
                 continue;
             }
             let existing = conn.xinput_xi_get_property(device.deviceid, false, property, float, 0, 9)?.reply()?;
@@ -1231,38 +1270,72 @@ fn map_current_devices(wanted: &[String], output: &str) -> anyhow::Result<usize>
             }
             found = true;
         }
-        mapped += usize::from(found);
+        // libinput creates the actual pointer tools on first proximity.
+        mapped += usize::from(found || (tablet_parent && watch_tools));
     }
     Ok(mapped)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlaveDevice {
+    Pointer,
+    Keyboard,
+}
+
+fn parse_xinput_line(line: &str) -> Option<(&str, &str, SlaveDevice)> {
+    let (name, rest) = line.split_once("\tid=")?;
+    let name = name.trim_start_matches(|c: char| c.is_whitespace() || "⎡⎜⎣↳∼".contains(c)).trim();
+    let id = rest.split_whitespace().next()?;
+    if name.is_empty() || id.parse::<u16>().is_err() { return None; }
+    let mut kind = rest.split_once('[')?.1.split_once(']')?.0.split_whitespace();
+    if kind.next()? != "slave" { return None; }
+    let device = match kind.next()? {
+        "pointer" => SlaveDevice::Pointer,
+        "keyboard" => SlaveDevice::Keyboard,
+        _ => return None,
+    };
+    Some((name, id, device))
 }
 
 /// Map each group of matching XInput devices onto the named output.
 pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
     let names: Vec<String> = wanted.iter().map(|name| name.to_string()).collect();
     let target = output.to_owned();
+    let watch_tools = changes().and_then(|watches| watches.device.as_ref())
+        .is_some_and(|rx| rx.has_changed().is_ok());
     if let Ok(Ok(mapped)) =
-        tokio::task::spawn_blocking(move || map_current_devices(&names, &target)).await
+        tokio::task::spawn_blocking(move || map_current_devices(&names, &target, watch_tools)).await
     {
         return mapped;
     }
 
-    let Some((true, listing)) = run("xinput", &["list", "--name-only"]).await else {
+    let Some((true, listing)) = run("xinput", &["list", "--short"]).await else {
         return 0;
     };
     let mut done = 0;
     for w in wanted {
-        let mut ok = false;
-        for listed in listing.lines().map(str::trim).filter(|l| belongs_to(l, w)) {
-            match run("xinput", &["map-to-output", listed, output]).await {
+        let mut found = false;
+        let mut parent = false;
+        let mut ok = true;
+        for (listed, id, kind) in listing.lines().filter_map(parse_xinput_line) {
+            if !belongs_to(listed, w) { continue; }
+            if kind == SlaveDevice::Keyboard {
+                parent |= listed == *w;
+                continue;
+            }
+            found = true;
+            match run("xinput", &["map-to-output", id, output]).await {
                 Some((true, _)) => {
                     info!("Mapped '{}' to output {}", listed, output);
-                    ok = true;
                 }
-                Some((false, text)) => warn!("xinput map-to-output '{}': {}", listed, text.trim()),
-                None => warn!("xinput could not be run"),
+                Some((false, text)) => {
+                    warn!("xinput map-to-output '{}': {}", listed, text.trim());
+                    ok = false;
+                }
+                None => return done,
             }
         }
-        done += ok as usize;
+        done += usize::from(if found { ok } else { parent && watch_tools });
     }
     done
 }
@@ -1270,6 +1343,24 @@ pub async fn map_devices(wanted: &[&str], output: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xinput_lists_distinguish_lazy_pointer_tools_from_the_pen_parent() {
+        let rows = [
+            "⎣ Virtual core keyboard       \tid=3\t[master keyboard (2)]",
+            "    ↳ UScreen Pen             \tid=19\t[slave  keyboard (3)]",
+            "⎜   ↳ UScreen Pen Pen (0)     \tid=20\t[slave  pointer  (2)]",
+            "⎜   ↳ UScreen Pen 2 Eraser (0)\tid=21\t[slave  pointer (2)]",
+        ];
+        let devices: Vec<_> = rows.into_iter().filter_map(parse_xinput_line).collect();
+        assert_eq!(devices, [
+            ("UScreen Pen", "19", SlaveDevice::Keyboard),
+            ("UScreen Pen Pen (0)", "20", SlaveDevice::Pointer),
+            ("UScreen Pen 2 Eraser (0)", "21", SlaveDevice::Pointer),
+        ]);
+        assert!(belongs_to(devices[1].0, "UScreen Pen"));
+        assert!(!belongs_to(devices[2].0, "UScreen Pen"));
+    }
 
     #[tokio::test]
     async fn restore_requires_a_connected_connector_even_with_a_live_helper_and_edid() {

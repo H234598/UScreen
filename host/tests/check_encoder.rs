@@ -74,6 +74,26 @@ fn review_probe_uses_the_explicit_device_and_explicit_auto_selection() {
 }
 
 #[test]
+fn main10_probe_checks_the_requested_hevc_profile_on_the_selected_device() {
+    let root = std::env::temp_dir().join(format!("uscreen-main10-test-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let ffmpeg = root.join("ffmpeg");
+    std::fs::write(&ffmpeg, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/used-args\"\n").unwrap();
+    std::fs::set_permissions(&ffmpeg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let check = |encoder: &str| Command::new(env!("CARGO_BIN_EXE_uscreen"))
+        .args(["check-encoder", "--ten-bit", "--vaapi-device", "/dev/dri/renderD129", "--", encoder])
+        .env("HOME", &root).env("PATH", &root).output().unwrap();
+    let output = check("hevc_vaapi");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let args = std::fs::read_to_string(root.join("used-args")).unwrap();
+    assert!(args.contains("-vaapi_device\n/dev/dri/renderD129\n"));
+    assert!(args.contains("-vf\nformat=p010le,hwupload\n"));
+    assert!(args.contains("-profile:v\nmain10\n"));
+    assert!(!check("h264_vaapi").status.success());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn review_slow_probe_is_not_reported_as_a_daemon() {
     let root = std::env::temp_dir().join(format!("uscreen-status-test-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

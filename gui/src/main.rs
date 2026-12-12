@@ -218,10 +218,6 @@ fn pid_path() -> PathBuf {
 }
 
 fn find_uscreen_bin() -> Option<PathBuf> {
-    let installed = PathBuf::from(format!("{}/.local/bin/uscreen", home()));
-    if installed.exists() {
-        return Some(installed);
-    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("uscreen");
@@ -229,6 +225,10 @@ fn find_uscreen_bin() -> Option<PathBuf> {
                 return Some(sibling);
             }
         }
+    }
+    let installed = PathBuf::from(format!("{}/.local/bin/uscreen", home()));
+    if installed.exists() {
+        return Some(installed);
     }
     // Fall back to PATH
     if Command::new("uscreen").arg("--version").output().is_ok() {
@@ -462,11 +462,14 @@ impl DaemonAction {
     }
 }
 
-fn check_encoder(encoder: &str, vaapi_device: &str) -> Result<(), String> {
+fn check_encoder(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Result<(), String> {
     let bin = find_uscreen_bin().ok_or("uscreen binary not found — run `make install`")?;
-    let out = Command::new(bin)
-        .args(["check-encoder", "--vaapi-device", vaapi_device, "--", encoder])
-        .output()
+    let mut command = Command::new(bin);
+    command.args(["check-encoder", "--vaapi-device", vaapi_device]);
+    if ten_bit {
+        command.arg("--ten-bit");
+    }
+    let out = command.args(["--", encoder]).output()
         .map_err(|e| format!("Could not check encoder: {}", e))?;
     if out.status.success() {
         Ok(())
@@ -603,10 +606,11 @@ impl App {
         };
         let encoder = applied.encoder.clone();
         let vaapi_device = applied.vaapi_device.clone();
+        let ten_bit = applied.ten_bit && matches!(encoder.as_str(), "hevc_vaapi" | "hevc_nvenc");
         let (tx, result) = mpsc::channel();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(check_encoder(&encoder, &vaapi_device));
+            let _ = tx.send(check_encoder(&encoder, &vaapi_device, ten_bit));
             ctx.request_repaint();
         });
         self.encoder_check = Some(EncoderCheck {
@@ -918,7 +922,8 @@ impl eframe::App for App {
                         .selected_text(match self.cfg.encoder.as_str() {
                             "h264_nvenc" => "NVIDIA H.264 (NVENC)",
                             "hevc_nvenc" => "NVIDIA HEVC (NVENC)",
-                            "h264_vaapi" | "vaapih264enc" => "AMD / Intel (VAAPI)",
+                            "h264_vaapi" | "vaapih264enc" => "AMD / Intel H.264 (VAAPI)",
+                            "hevc_vaapi" => "AMD / Intel HEVC (VAAPI)",
                             "libx264" => "CPU (libx264)",
                             other => other,
                         })
@@ -936,7 +941,12 @@ impl eframe::App for App {
                             ui.selectable_value(
                                 &mut self.cfg.encoder,
                                 "h264_vaapi".to_string(),
-                                "AMD / Intel (VAAPI)",
+                                "AMD / Intel H.264 (VAAPI)",
+                            );
+                            ui.selectable_value(
+                                &mut self.cfg.encoder,
+                                "hevc_vaapi".to_string(),
+                                "AMD / Intel HEVC (VAAPI)",
                             );
                             ui.selectable_value(
                                 &mut self.cfg.encoder,

@@ -87,7 +87,7 @@ pub async fn ensure_vaapi_device(configured: &str, encoder: &str) -> bool {
                 return configured.to_string();
             }
             for node in render_nodes() {
-                if probe_with(encoder, Some(&node)).await.is_ok() {
+                if probe_with(encoder, Some(&node), false).await.is_ok() {
                     if node != DEFAULT_VAAPI_DEVICE {
                         info!(%encoder, "VAAPI device: {} ({} cannot encode here)", node, DEFAULT_VAAPI_DEVICE);
                     }
@@ -107,14 +107,15 @@ pub(crate) async fn ensure_configured_vaapi(encoder: &str) {
 }
 
 /// Extra ffmpeg arguments an encoder needs before it will accept a frame.
-fn setup_args(encoder: &str, vaapi_device: &str) -> Vec<String> {
+fn setup_args(encoder: &str, vaapi_device: &str, ten_bit: bool) -> Vec<String> {
     match encoder {
         "h264_vaapi" | "hevc_vaapi" => vec![
             "-vaapi_device".into(),
             vaapi_device.into(),
             "-vf".into(),
-            "format=nv12,hwupload".into(),
+            if ten_bit { "format=p010le,hwupload" } else { "format=nv12,hwupload" }.into(),
         ],
+        "hevc_nvenc" if ten_bit => vec!["-vf".into(), "format=p010le".into()],
         _ => vec![],
     }
 }
@@ -128,30 +129,41 @@ pub async fn probe(encoder: &str) -> Result<(), String> {
 }
 
 pub async fn probe_on_device(encoder: &str, configured: Option<&str>) -> Result<(), String> {
+    probe_profile(encoder, configured, false).await
+}
+
+pub async fn probe_ten_bit(encoder: &str, configured: Option<&str>) -> Result<(), String> {
+    if !matches!(encoder, "hevc_vaapi" | "hevc_nvenc") {
+        return Err("Main10 requires the HEVC VAAPI or NVENC encoder".into());
+    }
+    probe_profile(encoder, configured, true).await
+}
+
+async fn probe_profile(encoder: &str, configured: Option<&str>, ten_bit: bool) -> Result<(), String> {
     if encoder.contains("vaapi") && vaapi_render_node(encoder).1.get().is_none() {
         let value = configured.map(str::to_owned)
             .unwrap_or_else(|| crate::config::FileConfig::load().vaapi_device);
-        if ensure_vaapi_device(&value, encoder).await {
+        if ensure_vaapi_device(&value, encoder).await && !ten_bit {
             return Ok(());
         }
     }
-    probe_with(encoder, None).await
+    probe_with(encoder, configured.filter(|device| !device.is_empty()), ten_bit).await
 }
 
 /// `probe`, on a given VAAPI render node (`None` = the settled one).
-async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>) -> Result<(), String> {
-    probe_sample(encoder, vaapi_device_override, "color=size=256x144:rate=1", &[]).await
+async fn probe_with(encoder: &str, vaapi_device_override: Option<&str>, ten_bit: bool) -> Result<(), String> {
+    probe_sample(encoder, vaapi_device_override, "color=size=256x144:rate=1", &[], ten_bit).await
 }
 
 pub(crate) async fn probe_hevc_mode(
     (width, height): (u32, u32), fps: u32, options: &[String],
 ) -> Result<(), String> {
     let sample = format!("color=size={width}x{height}:rate={fps}");
-    probe_sample("hevc_vaapi", None, &sample, options).await
+    probe_sample("hevc_vaapi", None, &sample, options, false).await
 }
 
 async fn probe_sample(
-    encoder: &str, vaapi_device_override: Option<&str>, sample: &str, options: &[String],
+    encoder: &str, vaapi_device_override: Option<&str>, sample: &str, options: &[String], ten_bit: bool,
 ) -> Result<(), String> {
     let device = vaapi_device_override.map(str::to_string).unwrap_or_else(|| vaapi_device(encoder));
     let mut args: Vec<String> = [
@@ -166,18 +178,20 @@ async fn probe_sample(
         "lavfi",
         "-i",
         sample,
-        // NVENC refuses anything smaller than about 145x49, and lavfi's
-        // default is RGB, which no hardware encoder takes.
-        "-pix_fmt",
-        "nv12",
         "-frames:v",
         "1",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    args.extend(setup_args(encoder, &device));
+    if !ten_bit {
+        args.extend(["-pix_fmt", "nv12"].map(String::from));
+    }
+    args.extend(setup_args(encoder, &device, ten_bit));
     args.extend(["-c:v", encoder].map(String::from));
+    if ten_bit {
+        args.extend(["-profile:v", "main10"].map(String::from));
+    }
     args.extend_from_slice(options);
     args.extend(["-f", "null", "-"].map(String::from));
     let run = tokio::process::Command::new("ffmpeg")
@@ -350,11 +364,11 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires FFmpeg with libx264"]
     async fn encoder_probe_requires_an_encoded_frame() {
-        probe_sample("libx264", None, "color=size=256x144:rate=1:duration=1", &[])
+        probe_sample("libx264", None, "color=size=256x144:rate=1:duration=1", &[], false)
             .await
             .expect("one frame must pass the encoder probe");
         assert!(
-            probe_sample("libx264", None, "color=size=256x144:rate=1:duration=0", &[])
+            probe_sample("libx264", None, "color=size=256x144:rate=1:duration=0", &[], false)
                 .await
                 .is_err(),
             "an empty output must fail the encoder probe"
@@ -363,10 +377,12 @@ mod tests {
 
     #[test]
     fn vaapi_setup_names_the_chosen_render_node() {
-        let a = setup_args("h264_vaapi", "/dev/dri/renderD129");
+        let a = setup_args("h264_vaapi", "/dev/dri/renderD129", false);
         assert_eq!(a[0], "-vaapi_device");
         assert_eq!(a[1], "/dev/dri/renderD129");
-        assert!(setup_args("h264_nvenc", "/dev/dri/renderD129").is_empty());
+        assert_eq!(setup_args("hevc_vaapi", "/dev/dri/renderD129", true)[3], "format=p010le,hwupload");
+        assert_eq!(setup_args("hevc_nvenc", "", true), ["-vf", "format=p010le"]);
+        assert!(setup_args("h264_nvenc", "/dev/dri/renderD129", false).is_empty());
     }
 
     #[test]

@@ -388,18 +388,33 @@ async fn check_tablet(r: &mut Report, cfg: &FileConfig) {
     if let Some(out) = output_of("adb", &codec_args).await {
         let hevc = out.contains("video/hevc");
         let main10 = out.contains("Main10");
+        let hevc_enc = recommended_hevc_encoder(&cfg.encoder, crate::encoders::nvidia_gpu_present());
         match (hevc, main10, cfg.encoder.contains("hevc")) {
             (_, _, true) => r.line(Level::Ok, "tablet codec", "HEVC, and the host is sending it"),
             (true, true, false) => {
                 r.line(Level::Ok, "tablet codec", "HEVC Main10 supported in hardware");
-                r.hint(
-                    "optional: switch the encoder to hevc_nvenc for sharper text at the same \
-                     bitrate, and tick 10-bit to smooth gradients",
-                );
+                if crate::encoders::probe_on_device(hevc_enc, Some(&cfg.vaapi_device)).await.is_ok() {
+                    if crate::encoders::probe_ten_bit(hevc_enc, Some(&cfg.vaapi_device)).await.is_ok() {
+                        r.hint(&format!(
+                            "optional: switch the encoder to {} for sharper text at the same \
+                             bitrate, and tick 10-bit to smooth gradients",
+                            hevc_enc
+                        ));
+                    } else {
+                        r.hint(&format!(
+                            "optional: switch the encoder to {} for sharper text at the same bitrate",
+                            hevc_enc
+                        ));
+                    }
+                    hint_vaapi_hevc_latency(r, hevc_enc);
+                }
             }
             (true, false, false) => {
                 r.line(Level::Ok, "tablet codec", "HEVC supported (8-bit)");
-                r.hint("optional: switch the encoder to hevc_nvenc for sharper text");
+                if crate::encoders::probe_on_device(hevc_enc, Some(&cfg.vaapi_device)).await.is_ok() {
+                    r.hint(&format!("optional: switch the encoder to {} for sharper text", hevc_enc));
+                    hint_vaapi_hevc_latency(r, hevc_enc);
+                }
             }
             (false, _, false) => r.line(
                 Level::Ok,
@@ -934,6 +949,22 @@ fn report_transport(r: &mut Report, serial: &str) {
     }
 }
 
+/// HEVC over VAAPI backed up badly on an Intel iGPU at 2960x1848, so the
+/// suggestion comes with the way back.
+fn hint_vaapi_hevc_latency(r: &mut Report, encoder: &str) {
+    if encoder == "hevc_vaapi" {
+        r.hint("some GPUs encode HEVC much slower than H.264: if it lags, go back to h264_vaapi");
+    }
+}
+
+fn recommended_hevc_encoder(configured: &str, has_nvidia: bool) -> &'static str {
+    if configured.ends_with("_vaapi") || !has_nvidia {
+        "hevc_vaapi"
+    } else {
+        "hevc_nvenc"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +976,15 @@ mod tests {
         assert_eq!(kwin_version("kwin 6.8"), Some((6, 8, 0)));
         assert_eq!(kwin_version(""), None);
         assert_eq!(kwin_version("kwin"), None);
+    }
+
+    #[test]
+    fn recommends_hevc_encoder_matching_host_gpu() {
+        assert_eq!(recommended_hevc_encoder("h264_vaapi", false), "hevc_vaapi");
+        assert_eq!(recommended_hevc_encoder("h264_vaapi", true), "hevc_vaapi");
+        assert_eq!(recommended_hevc_encoder("h264_nvenc", false), "hevc_vaapi");
+        assert_eq!(recommended_hevc_encoder("h264_nvenc", true), "hevc_nvenc");
+        assert_eq!(recommended_hevc_encoder("libx264", false), "hevc_vaapi");
+        assert_eq!(recommended_hevc_encoder("libx264", true), "hevc_nvenc");
     }
 }

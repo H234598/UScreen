@@ -167,6 +167,9 @@ enum Commands {
         /// Render node to check; an explicit empty value selects a device automatically
         #[arg(long)]
         vaapi_device: Option<String>,
+        /// Encode the test frame as HEVC Main10
+        #[arg(long)]
+        ten_bit: bool,
     },
     /// Apply committed video defaults to the running daemon without a restart
     ApplyRates {
@@ -252,9 +255,14 @@ async fn run_cli(cli: Cli, incoming: &mut Option<IncomingHandover>) -> Result<()
                 fps: *frame_rate, bitrate: *video_bitrate, quality: *video_quality,
             }).await?;
         }
-        Some(Commands::CheckEncoder { encoder, vaapi_device }) => {
+        Some(Commands::CheckEncoder { encoder, vaapi_device, ten_bit }) => {
             let encoder = if encoder == "vaapih264enc" { "h264_vaapi" } else { encoder };
-            encoders::probe_on_device(encoder, vaapi_device.as_deref()).await.map_err(anyhow::Error::msg)?;
+            let result = if *ten_bit {
+                encoders::probe_ten_bit(encoder, vaapi_device.as_deref()).await
+            } else {
+                encoders::probe_on_device(encoder, vaapi_device.as_deref()).await
+            };
+            result.map_err(anyhow::Error::msg)?;
         }
     }
 
@@ -3139,9 +3147,9 @@ async fn adb_monitor(
                     continue;
                 }
                 match app_running(serial, app_package).await {
-                    Some(true) => {
-                        // Seen alive: the next disappearance starts the
-                        // backoff from the beginning again.
+                    Some(true) if relaunch_backoff.ready_at(Instant::now()) => {
+                        // Keep the cooldown when a launch has not stayed up
+                        // long enough to make another attempt eligible.
                         relaunch_backoff.delay = RELAUNCH_WAIT;
                     }
                     Some(false) if relaunch_backoff.ready_at(Instant::now()) => {
@@ -3633,10 +3641,26 @@ async fn app_available(serial: &str, package: &str, auto_launch: bool) -> Option
     if !auto_launch {
         return app_visible(serial, package).await;
     }
-    let (code, text) = adb_shell_query(serial, &["pm", "path", package]).await?;
-    match code {
-        0 => Some(text.lines().any(|line| line.starts_with("package:"))),
-        1 if text.trim().is_empty() => Some(false),
+    if !valid_android_package(package) {
+        return None;
+    }
+    // Legacy ADB shells can report a successful client exit even if the remote
+    // operation failed or its output was interrupted. Check Android's exit code.
+    let command = format!("pm path {package}; printf '\\n{PACKAGE_PROBE_STATUS}%s\\n' \"$?\"");
+    let (code, text) = adb_shell_query(serial, &[&command]).await?;
+    if code != 0 {
+        return None;
+    }
+    parse_package_probe_result(&text)
+}
+
+const PACKAGE_PROBE_STATUS: &str = "USCREEN_PACKAGE_STATUS=";
+
+fn parse_package_probe_result(text: &str) -> Option<bool> {
+    let (output, status) = text.strip_suffix('\n')?.rsplit_once('\n')?;
+    match status.trim_end_matches('\r').strip_prefix(PACKAGE_PROBE_STATUS)? {
+        "0" if output.lines().any(|line| line.starts_with("package:/")) => Some(true),
+        "1" if output.trim().is_empty() => Some(false),
         _ => None,
     }
 }
@@ -6636,6 +6660,25 @@ esac
         assert!(valid_android_package("com.uscreen.media"));
         for invalid in ["com.uscreen;id", "com.uscreen media", "com..media", "com.2media", ""] {
             assert!(!valid_android_package(invalid));
+        }
+    }
+
+    #[test]
+    fn package_probe_requires_a_complete_android_reply() {
+        for (reply, expected) in [
+            ("package:/data/app/base.apk\r\n\r\nUSCREEN_PACKAGE_STATUS=0\r\n", Some(true)),
+            ("package:/data/app/base.apk\npackage:/data/app/split.apk\n\nUSCREEN_PACKAGE_STATUS=0\n", Some(true)),
+            ("\r\nUSCREEN_PACKAGE_STATUS=1\r\n", Some(false)),
+            ("", None),
+            ("package:/data/app/base.apk\n", None),
+            ("\nUSCREEN_PACKAGE_STATUS=0\n", None),
+            ("warning\n\nUSCREEN_PACKAGE_STATUS=1\n", None),
+            ("\nUSCREEN_PACKAGE_STATUS=127\n", None),
+            ("\nUSCREEN_PACKAGE_STATUS=", None),
+            ("\nUSCREEN_PACKAGE_STATUS=1", None),
+            ("\nUSCREEN_PACKAGE_STATUS=1\ntrailing output\n", None),
+        ] {
+            assert_eq!(parse_package_probe_result(reply), expected, "{reply:?}");
         }
     }
 

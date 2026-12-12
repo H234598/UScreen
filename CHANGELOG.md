@@ -3,6 +3,38 @@
 Full notes for each version are on the
 [releases page](https://github.com/majmichu1/UScreen/releases).
 
+## Unreleased
+
+- An interrupted ADB package check preserves an already assigned tablet display. UScreen only treats the app as missing when Android reports a completed package check with no installed path.
+  ([#73](https://github.com/majmichu1/UScreen/pull/73) by H234598).
+
+- New `hevc_vaapi` encoder for AMD and Intel, 8-bit and 10-bit, also in the settings window. `uscreen doctor` no longer suggests `hevc_nvenc` on a machine without NVIDIA. Some GPUs encode HEVC far slower than H.264; if it lags, go back to `h264_vaapi` ([#74](https://github.com/majmichu1/UScreen/pull/74) by italovisconti).
+
+- X11: the pen now maps to the tablet's screen with `xf86-input-libinput`, which creates its pen and eraser devices only when the pen first comes close. Before this, mapping failed with `BadMatch` and the pen drove the whole desktop ([#71](https://github.com/majmichu1/UScreen/pull/71) by italovisconti).
+
+## 1.2.19 — 2026-12-05
+
+- With autostart on, restarting the daemon from the settings window (or `uscreen stop` followed by `uscreen start`) usually left nothing running: the service's `ExecStop` ran after the old daemon had exited and stopped the new one. The service no longer has an `ExecStop` ([#69](https://github.com/majmichu1/UScreen/issues/69)).
+
+## 1.2.18 — 2026-12-05
+
+- Enabling autostart (or starting the service) while a daemon started by hand or by the settings window was still running left `uscreen.service` restarting forever with "daemon already running". The service now stops that daemon first and takes over ([#69](https://github.com/majmichu1/UScreen/issues/69), reported by achrllrogia45).
+
+- `uscreen stop` waits until the daemon has actually exited, and only signals real UScreen daemons: a PID file left over from before a reboot could name an unrelated process, which `stop` then terminated and `start` refused to run beside.
+
+- The settings window uses the `uscreen` installed beside it, so an old copy left in `~/.local/bin` no longer shadows a packaged update ([#69](https://github.com/majmichu1/UScreen/issues/69)).
+
+## 1.2.17 — 2026-12-02
+
+- The EVDI helper no longer skips `card0`. With two virtual displays where one is `card0` (for example `card0` and `card2`, and the compositor only opens `card0`) it bound the other one, so the tablet showed as connected but no display appeared in KDE. It now takes the lowest EVDI card ([#69](https://github.com/majmichu1/UScreen/issues/69), reported by achrllrogia45).
+
+- An app that stays alive on the tablet but never authenticates is no longer launched again every 5 seconds; the wait between launches now keeps growing until the app has stayed up for as long as the current wait ([#67](https://github.com/majmichu1/UScreen/issues/67) log, #69).
+
+## 1.2.16 — 2026-12-01
+
+- Tablet slots follow what is attached: `max_tablets` can be `"auto"` (the default for a new config; it uses the EVDI displays that exist) or a number as before, which stays a ceiling. A tablet takes a slot only when the UScreen app is installed on it (or visible, with app auto-launch off), USB and Wi-Fi still count once, and stale `adb reverse` pairs left by a restart are cleaned up. The setting moved next to the app auto-launch option in the settings window
+  ([#64](https://github.com/majmichu1/UScreen/pull/64) by H234598).
+
 ## 1.2.15 — 2026-11-14
 
 - If the adb server is killed or restarted while the tablet stays plugged in (an IDE closing it, `adb kill-server`), the port forwards are put back within about ten seconds instead of leaving the tablet on "Waiting for host" until the cable is replugged ([#60](https://github.com/majmichu1/UScreen/issues/60), reported by dijimmi).

@@ -1453,20 +1453,28 @@ async fn map_x11_output(pen_only: bool, ident: &DeviceIdentity, output: String,
             (!pen_only).then_some(output.as_str())).await {
         warn!("Cinnamon did not accept its native input mapping; using XInput mapping");
     }
+    let mapped = map_x11_devices(ident, &output, updates).await;
+    if updates.pending() { return None; }
+    if !mapped {
+        warn!("xinput did not list and accept every input device within 5s — mapping incomplete");
+    }
+    (mapped || !updates.require_all).then_some(output)
+}
+
+async fn map_x11_devices(ident: &DeviceIdentity, output: &str, updates: &MappingUpdates) -> bool {
     let mut names = vec![ident.touch.as_str(), ident.pen.as_str()];
     if ident.device_count > 2 {
         names.push(ident.pointer.as_str());
     }
     for attempt in 0..20 {
         if (attempt > 0 && !updates.retry().await) || updates.pending() {
-            return None;
+            return false;
         }
-        if crate::x11::map_devices(&names, &output).await >= names.len() {
-            return Some(output);
+        if crate::x11::map_devices(&names, output).await >= names.len() {
+            return true;
         }
     }
-    warn!("xinput did not list and accept every input device within 5s — mapping incomplete");
-    (!updates.require_all).then_some(output)
+    false
 }
 
 /// Map, then tell the pointer device where that output sits on the desktop.
@@ -1810,6 +1818,7 @@ impl InputServer {
             let devices = uinput.clone();
             let ident_map = ident.clone();
             let mut output_changes = crate::x11::output_changes();
+            let mut device_changes = crate::x11::device_changes();
             let admission = self.admission.clone();
             tasks.spawn(async move {
                 'admission: loop {
@@ -1850,6 +1859,26 @@ impl InputServer {
                                         None => std::future::pending().await,
                                     }
                                 } => { if r.is_err() { output_changes = None; continue; } }
+                                r = async {
+                                    match device_changes.as_mut() {
+                                        Some(rx) => rx.changed().await,
+                                        None => std::future::pending().await,
+                                    }
+                                } => {
+                                    if r.is_err() {
+                                        device_changes = None;
+                                    } else {
+                                        let output = devices.lock().ok()
+                                            .and_then(|devices| devices.mapped_output.clone());
+                                        if let Some(output) = output {
+                                            tokio::select! {
+                                                _ = admission::wait_paused(&mut paused) => continue 'admission,
+                                                _ = map_x11_devices(&ident_map, &output, &updates) => {}
+                                            }
+                                        }
+                                    }
+                                    continue;
+                                }
                             }
                             break;
                         }
@@ -2234,6 +2263,7 @@ where
     };
     let mut ident = DeviceIdentity::for_instance(config.instance);
     ident.device_count = 2;
+    let mut device_changes = crate::x11::device_changes();
     let mut mapped = false;
     let mut remap = false;
     let mut mapping_task: Option<tokio::task::JoinHandle<Result<Option<String>>>> = None;
@@ -2264,6 +2294,19 @@ where
                 mapped = false;
                 suspend_mirror_input(&session);
                 remap = true;
+                continue;
+            }
+            result = async {
+                match device_changes.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if result.is_err() {
+                    device_changes = None;
+                } else if *mapping.mode.borrow() {
+                    remap = true;
+                }
                 continue;
             }
             result = async {

@@ -6,10 +6,11 @@ PartOf=graphical-session.target
 [Service]
 Type=simple
 Environment=USCREEN_MANAGE_ADB=1
+ExecStartPre=-/usr/bin/uscreen stop
 ExecStartPre=-/usr/bin/uscreen x11-restart-pre
 ExecStart=/usr/bin/uscreen start
-ExecStop=/usr/bin/uscreen stop
 ExecReload=/usr/bin/uscreen reload
+KillMode=mixed
 Restart=on-failure
 RestartSec=3
 
